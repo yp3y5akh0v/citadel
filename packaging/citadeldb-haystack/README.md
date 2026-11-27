@@ -8,7 +8,7 @@ that destroy the key, not just the row.
 pip install citadeldb-haystack sentence-transformers
 ```
 
-Requires `citadeldb>=2.2,<3` and `haystack-ai>=2.9,<4`. Set `CITADEL_KEY` before
+Requires `citadeldb>=3.0,<4` and `haystack-ai>=2.9,<4`. Set `CITADEL_KEY` before
 running the example. The embedding model downloads on first use and runs locally.
 
 ```python

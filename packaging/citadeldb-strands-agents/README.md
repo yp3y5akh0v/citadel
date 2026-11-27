@@ -7,7 +7,7 @@ A [Strands Agents](https://strandsagents.com/) session manager backed by
 pip install citadeldb-strands-agents
 ```
 
-Requires `citadeldb>=2.2,<3` and `strands-agents>=1.15,<2`.
+Requires `citadeldb>=3.0,<4` and `strands-agents>=1.15,<2`.
 
 The manager reads sessions by key; it has no semantic-recall method. This example
 uses local e5-large and needs the [KodamaEmbed model files](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed).

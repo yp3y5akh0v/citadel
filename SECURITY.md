@@ -24,8 +24,8 @@ I will acknowledge your report within 5 business days and provide updates as the
 
 | Version | Supported           |
 |---------|---------------------|
-| 2.7.x   | Yes                 |
-| < 2.7.0 | No                  |
+| 3.0.x   | Yes                 |
+| < 3.0.0 | No                  |
 
 Upgrade to the latest release before reporting issues in older versions.
 

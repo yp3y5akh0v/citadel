@@ -8,7 +8,7 @@ that destroy the key, not just the row.
 pip install citadeldb-openai-agents
 ```
 
-Requires `citadeldb>=2.2,<3` and `openai-agents>=0.20.0,<1`.
+Requires `citadeldb>=3.0,<4` and `openai-agents>=0.20.0,<1`.
 Set `OPENAI_API_KEY` for the SDK's default model before running the agent example.
 
 This example uses local e5-large and needs the

@@ -18,9 +18,8 @@ classifiers = [
   "Topic :: Database",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-# Requires the cancellation-aware embedder protocol added in citadeldb 2.2.
 dependencies = [
-  "citadeldb>=2.2,<3",
+  "citadeldb>=3.0,<4",
   "langgraph>=0.2.32,<2",
   "langgraph-checkpoint>=2.0.19,<5",
 ]
