@@ -473,17 +473,8 @@ fn model_spec(
     citadel_mem::KodamaEmbedderConfig,
     &'static crate::model_cache::SnapshotSpec,
 )> {
-    use citadel_mem::KodamaEmbedderConfig;
-    let config = match name {
-        "e5-large" => KodamaEmbedderConfig::e5_large(),
-        "e5-large-v2" => KodamaEmbedderConfig::e5_large_v2(),
-        "bge-small" => KodamaEmbedderConfig::bge_small(),
-        "bge-base" => KodamaEmbedderConfig::bge_base(),
-        "bge-large" => KodamaEmbedderConfig::bge_large(),
-        "minilm" => KodamaEmbedderConfig::minilm_l6(),
-        _ => return None,
-    };
-    Some((config, crate::model_cache::embedder_snapshot(name)?))
+    let snapshot = crate::model_cache::embedder_snapshot(name)?;
+    Some((name.parse().ok()?, snapshot))
 }
 
 /// Built-in cross-encoder reranker catalog.
@@ -848,6 +839,10 @@ mod tests {
             assert_eq!(snapshot.repo, repo, "wrong repository for {name}");
         }
         assert!(model_spec("does-not-exist").is_none());
+        assert!(
+            model_spec("granite-r2").is_none(),
+            "served a preset that has no pinned snapshot"
+        );
     }
 
     #[cfg(feature = "kodama-embed")]

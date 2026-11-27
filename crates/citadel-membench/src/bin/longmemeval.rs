@@ -110,9 +110,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let model_dir =
         std::env::var("CITADEL_EMBEDDER_DIR").map_err(|_| "CITADEL_EMBEDDER_DIR not set")?;
     eprintln!("embedder: loading");
-    let model = launch
-        .embedder
-        .load(&model_dir, launch.device, launch.precision)?;
+    let model = citadel_membench::core::config::load_embedder(
+        &launch.embedder,
+        &model_dir,
+        launch.device,
+        launch.precision,
+    )?;
     eprintln!(
         "embedder: {} loaded on {} in {:.1}s",
         model.model_id(),

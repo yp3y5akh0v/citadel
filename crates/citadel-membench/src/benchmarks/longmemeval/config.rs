@@ -1,10 +1,10 @@
 //! Validated LongMemEval launch options.
 
-use citadel_mem::{Device, Precision, RerankStrategy};
+use citadel_mem::{Device, KodamaEmbedderConfig, Precision, RerankStrategy};
 
 use crate::core::config::{
-    boolean, device, environment, invalid, number, precision, rerank_strategy,
-    validate_llm_options, EmbedderModel,
+    boolean, device, embedder, environment, invalid, number, precision, rerank_strategy,
+    validate_llm_options,
 };
 use crate::{BenchConfig, BenchError, ReaderOrder, Result};
 
@@ -19,7 +19,7 @@ pub enum RunMode {
 pub struct RunConfig {
     pub mode: RunMode,
     pub bench: BenchConfig,
-    pub embedder: EmbedderModel,
+    pub embedder: KodamaEmbedderConfig,
     /// Where the embedder and the reranker run.
     pub device: Device,
     pub precision: Precision,
@@ -102,7 +102,7 @@ impl RunConfig {
                     .map_err(|_| invalid("CITADEL_MEMBENCH_MAX_TOKENS", "a positive u32"))?,
                 agentic: boolean(&get, "CITADEL_LONGMEMEVAL_AGENTIC", false)?,
             },
-            embedder: EmbedderModel::parse(
+            embedder: embedder(
                 get("CITADEL_LONGMEMEVAL_EMBEDDER").as_deref(),
                 "CITADEL_LONGMEMEVAL_EMBEDDER",
             )?,
@@ -171,7 +171,7 @@ mod tests {
     fn defaults_are_scored_and_model_based() {
         let c = config(&[]).unwrap();
         assert_eq!(c.mode, RunMode::Scored);
-        assert_eq!(c.embedder, EmbedderModel::E5Large);
+        assert_eq!(c.embedder.model_id, "e5-large");
         assert_eq!(c.bench.reader_max_tokens, 800);
         assert!(!c.bench.agentic);
         assert!(!c.bench.temporal_glosses);

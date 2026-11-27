@@ -415,51 +415,7 @@ impl PyMockReranker {
     }
 }
 
-/// Map a preset name to a [`KodamaEmbedderConfig`] (pooling / prefixes; dim comes from the model).
-#[cfg(feature = "kodama-embed")]
-fn embedder_config_for(preset: &str) -> PyResult<KodamaEmbedderConfig> {
-    Ok(match preset.to_ascii_lowercase().as_str() {
-        "bge-small" => KodamaEmbedderConfig::bge_small(),
-        "bge-base" => KodamaEmbedderConfig::bge_base(),
-        "bge-large" => KodamaEmbedderConfig::bge_large(),
-        "minilm" => KodamaEmbedderConfig::minilm_l6(),
-        "e5-large" => KodamaEmbedderConfig::e5_large(),
-        "e5-large-v2" => KodamaEmbedderConfig::e5_large_v2(),
-        "granite-r2" => KodamaEmbedderConfig::granite_r2(),
-        "arctic" => KodamaEmbedderConfig::arctic(),
-        "modernbert-embed" => KodamaEmbedderConfig::modernbert_embed(),
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "unknown model preset '{other}' (bge-small|bge-base|bge-large|minilm|e5-large|e5-large-v2|granite-r2|arctic|modernbert-embed)"
-            )))
-        }
-    })
-}
-
-#[cfg(all(test, feature = "kodama-embed"))]
-mod embedder_config_tests {
-    use super::embedder_config_for;
-
-    #[test]
-    fn python_exposes_every_rust_preset() {
-        let expected = [
-            ("bge-small", "bge-small-en-v1.5"),
-            ("bge-base", "bge-base-en-v1.5"),
-            ("bge-large", "bge-large-en-v1.5"),
-            ("minilm", "all-MiniLM-L6-v2"),
-            ("e5-large", "e5-large"),
-            ("e5-large-v2", "e5-large-v2"),
-            ("granite-r2", "granite-embedding-english-r2"),
-            ("arctic", "snowflake-arctic-embed"),
-            ("modernbert-embed", "modernbert-embed-base"),
-        ];
-        for (preset, model_id) in expected {
-            assert_eq!(embedder_config_for(preset).unwrap().model_id, model_id);
-        }
-    }
-}
-
-/// Parse a `device` or `precision` argument; `ValueError` names the accepted values.
+/// Parse a `preset`, `device` or `precision` argument; `ValueError` names the accepted values.
 #[cfg(feature = "kodama-embed")]
 fn setting<T>(name: &str) -> PyResult<T>
 where
@@ -492,7 +448,8 @@ impl PyKodamaEmbedder {
         device: &str,
         precision: &str,
     ) -> PyResult<Self> {
-        let cfg = embedder_config_for(preset)?
+        // Python reads a preset name in any letter case; citadel-mem reads lower case.
+        let cfg = setting::<KodamaEmbedderConfig>(&preset.to_ascii_lowercase())?
             .with_device(setting(device)?)
             .with_precision(setting(precision)?);
         let model_dir = model_dir.to_owned();

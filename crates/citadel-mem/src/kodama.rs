@@ -289,6 +289,30 @@ impl KodamaEmbedderConfig {
     }
 }
 
+impl FromStr for KodamaEmbedderConfig {
+    type Err = MemError;
+
+    /// Reads a preset name: `bge-small`, `bge-base`, `bge-large`, `minilm`, `e5-large`,
+    /// `e5-large-v2`, `granite-r2`, `arctic` or `modernbert-embed`.
+    fn from_str(name: &str) -> Result<Self, MemError> {
+        match name {
+            "bge-small" => Ok(Self::bge_small()),
+            "bge-base" => Ok(Self::bge_base()),
+            "bge-large" => Ok(Self::bge_large()),
+            "minilm" => Ok(Self::minilm_l6()),
+            "e5-large" => Ok(Self::e5_large()),
+            "e5-large-v2" => Ok(Self::e5_large_v2()),
+            "granite-r2" => Ok(Self::granite_r2()),
+            "arctic" => Ok(Self::arctic()),
+            "modernbert-embed" => Ok(Self::modernbert_embed()),
+            _ => Err(MemError::Invalid(format!(
+                "preset must be bge-small, bge-base, bge-large, minilm, e5-large, e5-large-v2, \
+                 granite-r2, arctic or modernbert-embed, not {name:?}"
+            ))),
+        }
+    }
+}
+
 /// `v1` freezes the fingerprint encoding. The pipeline revision is separate:
 /// bump it when inference or preprocessing semantics can change for identical
 /// artifacts and settings. The context and the scheme name date from the Candle
@@ -1092,6 +1116,31 @@ mod tests {
             let error: MemError = name.parse::<Precision>().unwrap_err();
             assert!(
                 error.to_string().contains("precision must be"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn preset_names_parse() {
+        for (name, model_id) in [
+            ("bge-small", "bge-small-en-v1.5"),
+            ("bge-base", "bge-base-en-v1.5"),
+            ("bge-large", "bge-large-en-v1.5"),
+            ("minilm", "all-MiniLM-L6-v2"),
+            ("e5-large", "e5-large"),
+            ("e5-large-v2", "e5-large-v2"),
+            ("granite-r2", "granite-embedding-english-r2"),
+            ("arctic", "snowflake-arctic-embed"),
+            ("modernbert-embed", "modernbert-embed-base"),
+        ] {
+            let preset: KodamaEmbedderConfig = name.parse().unwrap();
+            assert_eq!(preset.model_id, model_id, "{name}");
+        }
+        for name in ["", "e5", "E5-Large", "bge-small-en-v1.5"] {
+            let error: MemError = name.parse::<KodamaEmbedderConfig>().unwrap_err();
+            assert!(
+                error.to_string().contains("preset must be"),
                 "{name}: {error}"
             );
         }

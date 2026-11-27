@@ -36,7 +36,7 @@ param(
   [string]$GeminiKeyFile = $env:GEMINI_KEY_FILE,
   [string]$AnthropicKeyFile = $env:ANTHROPIC_KEY_FILE,
   [string]$EmbedderDir = $env:CITADEL_EMBEDDER_DIR,
-  [ValidateSet('e5-large', 'e5-large-v2', 'bge-small', 'bge-base', 'bge-large', 'granite-r2', 'arctic', 'modernbert-embed')]
+  [ValidateSet('e5-large', 'e5-large-v2', 'bge-small', 'bge-base', 'bge-large', 'minilm', 'granite-r2', 'arctic', 'modernbert-embed')]
   [string]$Embedder = 'e5-large',
   [ValidatePattern('^(cpu|auto|cuda(:\d+)?|vulkan(:\d+)?)$', Options = 'None')] [string]$Device = 'cpu',
   [ValidateSet('float', 'quantized', IgnoreCase = $false)] [string]$Precision = 'float',

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::str::FromStr;
 
 use citadel_mem::{
     Device, KodamaEmbedder, KodamaEmbedderConfig, MemError, Precision, RerankStrategy,
@@ -74,19 +75,42 @@ pub fn rerank_strategy(value: Option<&str>, key: &str) -> Result<RerankStrategy>
     }
 }
 
+/// Reads a name citadel-mem defines; its error lists the accepted names.
+fn named<T: FromStr<Err = MemError>>(name: &str, key: &str) -> Result<T> {
+    name.parse()
+        .map_err(|error| BenchError::Dataset(format!("{key}: {error}")))
+}
+
 /// Where the embedder and the reranker run; the processor when unset.
 pub fn device(value: Option<&str>, key: &str) -> Result<Device> {
-    value.map_or(Ok(Device::default()), |name| {
-        name.parse()
-            .map_err(|_| invalid(key, "cpu|auto|cuda[:N]|vulkan[:N]"))
-    })
+    value.map_or(Ok(Device::default()), |name| named(name, key))
 }
 
 /// The embedder's arithmetic; floating point when unset.
 pub fn precision(value: Option<&str>, key: &str) -> Result<Precision> {
-    value.map_or(Ok(Precision::default()), |name| {
-        name.parse().map_err(|_| invalid(key, "float|quantized"))
-    })
+    value.map_or(Ok(Precision::default()), |name| named(name, key))
+}
+
+/// The embedder's preset; e5-large when unset.
+pub fn embedder(value: Option<&str>, key: &str) -> Result<KodamaEmbedderConfig> {
+    named(value.unwrap_or("e5-large"), key)
+}
+
+/// Loads `preset`'s model from `dir`, to run on `device` in `precision`.
+pub fn load_embedder(
+    preset: &KodamaEmbedderConfig,
+    dir: &str,
+    device: Device,
+    precision: Precision,
+) -> Result<KodamaEmbedder> {
+    if !std::path::Path::new(dir).is_dir() {
+        return Err(invalid(
+            "CITADEL_EMBEDDER_DIR",
+            "an existing model directory",
+        ));
+    }
+    let config = preset.clone().with_device(device).with_precision(precision);
+    Ok(KodamaEmbedder::from_dir(dir, config).map_err(MemError::from)?)
 }
 
 pub fn validate_llm_options(get: &impl Fn(&str) -> Option<String>, prefix: &str) -> Result<()> {
@@ -111,56 +135,6 @@ pub fn preflight_llm(prefix: &str, default_model: &str) -> Result<()> {
     citadel_llm::factory::request_identity_from_env(prefix, "openai", default_model)
         .map(|_| ())
         .map_err(|error| BenchError::Dataset(format!("{prefix}: {error}")))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EmbedderModel {
-    BgeSmall,
-    BgeBase,
-    BgeLarge,
-    E5Large,
-    E5LargeV2,
-    GraniteR2,
-    Arctic,
-    ModernBert,
-}
-
-impl EmbedderModel {
-    pub fn parse(value: Option<&str>, key: &str) -> Result<Self> {
-        match value.unwrap_or("e5-large") {
-            "bge-small" => Ok(Self::BgeSmall),
-            "bge-base" => Ok(Self::BgeBase),
-            "bge-large" => Ok(Self::BgeLarge),
-            "e5-large" => Ok(Self::E5Large),
-            "e5-large-v2" => Ok(Self::E5LargeV2),
-            "granite-r2" => Ok(Self::GraniteR2),
-            "arctic" => Ok(Self::Arctic),
-            "modernbert-embed" => Ok(Self::ModernBert),
-            _ => Err(invalid(key, "bge-small|bge-base|bge-large|e5-large|e5-large-v2|granite-r2|arctic|modernbert-embed")),
-        }
-    }
-
-    pub fn load(self, dir: &str, device: Device, precision: Precision) -> Result<KodamaEmbedder> {
-        if !std::path::Path::new(dir).is_dir() {
-            return Err(invalid(
-                "CITADEL_EMBEDDER_DIR",
-                "an existing model directory",
-            ));
-        }
-        let config = match self {
-            Self::BgeSmall => KodamaEmbedderConfig::bge_small(),
-            Self::BgeBase => KodamaEmbedderConfig::bge_base(),
-            Self::BgeLarge => KodamaEmbedderConfig::bge_large(),
-            Self::E5Large => KodamaEmbedderConfig::e5_large(),
-            Self::E5LargeV2 => KodamaEmbedderConfig::e5_large_v2(),
-            Self::GraniteR2 => KodamaEmbedderConfig::granite_r2(),
-            Self::Arctic => KodamaEmbedderConfig::arctic(),
-            Self::ModernBert => KodamaEmbedderConfig::modernbert_embed(),
-        }
-        .with_device(device)
-        .with_precision(precision);
-        Ok(KodamaEmbedder::from_dir(dir, config).map_err(MemError::from)?)
-    }
 }
 
 #[cfg(test)]
