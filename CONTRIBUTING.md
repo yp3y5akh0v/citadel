@@ -74,7 +74,7 @@ cargo test -p citadeldb-ai --features claude,openai,ollama,file-tools,command-to
 cargo clippy -p citadeldb-mcp --all-targets --no-default-features -- -D warnings
 cargo clippy -p citadeldb-mcp --all-targets --no-default-features --features kodama-embed -- -D warnings
 cargo test -p citadeldb-mcp --no-default-features
-cargo clippy -p citadeldb-python --all-targets --features kodama-embed -- -D warnings
+cargo clippy -p citadeldb-python --all-targets --no-default-features -- -D warnings
 cargo build -p citadeldb-ai --target wasm32-unknown-unknown --features claude,openai,ollama
 
 # the Python bindings, stubs or facades
@@ -84,6 +84,11 @@ pip install --no-index --find-links dist citadeldb
 pytest --strict-config python/tests -q
 $env:MYPYPATH = "python"; mypy -p citadeldb      # PowerShell
 MYPYPATH=python mypy -p citadeldb                # sh
+
+# the same suite on a build without KodamaEmbed
+maturin build --profile dev --no-default-features --out dist-lean
+pip install --force-reinstall --no-deps --no-index --find-links dist-lean citadeldb
+pytest --strict-config python/tests -q
 ```
 
 Two more legs run only on Linux:
@@ -125,8 +130,8 @@ cargo build -p citadeldb-membench --features openai --bins
   `#[ignore]`d and need `--features kodama-embed`, `-- --ignored`, and a local
   model directory in the environment variable each test names. They run on the
   processor unless `CITADEL_TEST_DEVICE` names `cuda`, `vulkan` or `auto`.
-  `python/tests/test_kodama.py` skips instead, and needs a wheel built with
-  `--features kodama-embed`.
+  `python/tests/test_kodama.py` skips its model tests instead, until
+  `CITADEL_EMBEDDER_DIR` names a local e5-large directory.
 
 ## Encrypted-data constraints
 

@@ -10,8 +10,10 @@ the database uses a companion `.citadel-keys` file for its encryption keys.
 pip install citadeldb
 ```
 
-Requires Python 3.10 or later. The only runtime dependency is NumPy; embeddings are
-bring-your-own. `KodamaEmbedder` and `CrossEncoder` are not included in the default wheel.
+Requires Python 3.10 or later. The only runtime dependency is NumPy. The wheel includes
+`KodamaEmbedder` and `CrossEncoder`, which run local models through
+[KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed); model files are a separate
+download.
 
 To build from source, activate a virtual environment and run these commands from
 the repository root with Rust installed:
@@ -21,10 +23,15 @@ pip install maturin
 maturin develop --release
 ```
 
+Adding `--no-default-features` builds without KodamaEmbed; both classes then raise.
+
 ## Semantic embeddings
 
-The default wheel can use a local [Sentence Transformers](https://sbert.net/docs/package_reference/sentence_transformer/model.html)
-model through Citadel's cancellation-aware embedder protocol:
+A memory region needs an embedder. `KodamaEmbedder` runs a model inside the process; see
+[Local embedding with KodamaEmbed](#local-embedding-with-kodamaembed). Any other backend
+works through Citadel's cancellation-aware embedder protocol, for example a local
+[Sentence Transformers](https://sbert.net/docs/package_reference/sentence_transformer/model.html)
+model:
 
 ```console
 pip install sentence-transformers
@@ -110,21 +117,20 @@ region-local edges, and `mem.unlink(...)` removes one exact typed edge.
 
 ## Local embedding with KodamaEmbed
 
-To use the Rust-native [KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed) embedder
-and cross-encoder in Python, activate a virtual environment and run these commands from
-the repository root. Building requires Rust:
+`KodamaEmbedder` and `CrossEncoder` run models through
+[KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed) inside the process. Download the
+model files once; each call prints the snapshot directory it wrote:
 
-```console
-pip install maturin
-maturin develop --release --features kodama-embed
-pip install citadeldb-mcp
-citadeldb-mcp pull e5-large
-citadeldb-mcp pull ms-marco-minilm
+```python
+import citadeldb
+
+citadeldb.mcp.pull("e5-large")
+citadeldb.mcp.pull("ms-marco-minilm")
 ```
 
-Use the snapshot directories printed by `pull` below. For a new region, replace
-`SentenceTransformerEmbedder()` in the memory example with this `KodamaEmbedder`, then
-set the reranker on `mem`. An existing region requires re-embedding to change its model.
+Use those directories below. For a new region, replace `SentenceTransformerEmbedder()` in
+the memory example with this `KodamaEmbedder`, then set the reranker on `mem`. An existing
+region requires re-embedding to change its model.
 
 ```python
 embedder = citadeldb.KodamaEmbedder("/path/to/e5-large", preset="e5-large")

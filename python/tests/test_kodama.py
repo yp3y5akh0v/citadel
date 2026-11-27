@@ -1,4 +1,4 @@
-"""In-process KodamaEmbed models (opt-in: needs a kodama-embed build; most tests also a local model)."""
+"""In-process KodamaEmbed models (the model tests need a local e5-large directory)."""
 
 import os
 import re
@@ -11,11 +11,11 @@ from citadeldb import _core
 MODEL = os.environ.get("CITADEL_EMBEDDER_DIR", "")
 
 needs_build = pytest.mark.skipif(
-    not hasattr(_core, "KodamaEmbedder"), reason="needs a kodama-embed build"
+    not hasattr(_core, "KodamaEmbedder"), reason="this build has no KodamaEmbed"
 )
 needs_model = pytest.mark.skipif(
     not hasattr(_core, "KodamaEmbedder") or not MODEL or not os.path.isdir(MODEL),
-    reason="set CITADEL_EMBEDDER_DIR to a local e5-large dir (needs a kodama-embed build)",
+    reason="set CITADEL_EMBEDDER_DIR to a local e5-large directory",
 )
 
 

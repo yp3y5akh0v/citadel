@@ -11,9 +11,8 @@ pip install citadeldb-langgraph
 Requires `citadeldb>=2.2,<3`, `langgraph>=0.2.32,<2`, and
 `langgraph-checkpoint>=2.0.19,<5`.
 
-This example uses local e5-large and requires the [KodamaEmbed source build and model setup](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed).
-The default wheel accepts a [bring-your-own semantic embedder](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings)
-instead; it does not include `KodamaEmbedder`.
+This example uses local e5-large and needs the [KodamaEmbed model files](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed).
+Any other embedder works through the [embedder protocol](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
 
 ```python
 import citadeldb

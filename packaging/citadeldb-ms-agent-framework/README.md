@@ -17,9 +17,9 @@ The package provides two storage interfaces:
 | `CitadelHistoryProvider` | `HistoryProvider` | a session must recover its complete transcript |
 | `CitadelContextProvider` | `ContextProvider` | an agent should recall relevant facts across sessions |
 
-The context provider performs semantic recall. This example uses local e5-large;
-`KodamaEmbedder` requires the [KodamaEmbed source build and model setup](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed),
-while the default wheel accepts a [bring-your-own semantic embedder](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
+The context provider performs semantic recall. This example uses local e5-large and
+needs the [KodamaEmbed model files](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed).
+Any other embedder works through the [embedder protocol](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
 
 ```python
 from agent_framework import Agent

@@ -42,9 +42,9 @@
     <div class="sec-head">
       <div class="eyebrow">Embedding and storage</div>
       <h2>Use a semantic embedder.</h2>
-      <p>The default Python wheel accepts user-supplied embeddings. A custom backend provides <code>dim</code>, <code>metric</code>, <code>model_id</code>, and <code>embed_with_cancel(texts, cancel_token)</code>. Check cancellation between bounded batches.</p>
+      <p>The Python wheel includes local KodamaEmbed models and accepts user-supplied embeddings. A custom backend provides <code>dim</code>, <code>metric</code>, <code>model_id</code>, and <code>embed_with_cancel(texts, cancel_token)</code>. Check cancellation between bounded batches.</p>
     </div>
-    <p class="dl-note">The <a href="{{ config.extra.github }}/tree/HEAD/python#semantic-embeddings">Python guide</a> includes a complete semantic-memory example. Framework-native embedding interfaces are supported where documented by the adapter. KodamaEmbed and cross-encoder classes require a Python source build with <code>kodama-embed</code>.</p>
+    <p class="dl-note">The <a href="{{ config.extra.github }}/tree/HEAD/python#semantic-embeddings">Python guide</a> includes a complete semantic-memory example. Framework-native embedding interfaces are supported where documented by the adapter. The KodamaEmbed and cross-encoder classes need their model files, which are a separate download.</p>
     <p class="dl-note">Adapters can share a database on the same thread with compatible open options. Use separate adapter-owned regions; see the <a href="{{ config.extra.github }}/tree/HEAD/packaging#sharing-one-database">shared-database guide</a>. Cryptographic forgetting affects the active vault's keys, not external backups, replicas, or physical-media copies.</p>
   </section>
 

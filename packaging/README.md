@@ -77,8 +77,8 @@ session = CitadelSession(
 )
 ```
 
-This example requires the [KodamaEmbed source build and model setup](../python/README.md#local-embedding-with-kodamaembed).
-The default Python wheel instead accepts a [bring-your-own semantic embedder](../python/README.md#semantic-embeddings).
+This example needs the [KodamaEmbed model files](../python/README.md#local-embedding-with-kodamaembed).
+Any other embedder works through the [embedder protocol](../python/README.md#semantic-embeddings).
 Use the same model identity and encoding settings each time a region is reopened.
 
 The default regions above are `store` and `sessions`. Regions belong to one adapter
