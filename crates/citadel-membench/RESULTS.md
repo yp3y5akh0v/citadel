@@ -245,6 +245,39 @@ differing textually at temperature 0 and 72 changed verdicts (46 scored,
 26 adversarial). Of those verdict changes, 67 accompanied changed answers and
 five occurred on byte-identical answers.
 
+## Model engine speed: Citadel 3.0 and 2.7.0
+
+Citadel 3.0 runs the embedder and the reranker with
+[KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed); Citadel 2.7.0 ran the same model
+files with Candle. Both ran the retrieval diagnostic (ingest, embedding, search and
+reranking; no reader, no judge) on the first two LoCoMo conversations (788 turns, 304
+questions; the recall tables cover the 231 scored ones that list evidence) in the recorded
+configuration: encrypted regions, `e5-large`, `ms-marco-minilm`, top-50. Measured 2026-11-27
+on six efficiency cores of an Intel Core i5-13500 under Linux, one run at a time, each from
+an empty database:
+
+| Build | Wall time | Processor time | Peak memory |
+|---|---|---|---|
+| Citadel 3.0, float | 14 min 36 s | 82.9 min | 2.78 GiB |
+| Citadel 3.0, quantized | 13 min 19 s | 74.1 min | 3.22 GiB |
+| Citadel 2.7.0 | 67 min 22 s | 142.8 min | 2.61 GiB |
+
+Processor time is summed over the cores. In float precision Citadel 3.0 took 4.6 times
+less wall time and 1.7 times less processor time than 2.7.0 and printed the same six
+recall tables: every any/all value at @10, @30 and @50 in every category. A second float
+run after the others took the same time within 0.1 s. `-Precision quantized` (e5-large's
+INT8 preset; the reranker stays float) took 8.7% less wall time than float. Its tables
+differ from float's by one or two of the 231 questions in some cells, in both directions,
+and equal them in layer D.
+
+The first conversation (150 questions in the tables) printed the same tables on the
+processor under Linux and on an NVIDIA GPU through CUDA under Windows. Through Vulkan on
+that GPU one question differed, at recall@30 in layers A and B.
+
+Each run set `CITADEL_LOCOMO_MAX_SAMPLES=2` with the retrieval-diagnostic settings under
+Reproduce and ran under `taskset` on the six cores. The 2.7.0 runner is tag `v2.7.0` built
+with `--features openai,candle-embed`.
+
 ## Limitations
 
 - The metric uses the harness's LLM-judge protocol, not the LoCoMo paper's token-F1.
