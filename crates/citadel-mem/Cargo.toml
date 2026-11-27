@@ -30,18 +30,11 @@ rand = { workspace = true }
 rustc-hash = { workspace = true }
 sha2 = { workspace = true }
 unicode-segmentation = { workspace = true }
-# Optional pure-Rust embedding backend (Candle BERT); default build stays light.
-candle-core = { version = "0.10", optional = true }
-candle-nn = { version = "0.10", optional = true }
-candle-transformers = { version = "0.10", optional = true }
+# The engine behind `kodama-embed`; the default build stays light.
+kodamaembed = { version = "0.1", optional = true, default-features = false }
 
-# tokenizers regex backend is target-specific: onig natively, fancy-regex on wasm.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokenizers = { version = "0.22", optional = true, default-features = false, features = ["onig"] }
-
+# Browser RNG for getrandom, which the crypto and sync dependencies pull; mirrors citadel-wasm.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-tokenizers = { version = "0.22", optional = true, default-features = false, features = ["unstable_wasm"] }
-# Browser RNG for getrandom (pulled by Candle's rand); mirrors citadel-wasm.
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 
@@ -57,16 +50,5 @@ harness = false
 
 [features]
 default = []
-candle-embed = [
-    "dep:candle-core",
-    "dep:candle-nn",
-    "dep:candle-transformers",
-    "dep:tokenizers",
-]
-# Native-only: run the Candle embedder + cross-encoder on an NVIDIA GPU (CUDA).
-cuda-embed = [
-    "candle-embed",
-    "candle-core/cuda",
-    "candle-nn/cuda",
-    "candle-transformers/cuda",
-]
+# KodamaEmbed embedding and reranking models, on the processor or a GPU.
+kodama-embed = ["dep:kodamaembed"]

@@ -38,11 +38,9 @@ jsonschema = { version = "0.52.1", default-features = false }
 tempfile = "3"
 
 [features]
-# Candle CPU embedder + pull built in; the caller still selects an embedder explicitly.
-default = ["candle-embed", "hub"]
-# CPU Candle embedders (BGE / MiniLM / E5).
-candle-embed = ["citadel-mem/candle-embed"]
+# KodamaEmbed + pull built in; the caller still selects an embedder explicitly.
+default = ["kodama-embed", "hub"]
+# KodamaEmbed embedders (BGE / MiniLM / E5) and the cross-encoder reranker.
+kodama-embed = ["citadel-mem/kodama-embed"]
 # On-demand model download for `citadeldb-mcp pull`.
-hub = ["candle-embed", "dep:blake3", "dep:sha2", "dep:ureq"]
-# GPU (CUDA) embeddings; needs the CUDA toolkit.
-cuda-embed = ["candle-embed", "citadel-mem/cuda-embed"]
+hub = ["kodama-embed", "dep:blake3", "dep:sha2", "dep:ureq"]

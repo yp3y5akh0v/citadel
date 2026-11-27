@@ -13,7 +13,7 @@ The toolchain is pinned in `rust-toolchain.toml`, so local checks match CI:
 
 ```
 rustup toolchain install                        # 1.98.0 + clippy, rustfmt, wasm32
-rustup toolchain install 1.95 --profile minimal # the MSRV job
+rustup toolchain install 1.98 --profile minimal # the MSRV job
 ```
 
 `citadeldb-python` is a pyo3 crate. It is a workspace member but not a
@@ -36,7 +36,7 @@ against `master` that trigger CI. All checks must pass before merging.
 ```
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo +1.95 check --workspace --locked
+cargo +1.98 check --workspace --locked
 cargo test --workspace --locked
 ```
 
@@ -72,9 +72,9 @@ Separate jobs cover AI/LLM backends, WASM and Python. Additional checks include:
 cargo clippy -p citadeldb-ai --all-targets --features claude,openai,ollama,file-tools,command-tool -- -D warnings
 cargo test -p citadeldb-ai --features claude,openai,ollama,file-tools,command-tool
 cargo clippy -p citadeldb-mcp --all-targets --no-default-features -- -D warnings
-cargo clippy -p citadeldb-mcp --all-targets --no-default-features --features candle-embed -- -D warnings
+cargo clippy -p citadeldb-mcp --all-targets --no-default-features --features kodama-embed -- -D warnings
 cargo test -p citadeldb-mcp --no-default-features
-cargo clippy -p citadeldb-python --all-targets --features candle-embed -- -D warnings
+cargo clippy -p citadeldb-python --all-targets --features kodama-embed -- -D warnings
 cargo build -p citadeldb-ai --target wasm32-unknown-unknown --features claude,openai,ollama
 
 # the Python bindings, stubs or facades
@@ -105,7 +105,7 @@ CI type-checks the feature-gated benchmark binaries. To also check linking when
 changing `citadel-membench`, run:
 
 ```
-cargo build -p citadeldb-membench --features openai,candle-embed --bins
+cargo build -p citadeldb-membench --features openai --bins
 ```
 
 ## Worth knowing
@@ -122,10 +122,11 @@ cargo build -p citadeldb-membench --features openai,candle-embed --bins
   `LICENSE-*`, `server.json`, `.github/FUNDING.yml` or `.github/*.png` run no CI
   at all (`paths-ignore` in `.github/workflows/ci.yml`).
 - Tests needing a real embedder model do not run by default. The Rust ones are
-  `#[ignore]`d and need `--features candle-embed`, `-- --ignored`, and a local
-  model directory in the environment variable each test names.
-  `python/tests/test_candle.py` skips instead, and needs a wheel built with
-  `--features candle-embed`.
+  `#[ignore]`d and need `--features kodama-embed`, `-- --ignored`, and a local
+  model directory in the environment variable each test names. They run on the
+  processor unless `CITADEL_TEST_DEVICE` names `cuda`, `vulkan` or `auto`.
+  `python/tests/test_kodama.py` skips instead, and needs a wheel built with
+  `--features kodama-embed`.
 
 ## Encrypted-data constraints
 

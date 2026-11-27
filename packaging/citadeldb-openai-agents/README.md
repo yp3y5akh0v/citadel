@@ -12,7 +12,7 @@ Requires `citadeldb>=2.2,<3` and `openai-agents>=0.20.0,<1`.
 Set `OPENAI_API_KEY` for the SDK's default model before running the agent example.
 
 This example uses local e5-large and requires the
-[Candle source build and model setup](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-candle-models).
+[KodamaEmbed source build and model setup](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed).
 The default wheel accepts a [bring-your-own semantic embedder](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
 
 ```python
@@ -20,7 +20,7 @@ import citadeldb
 from agents import Agent, Runner
 from citadeldb_openai_agents import CitadelSession
 
-embedder = citadeldb.CandleEmbedder("/path/to/e5-large", preset="e5-large")
+embedder = citadeldb.KodamaEmbedder("/path/to/e5-large", preset="e5-large")
 session = CitadelSession(
     "user-123",
     "agent.cdl",

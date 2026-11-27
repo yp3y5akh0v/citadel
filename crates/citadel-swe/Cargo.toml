@@ -30,6 +30,4 @@ live = []
 claude = ["citadel-llm/claude", "live"]
 openai = ["citadel-llm/openai", "live"]
 ollama = ["citadel-llm/ollama", "live"]
-candle-embed = ["citadel-mem/candle-embed"]
-# Run the embedder on the GPU (CUDA); implies candle-embed. Needs the CUDA toolkit.
-cuda-embed = ["candle-embed", "citadel-mem/cuda-embed"]
+kodama-embed = ["citadel-mem/kodama-embed"]

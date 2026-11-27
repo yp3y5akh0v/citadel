@@ -38,34 +38,34 @@ __all__ = [
     "AtomAttestation",
 ]
 
-# CandleEmbedder + CrossEncoder are only in builds with the `candle-embed` feature.
+# KodamaEmbedder + CrossEncoder are only in builds with the `kodama-embed` feature.
 if TYPE_CHECKING:
-    from citadeldb._core import CandleEmbedder as CandleEmbedder
     from citadeldb._core import CrossEncoder as CrossEncoder
+    from citadeldb._core import KodamaEmbedder as KodamaEmbedder
 else:
     try:
-        from citadeldb._core import CandleEmbedder, CrossEncoder
+        from citadeldb._core import CrossEncoder, KodamaEmbedder
     except ImportError:
 
-        class CandleEmbedder:
-            """Available only in builds with the ``candle-embed`` feature."""
+        class KodamaEmbedder:
+            """Available only in builds with the ``kodama-embed`` feature."""
 
             def __init__(self, *args, **kwargs):
                 raise RuntimeError(
-                    "CandleEmbedder needs a build with the `candle-embed` feature "
+                    "KodamaEmbedder needs a build with the `kodama-embed` feature "
                     "(not in the default wheel). Bring your own embedder, or build "
-                    "from source: maturin build --features candle-embed."
+                    "from source: maturin build --features kodama-embed."
                 )
 
         class CrossEncoder:
-            """Available only in builds with the ``candle-embed`` feature."""
+            """Available only in builds with the ``kodama-embed`` feature."""
 
             def __init__(self, *args, **kwargs):
                 raise RuntimeError(
-                    "CrossEncoder needs a build with the `candle-embed` feature "
+                    "CrossEncoder needs a build with the `kodama-embed` feature "
                     "(not in the default wheel). Bring your own reranker, or build "
-                    "from source: maturin build --features candle-embed."
+                    "from source: maturin build --features kodama-embed."
                 )
 
-    __all__.append("CandleEmbedder")
+    __all__.append("KodamaEmbedder")
     __all__.append("CrossEncoder")

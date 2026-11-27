@@ -81,14 +81,26 @@ The `citadeldb-mcp` binary reads the passphrase from `CITADEL_KEY` and serves on
 that region; the database remains encrypted at rest. Erasure does not revoke plaintext
 exports or keys retained in pre-erasure backups or snapshots.
 
-Every server invocation must select an embedder. The CPU Candle embedder is compiled into the standalone server's
-default build, including the `citadeldb-mcp` Python package; it is not included in the
-default `citadeldb` library wheel. Models are fetched only on explicit `pull`.
+Every server invocation must select an embedder. The
+[KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed) embedder and reranker are compiled
+into the standalone server's default build, including the `citadeldb-mcp` Python package;
+they are not included in the default `citadeldb` library wheel. Models are fetched only on
+explicit `pull`.
 
 Embedder pull names: `e5-large` (recommended), `e5-large-v2`, `bge-small`, `bge-base`,
 `bge-large`, `minilm`. Reranker: `ms-marco-minilm`. Or point `--model-dir` at a
-compatible local checkpoint for the selected catalog pipeline, and build with
-`--features cuda-embed` to run on an NVIDIA GPU.
+compatible local checkpoint for the selected catalog pipeline.
+
+Models run on the processor unless `--device` names another device. `--device auto` takes
+an NVIDIA GPU of compute capability 8.0 or newer through CUDA, else a discrete Vulkan GPU,
+else the processor. `--device cuda[:N]` and `--device vulkan[:N]` name one GPU and fail
+when it cannot load the model. The server reports each model's device on stderr.
+
+`--precision quantized` runs the INT8 preset of `e5-large`, with the same vectors on the
+processor and on CUDA. A region keeps the precision it was embedded with; switching
+requires `reembed_region`. KodamaEmbed's
+[precision selection](https://github.com/yp3y5akh0v/kodamaembed/blob/master/docs/integration.md#precision-selection)
+lists the preset's hardware requirements and calibration cache.
 
 This crate is part of the Citadel workspace.
 

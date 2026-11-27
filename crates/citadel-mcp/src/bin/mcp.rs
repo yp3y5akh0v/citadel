@@ -5,8 +5,8 @@
 //! goes to stderr. The region is encrypted by default (per-atom sealed + crypto
 //! erasure); pass `--region-mode plaintext` to opt out.
 //!
-//! Every server invocation selects an embedder explicitly. The Candle embedder ships
-//! in the default build; models are fetched only on request, never
+//! Every server invocation selects an embedder explicitly. The KodamaEmbed embedder
+//! ships in the default build; models are fetched only on request, never
 //! automatically. Use `--embedder mock` only when keyword-only recall is
 //! intentional:
 //!
@@ -17,8 +17,9 @@
 //! ```
 //!
 //! `e5-large` + `ms-marco-minilm` is the highest-recall config. Or
-//! `--model-dir <dir>` for a compatible local checkpoint; a `cuda-embed`
-//! build uses an NVIDIA GPU.
+//! `--model-dir <dir>` for a compatible local checkpoint. Models run on the
+//! processor; `--device auto|cuda[:N]|vulkan[:N]` moves them to a GPU, and
+//! `--precision quantized` runs e5-large's INT8 preset.
 //!
 //! Claude Desktop config (claude_desktop_config.json):
 //! ```json

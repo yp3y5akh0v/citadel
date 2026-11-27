@@ -47,5 +47,5 @@ gemini = ["citadel-llm/gemini"]
 file-tools = []
 # Allowlisted run_command tool; wait-timeout enforces the kill deadline.
 command-tool = ["dep:wait-timeout"]
-# Real Candle embeddings via citadel-mem (else MockEmbedder only).
-candle-embed = ["citadel-mem/candle-embed"]
+# Real KodamaEmbed embeddings via citadel-mem (else MockEmbedder only).
+kodama-embed = ["citadel-mem/kodama-embed"]

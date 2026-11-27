@@ -42,18 +42,18 @@ Model downloads do not need a vault key; serving does.
 Install the published package with `pip install citadeldb`. See the
 [Python source-build and semantic-memory guide](python/README.md).
 Embedders implement `embed_with_cancel(texts, cancel_token)` and check cancellation
-between bounded batches. Local Candle models require the `candle-embed` build feature.
+between bounded batches. Local KodamaEmbed models require the `kodama-embed` build feature.
 
 ### Memory (Rust)
 
-Uses `citadeldb` and `citadeldb-mem` with the `candle-embed` feature. This example
+Uses `citadeldb` and `citadeldb-mem` with the `kodama-embed` feature. This example
 loads e5-large and a local cross-encoder reranker. Other presets or a custom
 `Embedder` are supported.
 
 ```rust
 use std::sync::Arc;
 use citadel::DatabaseBuilder;
-use citadel_mem::{AtomInput, CandleEmbedder, CrossEncoder, MemoryEngine, RecallQuery, RerankStrategy};
+use citadel_mem::{AtomInput, CrossEncoder, KodamaEmbedder, MemoryEngine, RecallQuery, RerankStrategy};
 
 // Encrypted store (per-atom keys enable cryptographic forgetting)
 let db = DatabaseBuilder::new("memory.db")
@@ -62,7 +62,7 @@ let db = DatabaseBuilder::new("memory.db")
     .create()?;
 let mem = MemoryEngine::open(Arc::new(db))?;
 
-let embedder = Arc::new(CandleEmbedder::e5_large("/path/to/e5-large")?);
+let embedder = Arc::new(KodamaEmbedder::e5_large("/path/to/e5-large")?);
 mem.create_encrypted_region("chat", embedder)?;
 mem.set_reranker(
     Arc::new(CrossEncoder::ms_marco_minilm_l6("/path/to/ms-marco-minilm")?),
@@ -207,6 +207,8 @@ uvx citadeldb-mcp --db memory.cdl --embedder e5-large --reranker ms-marco-minilm
 
 `--db`, `--embedder`, and `CITADEL_KEY` are required when serving. The reranker is optional,
 but `e5-large` with `ms-marco-minilm` is the configuration used for the memory benchmarks.
+Models run on the processor; `--device auto`, `--device cuda` or `--device vulkan` moves
+them to a GPU.
 
 To install the executable instead, run `pip install citadeldb-mcp` or
 `cargo install citadeldb-mcp`. Pull the same models with `citadeldb-mcp pull e5-large` and
@@ -261,7 +263,7 @@ The same encrypted pages that hold SQL tables also hold memory. Three crates mak
 the memory engine:
 
 - **[citadeldb-vector](https://github.com/yp3y5akh0v/citadel/tree/HEAD/crates/citadel-vector)** - a `VECTOR(N)` SQL type, distance operators (`<->` L2, `<#>` inner, `<=>` cosine), and a [PRISM](https://github.com/yp3y5akh0v/prism)-backed filtered ANN index that reads through the encrypted page store.
-- **[citadeldb-mem](https://github.com/yp3y5akh0v/citadel/tree/HEAD/crates/citadel-mem)** - the memory engine (regions, atoms, edges) with hybrid recall and **cryptographic forgetting**: an atom or region is erased by destroying its key, at whole-store, per-region, and per-atom granularity.
+- **[citadeldb-mem](https://github.com/yp3y5akh0v/citadel/tree/HEAD/crates/citadel-mem)** - the memory engine (regions, atoms, edges) with hybrid recall and **cryptographic forgetting**: an atom or region is erased by destroying its key, at whole-store, per-region, and per-atom granularity. Its optional local embedding and reranking models run on [KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed), on the processor or a GPU.
 - **[citadeldb-mcp](https://github.com/yp3y5akh0v/citadel/tree/HEAD/crates/citadel-mcp)** - a Model Context Protocol server exposing a Citadel memory region (encrypted by default) to any MCP client (Claude Desktop, IDEs) as recall/remember/link/evolve/forget/verify tools.
 
 ### Zero-LLM memory path
@@ -670,7 +672,7 @@ db.query("SELECT * FROM t").to_dicts()
 
 ## Building
 
-Rust 1.95+.
+Rust 1.98+.
 
 ```bash
 git clone https://github.com/yp3y5akh0v/citadel.git

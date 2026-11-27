@@ -380,7 +380,7 @@
     <div class="arch-copy">
       <p><b style="color:var(--fg)">Hybrid fusion recall.</b> A query over-fetches ANN candidates, then scores each on normalized semantic distance, BM25 keyword overlap, recency (30-day half-life), and importance. An optional cross-encoder reranker (replace or reciprocal-rank-fusion) sharpens the top results, and a graph walk pulls in linked neighbors.</p>
       <p><b style="color:var(--fg)">Cryptographic forgetting.</b> Encrypted regions seal atoms under individual keys. Forgetting destroys the active vault's key copies and returns a receipt. External backups, replicas, and physical-media copies are outside that scope.</p>
-      <p><b style="color:var(--fg)">Explicit semantic embeddings.</b> Use local Candle models such as E5-large or BGE, or a custom embedding backend. Cross-encoder reranking and CUDA support are optional. Stored-memory inspection through <code>MemoryMaintenance</code> needs no model.</p>
+      <p><b style="color:var(--fg)">Explicit semantic embeddings.</b> Use local KodamaEmbed models such as E5-large or BGE, or a custom embedding backend. Cross-encoder reranking and GPU execution through CUDA or Vulkan are optional. Stored-memory inspection through <code>MemoryMaintenance</code> needs no model.</p>
     </div>
     <div>
       <div class="bench-kpis cols-2" style="margin-bottom:0">

@@ -44,7 +44,7 @@
       <h2>Use a semantic embedder.</h2>
       <p>The default Python wheel accepts user-supplied embeddings. A custom backend provides <code>dim</code>, <code>metric</code>, <code>model_id</code>, and <code>embed_with_cancel(texts, cancel_token)</code>. Check cancellation between bounded batches.</p>
     </div>
-    <p class="dl-note">The <a href="{{ config.extra.github }}/tree/HEAD/python#semantic-embeddings">Python guide</a> includes a complete semantic-memory example. Framework-native embedding interfaces are supported where documented by the adapter. Candle and cross-encoder classes require a Python source build with <code>candle-embed</code>.</p>
+    <p class="dl-note">The <a href="{{ config.extra.github }}/tree/HEAD/python#semantic-embeddings">Python guide</a> includes a complete semantic-memory example. Framework-native embedding interfaces are supported where documented by the adapter. KodamaEmbed and cross-encoder classes require a Python source build with <code>kodama-embed</code>.</p>
     <p class="dl-note">Adapters can share a database on the same thread with compatible open options. Use separate adapter-owned regions; see the <a href="{{ config.extra.github }}/tree/HEAD/packaging#sharing-one-database">shared-database guide</a>. Cryptographic forgetting affects the active vault's keys, not external backups, replicas, or physical-media copies.</p>
   </section>
 
@@ -52,7 +52,7 @@
     <div class="sec-head">
       <div class="eyebrow">Model Context Protocol</div>
       <h2>Connect an MCP client.</h2>
-      <p>The standalone server includes local Candle models and runs over stdio. Supply a vault path, passphrase, and embedder. A cross-encoder reranker is optional.</p>
+      <p>The standalone server includes local KodamaEmbed models and runs over stdio. Supply a vault path, passphrase, and embedder. A cross-encoder reranker is optional.</p>
     </div>
     <div class="int-code">
       <pre><code>uvx citadeldb-mcp pull e5-large

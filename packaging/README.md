@@ -69,7 +69,7 @@ from citadeldb_langgraph import CitadelStore
 from citadeldb_openai_agents import CitadelSession
 
 PATH, KEY = "agent.cdl", "your-passphrase"
-EMB = citadeldb.CandleEmbedder("/path/to/e5-large", preset="e5-large")
+EMB = citadeldb.KodamaEmbedder("/path/to/e5-large", preset="e5-large")
 
 store = CitadelStore(PATH, key=KEY, embedder=EMB)
 session = CitadelSession(
@@ -77,7 +77,7 @@ session = CitadelSession(
 )
 ```
 
-This example requires the [Candle source build and model setup](../python/README.md#local-candle-models).
+This example requires the [KodamaEmbed source build and model setup](../python/README.md#local-embedding-with-kodamaembed).
 The default Python wheel instead accepts a [bring-your-own semantic embedder](../python/README.md#semantic-embeddings).
 Use the same model identity and encoding settings each time a region is reopened.
 

@@ -6,7 +6,7 @@ mod attach_existing;
 mod bm25_keyword;
 mod candidate_parity;
 mod crash_residue;
-mod cuda_precision;
+mod cuda_constructor_order;
 mod derived;
 mod encryption_roundtrip;
 mod engine_primitives;

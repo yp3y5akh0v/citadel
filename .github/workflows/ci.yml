@@ -59,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Install MSRV toolchain
-        run: rustup toolchain install 1.95 --profile minimal
+        run: rustup toolchain install 1.98 --profile minimal
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -68,7 +68,7 @@ jobs:
         with:
           key: msrv
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - run: cargo +1.95 check --workspace --locked
+      - run: cargo +1.98 check --workspace --locked
 
   # Runs on every change so advisories published against an unchanged
   # lockfile still surface.
@@ -199,18 +199,18 @@ jobs:
         run: cargo clippy -p citadeldb-ai --all-targets --features claude,openai,ollama,file-tools,command-tool -- -D warnings
       - name: test (backend + file-tools + command-tool features)
         run: cargo test -p citadeldb-ai --features claude,openai,ollama,file-tools,command-tool
-      - name: citadel-mcp non-default combos (default candle-embed+hub is covered by the workspace jobs; cuda-embed is GPU-only/local)
+      - name: citadel-mcp non-default combos (default kodama-embed+hub is covered by the workspace jobs)
         run: |
           cargo clippy -p citadeldb-mcp --all-targets --no-default-features -- -D warnings
-          cargo clippy -p citadeldb-mcp --all-targets --no-default-features --features candle-embed -- -D warnings
+          cargo clippy -p citadeldb-mcp --all-targets --no-default-features --features kodama-embed -- -D warnings
           cargo test -p citadeldb-mcp --no-default-features
-      - name: clippy citadel-python candle-embed surface (the lean wheel never builds it)
-        run: cargo clippy -p citadeldb-python --all-targets --features candle-embed -- -D warnings
+      - name: clippy citadel-python kodama-embed surface (the lean wheel never builds it)
+        run: cargo clippy -p citadeldb-python --all-targets --features kodama-embed -- -D warnings
       - name: wasm32 compiles with features gated away to mock-only
         run: cargo build -p citadeldb-ai --target wasm32-unknown-unknown --features claude,openai,ollama
       # required-features hide these bins from --all-targets, so nothing else builds them.
       - name: membench binaries
-        run: cargo check -p citadeldb-membench --features openai,candle-embed --bins
+        run: cargo check -p citadeldb-membench --features openai --bins
 
   wasm:
     runs-on: ubuntu-latest

@@ -135,27 +135,35 @@ fn required_visible_tests(scratch: &Scratch, m: &TaskManifest) -> Vec<String> {
 }
 
 /// Recall embedder for an A/B arm: Mock when `CITADEL_SWE_SEMANTIC_RECALL` is
-/// unset (recall off), else a REAL e5-large (needs `--features candle-embed` +
-/// `CITADEL_EMBEDDER_DIR`). No silent fallback - a missing one is a hard error.
+/// unset (recall off), else a REAL e5-large (needs `--features kodama-embed` +
+/// `CITADEL_EMBEDDER_DIR`; `CITADEL_TEST_DEVICE` picks a GPU). No silent
+/// fallback - a missing one is a hard error.
 fn make_embedder(semantic: bool) -> Arc<dyn Embedder> {
     if !semantic {
         return Arc::new(MockEmbedder::new(64));
     }
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     {
+        use citadel_mem::{Device, KodamaEmbedder, KodamaEmbedderConfig};
+
         let dir = std::env::var("CITADEL_EMBEDDER_DIR").expect(
             "CITADEL_SWE_SEMANTIC_RECALL=1 requires CITADEL_EMBEDDER_DIR \
              pointing at a local e5-large model directory",
         );
-        let emb = citadel_mem::CandleEmbedder::e5_large(&dir)
-            .unwrap_or_else(|e| panic!("failed to load e5-large from {dir}: {e}"));
+        let device = std::env::var("CITADEL_TEST_DEVICE").map_or(Device::Cpu, |name| {
+            name.parse()
+                .unwrap_or_else(|e| panic!("CITADEL_TEST_DEVICE: {e}"))
+        });
+        let emb =
+            KodamaEmbedder::from_dir(&dir, KodamaEmbedderConfig::e5_large().with_device(device))
+                .unwrap_or_else(|e| panic!("failed to load e5-large from {dir}: {e}"));
         Arc::new(emb)
     }
-    #[cfg(not(feature = "candle-embed"))]
+    #[cfg(not(feature = "kodama-embed"))]
     {
         panic!(
             "CITADEL_SWE_SEMANTIC_RECALL is set but this binary was built without \
-             --features candle-embed; rebuild with it to enable semantic recall"
+             --features kodama-embed; rebuild with it to enable semantic recall"
         );
     }
 }

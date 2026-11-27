@@ -221,9 +221,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<mem::PySlotErasure>()?;
     m.add_class::<mem::PyAtomAttestation>()?;
     m.add_class::<mem::PyMockReranker>()?;
-    #[cfg(feature = "candle-embed")]
-    m.add_class::<mem::PyCandleEmbedder>()?;
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
+    m.add_class::<mem::PyKodamaEmbedder>()?;
+    #[cfg(feature = "kodama-embed")]
     m.add_class::<mem::PyCrossEncoder>()?;
     m.add_class::<llm::PyLlmHandle>()?;
     m.add_class::<graph::PyBeliefGraph>()?;

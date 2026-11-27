@@ -24,7 +24,7 @@ citadel-mem = { workspace = true }
 citadel-llm = { workspace = true, features = ["claude", "openai", "ollama", "gemini"] }
 citadel-ai = { workspace = true, features = ["file-tools", "command-tool"] }
 citadel-cli = { workspace = true }
-# MCP server (no tokio); its candle-embed+hub default is off in the workspace dep.
+# MCP server (no tokio); its kodama-embed+hub default is off in the workspace dep.
 citadel-mcp = { workspace = true }
 # extension-module is set by maturin, not here (so cargo can find an interpreter).
 # numpy needs the full pyo3 API: no abi3, so per-Python-version wheels.
@@ -39,7 +39,5 @@ blake3 = { workspace = true }
 rand = { workspace = true }
 
 [features]
-# Opt-in in-process Candle embedder; the default wheel stays lean (BYO embeddings).
-candle-embed = ["citadel-mem/candle-embed", "citadel-mcp/hub"]
-# Candle on an NVIDIA GPU (CUDA toolkit needed at build time).
-cuda-embed = ["candle-embed", "citadel-mem/cuda-embed", "citadel-mcp/cuda-embed"]
+# Opt-in in-process KodamaEmbed embedder; the default wheel stays lean (BYO embeddings).
+kodama-embed = ["citadel-mem/kodama-embed", "citadel-mcp/hub"]

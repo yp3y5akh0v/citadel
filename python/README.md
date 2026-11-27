@@ -11,7 +11,7 @@ pip install citadeldb
 ```
 
 Requires Python 3.10 or later. The only runtime dependency is NumPy; embeddings are
-bring-your-own. `CandleEmbedder` and `CrossEncoder` are not included in the default wheel.
+bring-your-own. `KodamaEmbedder` and `CrossEncoder` are not included in the default wheel.
 
 To build from source, activate a virtual environment and run these commands from
 the repository root with Rust installed:
@@ -34,7 +34,7 @@ pip install sentence-transformers
 from sentence_transformers import SentenceTransformer
 
 
-class LocalEmbedder:
+class SentenceTransformerEmbedder:
     metric = "cosine"
 
     def __init__(self):
@@ -58,7 +58,7 @@ class LocalEmbedder:
         return vectors
 
 
-embedder = LocalEmbedder()
+embedder = SentenceTransformerEmbedder()
 ```
 
 The model is downloaded on first construction and runs locally. Keep the model
@@ -108,30 +108,38 @@ summaries are bounded pages; pass `next_after_kind` back as `after_kind` until i
 is `None`. `mem.profile(...)` returns recalled atoms together with their induced
 region-local edges, and `mem.unlink(...)` removes one exact typed edge.
 
-## Local Candle models
+## Local embedding with KodamaEmbed
 
-To use the Rust-native embedder and cross-encoder in Python, activate a virtual
-environment and run these commands from the repository root. Building requires Rust:
+To use the Rust-native [KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed) embedder
+and cross-encoder in Python, activate a virtual environment and run these commands from
+the repository root. Building requires Rust:
 
 ```console
 pip install maturin
-maturin develop --release --features candle-embed
+maturin develop --release --features kodama-embed
 pip install citadeldb-mcp
 citadeldb-mcp pull e5-large
 citadeldb-mcp pull ms-marco-minilm
 ```
 
 Use the snapshot directories printed by `pull` below. For a new region, replace
-`LocalEmbedder()` in the memory example with this `CandleEmbedder`, then set the
-reranker on `mem`. An existing region requires re-embedding to change its model.
+`SentenceTransformerEmbedder()` in the memory example with this `KodamaEmbedder`, then
+set the reranker on `mem`. An existing region requires re-embedding to change its model.
 
 ```python
-embedder = citadeldb.CandleEmbedder("/path/to/e5-large", preset="e5-large")
+embedder = citadeldb.KodamaEmbedder("/path/to/e5-large", preset="e5-large")
 mem.set_reranker(citadeldb.CrossEncoder("/path/to/ms-marco-minilm"))
 ```
 
-`CandleEmbedder.model_id` binds the model, tokenizer, configuration, preset, and
-embedding pipeline revision. These local directories are user-trusted inputs.
+`KodamaEmbedder.model_id` binds the model, tokenizer, configuration, preset, precision,
+and embedding pipeline revision. These local directories are user-trusted inputs.
+
+Both classes run on the processor unless `device` names another device. `device="auto"`
+takes an NVIDIA GPU of compute capability 8.0 or newer through CUDA, else a discrete
+Vulkan GPU, else the processor; `"cuda"`, `"cuda:N"`, `"vulkan"` and `"vulkan:N"` name one
+GPU and fail when it cannot load the model. `device_name` reports where a loaded model
+runs. `KodamaEmbedder(..., precision="quantized")` runs the INT8 preset of e5-large, with
+the same vectors on the processor and on CUDA.
 
 ## Inspection and model changes
 

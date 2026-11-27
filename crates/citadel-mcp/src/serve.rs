@@ -28,13 +28,22 @@ pub struct ServeConfig {
     pub models_dir: Option<String>,
     pub reranker: Option<String>,
     pub reranker_dir: Option<String>,
+    /// Where the embedder and the reranker run: `cpu` when unset, else `auto`,
+    /// `cuda[:N]` or `vulkan[:N]`.
+    pub device: Option<String>,
+    /// The embedder's arithmetic: `float` when unset, else `quantized`.
+    pub precision: Option<String>,
 }
 
 #[derive(Debug)]
 struct ModelSelection<'a> {
     embedder: &'a str,
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     reranker: Option<&'a str>,
+    #[cfg(feature = "kodama-embed")]
+    device: citadel_mem::Device,
+    #[cfg(feature = "kodama-embed")]
+    precision: citadel_mem::Precision,
 }
 
 fn validate_serve_config(config: &ServeConfig) -> Result<ModelSelection<'_>, String> {
@@ -65,11 +74,16 @@ fn validate_serve_config(config: &ServeConfig) -> Result<ModelSelection<'_>, Str
         return Err("--reranker needs a non-empty name".to_string());
     }
 
-    #[cfg(not(feature = "candle-embed"))]
-    if config.model_dir.is_some() || reranker.is_some() || config.reranker_dir.is_some() {
+    #[cfg(not(feature = "kodama-embed"))]
+    if config.model_dir.is_some()
+        || reranker.is_some()
+        || config.reranker_dir.is_some()
+        || config.device.is_some()
+        || config.precision.is_some()
+    {
         return Err(
-            "--model-dir, --reranker, and --reranker-dir need a build with --features \
-             candle-embed (semantic embeddings + reranking)"
+            "--model-dir, --reranker, --reranker-dir, --device, and --precision need a build \
+             with --features kodama-embed (semantic embeddings + reranking)"
                 .to_string(),
         );
     }
@@ -81,7 +95,7 @@ fn validate_serve_config(config: &ServeConfig) -> Result<ModelSelection<'_>, Str
     }
 
     validate_embedder_name(embedder)?;
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     if let Some(name) = reranker {
         reranker_spec(name).ok_or_else(|| unknown_reranker(name))?;
     }
@@ -91,14 +105,14 @@ fn validate_serve_config(config: &ServeConfig) -> Result<ModelSelection<'_>, Str
     if config.model_dir.is_some() && embedder == "mock" {
         return Err("--model-dir has no effect with --embedder mock".to_string());
     }
-    #[cfg(all(feature = "candle-embed", not(feature = "hub")))]
+    #[cfg(all(feature = "kodama-embed", not(feature = "hub")))]
     if embedder != "mock" && config.model_dir.is_none() {
         return Err(format!(
             "embedder '{embedder}' requires --model-dir (this build has no `hub` download \
              support)"
         ));
     }
-    #[cfg(all(feature = "candle-embed", not(feature = "hub")))]
+    #[cfg(all(feature = "kodama-embed", not(feature = "hub")))]
     if let Some(name) = reranker.filter(|_| config.reranker_dir.is_none()) {
         return Err(format!(
             "reranker '{name}' requires --reranker-dir (this build has no `hub` download \
@@ -112,12 +126,48 @@ fn validate_serve_config(config: &ServeConfig) -> Result<ModelSelection<'_>, Str
     {
         return Err("--models-dir has no model or reranker to resolve".to_string());
     }
+    #[cfg(feature = "kodama-embed")]
+    let (device, precision) = model_runtime(config, embedder, reranker)?;
 
     Ok(ModelSelection {
         embedder,
-        #[cfg(feature = "candle-embed")]
+        #[cfg(feature = "kodama-embed")]
         reranker,
+        #[cfg(feature = "kodama-embed")]
+        device,
+        #[cfg(feature = "kodama-embed")]
+        precision,
     })
+}
+
+/// Where the models run and how the embedder computes, from `--device` and `--precision`.
+#[cfg(feature = "kodama-embed")]
+fn model_runtime(
+    config: &ServeConfig,
+    embedder: &str,
+    reranker: Option<&str>,
+) -> Result<(citadel_mem::Device, citadel_mem::Precision), String> {
+    if config.device.is_some() && embedder == "mock" && reranker.is_none() {
+        return Err("--device has no model to run with --embedder mock".to_string());
+    }
+    if config.precision.is_some() && embedder == "mock" {
+        return Err("--precision has no effect with --embedder mock".to_string());
+    }
+    let device = config
+        .device
+        .as_deref()
+        .map(|name| name.trim().parse())
+        .transpose()
+        .map_err(|error: citadel_mem::MemError| format!("--device: {error}"))?
+        .unwrap_or_default();
+    let precision = config
+        .precision
+        .as_deref()
+        .map(|name| name.trim().parse())
+        .transpose()
+        .map_err(|error: citadel_mem::MemError| format!("--precision: {error}"))?
+        .unwrap_or_default();
+    Ok((device, precision))
 }
 
 /// Open (or create) the database, attach the region, and run the MCP stdio
@@ -149,12 +199,12 @@ pub fn serve_with_config(config: &ServeConfig) -> Result<(), String> {
     let embedder = if embedder_name == "mock" {
         None
     } else {
-        Some(build_real_embedder(embedder_name, config)?)
+        Some(build_real_embedder(&selection, config)?)
     };
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     let reranker = selection
         .reranker
-        .map(|name| build_reranker(name, config).map(|reranker| (name, reranker)))
+        .map(|name| build_reranker(name, selection.device, config).map(|reranker| (name, reranker)))
         .transpose()?;
     let db = match existing_database {
         Some(database) => database,
@@ -189,7 +239,7 @@ pub fn serve_with_config(config: &ServeConfig) -> Result<(), String> {
         embedder_name,
         config.db
     );
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     if let Some((name, reranker)) = reranker {
         use citadel_mem::RerankStrategy;
         mem.set_reranker(reranker, RerankStrategy::default());
@@ -230,22 +280,30 @@ fn parse_serve_config(argv: &[String]) -> Result<ServeConfig, String> {
     let mut allow_protected_memory_erasure = false;
     let mut tool_rate_limit_per_minute = crate::server::DEFAULT_TOOL_RATE_LIMIT_PER_MINUTE;
     let mut embedder = None;
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     let mut model_dir = None;
-    #[cfg(not(feature = "candle-embed"))]
+    #[cfg(not(feature = "kodama-embed"))]
     let model_dir = None;
     #[cfg(feature = "hub")]
     let mut models_dir = None;
     #[cfg(not(feature = "hub"))]
     let models_dir = None;
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     let mut reranker = None;
-    #[cfg(not(feature = "candle-embed"))]
+    #[cfg(not(feature = "kodama-embed"))]
     let reranker = None;
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     let mut reranker_dir = None;
-    #[cfg(not(feature = "candle-embed"))]
+    #[cfg(not(feature = "kodama-embed"))]
     let reranker_dir = None;
+    #[cfg(feature = "kodama-embed")]
+    let mut device = None;
+    #[cfg(not(feature = "kodama-embed"))]
+    let device = None;
+    #[cfg(feature = "kodama-embed")]
+    let mut precision = None;
+    #[cfg(not(feature = "kodama-embed"))]
+    let precision = None;
     let mut it = argv.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -275,7 +333,7 @@ fn parse_serve_config(argv: &[String]) -> Result<ServeConfig, String> {
                     .ok_or("--tool-rate-limit must be a positive integer")?;
             }
             "--embedder" => embedder = Some(it.next().ok_or("--embedder needs a name")?.clone()),
-            #[cfg(feature = "candle-embed")]
+            #[cfg(feature = "kodama-embed")]
             "--model-dir" => {
                 model_dir = Some(it.next().ok_or("--model-dir needs a path")?.clone())
             }
@@ -283,18 +341,24 @@ fn parse_serve_config(argv: &[String]) -> Result<ServeConfig, String> {
             "--models-dir" => {
                 models_dir = Some(it.next().ok_or("--models-dir needs a path")?.clone())
             }
-            #[cfg(feature = "candle-embed")]
+            #[cfg(feature = "kodama-embed")]
             "--reranker" => {
                 reranker = Some(it.next().ok_or("--reranker needs a name")?.clone())
             }
-            #[cfg(feature = "candle-embed")]
+            #[cfg(feature = "kodama-embed")]
             "--reranker-dir" => {
                 reranker_dir = Some(it.next().ok_or("--reranker-dir needs a path")?.clone())
             }
-            #[cfg(not(feature = "candle-embed"))]
-            "--model-dir" | "--reranker" | "--reranker-dir" => {
+            #[cfg(feature = "kodama-embed")]
+            "--device" => device = Some(it.next().ok_or("--device needs a name")?.clone()),
+            #[cfg(feature = "kodama-embed")]
+            "--precision" => {
+                precision = Some(it.next().ok_or("--precision needs a name")?.clone())
+            }
+            #[cfg(not(feature = "kodama-embed"))]
+            "--model-dir" | "--reranker" | "--reranker-dir" | "--device" | "--precision" => {
                 return Err(format!(
-                    "{arg} needs a build with --features candle-embed (semantic embeddings + reranking)"
+                    "{arg} needs a build with --features kodama-embed (semantic embeddings + reranking)"
                 ))
             }
             #[cfg(not(feature = "hub"))]
@@ -326,6 +390,8 @@ fn parse_serve_config(argv: &[String]) -> Result<ServeConfig, String> {
         models_dir,
         reranker,
         reranker_dir,
+        device,
+        precision,
     })
 }
 
@@ -376,23 +442,23 @@ fn validate_embedder_name(name: &str) -> Result<(), String> {
     if name == "mock" {
         return Ok(());
     }
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     {
         model_spec(name)
             .map(|_| ())
             .ok_or_else(|| unknown_embedder(name))
     }
-    #[cfg(not(feature = "candle-embed"))]
+    #[cfg(not(feature = "kodama-embed"))]
     {
         Err(format!(
-            "embedder '{name}' needs a build with --features candle-embed (or `hub` for \
+            "embedder '{name}' needs a build with --features kodama-embed (or `hub` for \
              downloads); this binary has only the mock embedder"
         ))
     }
 }
 
 /// Error for an `--embedder`/`pull` name that is not in the catalog.
-#[cfg(feature = "candle-embed")]
+#[cfg(feature = "kodama-embed")]
 fn unknown_embedder(name: &str) -> String {
     format!(
         "unknown embedder '{name}' (mock|e5-large|e5-large-v2|bge-small|bge-base|bge-large|minilm)"
@@ -400,45 +466,52 @@ fn unknown_embedder(name: &str) -> String {
 }
 
 /// Built-in model catalog: CLI name -> inference config + pinned Hub snapshot.
-#[cfg(feature = "candle-embed")]
+#[cfg(feature = "kodama-embed")]
 fn model_spec(
     name: &str,
 ) -> Option<(
-    citadel_mem::CandleConfig,
+    citadel_mem::KodamaEmbedderConfig,
     &'static crate::model_cache::SnapshotSpec,
 )> {
-    use citadel_mem::CandleConfig;
+    use citadel_mem::KodamaEmbedderConfig;
     let config = match name {
-        "e5-large" => CandleConfig::e5_large(),
-        "e5-large-v2" => CandleConfig::e5_large_v2(),
-        "bge-small" => CandleConfig::bge_small(),
-        "bge-base" => CandleConfig::bge_base(),
-        "bge-large" => CandleConfig::bge_large(),
-        "minilm" => CandleConfig::minilm_l6(),
+        "e5-large" => KodamaEmbedderConfig::e5_large(),
+        "e5-large-v2" => KodamaEmbedderConfig::e5_large_v2(),
+        "bge-small" => KodamaEmbedderConfig::bge_small(),
+        "bge-base" => KodamaEmbedderConfig::bge_base(),
+        "bge-large" => KodamaEmbedderConfig::bge_large(),
+        "minilm" => KodamaEmbedderConfig::minilm_l6(),
         _ => return None,
     };
     Some((config, crate::model_cache::embedder_snapshot(name)?))
 }
 
 /// Built-in cross-encoder reranker catalog.
-#[cfg(feature = "candle-embed")]
+#[cfg(feature = "kodama-embed")]
 fn reranker_spec(name: &str) -> Option<&'static crate::model_cache::SnapshotSpec> {
     crate::model_cache::reranker_snapshot(name)
 }
 
 /// Error for a `--reranker`/`pull` name that is not a known reranker.
-#[cfg(feature = "candle-embed")]
+#[cfg(feature = "kodama-embed")]
 fn unknown_reranker(name: &str) -> String {
     format!("unknown reranker '{name}' (ms-marco-minilm)")
 }
 
 /// Load a real model from `--model-dir` or the `pull` cache; never downloads.
 #[cfg(feature = "hub")]
-fn build_real_embedder(name: &str, config: &ServeConfig) -> Result<Arc<dyn Embedder>, String> {
-    use citadel_mem::CandleEmbedder;
+fn build_real_embedder(
+    selection: &ModelSelection<'_>,
+    config: &ServeConfig,
+) -> Result<Arc<dyn Embedder>, String> {
+    use citadel_mem::KodamaEmbedder;
+    let name = selection.embedder;
     let (cfg, snapshot) = model_spec(name).ok_or_else(|| unknown_embedder(name))?;
+    let cfg = cfg
+        .with_device(selection.device)
+        .with_precision(selection.precision);
     let embedder = if let Some(dir) = &config.model_dir {
-        CandleEmbedder::from_dir(dir, cfg)
+        KodamaEmbedder::from_dir(dir, cfg)
             .map_err(|e| format!("load embedder '{name}' from {dir}: {e}"))?
     } else {
         let root = resolve_models_dir(config.models_dir.as_deref())?;
@@ -448,31 +521,50 @@ fn build_real_embedder(name: &str, config: &ServeConfig) -> Result<Arc<dyn Embed
             weights,
             dir,
         } = crate::model_cache::load_snapshot(&root, snapshot)?;
-        CandleEmbedder::from_bytes(&config, &tokenizer, weights, cfg)
+        KodamaEmbedder::from_bytes(&config, &tokenizer, &weights, cfg)
             .map_err(|e| format!("load embedder '{name}' from {}: {e}", dir.display()))?
     };
+    eprintln!(
+        "citadeldb-mcp: embedder '{name}' runs on {}",
+        embedder.device_name()
+    );
     Ok(Arc::new(embedder))
 }
 
 /// Without `hub` there is no download cache, so a real model must come from
 /// `--model-dir`.
-#[cfg(all(feature = "candle-embed", not(feature = "hub")))]
-fn build_real_embedder(name: &str, config: &ServeConfig) -> Result<Arc<dyn Embedder>, String> {
-    use citadel_mem::CandleEmbedder;
+#[cfg(all(feature = "kodama-embed", not(feature = "hub")))]
+fn build_real_embedder(
+    selection: &ModelSelection<'_>,
+    config: &ServeConfig,
+) -> Result<Arc<dyn Embedder>, String> {
+    use citadel_mem::KodamaEmbedder;
+    let name = selection.embedder;
     let (cfg, _snapshot) = model_spec(name).ok_or_else(|| unknown_embedder(name))?;
+    let cfg = cfg
+        .with_device(selection.device)
+        .with_precision(selection.precision);
     let dir = config.model_dir.as_deref().ok_or_else(|| {
         format!("embedder '{name}' requires --model-dir (this build has no `hub` download support)")
     })?;
-    let embedder = CandleEmbedder::from_dir(dir, cfg)
+    let embedder = KodamaEmbedder::from_dir(dir, cfg)
         .map_err(|e| format!("load embedder '{name}' from {dir}: {e}"))?;
+    eprintln!(
+        "citadeldb-mcp: embedder '{name}' runs on {}",
+        embedder.device_name()
+    );
     Ok(Arc::new(embedder))
 }
 
-/// No Candle backend compiled in: only the mock embedder exists.
-#[cfg(not(feature = "candle-embed"))]
-fn build_real_embedder(name: &str, _config: &ServeConfig) -> Result<Arc<dyn Embedder>, String> {
+/// No KodamaEmbed engine compiled in: only the mock embedder exists.
+#[cfg(not(feature = "kodama-embed"))]
+fn build_real_embedder(
+    selection: &ModelSelection<'_>,
+    _config: &ServeConfig,
+) -> Result<Arc<dyn Embedder>, String> {
+    let name = selection.embedder;
     Err(format!(
-        "embedder '{name}' needs a build with --features candle-embed (or `hub` for downloads); \
+        "embedder '{name}' needs a build with --features kodama-embed (or `hub` for downloads); \
          this binary has only the mock embedder"
     ))
 }
@@ -482,12 +574,14 @@ fn build_real_embedder(name: &str, _config: &ServeConfig) -> Result<Arc<dyn Embe
 #[cfg(feature = "hub")]
 fn build_reranker(
     name: &str,
+    device: citadel_mem::Device,
     config: &ServeConfig,
 ) -> Result<Arc<dyn citadel_mem::Reranker>, String> {
-    use citadel_mem::CrossEncoder;
+    use citadel_mem::{CrossEncoder, CrossEncoderConfig};
     let snapshot = reranker_spec(name).ok_or_else(|| unknown_reranker(name))?;
+    let cfg = CrossEncoderConfig::ms_marco_minilm_l6().with_device(device);
     let reranker = if let Some(dir) = &config.reranker_dir {
-        CrossEncoder::ms_marco_minilm_l6(dir)
+        CrossEncoder::from_dir(dir, cfg)
             .map_err(|e| format!("load reranker '{name}' from {dir}: {e}"))?
     } else {
         let root = resolve_models_dir(config.models_dir.as_deref())?;
@@ -497,28 +591,38 @@ fn build_reranker(
             weights,
             dir,
         } = crate::model_cache::load_snapshot(&root, snapshot)?;
-        CrossEncoder::from_bytes(&config, &tokenizer, weights, "ms-marco-MiniLM-L-6-v2", 512)
+        CrossEncoder::from_bytes(&config, &tokenizer, &weights, cfg)
             .map_err(|e| format!("load reranker '{name}' from {}: {e}", dir.display()))?
     };
+    eprintln!(
+        "citadeldb-mcp: reranker '{name}' runs on {}",
+        reranker.device_name()
+    );
     Ok(Arc::new(reranker))
 }
 
 /// Without `hub` there is no download cache, so a reranker must come from
 /// `--reranker-dir`.
-#[cfg(all(feature = "candle-embed", not(feature = "hub")))]
+#[cfg(all(feature = "kodama-embed", not(feature = "hub")))]
 fn build_reranker(
     name: &str,
+    device: citadel_mem::Device,
     config: &ServeConfig,
 ) -> Result<Arc<dyn citadel_mem::Reranker>, String> {
-    use citadel_mem::CrossEncoder;
+    use citadel_mem::{CrossEncoder, CrossEncoderConfig};
     reranker_spec(name).ok_or_else(|| unknown_reranker(name))?;
     let dir = config.reranker_dir.as_deref().ok_or_else(|| {
         format!(
             "reranker '{name}' requires --reranker-dir (this build has no `hub` download support)"
         )
     })?;
-    let reranker = CrossEncoder::ms_marco_minilm_l6(dir)
+    let cfg = CrossEncoderConfig::ms_marco_minilm_l6().with_device(device);
+    let reranker = CrossEncoder::from_dir(dir, cfg)
         .map_err(|e| format!("load reranker '{name}' from {dir}: {e}"))?;
+    eprintln!(
+        "citadeldb-mcp: reranker '{name}' runs on {}",
+        reranker.device_name()
+    );
     Ok(Arc::new(reranker))
 }
 
@@ -598,6 +702,8 @@ mod tests {
             models_dir: None,
             reranker: None,
             reranker_dir: None,
+            device: None,
+            precision: None,
         }
     }
 
@@ -611,18 +717,18 @@ mod tests {
         let mut config = mock_config();
         config.reranker_dir = Some("reranker".into());
         let error = super::validate_serve_config(&config).unwrap_err();
-        #[cfg(feature = "candle-embed")]
+        #[cfg(feature = "kodama-embed")]
         assert!(error.contains("requires --reranker"), "{error}");
-        #[cfg(not(feature = "candle-embed"))]
-        assert!(error.contains("candle-embed"), "{error}");
+        #[cfg(not(feature = "kodama-embed"))]
+        assert!(error.contains("kodama-embed"), "{error}");
 
         let mut config = mock_config();
         config.model_dir = Some("model".into());
         let error = super::validate_serve_config(&config).unwrap_err();
-        #[cfg(feature = "candle-embed")]
+        #[cfg(feature = "kodama-embed")]
         assert!(error.contains("no effect"), "{error}");
-        #[cfg(not(feature = "candle-embed"))]
-        assert!(error.contains("candle-embed"), "{error}");
+        #[cfg(not(feature = "kodama-embed"))]
+        assert!(error.contains("kodama-embed"), "{error}");
 
         #[cfg(feature = "hub")]
         {
@@ -631,6 +737,66 @@ mod tests {
             let error = super::validate_serve_config(&config).unwrap_err();
             assert!(error.contains("no model or reranker"), "{error}");
         }
+
+        let mut config = mock_config();
+        config.device = Some("cuda".into());
+        let error = super::validate_serve_config(&config).unwrap_err();
+        #[cfg(feature = "kodama-embed")]
+        assert!(error.contains("no model to run"), "{error}");
+        #[cfg(not(feature = "kodama-embed"))]
+        assert!(error.contains("kodama-embed"), "{error}");
+
+        let mut config = mock_config();
+        config.precision = Some("quantized".into());
+        let error = super::validate_serve_config(&config).unwrap_err();
+        #[cfg(feature = "kodama-embed")]
+        assert!(error.contains("no effect"), "{error}");
+        #[cfg(not(feature = "kodama-embed"))]
+        assert!(error.contains("kodama-embed"), "{error}");
+    }
+
+    #[cfg(feature = "kodama-embed")]
+    #[test]
+    fn direct_config_resolves_the_device_and_the_precision() {
+        use citadel_mem::{Device, Precision};
+
+        let mut config = mock_config();
+        config.embedder = "e5-large".into();
+        config.model_dir = Some("model".into());
+        let selection = super::validate_serve_config(&config).unwrap();
+        assert_eq!(
+            (selection.device, selection.precision),
+            (Device::Cpu, Precision::Float),
+            "models run on the processor in floating point unless told otherwise"
+        );
+
+        config.device = Some("vulkan".into());
+        config.precision = Some("quantized".into());
+        let selection = super::validate_serve_config(&config).unwrap();
+        assert_eq!(
+            (selection.device, selection.precision),
+            (Device::Vulkan(None), Precision::Quantized)
+        );
+
+        config.device = Some("gpu".into());
+        let error = super::validate_serve_config(&config).unwrap_err();
+        assert!(error.contains("--device"), "{error}");
+
+        config.device = None;
+        config.precision = Some("int8".into());
+        let error = super::validate_serve_config(&config).unwrap_err();
+        assert!(error.contains("--precision"), "{error}");
+    }
+
+    #[cfg(feature = "kodama-embed")]
+    #[test]
+    fn a_device_alone_serves_the_reranker_of_a_mock_embedder() {
+        let mut config = mock_config();
+        config.reranker = Some("ms-marco-minilm".into());
+        config.reranker_dir = Some("reranker".into());
+        config.device = Some("cuda:1".into());
+        let selection = super::validate_serve_config(&config).unwrap();
+        assert_eq!(selection.device, citadel_mem::Device::Cuda(1));
     }
 
     #[cfg(not(feature = "hub"))]
@@ -642,7 +808,7 @@ mod tests {
         assert!(error.contains("--features hub"), "{error}");
     }
 
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     #[test]
     fn direct_config_validates_catalog_names_before_serving() {
         let mut config = mock_config();
@@ -656,7 +822,7 @@ mod tests {
         assert!(error.contains("unknown reranker"), "{error}");
     }
 
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     #[test]
     fn model_spec_maps_known_names_and_rejects_unknown() {
         use super::model_spec;
@@ -684,7 +850,7 @@ mod tests {
         assert!(model_spec("does-not-exist").is_none());
     }
 
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     #[test]
     fn reranker_spec_maps_known_name_and_rejects_unknown() {
         use super::reranker_spec;
@@ -796,7 +962,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     #[test]
     fn parse_serve_config_accepts_reranker_flags() {
         use super::parse_serve_config;
@@ -815,22 +981,49 @@ mod tests {
         assert_eq!(a.reranker_dir.as_deref(), Some("/models/ce"));
     }
 
-    #[cfg(not(feature = "candle-embed"))]
+    #[cfg(feature = "kodama-embed")]
     #[test]
-    fn parse_serve_config_rejects_candle_flags_with_feature_hint() {
+    fn parse_serve_config_accepts_device_and_precision_flags() {
         use super::parse_serve_config;
-        let err = parse_serve_config(&[
+        let a = parse_serve_config(&[
             "--db".into(),
             "m.cdl".into(),
             "--embedder".into(),
-            "mock".into(),
-            "--model-dir".into(),
-            "/m".into(),
+            "e5-large".into(),
+            "--device".into(),
+            "cuda:1".into(),
+            "--precision".into(),
+            "quantized".into(),
         ])
-        .unwrap_err();
-        assert!(
-            err.contains("candle-embed"),
-            "feature-aware message, got: {err}"
-        );
+        .unwrap();
+        assert_eq!(a.device.as_deref(), Some("cuda:1"));
+        assert_eq!(a.precision.as_deref(), Some("quantized"));
+    }
+
+    #[cfg(not(feature = "kodama-embed"))]
+    #[test]
+    fn parse_serve_config_rejects_model_flags_with_feature_hint() {
+        use super::parse_serve_config;
+        for flag in [
+            "--model-dir",
+            "--reranker",
+            "--reranker-dir",
+            "--device",
+            "--precision",
+        ] {
+            let err = parse_serve_config(&[
+                "--db".into(),
+                "m.cdl".into(),
+                "--embedder".into(),
+                "mock".into(),
+                flag.into(),
+                "value".into(),
+            ])
+            .unwrap_err();
+            assert!(
+                err.contains("kodama-embed"),
+                "feature-aware message for {flag}, got: {err}"
+            );
+        }
     }
 }

@@ -17,7 +17,7 @@ name = "tags"
 [extra]
 author = "Yuriy Peysakhov"
 github = "https://github.com/yp3y5akh0v/citadel"
-msrv = "1.95"
+msrv = "1.98"
 crates = 22
 published = 16
 locomo = "87.2"
