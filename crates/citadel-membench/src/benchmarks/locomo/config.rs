@@ -1,10 +1,10 @@
 //! Validated launch configuration for the LoCoMo runner.
 
-use citadel_mem::{Device, Precision, RerankStrategy};
+use citadel_mem::{Device, KodamaEmbedderConfig, Precision, RerankStrategy};
 
 use crate::core::config::{
-    boolean, device, environment, invalid, number, precision, rerank_strategy,
-    validate_llm_options, EmbedderModel,
+    boolean, device, embedder, environment, invalid, number, precision, rerank_strategy,
+    validate_llm_options,
 };
 use crate::{BenchConfig, BenchError, ReaderOrder, Result};
 
@@ -39,7 +39,7 @@ impl RunMode {
 pub struct RunConfig {
     pub mode: RunMode,
     pub bench: BenchConfig,
-    pub embedder: EmbedderModel,
+    pub embedder: KodamaEmbedderConfig,
     /// Where the embedder and the reranker run.
     pub device: Device,
     pub precision: Precision,
@@ -151,7 +151,7 @@ impl RunConfig {
                 agentic: boolean(&get, "CITADEL_LOCOMO_AGENTIC", false)?,
                 reader_max_tokens,
             },
-            embedder: EmbedderModel::parse(
+            embedder: embedder(
                 get("CITADEL_LOCOMO_EMBEDDER").as_deref(),
                 "CITADEL_LOCOMO_EMBEDDER",
             )?,
@@ -207,7 +207,7 @@ mod tests {
     fn default_is_scored_with_real_embedder() {
         let c = config(&[]).unwrap();
         assert_eq!(c.mode, RunMode::Scored);
-        assert_eq!(c.embedder, EmbedderModel::E5Large);
+        assert_eq!(c.embedder.model_id, "e5-large");
         assert!(!c.bench.temporal_glosses);
     }
 
@@ -327,13 +327,19 @@ mod tests {
     }
 
     #[test]
+    fn the_embedder_is_read_as_a_citadel_mem_preset() {
+        let c = config(&[("CITADEL_LOCOMO_EMBEDDER", "minilm")]).unwrap();
+        assert_eq!(c.embedder.model_id, "all-MiniLM-L6-v2");
+    }
+
+    #[test]
     fn bge_small_is_supported_and_false_is_not_presence_true() {
         let c = config(&[
             ("CITADEL_LOCOMO_EMBEDDER", "bge-small"),
             ("CITADEL_LOCOMO_AGENTIC", "false"),
         ])
         .unwrap();
-        assert_eq!(c.embedder, EmbedderModel::BgeSmall);
+        assert_eq!(c.embedder.model_id, "bge-small-en-v1.5");
         assert!(!c.bench.agentic);
     }
 

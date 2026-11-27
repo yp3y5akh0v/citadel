@@ -26,7 +26,7 @@ use its parameters, such as `-Reader`, `-Encrypted`, and `-DbPath`.
 
 - `OPENAI_API_KEY` - API credential for answer generation. Keep it out of source control and logs.
 - `CITADEL_EMBEDDER_DIR=<EMBEDDER_DIR>` - the embedder model dir (any e5/bge/granite dir).
-- `CITADEL_LONGMEMEVAL_EMBEDDER` - e5-large|e5-large-v2|bge-large|bge-base|bge-small|granite-r2 (default e5-large).
+- `CITADEL_LONGMEMEVAL_EMBEDDER` - e5-large|e5-large-v2|bge-small|bge-base|bge-large|minilm|granite-r2|arctic|modernbert-embed (default e5-large).
 - `CITADEL_LONGMEMEVAL_DEVICE` - where the embedder and the reranker run: cpu|auto|cuda[:N]|vulkan[:N] (default cpu). Record the device with timings.
 - `CITADEL_LONGMEMEVAL_PRECISION` - the embedder's arithmetic: float|quantized (default float). `quantized` is e5-large only and stores vectors of another identity.
 - `CITADEL_RERANKER_DIR=<RERANKER_DIR>` - cross-encoder reranker dir (ms-marco-MiniLM-L-6-v2). Omit for fusion without cross-encoder reranking.

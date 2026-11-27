@@ -83,9 +83,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         let model_dir =
             std::env::var("CITADEL_EMBEDDER_DIR").map_err(|_| "CITADEL_EMBEDDER_DIR not set")?;
-        let model = launch
-            .embedder
-            .load(&model_dir, launch.device, launch.precision)?;
+        let model = citadel_membench::core::config::load_embedder(
+            &launch.embedder,
+            &model_dir,
+            launch.device,
+            launch.precision,
+        )?;
         eprintln!("embedder: {} on {}", model.model_id(), model.device_name());
         Arc::new(model)
     };

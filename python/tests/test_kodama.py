@@ -52,6 +52,12 @@ def test_an_unknown_option_raises_before_the_model_is_read(tmp_path, option):
 
 
 @needs_build
+def test_a_preset_name_is_read_in_any_letter_case(tmp_path):
+    with pytest.raises(citadeldb.OperationalError):
+        citadeldb.KodamaEmbedder(str(tmp_path / "missing"), preset="E5-Large")
+
+
+@needs_build
 def test_a_cross_encoder_rejects_an_unknown_device(tmp_path):
     with pytest.raises(ValueError, match="device must be"):
         citadeldb.CrossEncoder(str(tmp_path / "missing"), device="gpu")
