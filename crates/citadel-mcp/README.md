@@ -83,9 +83,8 @@ exports or keys retained in pre-erasure backups or snapshots.
 
 Every server invocation must select an embedder. The
 [KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed) embedder and reranker are compiled
-into the standalone server's default build, including the `citadeldb-mcp` Python package;
-they are not included in the default `citadeldb` library wheel. Models are fetched only on
-explicit `pull`.
+into the standalone server's default build, the `citadeldb-mcp` Python package and the
+`citadeldb` library wheel. Models are fetched only on explicit `pull`.
 
 Embedder pull names: `e5-large` (recommended), `e5-large-v2`, `bge-small`, `bge-base`,
 `bge-large`, `minilm`. Reranker: `ms-marco-minilm`. Or point `--model-dir` at a
