@@ -248,3 +248,24 @@ def test_python_serve_requires_and_forwards_an_explicit_embedder(monkeypatch):
         mcp.serve("memory.cdl")
     assert mcp.serve("memory.cdl", embedder="mock") == 0
     assert seen[-2:] == ["--embedder", "mock"]
+
+
+@pytest.mark.parametrize("setting", ["device='cuda'", "precision='quantized'"])
+def test_python_serve_forwards_model_settings_to_the_server(tmp_path, setting):
+    """The server names the flag when it refuses the setting for a mock embedder."""
+    db = tmp_path / "settings.cdl"
+    script = (
+        "import sys; from citadeldb import mcp; "
+        f"sys.exit(mcp.serve({str(db)!r}, embedder='mock', {setting}))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=dict(os.environ, CITADEL_KEY="x"),
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "--" + setting.split("=")[0] in proc.stderr
+    assert not db.exists()

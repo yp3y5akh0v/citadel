@@ -7,7 +7,9 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Instant;
 
-use citadel_mem::{CrossEncoder, Embedder, MemoryEngine, RecallQuery, Reranker};
+use citadel_mem::{
+    CrossEncoder, CrossEncoderConfig, Embedder, MemoryEngine, RecallQuery, Reranker,
+};
 use citadel_membench::benchmarks::longmemeval::config::{RunConfig, RunMode};
 use citadel_membench::benchmarks::longmemeval::retrieval::{
     distinct_session_ids, semantic_only_recall, Tally,
@@ -91,10 +93,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         Ok(dir) => {
             eprintln!("reranker: loading");
             let started = Instant::now();
-            let model = CrossEncoder::ms_marco_minilm_l6(&dir)
-                .map_err(|e| format!("reranker model: {e}"))?;
+            let config = CrossEncoderConfig::ms_marco_minilm_l6().with_device(launch.device);
+            let model =
+                CrossEncoder::from_dir(&dir, config).map_err(|e| format!("reranker model: {e}"))?;
             eprintln!(
-                "reranker: loaded in {:.1}s",
+                "reranker: loaded on {} in {:.1}s",
+                model.device_name(),
                 started.elapsed().as_secs_f64()
             );
             Some(Arc::new(model))
@@ -106,12 +110,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let model_dir =
         std::env::var("CITADEL_EMBEDDER_DIR").map_err(|_| "CITADEL_EMBEDDER_DIR not set")?;
     eprintln!("embedder: loading");
-    let embedder: Arc<dyn Embedder> = Arc::new(launch.embedder.load(&model_dir)?);
+    let model = launch
+        .embedder
+        .load(&model_dir, launch.device, launch.precision)?;
     eprintln!(
-        "embedder: {} loaded in {:.1}s",
-        embedder.model_id(),
+        "embedder: {} loaded on {} in {:.1}s",
+        model.model_id(),
+        model.device_name(),
         t_embed.elapsed().as_secs_f64()
     );
+    let embedder: Arc<dyn Embedder> = Arc::new(model);
 
     let encrypted = launch.encrypted;
     let bench_db = citadel_membench::open_bench_db("CITADEL_LONGMEMEVAL_DB_PATH", encrypted)?;

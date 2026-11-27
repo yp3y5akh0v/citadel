@@ -103,6 +103,7 @@ try {
   Assert-True ($report.mode -eq 'dry-run') 'Inherited mode overrode explicit mode.'
   Assert-True (-not $report.graphDiag -and -not $report.dump -and -not $report.agentic -and -not $report.db) 'Inherited run settings leaked into child.'
   Assert-True (-not $report.keyPresent) 'Offline mode loaded a credential.'
+  Assert-True (@($report.benchmarkEnvironment.PSObject.Properties.Name | Where-Object { $_ -match '_(DEVICE|PRECISION)$' }).Count -eq 0) 'A mode without models forwarded model settings.'
   foreach ($entry in $report.nativePresence.PSObject.Properties) {
     if ($entry.Name.StartsWith('caseFixture')) {
       Assert-True ($entry.Value -eq (-not $IsWindows)) "Native environment case rules were not preserved: $($entry.Name)"
@@ -127,6 +128,21 @@ try {
     Assert-True ((Test-Path -LiteralPath (Join-Path $latest.FullName 'output.txt')) -and
       -not (Test-Path -LiteralPath (Join-Path $latest.FullName 'report.json'))) "$mode output was mislabeled as a JSON report."
   }
+
+  & $runner @argsCommon -Mode retrieval-diag -EmbedderDir $work -RerankDir ''
+  $latest = Get-ChildItem -LiteralPath $work -Directory | Sort-Object Name | Select-Object -Last 1
+  $options = (Get-Content -LiteralPath (Join-Path $latest.FullName 'output.txt') -Raw | ConvertFrom-Json).benchmarkEnvironment
+  Assert-True ($options.CITADEL_LOCOMO_DEVICE -eq 'cpu' -and $options.CITADEL_LOCOMO_PRECISION -eq 'float') 'Models did not default to the processor in floating point.'
+  & $runner @argsCommon -Mode retrieval-diag -EmbedderDir $work -RerankDir '' -Device cuda:1 -Precision quantized
+  $latest = Get-ChildItem -LiteralPath $work -Directory | Sort-Object Name | Select-Object -Last 1
+  $options = (Get-Content -LiteralPath (Join-Path $latest.FullName 'output.txt') -Raw | ConvertFrom-Json).benchmarkEnvironment
+  Assert-True ($options.CITADEL_LOCOMO_DEVICE -eq 'cuda:1' -and $options.CITADEL_LOCOMO_PRECISION -eq 'quantized') 'Explicit device and precision were not forwarded.'
+  $beforeInvalid = @(Get-ChildItem -LiteralPath $work -Directory).Count
+  Expect-Failure { & $runner @argsCommon -Mode dry-run -Device cuda } 'Offline mode silently ignored an explicit device.'
+  Expect-Failure { & $runner @argsCommon -Mode dump -Precision quantized } 'A mode without models silently ignored an explicit precision.'
+  Expect-Failure { & $runner @argsCommon -Mode retrieval-diag -EmbedderDir $work -RerankDir '' -Device gpu } 'An unknown device was accepted.'
+  Expect-Failure { & $runner @argsCommon -Mode retrieval-diag -EmbedderDir $work -RerankDir '' -Device CPU } 'A device name in another case was accepted.'
+  Assert-True (@(Get-ChildItem -LiteralPath $work -Directory).Count -eq $beforeInvalid) 'Invalid model settings created output before validation.'
 
   Expect-Failure { & $runner @argsCommon -Mode dry-run -GraphSlots 5 } 'Unsupported graph option was silently accepted.'
   Expect-Failure { & $runner @argsCommon -Mode dump -DbPath 'new.cdl' } 'Diagnostic accepted a persistent database.'

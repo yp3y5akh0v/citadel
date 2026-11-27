@@ -7,8 +7,8 @@ use std::io::Write;
 use std::sync::Arc;
 
 use citadel_mem::{
-    AtomHit, CrossEncoder, Embedder, FusionWeights, MemoryEngine, RecallQuery, RerankStrategy,
-    Reranker,
+    AtomHit, CrossEncoder, CrossEncoderConfig, Embedder, FusionWeights, MemoryEngine, RecallQuery,
+    RerankStrategy, Reranker,
 };
 use citadel_membench::benchmarks::locomo::config::{RunConfig, RunMode};
 use citadel_membench::core::retrieval::{baseline_recall, validate_embeddings};
@@ -67,10 +67,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         None
     } else {
         match std::env::var("CITADEL_RERANKER_DIR") {
-            Ok(dir) => Some(Arc::new(
-                CrossEncoder::ms_marco_minilm_l6(&dir)
-                    .map_err(|e| format!("reranker model: {e}"))?,
-            )),
+            Ok(dir) => {
+                let config = CrossEncoderConfig::ms_marco_minilm_l6().with_device(launch.device);
+                let model = CrossEncoder::from_dir(&dir, config)
+                    .map_err(|e| format!("reranker model: {e}"))?;
+                eprintln!("reranker: {} on {}", model.model_id(), model.device_name());
+                Some(Arc::new(model))
+            }
             Err(std::env::VarError::NotPresent) => None,
             Err(_) => return Err("CITADEL_RERANKER_DIR must be Unicode text".into()),
         }
@@ -80,7 +83,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         let model_dir =
             std::env::var("CITADEL_EMBEDDER_DIR").map_err(|_| "CITADEL_EMBEDDER_DIR not set")?;
-        Arc::new(launch.embedder.load(&model_dir)?)
+        let model = launch
+            .embedder
+            .load(&model_dir, launch.device, launch.precision)?;
+        eprintln!("embedder: {} on {}", model.model_id(), model.device_name());
+        Arc::new(model)
     };
 
     let encrypted = launch.encrypted;

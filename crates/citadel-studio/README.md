@@ -17,7 +17,7 @@ Studio is packaged as an AppImage for Linux x86_64, a DMG for macOS Intel or App
 and an MSI for Windows x86_64. [Download Citadel Studio](https://citadeldb.dev/download/#studio)
 or see the [installation notes](../../packaging/README.md). Studio is not published to crates.io.
 
-To build from this repository, use Rust 1.95 or later:
+To build from this repository, use Rust 1.98 or later:
 
 ```sh
 cargo run --locked -p citadeldb-studio

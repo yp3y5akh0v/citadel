@@ -18,7 +18,7 @@ The package provides two storage interfaces:
 | `CitadelContextProvider` | `ContextProvider` | an agent should recall relevant facts across sessions |
 
 The context provider performs semantic recall. This example uses local e5-large;
-`CandleEmbedder` requires the [Candle source build and model setup](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-candle-models),
+`KodamaEmbedder` requires the [KodamaEmbed source build and model setup](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed),
 while the default wheel accepts a [bring-your-own semantic embedder](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
 
 ```python
@@ -26,7 +26,7 @@ from agent_framework import Agent
 import citadeldb
 from citadeldb_ms_agent_framework import CitadelContextProvider, CitadelHistoryProvider
 
-embedder = citadeldb.CandleEmbedder("/path/to/e5-large", preset="e5-large")
+embedder = citadeldb.KodamaEmbedder("/path/to/e5-large", preset="e5-large")
 
 agent = Agent(
     client=chat_client,  # any agent_framework chat client

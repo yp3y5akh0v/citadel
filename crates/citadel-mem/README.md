@@ -14,15 +14,21 @@ for measured configurations and evaluation results.
 
 ## Embeddings and retrieval
 
-The default crate has no model runtime. Supply an `Embedder`, or enable `candle-embed`
-for local Candle models and `CrossEncoder`. `cuda-embed` adds NVIDIA GPU support.
-Models must be supplied locally; the separate `citadeldb-mcp pull` command downloads
-verified model snapshots. `MockEmbedder` is a lexical test backend, not semantic recall.
+The default crate has no model runtime. Supply an `Embedder`, or enable `kodama-embed`
+for `KodamaEmbedder` and `CrossEncoder`, which run models through
+[KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed). Models must be supplied
+locally; the separate `citadeldb-mcp pull` command downloads verified model snapshots.
+`MockEmbedder` is a lexical test backend, not semantic recall.
 
-With `cuda-embed`, both `CandleEmbedder` and `CrossEncoder` require CUDA GPU 0;
-initialization failures return an error. For CPU inference, enable `candle-embed`
-without `cuda-embed`. Both CUDA constructors enable Candle's process-wide TF32
-mode for f32 matrix multiplication, including standalone reranking.
+Both run on the processor unless their configuration names another `Device`:
+`Cuda(n)` is an NVIDIA GPU of compute capability 8.0 or newer, `Vulkan(Some(n))` a
+Vulkan 1.3 GPU and `Vulkan(None)` the first discrete one, and `Auto` takes CUDA GPU 0,
+else a discrete Vulkan GPU, else the processor, passing over only a GPU that cannot run
+the model. A named device that cannot load the model returns an error. `device_name()`
+reports where a loaded model runs. `Precision::Quantized` runs the INT8 preset of
+`intfloat/e5-large`, with the same vectors on the processor and on CUDA; KodamaEmbed's
+[precision selection](https://github.com/yp3y5akh0v/kodamaembed/blob/master/docs/integration.md#precision-selection)
+lists its hardware requirements and calibration cache.
 
 `Embedder` requires `embed_with_cancel`, and `Reranker` requires
 `rerank_with_cancel`. Implementations must poll the optional cancellation token during
@@ -34,7 +40,9 @@ cosine region, without re-embedding documents. `AtomHit` exposes optional `relev
 
 Regions persist the embedder's identity, dimension, and metric. Changing the model
 requires `reembed_region` or a new region. `reclassify_region` updates provenance only;
-use it only when the vector-producing model and pipeline are unchanged.
+use it only when the vector-producing model and pipeline are unchanged. A
+`KodamaEmbedder`'s identity covers its files, settings and precision, not its device, so
+a region attaches on any device.
 
 ## Inspection and erasure
 

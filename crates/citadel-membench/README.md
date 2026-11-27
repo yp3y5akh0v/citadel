@@ -12,8 +12,9 @@ crates.io.
 
 ## Running
 
-Build the runners with `cargo build --release -p citadeldb-membench --features openai,candle-embed --bins --locked`.
-Use `cuda-embed` instead of `candle-embed` for CUDA execution.
+Build the runners with `cargo build --release -p citadeldb-membench --features openai --bins --locked`.
+The embedder and the reranker run on the processor; `-Device auto`, `-Device cuda` or
+`-Device vulkan` moves them to a GPU, and `-Precision quantized` runs e5-large's INT8 preset.
 
 [run.ps1](run.ps1) requires PowerShell 7 or later, launches the native benchmark
 binaries, and writes to a new run directory. Progress appears live on stderr and
@@ -76,7 +77,7 @@ same question replaces its earlier completion event for accounting.
 
 ```powershell
 cargo test -p citadeldb-membench --locked
-cargo test -p citadeldb-membench --features openai,candle-embed --all-targets --locked
+cargo test -p citadeldb-membench --features openai --all-targets --locked
 pwsh -File crates/citadel-membench/tests/launcher.ps1
 pwsh -File crates/citadel-membench/tests/launcher-progress.ps1
 pwsh -File crates/citadel-membench/tests/audit-scripts.ps1

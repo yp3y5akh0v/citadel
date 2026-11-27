@@ -1,19 +1,17 @@
 //! Encrypted-first memory engine: regions, atoms, edges, traces.
 
-#[cfg(feature = "candle-embed")]
-pub mod candle;
 pub mod embed;
 pub mod engine;
 pub mod error;
 mod fusion;
 pub mod graph;
+#[cfg(feature = "kodama-embed")]
+pub mod kodama;
 mod plaintext;
 pub mod profile;
 mod read_limits;
 pub mod types;
 
-#[cfg(feature = "candle-embed")]
-pub use candle::{CandleConfig, CandleEmbedder, CrossEncoder, Pooling};
 pub use citadel_sql::executor::{AnnIndexSource, AnnSegmentInfo};
 pub use embed::{EmbedError, Embedder, EmbeddingMetric, MockEmbedder, MockReranker, Reranker};
 pub use engine::{
@@ -26,6 +24,11 @@ pub use graph::{
     reweight_turns_from_provenance, weave_similar_notes, weave_similar_notes_replacing,
     DiffusionCache, ProvenanceAudit, ProvenanceViolation, ReweightStats, WeaveStats, WeightShape,
     AUDIT_DEPTH_CAP, REWEIGHT_REVISION, WEAVE_MAX_DISTANCE, WEAVE_NEIGHBORS, WEAVE_REVISION,
+};
+#[cfg(feature = "kodama-embed")]
+pub use kodama::{
+    CrossEncoder, CrossEncoderConfig, Device, KodamaEmbedder, KodamaEmbedderConfig, Pooling,
+    Precision,
 };
 pub use profile::{RecallProfile, NARRATIVE_KINDS};
 pub use read_limits::MemoryReadLimits;

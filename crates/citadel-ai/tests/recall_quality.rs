@@ -2,15 +2,15 @@
 //! embedder) surfaces a MEANING-relevant memory the word-overlap MockEmbedder misses.
 //!
 //! Ignored: needs a local e5-large dir in CITADEL_EMBEDDER_DIR. Run:
-//!   CITADEL_EMBEDDER_DIR=... cargo test -p citadeldb-ai --features candle-embed \
+//!   CITADEL_EMBEDDER_DIR=... cargo test -p citadeldb-ai --features kodama-embed \
 //!     --test recall_quality -- --ignored --nocapture
-#![cfg(feature = "candle-embed")]
+#![cfg(feature = "kodama-embed")]
 
 use std::sync::Arc;
 
 use citadel::{Argon2Profile, DatabaseBuilder};
 use citadel_ai::BeliefGraph;
-use citadel_mem::{AtomInput, CandleEmbedder, Embedder, MemoryEngine, MockEmbedder};
+use citadel_mem::{AtomInput, Embedder, KodamaEmbedder, MemoryEngine, MockEmbedder};
 
 // Matches the query's MEANING (an off-by-one / boundary bug) but shares no
 // content words with it.
@@ -53,7 +53,7 @@ fn semantic_recall_surfaces_meaning_that_word_overlap_misses() {
         .expect("set CITADEL_EMBEDDER_DIR to a local e5-large dir");
 
     let semantic = ranked_recall(Arc::new(
-        CandleEmbedder::e5_large(&dir).expect("load e5-large"),
+        KodamaEmbedder::e5_large(&dir).expect("load e5-large"),
     ));
     let mock = ranked_recall(Arc::new(MockEmbedder::new(64)));
 

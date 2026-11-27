@@ -9,8 +9,8 @@ use citadel_mem::types::{
     ReembedReport, RememberOutcome, RerankStrategy, SlotErasure, StoredRegionIdentity,
     SummaryQuery,
 };
-#[cfg(feature = "candle-embed")]
-use citadel_mem::{CandleConfig, CandleEmbedder, CrossEncoder};
+#[cfg(feature = "kodama-embed")]
+use citadel_mem::{CrossEncoder, CrossEncoderConfig, KodamaEmbedder, KodamaEmbedderConfig};
 use citadel_mem::{
     EmbedError, Embedder, EmbeddingMetric, MemoryEngine, MemoryMaintenance, MockEmbedder,
     MockReranker, Reranker,
@@ -263,9 +263,9 @@ fn build_embedder(obj: &Bound<'_, PyAny>) -> PyResult<Arc<dyn Embedder>> {
     if let Ok(mock) = obj.extract::<PyRef<'_, PyMockEmbedder>>() {
         return Ok(mock.inner.clone());
     }
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     {
-        if let Ok(ce) = obj.extract::<PyRef<'_, PyCandleEmbedder>>() {
+        if let Ok(ce) = obj.extract::<PyRef<'_, PyKodamaEmbedder>>() {
             return Ok(ce.inner.clone());
         }
     }
@@ -353,7 +353,7 @@ fn build_reranker(obj: &Bound<'_, PyAny>) -> PyResult<Arc<dyn Reranker>> {
     if obj.extract::<PyRef<'_, PyMockReranker>>().is_ok() {
         return Ok(Arc::new(MockReranker));
     }
-    #[cfg(feature = "candle-embed")]
+    #[cfg(feature = "kodama-embed")]
     {
         if let Ok(ce) = obj.extract::<PyRef<'_, PyCrossEncoder>>() {
             return Ok(ce.inner.clone());
@@ -415,19 +415,19 @@ impl PyMockReranker {
     }
 }
 
-/// Map a preset name to a [`CandleConfig`] (pooling / prefixes; dim comes from the model).
-#[cfg(feature = "candle-embed")]
-fn candle_config_for(preset: &str) -> PyResult<CandleConfig> {
+/// Map a preset name to a [`KodamaEmbedderConfig`] (pooling / prefixes; dim comes from the model).
+#[cfg(feature = "kodama-embed")]
+fn embedder_config_for(preset: &str) -> PyResult<KodamaEmbedderConfig> {
     Ok(match preset.to_ascii_lowercase().as_str() {
-        "bge-small" => CandleConfig::bge_small(),
-        "bge-base" => CandleConfig::bge_base(),
-        "bge-large" => CandleConfig::bge_large(),
-        "minilm" => CandleConfig::minilm_l6(),
-        "e5-large" => CandleConfig::e5_large(),
-        "e5-large-v2" => CandleConfig::e5_large_v2(),
-        "granite-r2" => CandleConfig::granite_r2(),
-        "arctic" => CandleConfig::arctic(),
-        "modernbert-embed" => CandleConfig::modernbert_embed(),
+        "bge-small" => KodamaEmbedderConfig::bge_small(),
+        "bge-base" => KodamaEmbedderConfig::bge_base(),
+        "bge-large" => KodamaEmbedderConfig::bge_large(),
+        "minilm" => KodamaEmbedderConfig::minilm_l6(),
+        "e5-large" => KodamaEmbedderConfig::e5_large(),
+        "e5-large-v2" => KodamaEmbedderConfig::e5_large_v2(),
+        "granite-r2" => KodamaEmbedderConfig::granite_r2(),
+        "arctic" => KodamaEmbedderConfig::arctic(),
+        "modernbert-embed" => KodamaEmbedderConfig::modernbert_embed(),
         other => {
             return Err(PyValueError::new_err(format!(
                 "unknown model preset '{other}' (bge-small|bge-base|bge-large|minilm|e5-large|e5-large-v2|granite-r2|arctic|modernbert-embed)"
@@ -436,12 +436,12 @@ fn candle_config_for(preset: &str) -> PyResult<CandleConfig> {
     })
 }
 
-#[cfg(all(test, feature = "candle-embed"))]
-mod candle_config_tests {
-    use super::candle_config_for;
+#[cfg(all(test, feature = "kodama-embed"))]
+mod embedder_config_tests {
+    use super::embedder_config_for;
 
     #[test]
-    fn python_exposes_every_rust_candle_preset() {
+    fn python_exposes_every_rust_preset() {
         let expected = [
             ("bge-small", "bge-small-en-v1.5"),
             ("bge-base", "bge-base-en-v1.5"),
@@ -454,32 +454,50 @@ mod candle_config_tests {
             ("modernbert-embed", "modernbert-embed-base"),
         ];
         for (preset, model_id) in expected {
-            assert_eq!(candle_config_for(preset).unwrap().model_id, model_id);
+            assert_eq!(embedder_config_for(preset).unwrap().model_id, model_id);
         }
     }
 }
 
-/// In-process Candle sentence embedder loaded from a local model directory.
-/// A `cuda-embed` build runs on GPU 0 (CPU fallback if init fails), else CPU.
-#[cfg(feature = "candle-embed")]
-#[pyclass(name = "CandleEmbedder")]
-pub(crate) struct PyCandleEmbedder {
-    inner: Arc<CandleEmbedder>,
+/// Parse a `device` or `precision` argument; `ValueError` names the accepted values.
+#[cfg(feature = "kodama-embed")]
+fn setting<T>(name: &str) -> PyResult<T>
+where
+    T: std::str::FromStr<Err = citadel_mem::MemError>,
+{
+    name.parse()
+        .map_err(|error: citadel_mem::MemError| PyValueError::new_err(error.to_string()))
 }
 
-#[cfg(feature = "candle-embed")]
+/// In-process KodamaEmbed sentence embedder loaded from a local model directory.
+#[cfg(feature = "kodama-embed")]
+#[pyclass(name = "KodamaEmbedder")]
+pub(crate) struct PyKodamaEmbedder {
+    inner: Arc<KodamaEmbedder>,
+}
+
+#[cfg(feature = "kodama-embed")]
 #[pymethods]
-impl PyCandleEmbedder {
+impl PyKodamaEmbedder {
     /// Load `config.json` + `tokenizer.json` + `model.safetensors` from `model_dir`.
     /// `preset` selects pooling/prefixes: bge-small|bge-base|bge-large|minilm|
-    /// e5-large|e5-large-v2|granite-r2|arctic|modernbert-embed.
+    /// e5-large|e5-large-v2|granite-r2|arctic|modernbert-embed. `device` is cpu, auto,
+    /// cuda, cuda:N, vulkan or vulkan:N; `precision` is float or quantized.
     #[new]
-    #[pyo3(signature = (model_dir, preset="e5-large"))]
-    fn new(py: Python<'_>, model_dir: &str, preset: &str) -> PyResult<Self> {
-        let cfg = candle_config_for(preset)?;
+    #[pyo3(signature = (model_dir, preset="e5-large", device="cpu", precision="float"))]
+    fn new(
+        py: Python<'_>,
+        model_dir: &str,
+        preset: &str,
+        device: &str,
+        precision: &str,
+    ) -> PyResult<Self> {
+        let cfg = embedder_config_for(preset)?
+            .with_device(setting(device)?)
+            .with_precision(setting(precision)?);
         let model_dir = model_dir.to_owned();
         let inner = py
-            .detach(move || CandleEmbedder::from_dir(&model_dir, cfg))
+            .detach(move || KodamaEmbedder::from_dir(&model_dir, cfg))
             .map_err(to_pyerr)?;
         Ok(Self {
             inner: Arc::new(inner),
@@ -489,6 +507,12 @@ impl PyCandleEmbedder {
     #[getter]
     fn dim(&self) -> usize {
         self.inner.dim()
+    }
+
+    /// The device and backend the model runs on.
+    #[getter]
+    fn device_name(&self) -> &str {
+        self.inner.device_name()
     }
 
     #[getter]
@@ -556,24 +580,27 @@ impl PyCandleEmbedder {
     }
 }
 
-/// In-process Candle cross-encoder reranker (e.g. ms-marco-MiniLM) loaded from a
+/// In-process KodamaEmbed cross-encoder reranker (e.g. ms-marco-MiniLM) loaded from a
 /// local model directory. Plugs into `Memory.set_reranker`.
-#[cfg(feature = "candle-embed")]
+#[cfg(feature = "kodama-embed")]
 #[pyclass(name = "CrossEncoder")]
 pub(crate) struct PyCrossEncoder {
     inner: Arc<CrossEncoder>,
 }
 
-#[cfg(feature = "candle-embed")]
+#[cfg(feature = "kodama-embed")]
 #[pymethods]
 impl PyCrossEncoder {
     /// Load `config.json` + `tokenizer.json` + `model.safetensors` from `model_dir`
-    /// as a ms-marco-MiniLM-L-6-v2-style cross-encoder (512-token pairs).
+    /// as a ms-marco-MiniLM-L-6-v2-style cross-encoder (512-token pairs). `device` is
+    /// cpu, auto, cuda, cuda:N, vulkan or vulkan:N.
     #[new]
-    fn new(py: Python<'_>, model_dir: &str) -> PyResult<Self> {
+    #[pyo3(signature = (model_dir, device="cpu"))]
+    fn new(py: Python<'_>, model_dir: &str, device: &str) -> PyResult<Self> {
+        let cfg = CrossEncoderConfig::ms_marco_minilm_l6().with_device(setting(device)?);
         let model_dir = model_dir.to_owned();
         let inner = py
-            .detach(move || CrossEncoder::ms_marco_minilm_l6(&model_dir))
+            .detach(move || CrossEncoder::from_dir(&model_dir, cfg))
             .map_err(to_pyerr)?;
         Ok(Self {
             inner: Arc::new(inner),
@@ -583,6 +610,12 @@ impl PyCrossEncoder {
     #[getter]
     fn model_id(&self) -> String {
         self.inner.model_id().to_string()
+    }
+
+    /// The device and backend the model runs on.
+    #[getter]
+    fn device_name(&self) -> &str {
+        self.inner.device_name()
     }
 
     fn rerank(&self, py: Python<'_>, query: String, passages: Vec<String>) -> PyResult<Vec<f32>> {

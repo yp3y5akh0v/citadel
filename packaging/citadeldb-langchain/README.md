@@ -72,14 +72,14 @@ retriever = store.as_retriever(
 ## Chat history
 
 Chat history reads complete sessions by id. This example uses local e5-large and
-requires the [Candle source build and model setup](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-candle-models).
+requires the [KodamaEmbed source build and model setup](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed).
 The default wheel accepts a [bring-your-own semantic embedder](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
 
 ```python
 import citadeldb
 from citadeldb_langchain import CitadelChatMessageHistory
 
-embedder = citadeldb.CandleEmbedder("/path/to/e5-large", preset="e5-large")
+embedder = citadeldb.KodamaEmbedder("/path/to/e5-large", preset="e5-large")
 history = CitadelChatMessageHistory(
     "user-123",
     "chats.cdl",

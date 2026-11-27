@@ -1,4 +1,4 @@
-"""Default-wheel fallback: candle-only classes raise a helpful RuntimeError."""
+"""Default-wheel fallback: the KodamaEmbed classes raise a helpful RuntimeError."""
 
 import pytest
 
@@ -7,12 +7,12 @@ from citadeldb import _core
 
 pytestmark = pytest.mark.skipif(
     hasattr(_core, "CrossEncoder"),
-    reason="candle-embed build: the real CrossEncoder/CandleEmbedder are present",
+    reason="kodama-embed build: the real CrossEncoder/KodamaEmbedder are present",
 )
 
 
-@pytest.mark.parametrize("name", ["CrossEncoder", "CandleEmbedder"])
-def test_candle_only_class_raises_build_hint(name):
+@pytest.mark.parametrize("name", ["CrossEncoder", "KodamaEmbedder"])
+def test_kodama_embed_class_raises_build_hint(name):
     cls = getattr(memory, name)
-    with pytest.raises(RuntimeError, match="candle-embed"):
+    with pytest.raises(RuntimeError, match="kodama-embed"):
         cls()

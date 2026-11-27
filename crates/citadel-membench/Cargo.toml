@@ -17,7 +17,7 @@ publish = false
 name = "citadel_membench"
 
 [dependencies]
-citadel-mem = { workspace = true }
+citadel-mem = { workspace = true, features = ["kodama-embed"] }
 citadel-llm = { workspace = true }
 citadel = { workspace = true }
 serde = { version = "1", features = ["derive"] }
@@ -40,15 +40,12 @@ ollama = ["citadel-llm/ollama"]
 # Gemini reader via its OpenAI-compatible endpoint; implies openai (the bin's
 # required-feature, and the gpt-4o-mini judge backend).
 gemini = ["openai", "citadel-llm/gemini"]
-candle-embed = ["citadel-mem/candle-embed"]
-# Run the embedder + cross-encoder on the GPU (CUDA); implies candle-embed. Needs the CUDA toolkit.
-cuda-embed = ["candle-embed", "citadel-mem/cuda-embed"]
 
-# The live runners need openai + candle-embed; gating keeps default/CI builds network-free.
+# The live runners need openai; gating keeps default/CI builds network-free.
 [[bin]]
 name = "locomo"
-required-features = ["openai", "candle-embed"]
+required-features = ["openai"]
 
 [[bin]]
 name = "longmemeval"
-required-features = ["openai", "candle-embed"]
+required-features = ["openai"]

@@ -8,8 +8,8 @@ from pathlib import Path
 import citadeldb
 from citadeldb import _core
 
-# Only compiled into candle/cuda wheels.
-OPTIONAL = {"CandleEmbedder", "CrossEncoder"}
+# Only compiled into wheels built with the kodama-embed feature.
+OPTIONAL = {"KodamaEmbedder", "CrossEncoder"}
 
 
 def stub_text() -> str:

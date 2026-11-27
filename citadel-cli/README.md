@@ -8,7 +8,7 @@ Interactive SQL shell for the [Citadel](https://github.com/yp3y5akh0v/citadel) e
 cargo install --locked citadeldb-cli
 ```
 
-Building from source requires Rust 1.95 or later. Prebuilt CLI archives are listed on
+Building from source requires Rust 1.98 or later. Prebuilt CLI archives are listed on
 the [downloads page](https://citadeldb.dev/download/).
 
 ## Usage

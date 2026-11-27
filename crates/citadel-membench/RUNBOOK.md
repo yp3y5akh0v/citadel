@@ -5,8 +5,8 @@ Procedure for the LongMemEval benchmark. Path/credentials are placeholders
 
 ## Prerequisites
 
-- CUDA execution uses the `cuda-embed` feature; Ampere+ GPUs support TF32.
-  CPU execution uses `candle-embed`.
+- The models run on the processor. CUDA execution needs an NVIDIA GPU of compute
+  capability 8.0 or newer; Vulkan execution needs a Vulkan 1.3 GPU.
 - A local embedder model dir, e.g. `e5-large` (`<EMBEDDER_DIR>`).
 - The LongMemEval dataset (`<DATASET>`): `longmemeval_s_cleaned.json` for the full-haystack
   evaluation, or `longmemeval_oracle.json` for oracle-context evaluation.
@@ -16,8 +16,7 @@ Procedure for the LongMemEval benchmark. Path/credentials are placeholders
 
 ## Build
 
-GPU: `cargo build --release -p citadeldb-membench --features openai,cuda-embed --bins --locked`
-CPU: swap `cuda-embed` for `candle-embed`.
+`cargo build --release -p citadeldb-membench --features openai --bins --locked`
 Building the binaries does not run the benchmark or call a hosted model.
 
 ## Configuration
@@ -28,6 +27,8 @@ use its parameters, such as `-Reader`, `-Encrypted`, and `-DbPath`.
 - `OPENAI_API_KEY` - API credential for answer generation. Keep it out of source control and logs.
 - `CITADEL_EMBEDDER_DIR=<EMBEDDER_DIR>` - the embedder model dir (any e5/bge/granite dir).
 - `CITADEL_LONGMEMEVAL_EMBEDDER` - e5-large|e5-large-v2|bge-large|bge-base|bge-small|granite-r2 (default e5-large).
+- `CITADEL_LONGMEMEVAL_DEVICE` - where the embedder and the reranker run: cpu|auto|cuda[:N]|vulkan[:N] (default cpu). Record the device with timings.
+- `CITADEL_LONGMEMEVAL_PRECISION` - the embedder's arithmetic: float|quantized (default float). `quantized` is e5-large only and stores vectors of another identity.
 - `CITADEL_RERANKER_DIR=<RERANKER_DIR>` - cross-encoder reranker dir (ms-marco-MiniLM-L-6-v2). Omit for fusion without cross-encoder reranking.
 - `CITADEL_LONGMEMEVAL_RERANK_STRATEGY` - replace|rrf (default rrf).
 - `CITADEL_LONGMEMEVAL_READER_MODEL` - reader model (default `gpt-4o`). Record the selected model with the reported score.
@@ -123,6 +124,6 @@ not exact tokenizer counts or an enforced input-token budget.
 ```
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings              # needs PYO3_PYTHON
-cargo clippy -p citadeldb-membench --features openai,cuda-embed --all-targets -- -D warnings
+cargo clippy -p citadeldb-membench --features openai --all-targets -- -D warnings
 cargo test -p citadeldb-membench
 ```

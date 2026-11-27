@@ -1,4 +1,4 @@
-#![cfg(all(feature = "openai", feature = "candle-embed"))]
+#![cfg(feature = "openai")]
 
 use std::path::Path;
 use std::process::{Command, Output};

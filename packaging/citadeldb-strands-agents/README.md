@@ -10,7 +10,7 @@ pip install citadeldb-strands-agents
 Requires `citadeldb>=2.2,<3` and `strands-agents>=1.15,<2`.
 
 The manager reads sessions by key; it has no semantic-recall method. This example
-uses local e5-large and requires the [Candle source build and model setup](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-candle-models).
+uses local e5-large and requires the [KodamaEmbed source build and model setup](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed).
 The default wheel accepts a [bring-your-own semantic embedder](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
 
 ```python
@@ -22,7 +22,7 @@ sessions = CitadelSessionManager(
     "user-123",
     "sessions.cdl",
     key="your-passphrase",
-    embedder=citadeldb.CandleEmbedder("/path/to/e5-large", preset="e5-large"),
+    embedder=citadeldb.KodamaEmbedder("/path/to/e5-large", preset="e5-large"),
 )
 agent = Agent(session_manager=sessions)
 ```

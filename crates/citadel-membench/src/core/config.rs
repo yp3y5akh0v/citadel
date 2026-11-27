@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
-use citadel_mem::RerankStrategy;
+use citadel_mem::{
+    Device, KodamaEmbedder, KodamaEmbedderConfig, MemError, Precision, RerankStrategy,
+};
 
 use crate::{BenchError, Result};
 
@@ -72,6 +74,21 @@ pub fn rerank_strategy(value: Option<&str>, key: &str) -> Result<RerankStrategy>
     }
 }
 
+/// Where the embedder and the reranker run; the processor when unset.
+pub fn device(value: Option<&str>, key: &str) -> Result<Device> {
+    value.map_or(Ok(Device::default()), |name| {
+        name.parse()
+            .map_err(|_| invalid(key, "cpu|auto|cuda[:N]|vulkan[:N]"))
+    })
+}
+
+/// The embedder's arithmetic; floating point when unset.
+pub fn precision(value: Option<&str>, key: &str) -> Result<Precision> {
+    value.map_or(Ok(Precision::default()), |name| {
+        name.parse().map_err(|_| invalid(key, "float|quantized"))
+    })
+}
+
 pub fn validate_llm_options(get: &impl Fn(&str) -> Option<String>, prefix: &str) -> Result<()> {
     let provider_key = format!("{prefix}_PROVIDER");
     let model_key = format!("{prefix}_MODEL");
@@ -123,27 +140,26 @@ impl EmbedderModel {
         }
     }
 
-    #[cfg(feature = "candle-embed")]
-    pub fn load(self, dir: &str) -> Result<citadel_mem::CandleEmbedder> {
-        use citadel_mem::{CandleEmbedder, MemError};
+    pub fn load(self, dir: &str, device: Device, precision: Precision) -> Result<KodamaEmbedder> {
         if !std::path::Path::new(dir).is_dir() {
             return Err(invalid(
                 "CITADEL_EMBEDDER_DIR",
                 "an existing model directory",
             ));
         }
-        let model = match self {
-            Self::BgeSmall => CandleEmbedder::bge_small(dir),
-            Self::BgeBase => CandleEmbedder::bge_base(dir),
-            Self::BgeLarge => CandleEmbedder::bge_large(dir),
-            Self::E5Large => CandleEmbedder::e5_large(dir),
-            Self::E5LargeV2 => CandleEmbedder::e5_large_v2(dir),
-            Self::GraniteR2 => CandleEmbedder::granite_r2(dir),
-            Self::Arctic => CandleEmbedder::arctic(dir),
-            Self::ModernBert => CandleEmbedder::modernbert_embed(dir),
+        let config = match self {
+            Self::BgeSmall => KodamaEmbedderConfig::bge_small(),
+            Self::BgeBase => KodamaEmbedderConfig::bge_base(),
+            Self::BgeLarge => KodamaEmbedderConfig::bge_large(),
+            Self::E5Large => KodamaEmbedderConfig::e5_large(),
+            Self::E5LargeV2 => KodamaEmbedderConfig::e5_large_v2(),
+            Self::GraniteR2 => KodamaEmbedderConfig::granite_r2(),
+            Self::Arctic => KodamaEmbedderConfig::arctic(),
+            Self::ModernBert => KodamaEmbedderConfig::modernbert_embed(),
         }
-        .map_err(MemError::from)?;
-        Ok(model)
+        .with_device(device)
+        .with_precision(precision);
+        Ok(KodamaEmbedder::from_dir(dir, config).map_err(MemError::from)?)
     }
 }
 

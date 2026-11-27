@@ -1,9 +1,10 @@
 //! Validated LongMemEval launch options.
 
-use citadel_mem::RerankStrategy;
+use citadel_mem::{Device, Precision, RerankStrategy};
 
 use crate::core::config::{
-    boolean, environment, invalid, number, rerank_strategy, validate_llm_options, EmbedderModel,
+    boolean, device, environment, invalid, number, precision, rerank_strategy,
+    validate_llm_options, EmbedderModel,
 };
 use crate::{BenchConfig, BenchError, ReaderOrder, Result};
 
@@ -19,6 +20,9 @@ pub struct RunConfig {
     pub mode: RunMode,
     pub bench: BenchConfig,
     pub embedder: EmbedderModel,
+    /// Where the embedder and the reranker run.
+    pub device: Device,
+    pub precision: Precision,
     pub rerank_strategy: RerankStrategy,
     pub max_samples: Option<usize>,
     pub encrypted: bool,
@@ -102,6 +106,14 @@ impl RunConfig {
                 get("CITADEL_LONGMEMEVAL_EMBEDDER").as_deref(),
                 "CITADEL_LONGMEMEVAL_EMBEDDER",
             )?,
+            device: device(
+                get("CITADEL_LONGMEMEVAL_DEVICE").as_deref(),
+                "CITADEL_LONGMEMEVAL_DEVICE",
+            )?,
+            precision: precision(
+                get("CITADEL_LONGMEMEVAL_PRECISION").as_deref(),
+                "CITADEL_LONGMEMEVAL_PRECISION",
+            )?,
             rerank_strategy: rerank_strategy(
                 get("CITADEL_LONGMEMEVAL_RERANK_STRATEGY").as_deref(),
                 "CITADEL_LONGMEMEVAL_RERANK_STRATEGY",
@@ -112,10 +124,18 @@ impl RunConfig {
             reader_tpm,
         };
         config.bench.validate()?;
-        if mode == RunMode::DryRun && get("CITADEL_LONGMEMEVAL_DB_PATH").is_some() {
-            return Err(BenchError::Dataset(
-                "CITADEL_LONGMEMEVAL_DB_PATH is unused in dry-run mode".into(),
-            ));
+        if mode == RunMode::DryRun {
+            for key in [
+                "CITADEL_LONGMEMEVAL_DB_PATH",
+                "CITADEL_LONGMEMEVAL_DEVICE",
+                "CITADEL_LONGMEMEVAL_PRECISION",
+            ] {
+                if get(key).is_some() {
+                    return Err(BenchError::Dataset(format!(
+                        "{key} is unused in dry-run mode"
+                    )));
+                }
+            }
         }
         if mode != RunMode::Scored && config.bench.agentic {
             return Err(BenchError::Dataset(
@@ -158,8 +178,44 @@ mod tests {
     }
 
     #[test]
+    fn models_run_on_the_processor_in_floating_point_unless_set() {
+        let c = config(&[]).unwrap();
+        assert_eq!((c.device, c.precision), (Device::Cpu, Precision::Float));
+        let c = config(&[
+            ("CITADEL_LONGMEMEVAL_DEVICE", "vulkan"),
+            ("CITADEL_LONGMEMEVAL_PRECISION", "quantized"),
+        ])
+        .unwrap();
+        assert_eq!(
+            (c.device, c.precision),
+            (Device::Vulkan(None), Precision::Quantized)
+        );
+    }
+
+    #[test]
+    fn model_settings_are_refused_where_no_model_loads() {
+        for setting in [
+            ("CITADEL_LONGMEMEVAL_DEVICE", "cpu"),
+            ("CITADEL_LONGMEMEVAL_PRECISION", "float"),
+        ] {
+            assert!(
+                config(&[("CITADEL_LONGMEMEVAL_MODE", "dry-run"), setting]).is_err(),
+                "accepted {} in dry-run mode",
+                setting.0
+            );
+        }
+        assert!(config(&[
+            ("CITADEL_LONGMEMEVAL_MODE", "retrieval-diag"),
+            ("CITADEL_LONGMEMEVAL_DEVICE", "auto"),
+        ])
+        .is_ok());
+    }
+
+    #[test]
     fn malformed_options_never_fall_back() {
         for (key, value) in [
+            ("CITADEL_LONGMEMEVAL_DEVICE", "gpu"),
+            ("CITADEL_LONGMEMEVAL_PRECISION", "int8"),
             ("CITADEL_LONGMEMEVAL_TOP_K", "0"),
             ("CITADEL_LONGMEMEVAL_READER_CONCURRENCY", "0"),
             ("CITADEL_LONGMEMEVAL_READER_TPM", "bad"),

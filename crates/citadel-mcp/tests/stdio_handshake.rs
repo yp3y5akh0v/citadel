@@ -2,70 +2,18 @@
 //! JSON-RPC session over stdio. Exercises the live `serve_stdio` IO loop, the CLI,
 //! and the encrypted-by-default region with the mock embedder (so it runs in CI).
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use serde_json::Value;
 
-/// Spawn `citadeldb-mcp` on a throwaway encrypted DB and exchange each request
-/// interactively. EOF is a cancellation signal, not a response-flush mechanism.
+mod session;
+
+/// Exchange `requests` with a server on the mock embedder, so the test never hits the network.
 fn run_session(requests: &str) -> Vec<Value> {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("mcp.cdl");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_citadeldb-mcp"))
-        // Select the mock embedder explicitly so the test never hits the network.
-        .args([
-            "--db",
-            db.to_str().unwrap(),
-            "--region",
-            "demo",
-            "--embedder",
-            "mock",
-            "--allow-protected-memory-erasure",
-        ])
-        .env("CITADEL_KEY", "integration-test")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn citadeldb-mcp");
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut responses = Vec::new();
-    for line in requests.lines().filter(|line| !line.trim().is_empty()) {
-        writeln!(stdin, "{line}").unwrap();
-        stdin.flush().unwrap();
-
-        let request: Value = serde_json::from_str(line).expect("request is valid JSON");
-        let Some(expected_id) = request.get("id") else {
-            continue;
-        };
-        let mut response_line = String::new();
-        assert_ne!(
-            stdout.read_line(&mut response_line).unwrap(),
-            0,
-            "server closed before answering request {expected_id}"
-        );
-        let response: Value =
-            serde_json::from_str(response_line.trim()).expect("stdout line is valid JSON-RPC");
-        assert_eq!(
-            response.get("id"),
-            Some(expected_id),
-            "a notification produced a response or responses were mis-correlated: {response}"
-        );
-        responses.push(response);
-    }
-    drop(stdin);
-
-    let mut trailing = String::new();
-    stdout.read_to_string(&mut trailing).unwrap();
-    assert!(
-        trailing.trim().is_empty(),
-        "notification unexpectedly produced a response: {trailing}"
-    );
-    let status = child.wait().expect("wait for citadeldb-mcp");
-    assert!(status.success(), "citadeldb-mcp exited with {:?}", status);
-    responses
+    session::run(
+        &["--embedder", "mock", "--allow-protected-memory-erasure"],
+        requests,
+    )
 }
 
 #[test]
@@ -127,7 +75,7 @@ fn an_invalid_embedder_is_refused_before_the_database_is_opened() {
     );
 }
 
-#[cfg(feature = "candle-embed")]
+#[cfg(feature = "kodama-embed")]
 #[test]
 fn a_missing_local_model_does_not_leave_a_new_vault_behind() {
     let dir = tempfile::tempdir().unwrap();
@@ -157,7 +105,7 @@ fn a_missing_local_model_does_not_leave_a_new_vault_behind() {
     );
 }
 
-#[cfg(feature = "candle-embed")]
+#[cfg(feature = "kodama-embed")]
 #[test]
 fn a_missing_local_reranker_does_not_leave_a_new_vault_behind() {
     let dir = tempfile::tempdir().unwrap();
@@ -259,7 +207,7 @@ fn registry_manifest_requires_the_cli_embedder_argument() {
     assert_eq!(embedder["isRequired"], true);
 }
 
-#[cfg(feature = "candle-embed")]
+#[cfg(feature = "kodama-embed")]
 #[test]
 fn an_existing_vault_is_authenticated_before_models_are_loaded() {
     let dir = tempfile::tempdir().unwrap();
@@ -291,7 +239,7 @@ fn an_existing_vault_is_authenticated_before_models_are_loaded() {
     assert!(!stderr.contains("load embedder"), "{stderr}");
 }
 
-#[cfg(feature = "candle-embed")]
+#[cfg(feature = "kodama-embed")]
 #[test]
 fn an_unknown_model_is_rejected_before_an_existing_vault_is_opened() {
     let dir = tempfile::tempdir().unwrap();

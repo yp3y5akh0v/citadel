@@ -24,7 +24,7 @@ name = "citadel-studio"
 path = "src/main.rs"
 
 # Not in workspace.dependencies: no other crate links the GUI tree.
-# egui 0.36 also requires Rust 1.95, matching the workspace MSRV.
+# egui 0.36 requires Rust 1.95, which the workspace MSRV covers.
 [dependencies]
 # Default features carry wgpu, x11, wayland and links. `persistence` adds
 # `eframe::set_value`, which stores the theme and density.

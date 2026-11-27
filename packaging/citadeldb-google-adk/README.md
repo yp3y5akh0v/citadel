@@ -10,8 +10,8 @@ pip install citadeldb-google-adk
 
 Requires `citadeldb>=2.2,<3` and `google-adk>=2.0,<3`.
 
-The semantic example uses a local e5-large model. `CandleEmbedder` requires a
-[Candle source build and model setup](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-candle-models);
+The semantic example uses a local e5-large model. `KodamaEmbedder` requires a
+[KodamaEmbed source build and model setup](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed);
 the default wheel accepts a [bring-your-own semantic embedder](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings)
 instead.
 
@@ -23,7 +23,7 @@ from citadeldb_google_adk import CitadelMemoryService
 memory = CitadelMemoryService(
     "adk_memory.cdl",
     key="your-passphrase",
-    embedder=citadeldb.CandleEmbedder("/path/to/e5-large", preset="e5-large"),
+    embedder=citadeldb.KodamaEmbedder("/path/to/e5-large", preset="e5-large"),
 )
 
 runner = Runner(

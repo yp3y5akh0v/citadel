@@ -38,6 +38,8 @@ param(
   [string]$EmbedderDir = $env:CITADEL_EMBEDDER_DIR,
   [ValidateSet('e5-large', 'e5-large-v2', 'bge-small', 'bge-base', 'bge-large', 'granite-r2', 'arctic', 'modernbert-embed')]
   [string]$Embedder = 'e5-large',
+  [ValidatePattern('^(cpu|auto|cuda(:\d+)?|vulkan(:\d+)?)$', Options = 'None')] [string]$Device = 'cpu',
+  [ValidateSet('float', 'quantized', IgnoreCase = $false)] [string]$Precision = 'float',
   [string]$RerankDir = $env:CITADEL_RERANKER_DIR,
   [ValidateSet('rrf', 'replace')] [string]$RerankStrategy = 'rrf',
   [bool]$Encrypted = $true,
@@ -83,6 +85,9 @@ if ($Mode -notin @('dry-run', 'dump') -and
 }
 $usesEmbedder = $Mode -notin @('dry-run', 'dump')
 $usesReranker = $Mode -in @('scored', 'retrieval-diag', 'param-sweep')
+foreach ($name in @('Device', 'Precision')) {
+  if (-not $usesEmbedder -and $PSBoundParameters.ContainsKey($name)) { throw "-$name requires a mode that loads models." }
+}
 if ($usesReranker -and $RerankDir -and -not (Test-Path -LiteralPath $RerankDir -PathType Container)) {
   throw "Reranker directory not found: $RerankDir"
 }
@@ -99,7 +104,7 @@ if (-not $Executable) {
   $Executable = Join-Path $PSScriptRoot "../../target/release/$binary"
 }
 if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
-  throw "Release executable not found. Build: cargo build --release -p citadeldb-membench --features openai,candle-embed --bin $Benchmark; add the selected provider feature when needed, or pass -Executable."
+  throw "Release executable not found. Build: cargo build --release -p citadeldb-membench --features openai --bin $Benchmark; add the selected provider feature when needed, or pass -Executable."
 }
 $Executable = (Resolve-Path -LiteralPath $Executable).Path
 $Dataset = (Resolve-Path -LiteralPath $Dataset).Path
@@ -163,7 +168,11 @@ try {
     "${prefix}_RERANK_STRATEGY" = $RerankStrategy
     "${prefix}_NEIGHBOR_RADIUS" = "$NeighborRadius"
   }
-  if ($usesEmbedder) { $values.CITADEL_EMBEDDER_DIR = (Resolve-Path -LiteralPath $EmbedderDir).Path }
+  if ($usesEmbedder) {
+    $values.CITADEL_EMBEDDER_DIR = (Resolve-Path -LiteralPath $EmbedderDir).Path
+    $values["${prefix}_DEVICE"] = $Device
+    $values["${prefix}_PRECISION"] = $Precision
+  }
   if ($usesReranker -and $RerankDir) { $values.CITADEL_RERANKER_DIR = (Resolve-Path -LiteralPath $RerankDir).Path }
   if ($DbPath) { $values["${prefix}_DB_PATH"] = $DbPath }
   if ($OnlyQids) { $values.CITADEL_LONGMEMEVAL_ONLY_QIDS = $OnlyQids }

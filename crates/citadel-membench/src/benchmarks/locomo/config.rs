@@ -1,9 +1,10 @@
 //! Validated launch configuration for the LoCoMo runner.
 
-use citadel_mem::RerankStrategy;
+use citadel_mem::{Device, Precision, RerankStrategy};
 
 use crate::core::config::{
-    boolean, environment, invalid, number, rerank_strategy, validate_llm_options, EmbedderModel,
+    boolean, device, environment, invalid, number, precision, rerank_strategy,
+    validate_llm_options, EmbedderModel,
 };
 use crate::{BenchConfig, BenchError, ReaderOrder, Result};
 
@@ -39,6 +40,9 @@ pub struct RunConfig {
     pub mode: RunMode,
     pub bench: BenchConfig,
     pub embedder: EmbedderModel,
+    /// Where the embedder and the reranker run.
+    pub device: Device,
+    pub precision: Precision,
     pub rerank_strategy: RerankStrategy,
     pub max_samples: Option<usize>,
     pub encrypted: bool,
@@ -91,6 +95,15 @@ impl RunConfig {
         if mode != RunMode::Scored && get("CITADEL_LOCOMO_DB_PATH").is_some() {
             return Err(BenchError::Dataset("CITADEL_LOCOMO_DB_PATH is only supported in scored mode; diagnostics use a temporary database".into()));
         }
+        if matches!(mode, RunMode::Dump | RunMode::DryRun) {
+            for key in ["CITADEL_LOCOMO_DEVICE", "CITADEL_LOCOMO_PRECISION"] {
+                if get(key).is_some() {
+                    return Err(BenchError::Dataset(format!(
+                        "{key} is unused in dump and dry-run modes"
+                    )));
+                }
+            }
+        }
         let top_k = number(&get, "CITADEL_LOCOMO_TOP_K", 50, 1)?;
         let reader_order = match get("CITADEL_LOCOMO_READER_ORDER")
             .as_deref()
@@ -142,6 +155,14 @@ impl RunConfig {
                 get("CITADEL_LOCOMO_EMBEDDER").as_deref(),
                 "CITADEL_LOCOMO_EMBEDDER",
             )?,
+            device: device(
+                get("CITADEL_LOCOMO_DEVICE").as_deref(),
+                "CITADEL_LOCOMO_DEVICE",
+            )?,
+            precision: precision(
+                get("CITADEL_LOCOMO_PRECISION").as_deref(),
+                "CITADEL_LOCOMO_PRECISION",
+            )?,
             rerank_strategy,
             max_samples,
             encrypted: boolean(&get, "CITADEL_LOCOMO_ENCRYPTED", false)?
@@ -191,6 +212,42 @@ mod tests {
     }
 
     #[test]
+    fn models_run_on_the_processor_in_floating_point_unless_set() {
+        let c = config(&[]).unwrap();
+        assert_eq!((c.device, c.precision), (Device::Cpu, Precision::Float));
+        let c = config(&[
+            ("CITADEL_LOCOMO_DEVICE", "cuda:1"),
+            ("CITADEL_LOCOMO_PRECISION", "quantized"),
+        ])
+        .unwrap();
+        assert_eq!(
+            (c.device, c.precision),
+            (Device::Cuda(1), Precision::Quantized)
+        );
+    }
+
+    #[test]
+    fn model_settings_are_refused_where_no_model_loads() {
+        for mode in ["dump", "dry-run"] {
+            for setting in [
+                ("CITADEL_LOCOMO_DEVICE", "cpu"),
+                ("CITADEL_LOCOMO_PRECISION", "float"),
+            ] {
+                assert!(
+                    config(&[("CITADEL_LOCOMO_MODE", mode), setting]).is_err(),
+                    "accepted {} in {mode} mode",
+                    setting.0
+                );
+            }
+        }
+        assert!(config(&[
+            ("CITADEL_LOCOMO_MODE", "erasure"),
+            ("CITADEL_LOCOMO_DEVICE", "auto"),
+        ])
+        .is_ok());
+    }
+
+    #[test]
     fn invalid_options_never_fall_back() {
         for (key, value) in [
             ("CITADEL_LOCOMO_GRAPH_SLOTS", "1,2,5"),
@@ -202,6 +259,8 @@ mod tests {
             ("CITADEL_LOCOMO_TEMPORAL_GLOSSES", "maybe"),
             ("CITADEL_LOCOMO_RERANK_STRATEGY", "unknown"),
             ("CITADEL_LOCOMO_EMBEDDER", "unknown"),
+            ("CITADEL_LOCOMO_DEVICE", "gpu"),
+            ("CITADEL_LOCOMO_PRECISION", "int8"),
             ("CITADEL_LOCOMO_READER_ORDER", "unknown"),
             ("CITADEL_LOCOMO_MODE", "unknown"),
             ("CITADEL_LOCOMO_GRAPH_DIAG", "0"),

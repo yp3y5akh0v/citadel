@@ -177,21 +177,25 @@ Prerequisites (one-time): the LoCoMo dataset `locomo10.json` (verify the SHA-256
 embedder weights `e5-large` (`intfloat/e5-large`); reranker weights `ms-marco-MiniLM-L-6-v2`; an
 OpenAI API key.
 
-Build (GPU embedder; use `candle-embed` instead of `cuda-embed` for CPU):
+Build:
 
 ```bash
-cargo build --release -p citadeldb-membench --features openai,cuda-embed --bin locomo
+cargo build --release -p citadeldb-membench --features openai --bin locomo
 ```
 
 Full live run (encrypted by default; the script reads the key from a file and never
-prints it):
+prints it; `-Device cuda` runs the models on an NVIDIA GPU, as the recorded runs did;
+without it they run on the processor):
 
 ```powershell
 pwsh -File run.ps1 -Label full-enc-mini -Reader gpt-4o-mini -Judge gpt-4o-mini `
   -Dataset C:\path\to\locomo10.json -KeyFile C:\path\to\openai-key.txt `
   -Embedder e5-large -EmbedderDir C:\path\to\e5-large `
-  -RerankDir C:\path\to\ms-marco-MiniLM-L-6-v2
+  -RerankDir C:\path\to\ms-marco-MiniLM-L-6-v2 -Device cuda
 ```
+
+The recorded runs used Citadel 2, which ran the same model files through the Candle
+engine.
 
 Retrieval diagnostic (no API calls) - prints the layered any/all
 evidence recall (A / B / C / C-asof / D / D-asof):
