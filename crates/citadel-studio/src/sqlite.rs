@@ -46,7 +46,7 @@ pub fn read_cancellable(
 ) -> Result<Vec<SourceTable>, ReadError> {
     // Read-only, and never created if missing: this is someone else's database.
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
-    let db = rusqlite::Connection::open_with_flags(path, flags)
+    let mut db = rusqlite::Connection::open_with_flags(path, flags)
         .map_err(|e| ReadError::NotReadable(e.to_string()))?;
     db.progress_handler(1_000, Some(move || cancelled.load(Ordering::Acquire)))
         .map_err(|e| ReadError::Schema(e.to_string()))?;

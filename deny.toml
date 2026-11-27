@@ -8,6 +8,9 @@ all-features = true
 ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste has no maintained release; it is a build-time proc-macro used by tokenizers" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser has no maintained release; winit's Wayland decorations depend on it, so dropping Studio's direct use would not remove it" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant moved into zbus 6; eframe's Linux accessibility stack (accesskit_unix, atspi) has no release on zbus 6" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names moved into zbus 6; eframe's Linux accessibility stack (accesskit_unix, atspi) has no release on zbus 6" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive moved into zbus 6; eframe's Linux accessibility stack (accesskit_unix, atspi) has no release on zbus 6" },
 ]
 
 [sources]
