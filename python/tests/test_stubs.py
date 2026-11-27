@@ -8,7 +8,7 @@ from pathlib import Path
 import citadeldb
 from citadeldb import _core
 
-# Only compiled into wheels built with the kodama-embed feature.
+# Absent from builds made with --no-default-features.
 OPTIONAL = {"KodamaEmbedder", "CrossEncoder"}
 
 
@@ -59,26 +59,21 @@ def test_database_options_signature_matches_stub():
 
 def test_stub_methods_cover_runtime():
     """Every public method/property of a runtime class must be in its stub block."""
+    # Parsed, so a docstring line such as "Presets: ..." is not read as a field.
     stub_methods: dict[str, set[str]] = {}
-    current = None
-    for line in stub_text().splitlines():
-        header = re.match(r"^class (\w+)", line)
-        if header:
-            current = header.group(1)
-            stub_methods.setdefault(current, set())
-        elif current is not None:
-            defn = re.match(r"^    def (\w+)", line)
-            attr = re.match(r"^    (\w+)\s*:", line)  # bare #[pyo3(get)] field annotation
-            if defn:
-                stub_methods[current].add(defn.group(1))
-            elif attr:
-                stub_methods[current].add(attr.group(1))
-            elif line and not line[0].isspace():
-                current = None  # left the class body
+    for node in ast.parse(stub_text()).body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        declared = stub_methods.setdefault(node.name, set())
+        for member in node.body:
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                declared.add(member.name)
+            elif isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
+                declared.add(member.target.id)  # bare #[pyo3(get)] field annotation
     object_attrs = set(dir(object))
     keep = {"__enter__", "__exit__", "__len__"}
     for name, declared in stub_methods.items():
-        if name in OPTIONAL or not hasattr(_core, name):
+        if not hasattr(_core, name):
             continue
         cls = getattr(_core, name)
         if not isinstance(cls, type) or issubclass(cls, BaseException):

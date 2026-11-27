@@ -1,9 +1,8 @@
 """MCP server: expose a citadel memory region as MCP tools over JSON-RPC stdio.
 
-This wheel is built without the KodamaEmbed embedder, so callers must explicitly pass
-``embedder="mock"`` for keyword-only recall. Use the standalone
-``citadeldb-mcp`` package (``uvx citadeldb-mcp``) for semantic recall. The
-memory API accepts your own embeddings in either build.
+``embedder`` names a KodamaEmbed model that ``pull`` downloaded, or ``"mock"`` for
+keyword-only recall. A build made without the ``kodama-embed`` feature serves only
+``"mock"``. The memory API accepts your own embeddings in either build.
 """
 
 import sys
@@ -56,7 +55,7 @@ def serve(
 
 
 def pull(name: str, models_dir: str | None = None) -> int:
-    """Download a public model into the local cache (needs a kodama-embed build)."""
+    """Download a public model into the local cache and print its directory."""
     args = ["pull", name]
     if models_dir is not None:
         args += ["--models-dir", models_dir]

@@ -10,8 +10,8 @@ pip install citadeldb-strands-agents
 Requires `citadeldb>=2.2,<3` and `strands-agents>=1.15,<2`.
 
 The manager reads sessions by key; it has no semantic-recall method. This example
-uses local e5-large and requires the [KodamaEmbed source build and model setup](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed).
-The default wheel accepts a [bring-your-own semantic embedder](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
+uses local e5-large and needs the [KodamaEmbed model files](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed).
+Any other embedder works through the [embedder protocol](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
 
 ```python
 import citadeldb

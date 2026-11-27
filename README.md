@@ -39,10 +39,10 @@ Model downloads do not need a vault key; serving does.
 
 ### Memory (Python)
 
-Install the published package with `pip install citadeldb`. See the
-[Python source-build and semantic-memory guide](python/README.md).
-Embedders implement `embed_with_cancel(texts, cancel_token)` and check cancellation
-between bounded batches. Local KodamaEmbed models require the `kodama-embed` build feature.
+Install the published package with `pip install citadeldb`. It includes `KodamaEmbedder`
+and `CrossEncoder` for local KodamaEmbed models; see the
+[Python semantic-memory guide](python/README.md). Custom embedders implement
+`embed_with_cancel(texts, cancel_token)` and check cancellation between bounded batches.
 
 ### Memory (Rust)
 

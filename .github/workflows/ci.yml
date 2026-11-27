@@ -204,8 +204,8 @@ jobs:
           cargo clippy -p citadeldb-mcp --all-targets --no-default-features -- -D warnings
           cargo clippy -p citadeldb-mcp --all-targets --no-default-features --features kodama-embed -- -D warnings
           cargo test -p citadeldb-mcp --no-default-features
-      - name: clippy citadel-python kodama-embed surface (the lean wheel never builds it)
-        run: cargo clippy -p citadeldb-python --all-targets --features kodama-embed -- -D warnings
+      - name: clippy citadel-python without KodamaEmbed (the workspace jobs build with it)
+        run: cargo clippy -p citadeldb-python --all-targets --no-default-features -- -D warnings
       - name: wasm32 compiles with features gated away to mock-only
         run: cargo build -p citadeldb-ai --target wasm32-unknown-unknown --features claude,openai,ollama
       # required-features hide these bins from --all-targets, so nothing else builds them.
@@ -260,6 +260,9 @@ jobs:
         run: |
           pip install --no-index --find-links dist citadeldb
           python -c "from importlib.metadata import version; print('citadeldb==' + version('citadeldb'))" > "$RUNNER_TEMP/citadeldb-constraint.txt"
+      # A wheel without KodamaEmbed would still pass the suite: its model tests skip.
+      - name: The wheel carries KodamaEmbed
+        run: python -c "from citadeldb import _core; _core.KodamaEmbedder; _core.CrossEncoder"
       - name: pytest
         run: pytest --strict-config python/tests -q
       - name: mypy (stubs + facades)
@@ -276,3 +279,10 @@ jobs:
         run: |
           pip install --constraint "$RUNNER_TEMP/citadeldb-constraint.txt" ./packaging/citadeldb-crewai
           pytest packaging/citadeldb-crewai/tests -q
+      # Last: it replaces the installed wheel.
+      - name: pytest on a build without KodamaEmbed
+        run: |
+          maturin build --profile dev --no-default-features --out dist-lean
+          pip install --force-reinstall --no-deps --no-index --find-links dist-lean citadeldb
+          python -c "from citadeldb import _core; assert not hasattr(_core, 'KodamaEmbedder')"
+          pytest --strict-config python/tests -q

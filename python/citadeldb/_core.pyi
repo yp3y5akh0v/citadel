@@ -191,7 +191,7 @@ class MockEmbedder:
 class KodamaEmbedder:
     """Local model whose ``model_id`` binds its label, artifacts, and pipeline.
 
-    Only present in builds with the ``kodama-embed`` feature.
+    Absent from builds made with ``--no-default-features``.
     Presets: ``bge-small``, ``bge-base``, ``bge-large``, ``minilm``,
     ``e5-large``, ``e5-large-v2``, ``granite-r2``, ``arctic``, and
     ``modernbert-embed``. ``device`` is ``cpu``, ``auto``, ``cuda``,
@@ -236,7 +236,7 @@ class MockReranker:
     ) -> list[float]: ...
 
 class CrossEncoder:
-    """Only present in builds with the ``kodama-embed`` feature."""
+    """Absent from builds made with ``--no-default-features``."""
 
     def __init__(self, model_dir: str, device: str = ...) -> None: ...
     @property

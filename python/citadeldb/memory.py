@@ -38,7 +38,7 @@ __all__ = [
     "AtomAttestation",
 ]
 
-# KodamaEmbedder + CrossEncoder are only in builds with the `kodama-embed` feature.
+# A build made with `--no-default-features` has no KodamaEmbedder or CrossEncoder.
 if TYPE_CHECKING:
     from citadeldb._core import CrossEncoder as CrossEncoder
     from citadeldb._core import KodamaEmbedder as KodamaEmbedder
@@ -48,23 +48,23 @@ else:
     except ImportError:
 
         class KodamaEmbedder:
-            """Available only in builds with the ``kodama-embed`` feature."""
+            """Absent from this build, which was made without the ``kodama-embed`` feature."""
 
             def __init__(self, *args, **kwargs):
                 raise RuntimeError(
-                    "KodamaEmbedder needs a build with the `kodama-embed` feature "
-                    "(not in the default wheel). Bring your own embedder, or build "
-                    "from source: maturin build --features kodama-embed."
+                    "KodamaEmbedder is not in this build: it was made without the "
+                    "`kodama-embed` feature. Install the citadeldb wheel or build with "
+                    "default features, or bring your own embedder."
                 )
 
         class CrossEncoder:
-            """Available only in builds with the ``kodama-embed`` feature."""
+            """Absent from this build, which was made without the ``kodama-embed`` feature."""
 
             def __init__(self, *args, **kwargs):
                 raise RuntimeError(
-                    "CrossEncoder needs a build with the `kodama-embed` feature "
-                    "(not in the default wheel). Bring your own reranker, or build "
-                    "from source: maturin build --features kodama-embed."
+                    "CrossEncoder is not in this build: it was made without the "
+                    "`kodama-embed` feature. Install the citadeldb wheel or build with "
+                    "default features, or bring your own reranker."
                 )
 
     __all__.append("KodamaEmbedder")

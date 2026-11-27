@@ -1,4 +1,4 @@
-"""Default-wheel fallback: the KodamaEmbed classes raise a helpful RuntimeError."""
+"""A build without KodamaEmbed: its two classes raise a RuntimeError naming the feature."""
 
 import pytest
 
@@ -7,7 +7,7 @@ from citadeldb import _core
 
 pytestmark = pytest.mark.skipif(
     hasattr(_core, "CrossEncoder"),
-    reason="kodama-embed build: the real CrossEncoder/KodamaEmbedder are present",
+    reason="this build carries KodamaEmbed: the real CrossEncoder/KodamaEmbedder are present",
 )
 
 

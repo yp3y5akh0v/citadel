@@ -20,7 +20,7 @@ citadel = { workspace = true }
 citadel-sql = { workspace = true }
 citadel-vector = { workspace = true }
 citadel-mem = { workspace = true }
-# All providers + file/command tools (ureq, no tokio): in the default wheel.
+# All providers + file/command tools (ureq, no tokio): in the wheel.
 citadel-llm = { workspace = true, features = ["claude", "openai", "ollama", "gemini"] }
 citadel-ai = { workspace = true, features = ["file-tools", "command-tool"] }
 citadel-cli = { workspace = true }
@@ -39,5 +39,7 @@ blake3 = { workspace = true }
 rand = { workspace = true }
 
 [features]
-# Opt-in in-process KodamaEmbed embedder; the default wheel stays lean (BYO embeddings).
+# The wheel carries the KodamaEmbed embedder, reranker and model downloads.
+default = ["kodama-embed"]
+# `--no-default-features` leaves them out, for bring-your-own embeddings only.
 kodama-embed = ["citadel-mem/kodama-embed", "citadel-mcp/hub"]
