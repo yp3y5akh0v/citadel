@@ -115,7 +115,7 @@ compact_str = "0.8"
 jiff = { version = "0.2", default-features = false, features = ["std", "alloc", "serde", "perf-inline", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 
 criterion = { version = "0.5", features = ["html_reports"] }
-rusqlite = { version = "0.39", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 mimalloc = "0.1"
 
 rustyline = "17"
