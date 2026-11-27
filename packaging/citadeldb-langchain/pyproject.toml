@@ -18,8 +18,7 @@ classifiers = [
   "Topic :: Database",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-# Requires the core MMR recall API added in citadeldb 2.2.
-dependencies = ["citadeldb>=2.2,<3", "langchain-core>=0.3.22,<2"]
+dependencies = ["citadeldb>=3.0,<4", "langchain-core>=0.3.22,<2"]
 
 [project.optional-dependencies]
 # langchain-tests carries the suite that test_conformance.py runs.

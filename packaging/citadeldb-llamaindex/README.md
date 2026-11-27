@@ -8,7 +8,7 @@ that destroy the key, not just the row.
 pip install citadeldb-llamaindex
 ```
 
-Requires `citadeldb>=2.2,<3` and `llama-index-core>=0.13.1,<0.15`.
+Requires `citadeldb>=3.0,<4` and `llama-index-core>=0.13.1,<0.15`.
 The example also requires `pip install llama-index-embeddings-openai` and
 `OPENAI_API_KEY`; document and query text are sent to the embedding provider.
 

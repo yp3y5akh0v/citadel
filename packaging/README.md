@@ -2,7 +2,7 @@
 
 Python framework adapters, the MCP server, and desktop installers for Citadel.
 
-Every adapter requires `citadeldb>=2.2,<3`. Framework-specific version
+Every adapter requires `citadeldb>=3.0,<4`. Framework-specific version
 requirements are listed in each package's README and manifest.
 
 ## Agent framework adapters

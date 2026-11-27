@@ -8,7 +8,7 @@ just its row.
 pip install citadeldb-crewai
 ```
 
-Requires `citadeldb>=2.2,<3` and `crewai>=1.14.7,<2`.
+Requires `citadeldb>=3.0,<4` and `crewai>=1.14.7,<2`.
 
 Provide a cancellation-aware embedder for the same model CrewAI uses. The
 [Python semantic-embedder example](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings) shows

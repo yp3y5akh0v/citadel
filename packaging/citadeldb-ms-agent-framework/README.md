@@ -8,7 +8,7 @@ deletes that destroy the key, not just the row.
 pip install citadeldb-ms-agent-framework
 ```
 
-Requires `citadeldb>=2.2,<3` and `agent-framework-core>=1.13,<2`.
+Requires `citadeldb>=3.0,<4` and `agent-framework-core>=1.13,<2`.
 
 The package provides two storage interfaces:
 

@@ -18,8 +18,7 @@ classifiers = [
   "Topic :: Database",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-# Requires the cancellation-aware embedder protocol added in citadeldb 2.2.
-dependencies = ["citadeldb>=2.2,<3", "openai-agents>=0.20.0,<1"]
+dependencies = ["citadeldb>=3.0,<4", "openai-agents>=0.20.0,<1"]
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-asyncio>=0.23"]

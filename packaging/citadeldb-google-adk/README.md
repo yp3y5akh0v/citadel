@@ -8,7 +8,7 @@ that destroy the key, not just the row.
 pip install citadeldb-google-adk
 ```
 
-Requires `citadeldb>=2.2,<3` and `google-adk>=2.0,<3`.
+Requires `citadeldb>=3.0,<4` and `google-adk>=2.0,<3`.
 
 The semantic example uses local e5-large and needs the
 [KodamaEmbed model files](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed).

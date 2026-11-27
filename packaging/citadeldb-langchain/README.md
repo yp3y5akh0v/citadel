@@ -8,7 +8,7 @@ embedded in your process, and deletes that destroy the key, not just the row.
 pip install citadeldb-langchain
 ```
 
-Requires `citadeldb>=2.2,<3` and `langchain-core>=0.3.22,<2`.
+Requires `citadeldb>=3.0,<4` and `langchain-core>=0.3.22,<2`.
 
 ## Vector store
 
