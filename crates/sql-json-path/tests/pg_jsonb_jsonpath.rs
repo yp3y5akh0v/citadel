@@ -78,9 +78,10 @@ fn strip_word<'a>(input: &'a str, word: &str) -> Option<&'a str> {
         .then(|| input[word.len()..].trim_start())
 }
 
-/// The zone `pg_regress` starts the suite under, via `PGTZ=PST8PDT`.
+/// The zone `pg_regress` starts the suite under, via `PGTZ=America/Los_Angeles`.
 fn regress_default_tz() -> jiff::tz::TimeZone {
-    jiff::tz::TimeZone::get("PST8PDT").expect("PST8PDT is in the bundled tz database")
+    jiff::tz::TimeZone::get("America/Los_Angeles")
+        .expect("America/Los_Angeles is in the tz database")
 }
 
 /// The zone a `set time zone` line selects.
