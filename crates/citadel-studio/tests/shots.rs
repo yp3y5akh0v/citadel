@@ -7,10 +7,25 @@ use citadel_studio::state::{
     Action, Busy, Doc, GridTab, Route, Source, State, Target, UnlockStage,
 };
 use citadel_studio::theme::{Evidence, Palette};
+use eframe::egui_wgpu::{RenderState, Renderer, RendererOptions};
+use egui_kittest::wgpu::{create_render_state, default_wgpu_setup, WgpuTestRenderer};
 use egui_kittest::Harness;
+use std::sync::{Arc, OnceLock};
 
 const W: f32 = 1600.0;
 const H: f32 = 1000.0;
+
+/// Draws on one shared device: Vulkan loaders before 1.4.345 crash when every test opens its own.
+fn renderer() -> WgpuTestRenderer {
+    static GPU: OnceLock<RenderState> = OnceLock::new();
+    let gpu =
+        GPU.get_or_init(|| create_render_state(default_wgpu_setup(), RendererOptions::PREDICTABLE));
+    let renderer = Renderer::new(&gpu.device, gpu.target_format, RendererOptions::PREDICTABLE);
+    WgpuTestRenderer::from_render_state(RenderState {
+        renderer: Arc::new(egui::mutex::RwLock::new(renderer)),
+        ..gpu.clone()
+    })
+}
 
 fn shot_path(name: &str) -> std::path::PathBuf {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/studio-shots");
@@ -56,7 +71,7 @@ impl Driver {
             .with_size(size)
             .with_pixels_per_point(ppp)
             .with_theme(egui::Theme::Dark)
-            .wgpu()
+            .renderer(renderer())
             .build_eframe(|cc| {
                 let mut studio = build();
                 // Match the window's device setup.
@@ -4193,7 +4208,7 @@ fn rail_specimen() {
     let mut harness = Harness::builder()
         .with_size(egui::vec2(760.0, 300.0))
         .with_pixels_per_point(1.0)
-        .wgpu()
+        .renderer(renderer())
         .build_ui(move |ui| {
             if !ready {
                 theme::install(ui.ctx(), &p);
@@ -4349,7 +4364,7 @@ fn rails_survive_greyscale() {
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(40.0, 28.0))
                 .with_pixels_per_point(1.0)
-                .wgpu()
+                .renderer(renderer())
                 .build_ui(move |ui| {
                     if !ready {
                         theme::install(ui.ctx(), &p);
