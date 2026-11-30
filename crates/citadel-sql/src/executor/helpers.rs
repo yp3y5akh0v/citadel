@@ -2180,14 +2180,6 @@ pub(super) fn try_build_index_map(
     Some(map)
 }
 
-pub(super) fn project_rows(
-    columns: &[ColumnDef],
-    select_cols: &[SelectColumn],
-    rows: Vec<Vec<Value>>,
-) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
-    project_rows_with_cancel(columns, select_cols, rows, None)
-}
-
 pub(super) fn project_rows_with_cancel(
     columns: &[ColumnDef],
     select_cols: &[SelectColumn],
