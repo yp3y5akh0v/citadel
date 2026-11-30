@@ -60,6 +60,88 @@ fn insert_users(conn: &Connection) {
 }
 
 #[test]
+fn full_equality_index_limits_match_primary_key_scan() {
+    use citadel_sql::{with_read_budget, ReadBudget};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("BEGIN").unwrap();
+    for table in ["tickets", "unindexed"] {
+        conn.execute(&format!(
+            "CREATE TABLE {table} (tenant INTEGER, id INTEGER, state TEXT COLLATE NOCASE, \
+             priority INTEGER, subject TEXT, PRIMARY KEY (tenant,id))"
+        ))
+        .unwrap();
+        for batch in 0..8 {
+            let values = (0..128)
+                .map(|i| {
+                    let n = 1023 - (batch * 128 + i);
+                    let tenant = n / 4;
+                    let id = n % 4;
+                    // Each tenant has one row per priority, with different IDs across tenants.
+                    let priority = (tenant + id) % 4;
+                    let state = if n % 5 == 0 { "NULL" } else { "'Open'" };
+                    format!("({tenant},{id},{state},{priority},'ticket')")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            conn.execute(&format!("INSERT INTO {table} VALUES {values}"))
+                .unwrap();
+        }
+    }
+    conn.execute("CREATE INDEX by_state ON tickets(state,priority)")
+        .unwrap();
+    conn.execute("COMMIT").unwrap();
+
+    let check = || {
+        for tail in [
+            "state='open' AND priority=1 ORDER BY tenant LIMIT 1",
+            "state='OPEN' AND priority=1 AND id=3 ORDER BY tenant LIMIT 2 OFFSET 5",
+            "state IS NULL AND priority=1 ORDER BY tenant LIMIT 3",
+            "state='open' AND id=2 ORDER BY tenant LIMIT 2 OFFSET 4",
+            "state='open' AND priority>=1 AND id=2 ORDER BY tenant LIMIT 2 OFFSET 4",
+            "state='open' AND priority=1 ORDER BY tenant DESC LIMIT 2",
+        ] {
+            let rows = |table| {
+                conn.query(&format!(
+                    "SELECT tenant,id,subject FROM {table} WHERE {tail}"
+                ))
+                .unwrap()
+                .rows
+            };
+            assert_eq!(rows("tickets"), rows("unindexed"), "{tail}");
+        }
+    };
+    conn.execute("BEGIN READ ONLY").unwrap();
+    check();
+    let query = "SELECT tenant,id,subject FROM tickets WHERE state='open' AND priority=1 ORDER BY tenant LIMIT 1";
+    let budget = ReadBudget::new(4096, 4096);
+    let rows = with_read_budget(&budget, || conn.query(query))
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::Integer(0),
+            Value::Integer(1),
+            Value::Text("ticket".into())
+        ]]
+    );
+    conn.execute("ROLLBACK").unwrap();
+
+    conn.execute("BEGIN").unwrap();
+    for table in ["tickets", "unindexed"] {
+        conn.execute(&format!(
+            "UPDATE {table} SET tenant=-1 WHERE tenant=202 AND id=3"
+        ))
+        .unwrap();
+    }
+    check();
+    conn.execute("ROLLBACK").unwrap();
+}
+
+#[test]
 fn create_non_unique_index() {
     let dir = tempfile::tempdir().unwrap();
     let db = create_db(dir.path());
