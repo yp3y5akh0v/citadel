@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use citadel::{Argon2Profile, DatabaseBuilder};
 use citadel_core::CancelToken;
 use citadel_mem::{
-    AtomInput, EmbedError, FusionWeights, MemoryEngine, MockEmbedder, MockReranker, RecallQuery,
-    RerankStrategy, Reranker,
+    AtomInput, EmbedError, EmbeddingMetric, FusionWeights, MemoryEngine, MockEmbedder,
+    MockReranker, RecallQuery, RerankStrategy, Reranker,
 };
 use serde_json::json;
 
@@ -389,4 +389,47 @@ fn equal_defined_distances_preserve_id_ties_and_zero_scores() {
         RecallQuery::by_embedding(vec![1.0, 0.0], 2).with_weights(FusionWeights::semantic_only()),
         &[("first", 0.0, Some(0.0)), ("second", 0.0, Some(0.0))],
     );
+}
+
+#[test]
+fn pure_semantic_recall_orders_distinct_distances_when_relevance_rounds_to_a_tie() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_engine(dir.path(), true);
+    let model = Arc::new(MockEmbedder::with_metric(2, EmbeddingMetric::L2));
+    engine.create_region("plain_l2", model.clone()).unwrap();
+    engine.create_encrypted_region("sealed_l2", model).unwrap();
+    for region in ["plain_l2", "sealed_l2"] {
+        for (text, x) in [("near", 1e-8), ("exact", 0.0), ("far", 1.0)] {
+            engine
+                .remember(
+                    region,
+                    AtomInput::new("fact", text).with_embedding(vec![x, 0.0]),
+                )
+                .unwrap();
+        }
+        let query = RecallQuery::by_embedding(vec![0.0, 0.0], 2);
+        let semantic = FusionWeights::semantic_only();
+        let mixed = FusionWeights {
+            importance: 1.0,
+            ..semantic
+        };
+        // Equal importance leaves a blended-score tie, which still goes by atom ID.
+        for (weights, expected) in [(mixed, ["near", "exact"]), (semantic, ["exact", "near"])] {
+            let hits = engine
+                .recall(region, query.clone().with_weights(weights))
+                .unwrap();
+            assert_eq!(
+                hits.iter().map(|hit| hit.text.as_str()).collect::<Vec<_>>(),
+                expected,
+                "{region}"
+            );
+            assert_eq!(hits[0].relevance, hits[1].relevance);
+            for hit in hits {
+                assert_eq!(
+                    hit.distance,
+                    Some(if hit.text == "exact" { 0.0 } else { 1e-8 })
+                );
+            }
+        }
+    }
 }

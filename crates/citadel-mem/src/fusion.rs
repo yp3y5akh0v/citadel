@@ -153,16 +153,19 @@ pub(crate) fn fuse_rank(
         .map(|(candidate, score)| candidate.into_hit(score))
         .collect();
 
+    let semantic_only =
+        w.semantic > 0.0 && w.keyword == 0.0 && w.recency == 0.0 && w.importance == 0.0;
     scored.sort_by(|a, b| {
         b.relevance
             .partial_cmp(&a.relevance)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                if w.semantic > 0.0 {
-                    b.distance.is_some().cmp(&a.distance.is_some())
-                } else {
-                    std::cmp::Ordering::Equal
-                }
+            .then_with(|| match (a.distance, b.distance) {
+                // Different distances can round to the same normalized relevance.
+                (Some(left), Some(right)) if semantic_only => left
+                    .partial_cmp(&right)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                _ if w.semantic > 0.0 => b.distance.is_some().cmp(&a.distance.is_some()),
+                _ => std::cmp::Ordering::Equal,
             })
             .then(a.id.cmp(&b.id))
     });
