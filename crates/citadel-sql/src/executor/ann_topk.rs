@@ -50,6 +50,7 @@ pub(super) trait AnnScan {
     /// The table's live non-ABA CoW stamp (root page id, root page txn id) - a
     /// lookup plus one page read, not a table scan.
     fn ann_table_root_stamp(&mut self, table: &[u8]) -> Result<Option<(u64, u64)>>;
+    fn ann_table_entry_count(&mut self, table: &[u8]) -> Result<u64>;
     /// Clone the operation token so post-scan work can poll it without
     /// retaining an immutable borrow of the transaction.
     fn ann_cancel_token(&self) -> Option<CancelToken>;
@@ -92,6 +93,10 @@ impl AnnScan for ReadTxn<'_> {
         Some(self.commit_generation())
     }
 
+    fn ann_table_entry_count(&mut self, table: &[u8]) -> Result<u64> {
+        self.table_entry_count(table).map_err(SqlError::Storage)
+    }
+
     fn ann_table_root_stamp(&mut self, table: &[u8]) -> Result<Option<(u64, u64)>> {
         ReadTxn::table_root_stamp(self, table)
             .map(|stamp| stamp.map(|(page, txn)| (u64::from(page.0), txn.as_u64())))
@@ -118,6 +123,10 @@ impl AnnScan for ReadView<'_, '_> {
 
     fn cache_generation(&self) -> Option<u64> {
         ReadView::cache_generation(self)
+    }
+
+    fn ann_table_entry_count(&mut self, table: &[u8]) -> Result<u64> {
+        self.table_entry_count(table).map_err(SqlError::Storage)
     }
 
     fn ann_table_root_stamp(&mut self, table: &[u8]) -> Result<Option<(u64, u64)>> {
@@ -148,6 +157,10 @@ impl AnnScan for WriteTxn<'_> {
         None
     }
 
+    fn ann_table_entry_count(&mut self, table: &[u8]) -> Result<u64> {
+        self.table_entry_count(table).map_err(SqlError::Storage)
+    }
+
     fn ann_table_root_stamp(&mut self, table: &[u8]) -> Result<Option<(u64, u64)>> {
         WriteTxn::table_root_stamp(self, table)
             .map(|stamp| stamp.map(|(page, txn)| (u64::from(page.0), txn.as_u64())))
@@ -173,6 +186,7 @@ pub enum AnnIndexSource {
 /// A cached ANN index plus the metadata needed to push SQL filters into it.
 struct CachedAnnIndex {
     index: AnnIndex,
+    has_null_distances: bool,
     /// Per attribute dim: maps an encoded filter-column value to its PRISM code.
     dicts: Vec<FxHashMap<Vec<u8>, u32>>,
     source: AnnIndexSource,
@@ -202,6 +216,7 @@ pub(super) struct AnnTopKPlan {
     query_vec: Vec<f32>,
     k: usize,
     offset: usize,
+    nulls_first: bool,
     /// Schema column indices declared filterable on the index, in attr-dim order.
     filter_cols: Vec<u16>,
     /// Pushable conjuncts: `(attr_dim, canonical_allowed_values)` from `col = v` /
@@ -389,6 +404,10 @@ impl AnnTopKPlan {
                         dim
                     )));
                 }
+                // The scalar cosine operator returns NULL against every row for a zero query.
+                if op_metric == AnnMetric::Cosine && v.iter().all(|&x| x == 0.0) {
+                    return Ok(None);
+                }
                 if exceeds_ann_limit(&v, ann_coordinate_limit(dim))
                     && v.iter().all(|x| x.is_finite())
                 {
@@ -469,6 +488,7 @@ impl AnnTopKPlan {
             query_vec,
             k: k_limit,
             offset,
+            nulls_first: ob.nulls_first.unwrap_or(true),
             filter_cols,
             pushable,
             residual,
@@ -489,8 +509,10 @@ impl AnnTopKPlan {
             if force_rebuild {
                 schema.sql_caches.lock().remove(&cache_key);
             }
-            let Some(cached) = self.load_or_build_index(rtx, schema, &cache_key, table_schema)?
-            else {
+            // PRISM excludes absent vectors and ranks a zero cosine row at distance 1.
+            // The SQL scalar path preserves NULL placement, filters, limits and offsets.
+            let cached = self.load_or_build_index(rtx, schema, &cache_key, table_schema)?;
+            let Some(cached) = cached.filter(|c| !c.has_null_distances) else {
                 return VectorTopKPlan::from_stmt(stmt, self.k, self.offset).execute(
                     rtx,
                     table_schema,
@@ -696,24 +718,25 @@ impl AnnTopKPlan {
                         needs_rebuild = true;
                         return Ok(false);
                     }
-                    Value::Vector(v) => match tail_distance_with_cancel(
+                    Value::Vector(v) => tail_distance_with_cancel(
                         self.metric,
                         &self.query_vec,
                         v,
                         cancel,
                         &mut distance_work,
-                    )? {
-                        Some(d) => d,
-                        None => return Ok(true), // undefined distance (zero vector under cosine)
-                    },
-                    Value::Null => return Ok(true), // null vectors are unindexable
+                    )?,
+                    Value::Null => None,
                     _ => {
                         return Err(SqlError::InvalidValue(
                             "ANN column produced non-vector value".into(),
                         ))
                     }
                 };
-                out.push((dist, decode_pk_integer(key)?, row));
+                out.push((
+                    dist.unwrap_or_else(|| null_distance(self.nulls_first)),
+                    decode_pk_integer(key)?,
+                    row,
+                ));
                 Ok(true)
             },
         )?;
@@ -799,6 +822,7 @@ impl AnnSpec {
 /// injective content fingerprint; the single decode path for build/persist/load.
 struct ScanOutcome {
     rows: Vec<(u64, Vec<f32>, Vec<u32>)>,
+    has_null_distances: bool,
     dicts: Vec<FxHashMap<Vec<u8>, u32>>,
     fingerprint: [u8; 32],
 }
@@ -847,6 +871,7 @@ fn scan_rows(
         spec.metric_tag(),
     );
     let mut rows: Vec<(u64, Vec<f32>, Vec<u32>)> = Vec::new();
+    let mut has_null_distances = false;
     let mut vector_work = 0usize;
 
     txn.ann_scan(table_schema.name.as_bytes(), &mut |key, value| {
@@ -894,8 +919,12 @@ fn scan_rows(
                 .collect::<Vec<_>>(),
         );
         let Some(vector) = vector else {
+            has_null_distances = true;
             return Ok(true);
         };
+        if spec.metric == AnnMetric::Cosine && vector.iter().all(|&x| x == 0.0) {
+            has_null_distances = true;
+        }
         let id = decode_pk_integer(key)? as u64;
         let mut codes: Vec<u32> = Vec::with_capacity(num_attrs);
         for (j, v) in filter_vals.iter().enumerate() {
@@ -911,6 +940,7 @@ fn scan_rows(
 
     Ok(ScanOutcome {
         rows,
+        has_null_distances,
         dicts,
         fingerprint: fp.finish(),
     })
@@ -969,6 +999,7 @@ fn build_index(
     note_ann_rebuild();
     Ok(Some(CachedAnnIndex {
         index,
+        has_null_distances: outcome.has_null_distances,
         dicts: outcome.dicts,
         source: AnnIndexSource::Built { refusal },
         cached_gen,
@@ -1153,6 +1184,32 @@ fn try_load_segment(
         Ok(index) => index,
         Err(e) => return refuse(format!("index assembly: {e}"), true),
     };
+    // The segment stores every present vector. Compare with the count at the
+    // same validated root to detect SQL NULL rows, including in older segments.
+    let count = txn.ann_table_entry_count(table_schema.name.as_bytes())?;
+    if count < header.n {
+        return refuse(
+            "segment contains more vectors than source rows".into(),
+            true,
+        );
+    }
+    let mut has_null_distances = count > header.n;
+    if !has_null_distances && spec.metric == AnnMetric::Cosine {
+        // PRISM leaves zero vectors unchanged under cosine normalization.
+        for (i, vector) in index
+            .prism()
+            .store()
+            .vectors()
+            .chunks_exact(usize::from(spec.dim))
+            .enumerate()
+        {
+            check_cancel_at(cancel, i)?;
+            if vector.iter().all(|&x| x == 0.0) {
+                has_null_distances = true;
+                break;
+            }
+        }
+    }
     check_cancel(cancel)?;
     let dicts = if cancel.is_none() {
         header.dict_maps()
@@ -1174,6 +1231,7 @@ fn try_load_segment(
     };
     Ok(LoadOutcome::Loaded(Box::new(CachedAnnIndex {
         index,
+        has_null_distances,
         dicts,
         source: AnnIndexSource::Loaded {
             segment_b3: header.segment_b3,
@@ -1361,11 +1419,7 @@ impl VectorTopKPlan {
         let col_map = ColumnMap::new(&table_schema.columns);
         let decoder = SelectRowDecoder::new(table_schema, stmt, cancel)?;
         // NULL distances sort like NULLs under the requested ordering.
-        let null_dist = if self.nulls_first {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
+        let null_dist = null_distance(self.nulls_first);
         let mut heap: BinaryHeap<Ranked> = BinaryHeap::new();
         let mut seq: u64 = 0;
 
@@ -1592,6 +1646,14 @@ fn fold_and(mut leaves: Vec<Expr>) -> Option<Expr> {
     }))
 }
 
+fn null_distance(nulls_first: bool) -> f64 {
+    if nulls_first {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    }
+}
+
 /// Freeze behind `Connection::persist_ann_index`: build off a read snapshot
 /// without the writer lock, verify the non-ABA table-root stamp in a write txn,
 /// then replace the segment atomically and warm the shared cache.
@@ -1774,6 +1836,7 @@ pub(crate) fn persist_ann_index(
         // writer's generation and let it survive that writer's invalidation marker.
         let cached: Arc<CachedAnnIndex> = Arc::new(CachedAnnIndex {
             index,
+            has_null_distances: outcome.has_null_distances,
             dicts: outcome.dicts,
             source: AnnIndexSource::Built { refusal: None },
             cached_gen,
@@ -3014,6 +3077,7 @@ mod thrash_tests {
         .unwrap();
         let cached = super::CachedAnnIndex {
             index,
+            has_null_distances: false,
             dicts: vec![rustc_hash::FxHashMap::default()],
             source: super::AnnIndexSource::Built { refusal: None },
             cached_gen: 10,

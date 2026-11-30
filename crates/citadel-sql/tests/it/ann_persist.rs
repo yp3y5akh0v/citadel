@@ -133,6 +133,99 @@ fn large_finite_vectors_match_a_table_scan() {
 }
 
 #[test]
+fn undefined_distances_keep_their_sql_order_through_persist_and_append() {
+    fn check(conn: &Connection<'_>, op: &str, phase: &str) {
+        for query in ["[1,0]", "[0,0]"] {
+            for order in ["", "NULLS FIRST", "NULLS LAST"] {
+                for window in ["LIMIT 1", "LIMIT 20 OFFSET 1"] {
+                    for filter in [
+                        "",
+                        "WHERE category = 'b'",
+                        "WHERE id < 14 AND category = 'b'",
+                    ] {
+                        let distance = format!("v {op} '{query}'::VECTOR(2) {order}");
+                        let actual =
+                            format!("SELECT id FROM indexed {filter} ORDER BY {distance} {window}");
+                        let expected = format!(
+                            "SELECT id FROM plain {filter} ORDER BY {distance},id {window}"
+                        );
+                        assert_eq!(
+                            ids(conn, &actual),
+                            ids(conn, &expected),
+                            "{phase}: {actual}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    for (metric, op) in [("cosine", "<=>"), ("l2", "<->"), ("ip", "<#>")] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = create_db(dir.path());
+        let conn = Connection::open(&db).unwrap();
+        for table in ["plain", "indexed"] {
+            conn.execute(&format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, v VECTOR(2), category TEXT)"
+            ))
+            .unwrap();
+            for id in 1..=12 {
+                conn.execute(&format!(
+                    "INSERT INTO {table} VALUES ({id}, '[{id},1]'::VECTOR(2), 'a')"
+                ))
+                .unwrap();
+            }
+        }
+        conn.execute(&format!(
+            "CREATE INDEX ix ON indexed USING ann (v) WITH (metric = '{metric}', filters = 'category')"
+        )).unwrap();
+        conn.persist_ann_index("indexed", "v").unwrap();
+        check(&conn, op, "finite snapshot");
+        for table in ["plain", "indexed"] {
+            conn.execute(&format!(
+                "INSERT INTO {table} VALUES (13, '[0,0]'::VECTOR(2), 'b'), (14, NULL, 'b')"
+            ))
+            .unwrap();
+        }
+        check(&conn, op, "append tail");
+        conn.persist_ann_index("indexed", "v").unwrap();
+        check(&conn, op, "persisted snapshot");
+        drop(conn);
+        drop(db);
+
+        let db = open_db(dir.path());
+        let conn = Connection::open(&db).unwrap();
+        check(&conn, op, "reopened mixed snapshot");
+        assert!(matches!(
+            status(&conn, "indexed"),
+            Some(AnnIndexSource::Loaded { .. })
+        ));
+        for table in ["plain", "indexed"] {
+            conn.execute(&format!("DELETE FROM {table} WHERE id=14"))
+                .unwrap();
+        }
+        conn.persist_ann_index("indexed", "v").unwrap();
+        drop(conn);
+        drop(db);
+
+        let db = open_db(dir.path());
+        let conn = Connection::open(&db).unwrap();
+        check(&conn, op, "reopened zero vector without a NULL row");
+        assert!(matches!(
+            status(&conn, "indexed"),
+            Some(AnnIndexSource::Loaded { .. })
+        ));
+        for table in ["plain", "indexed"] {
+            conn.execute(&format!(
+                "INSERT INTO {table} VALUES (-1, NULL, 'b'), (-2, NULL, 'b')"
+            ))
+            .unwrap();
+        }
+        check(&conn, op, "negative primary keys with tied NULL distances");
+    }
+}
+
+#[test]
 fn persist_reopen_load_serves_identical_results() {
     let dir = tempfile::tempdir().unwrap();
     let db = create_db(dir.path());
