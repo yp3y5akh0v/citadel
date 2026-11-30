@@ -878,16 +878,50 @@ impl BeliefGraph {
             .collect()
     }
 
+    fn goal_members(&self, goal: AtomId) -> GraphResult<FxHashSet<AtomId>> {
+        Ok(self
+            .fetch_edges(None, Some(goal), Some(EdgeKind::Refines))?
+            .into_iter()
+            .map(|edge| edge.src_id)
+            .collect())
+    }
+
+    /// Task membership is stored in each task's refines edge.
+    pub(crate) fn tasks_for_goal(&self, goal: AtomId) -> GraphResult<Vec<(AtomId, Task)>> {
+        let members = self.goal_members(goal)?;
+        Ok(self
+            .tasks()?
+            .into_iter()
+            .filter(|(id, _)| members.contains(id))
+            .collect())
+    }
+
+    pub(crate) fn next_unblocked_tasks_for_goal(
+        &self,
+        goal: AtomId,
+    ) -> GraphResult<Vec<(AtomId, Task)>> {
+        let members = self.goal_members(goal)?;
+        self.unblocked_tasks(|id| members.contains(&id))
+    }
+
     /// Pending tasks whose every `depends_on` predecessor is `Done` (no deps = ready;
     /// a missing dep leaves the dependent blocked). Purely structural, no embeddings.
     pub fn next_unblocked_tasks(&self) -> GraphResult<Vec<(AtomId, Task)>> {
+        self.unblocked_tasks(|_| true)
+    }
+
+    fn unblocked_tasks(
+        &self,
+        is_candidate: impl Fn(AtomId) -> bool,
+    ) -> GraphResult<Vec<(AtomId, Task)>> {
+        // Only candidates may run. Their explicit dependencies can belong to another goal.
         let all = self.tasks()?;
         let status: FxHashMap<AtomId, TaskStatus> =
             all.iter().map(|(id, t)| (*id, t.status)).collect();
 
         let mut ready = Vec::new();
         for (id, task) in &all {
-            if task.status != TaskStatus::Pending {
+            if task.status != TaskStatus::Pending || !is_candidate(*id) {
                 continue;
             }
             let deps = self.fetch_edges(Some(*id), None, Some(EdgeKind::DependsOn))?;
