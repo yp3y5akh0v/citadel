@@ -522,7 +522,7 @@ fn decode_with_context(
     let t = r.section(TAG_TREE, "tree", context)?;
     let mut tr = Reader { buf: t, at: 0 };
     let k = tr.count("tree")?;
-    let so_len = tr.count("tree")?;
+    let so_len = tr.count("tree split order")?;
     if so_len > tr.remaining().saturating_sub(8) / 8 {
         return Err(SegmentError::CountOutOfBounds("tree split order").into());
     }
@@ -539,7 +539,7 @@ fn decode_with_context(
         context.advance((chunk_end - chunk_start) * 8);
     }
     context.checkpoint()?;
-    let cells_len = tr.count("tree")?;
+    let cells_len = tr.count("tree cells")?;
     if cells_len > tr.remaining() / 16 {
         return Err(SegmentError::CountOutOfBounds("tree cells").into());
     }
@@ -573,7 +573,7 @@ fn decode_with_context(
 
     let a = r.section(TAG_ATTRS, "attrs", context)?;
     let mut ar = Reader { buf: a, at: 0 };
-    let attr_k = ar.count("attrs")?;
+    let attr_k = ar.count("attribute columns")?;
     let n = ar.count("attrs")?;
     if attr_k > ar.remaining() / 8 {
         return Err(SegmentError::CountOutOfBounds("attribute columns").into());
