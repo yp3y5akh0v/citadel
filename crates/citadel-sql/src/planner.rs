@@ -849,12 +849,8 @@ fn try_narrower_pk_index(
     best.map(|(_, plan)| plan)
 }
 
-/// Prove the index emits rows in ascending single-column PK order. A fixed
-/// prefix followed by the unique PK leaves no ties for later keys to reorder.
+/// Prove the index emits matching rows in physical primary-key order.
 pub(crate) fn index_scan_preserves_pk_order(schema: &TableSchema, plan: &ScanPlan) -> bool {
-    let [primary] = schema.primary_key_columns.as_slice() else {
-        return false;
-    };
     let ScanPlan::IndexScan {
         index_name,
         num_prefix_cols,
@@ -867,9 +863,18 @@ pub(crate) fn index_scan_preserves_pk_order(schema: &TableSchema, plan: &ScanPla
     let Some(index) = schema.index_by_name(index_name) else {
         return false;
     };
-    index.kind == IndexKind::BTree
-        && index.is_pure_column_index()
-        && index_columns.get(*num_prefix_cols) == Some(primary)
+    if index.kind != IndexKind::BTree || !index.is_pure_column_index() {
+        return false;
+    }
+    // A nonunique index appends the physical PK to every key. Equality on all
+    // indexed columns leaves only that suffix to order the matching rows.
+    if !index.unique && *num_prefix_cols == index.keys.len() {
+        return true;
+    }
+    let [primary] = schema.primary_key_columns.as_slice() else {
+        return false;
+    };
+    index_columns.get(*num_prefix_cols) == Some(primary)
         && schema.columns[*primary as usize].collation == Collation::Binary
         && index.collation_at(*num_prefix_cols) == Collation::Binary
 }
