@@ -876,58 +876,89 @@ impl BeliefGraph {
             .collect()
     }
 
-    fn goal_members(&self, goal: AtomId) -> GraphResult<FxHashSet<AtomId>> {
-        Ok(self
-            .fetch_edges(None, Some(goal), Some(EdgeKind::Refines))?
-            .into_iter()
-            .map(|edge| edge.src_id)
-            .collect())
-    }
-
-    /// Task membership is stored in each task's refines edge.
-    pub(crate) fn tasks_for_goal(&self, goal: AtomId) -> GraphResult<Vec<(AtomId, Task)>> {
-        let members = self.goal_members(goal)?;
-        Ok(self
-            .tasks()?
-            .into_iter()
-            .filter(|(id, _)| members.contains(id))
-            .collect())
+    /// Tasks attached to this goal by their stored provenance edges, ordered by ID.
+    pub(crate) fn tasks_for_goal(&self, goal_id: AtomId) -> GraphResult<Vec<(AtomId, Task)>> {
+        let mut tasks = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self.mem.fetch_edges_page_in_region(
+                &self.region,
+                None,
+                Some(goal_id),
+                Some(EdgeKind::Refines),
+                after,
+                GRAPH_PAGE_SIZE,
+            )?;
+            // Audits and hypotheses may also refine the same goal.
+            let ids: Vec<_> = page.edges.iter().map(|edge| edge.src_id).collect();
+            for hit in self
+                .mem
+                .fetch_by_ids(&self.region, &ids)?
+                .into_iter()
+                .flatten()
+            {
+                if hit.kind == "task" {
+                    if tasks.len() == MAX_TASKS {
+                        return Err(GraphError::TooLarge {
+                            kind: "task",
+                            max: MAX_TASKS,
+                        });
+                    }
+                    tasks.push((hit.id, Task::from_json(&hit.payload)?));
+                }
+            }
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        tasks.sort_unstable_by_key(|(id, _)| *id);
+        Ok(tasks)
     }
 
     pub(crate) fn next_unblocked_tasks_for_goal(
         &self,
         goal: AtomId,
     ) -> GraphResult<Vec<(AtomId, Task)>> {
-        let members = self.goal_members(goal)?;
-        self.unblocked_tasks(|id| members.contains(&id))
+        self.unblocked_tasks(self.tasks_for_goal(goal)?)
     }
 
     /// Pending tasks whose every `depends_on` predecessor is `Done` (no deps = ready;
     /// a missing dep leaves the dependent blocked). Purely structural, no embeddings.
     pub fn next_unblocked_tasks(&self) -> GraphResult<Vec<(AtomId, Task)>> {
-        self.unblocked_tasks(|_| true)
+        self.unblocked_tasks(self.tasks()?)
     }
 
-    fn unblocked_tasks(
-        &self,
-        is_candidate: impl Fn(AtomId) -> bool,
-    ) -> GraphResult<Vec<(AtomId, Task)>> {
-        // Only candidates may run. Their explicit dependencies can belong to another goal.
-        let all = self.tasks()?;
-        let status: FxHashMap<AtomId, TaskStatus> =
-            all.iter().map(|(id, t)| (*id, t.status)).collect();
-
+    fn unblocked_tasks(&self, candidates: Vec<(AtomId, Task)>) -> GraphResult<Vec<(AtomId, Task)>> {
+        let mut status: FxHashMap<AtomId, TaskStatus> =
+            candidates.iter().map(|(id, t)| (*id, t.status)).collect();
         let mut ready = Vec::new();
-        for (id, task) in &all {
-            if task.status != TaskStatus::Pending || !is_candidate(*id) {
+        for (id, task) in candidates {
+            if task.status != TaskStatus::Pending {
                 continue;
             }
-            let deps = self.fetch_edges(Some(*id), None, Some(EdgeKind::DependsOn))?;
-            let unblocked = deps
+            let deps = self.fetch_edges(Some(id), None, Some(EdgeKind::DependsOn))?;
+            // A prerequisite can belong to another goal. Look up those tasks by ID.
+            let external: Vec<_> = deps
                 .iter()
-                .all(|e| status.get(&e.dst_id).copied() == Some(TaskStatus::Done));
-            if unblocked {
-                ready.push((*id, task.clone()));
+                .map(|edge| edge.dst_id)
+                .filter(|id| !status.contains_key(id))
+                .collect();
+            for hit in self
+                .mem
+                .fetch_by_ids(&self.region, &external)?
+                .into_iter()
+                .flatten()
+            {
+                if hit.kind == "task" {
+                    status.insert(hit.id, Task::from_json(&hit.payload)?.status);
+                }
+            }
+            if deps
+                .iter()
+                .all(|edge| status.get(&edge.dst_id) == Some(&TaskStatus::Done))
+            {
+                ready.push((id, task));
             }
         }
         Ok(ready)
@@ -1243,12 +1274,7 @@ impl BeliefGraph {
     /// the task and must be excluded.
     pub fn evidence_for_goal(&self, goal_id: AtomId) -> GraphResult<Vec<(String, String)>> {
         let mut out = Vec::new();
-        for (task_id, _task) in self.tasks()? {
-            let refines =
-                self.fetch_edges(Some(task_id), Some(goal_id), Some(EdgeKind::Refines))?;
-            if refines.is_empty() {
-                continue;
-            }
+        for (task_id, _) in self.tasks_for_goal(goal_id)? {
             for edge in self.fetch_edges(None, Some(task_id), Some(EdgeKind::DerivedFrom))? {
                 if let Some(hit) = self.mem.fetch_one(&self.region, edge.src_id)? {
                     if hit.kind == "evidence" {
@@ -1540,6 +1566,49 @@ mod tests {
 
         g.set_task_status(mid, TaskStatus::Done).unwrap();
         assert_eq!(ids(g.next_unblocked_tasks().unwrap()), vec![leaf]);
+    }
+
+    #[test]
+    fn goal_reads_ignore_unrelated_task_payloads() {
+        let (_dir, graph) = graph();
+        let current = graph.add_goal(&Goal::new("current")).unwrap();
+        let previous = graph.add_goal(&Goal::new("previous")).unwrap();
+        let local = graph
+            .add_task(&Task::new("current task"), &[], current)
+            .unwrap();
+        let blocked = graph
+            .add_task(&Task::new("wrong-kind prerequisite"), &[previous], current)
+            .unwrap();
+        let unrelated = graph
+            .mem
+            .remember("agent", AtomInput::new("task", "old schema"))
+            .unwrap();
+        graph
+            .link(unrelated, previous, EdgeKind::Refines, 1.0)
+            .unwrap();
+        graph
+            .add_evidence(
+                &Evidence {
+                    source: "reader".into(),
+                    content: "current source".into(),
+                },
+                local,
+            )
+            .unwrap();
+
+        assert_eq!(
+            ids(graph.tasks_for_goal(current).unwrap()),
+            [local, blocked]
+        );
+        assert_eq!(
+            ids(graph.next_unblocked_tasks_for_goal(current).unwrap()),
+            [local]
+        );
+        assert_eq!(
+            graph.evidence_for_goal(current).unwrap(),
+            [("reader".into(), "current source".into())]
+        );
+        assert!(graph.tasks_for_goal(previous).is_err());
     }
 
     #[test]
