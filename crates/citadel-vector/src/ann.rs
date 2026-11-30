@@ -1,6 +1,7 @@
 //! In-memory ANN index wrapping the PRISM engine.
 
 use crate::prism::{Filter, Metric, PointStore, PrismConfig, PrismError, PrismIndex};
+use std::collections::BinaryHeap;
 use zeroize::Zeroize;
 
 type AnnBuildRow = (u64, Vec<f32>, Vec<u32>);
@@ -238,16 +239,66 @@ impl AnnIndex {
     ) -> Result<Vec<(u64, f32)>, PrismError> {
         debug_assert_eq!(query.len(), self.dim as usize);
         let sqrt_l2 = self.metric == Metric::L2;
-        Ok(self
-            .prism
-            .search(query, filter, k, ef)?
-            .results
+        let outcome = self.prism.search(query, filter, k, ef)?;
+        let hits = outcome.results;
+        let store = self.prism.store();
+        if sqrt_l2
+            && hits
+                .iter()
+                .any(|r| r.dist < f32::MIN_POSITIVE && store.vector(r.id) != Some(query))
+        {
+            // A nonzero L2 distance can underflow when squared in f32. At a
+            // tiny cutoff, an eligible row outside the returned set may win.
+            if hits.last().is_some_and(|r| r.dist < f32::MIN_POSITIVE)
+                && hits.len() < outcome.diagnostics.plan.matching_points
+            {
+                let eligible = (0..store.len() as u32).filter(|&id| filter.matches(store, id));
+                return Ok(self.precise_l2(query, k, eligible));
+            }
+            return Ok(self.precise_l2(query, k, hits.iter().map(|r| r.id)));
+        }
+        Ok(hits
             .into_iter()
             .map(|r| {
                 let dist = if sqrt_l2 { r.dist.sqrt() } else { r.dist };
                 (self.id_map[r.id as usize], dist)
             })
             .collect())
+    }
+
+    fn precise_l2(
+        &self,
+        query: &[f32],
+        k: usize,
+        ids: impl Iterator<Item = u32>,
+    ) -> Vec<(u64, f32)> {
+        let store = self.prism.store();
+        let mut best = BinaryHeap::new();
+        for id in ids {
+            let row = store.vector(id).expect("internal id belongs to the index");
+            let squared: f64 = query
+                .iter()
+                .zip(row)
+                .map(|(&x, &y)| {
+                    let diff = f64::from(x) - f64::from(y);
+                    diff * diff
+                })
+                .sum();
+            // Nonnegative f32 bit patterns sort numerically. Break ties by
+            // internal ID, as PRISM does for the ordinary search.
+            let key = ((squared.sqrt() as f32).to_bits(), id);
+            if best.len() < k {
+                best.push(key);
+            } else if let Some(mut worst) = best.peek_mut() {
+                if key < *worst {
+                    *worst = key;
+                }
+            }
+        }
+        best.into_sorted_vec()
+            .into_iter()
+            .map(|(bits, id)| (self.id_map[id as usize], f32::from_bits(bits)))
+            .collect()
     }
 
     /// Number of indexed rows.
@@ -265,6 +316,37 @@ impl AnnIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_l2_distances_select_the_right_rows_before_and_after_reopen() {
+        let index = AnnIndex::build_with_attrs(
+            vec![
+                (1, vec![3e-30], vec![0]),
+                (2, vec![1e-30], vec![0]),
+                (3, vec![2e-30], vec![0]),
+                (4, vec![0.0], vec![1]),
+            ],
+            1,
+            Metric::L2,
+            1,
+        )
+        .unwrap();
+        let reopened = crate::segment::decode(&crate::segment::encode(&index))
+            .unwrap()
+            .into_index_embedded()
+            .unwrap();
+        let filter = Filter::new(vec![(0, vec![0])]);
+        let truth = [(2, 1e-30), (3, 2e-30), (1, 3e-30)];
+        for snapshot in [&index, &reopened] {
+            for k in 1..=3 {
+                assert_eq!(
+                    snapshot.search_filtered(&[0.0], k, k, &filter).unwrap(),
+                    &truth[..k]
+                );
+            }
+            assert_eq!(snapshot.search(&[0.0], 1).unwrap(), [(4, 0.0)]);
+        }
+    }
 
     fn synth_rows(n: usize, dim: u16) -> Vec<(u64, Vec<f32>)> {
         (0..n)
