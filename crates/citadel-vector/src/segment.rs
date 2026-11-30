@@ -429,12 +429,9 @@ impl SegmentParts {
         ))
     }
 
-    /// Build the index from externally-rehydrated vectors (id_map order); the sealed-load path.
-    pub fn into_index(
-        self,
-        mut vectors: Vec<f32>,
-        filled: usize,
-    ) -> Result<AnnIndex, SegmentError> {
+    /// Reopen the index after verifying raw row vectors supplied in `id_map` order.
+    pub fn into_index(self, vectors: Vec<f32>, filled: usize) -> Result<AnnIndex, SegmentError> {
+        let mut vectors = Zeroizing::new(vectors);
         if filled != self.n {
             return Err(SegmentError::RehydrationIncomplete {
                 expected: self.n,
@@ -450,7 +447,13 @@ impl SegmentParts {
         if self.metric == Metric::Cosine {
             crate::prism::distance::normalize_rows(&mut vectors, self.dim as usize);
         }
-        self.build(vectors)
+        // The persisted graph and quantizers describe the original build-form vectors.
+        if vectors.as_slice() != self.vectors.as_slice() {
+            return Err(SegmentError::Inconsistent(
+                "rehydrated vectors differ from the indexed snapshot",
+            ));
+        }
+        self.into_index_embedded()
     }
 
     /// Build the index from the segment's embedded build-form vectors - the fast cold-load path.
@@ -1658,6 +1661,33 @@ mod tests {
             parts.into_index(vectors, n - 1),
             Err(SegmentError::RehydrationIncomplete { .. })
         ));
+    }
+
+    #[test]
+    fn rehydration_refuses_changed_rows_before_they_can_reorder_hits() {
+        let rows = vec![(9, vec![0.0, 1.0], vec![0]), (7, vec![1.0, 0.0], vec![1])];
+        let query = [1.0, 0.0];
+        for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
+            let index = AnnIndex::build_with_attrs(rows.clone(), 1, metric, 2).unwrap();
+            assert_eq!(index.search(&query, 1).unwrap()[0].0, 7);
+            let bytes = encode(&index);
+            let mut replaced = rows.clone();
+            replaced[1].1 = vec![-1.0, 0.0];
+            let mut swapped = rows.clone();
+            swapped[0].1 = rows[1].1.clone();
+            swapped[1].1 = rows[0].1.clone();
+            for changed in [replaced, swapped] {
+                let parts = decode(&bytes).unwrap();
+                let (vectors, filled) = rehydrate(&changed, &parts);
+                let nearest = parts
+                    .into_index(vectors, filled)
+                    .map(|loaded| loaded.search(&query, 1).unwrap()[0].0);
+                assert!(
+                    matches!(nearest, Err(SegmentError::Inconsistent(_))),
+                    "{metric:?}: {nearest:?}"
+                );
+            }
+        }
     }
 
     #[test]
