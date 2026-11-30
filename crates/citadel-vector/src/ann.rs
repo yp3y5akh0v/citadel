@@ -308,8 +308,8 @@ impl AnnIndex {
 
     /// Post-snapshot tail exceeds the rebuild cap or a quarter of the indexed set.
     pub fn tail_is_stale(&self, live_max: u64) -> bool {
-        let tail = live_max.saturating_sub(self.snapshot_max) as usize;
-        tail > REBUILD_TAIL_MAX || tail > self.indexed_len() / 4
+        let tail = live_max.saturating_sub(self.snapshot_max);
+        tail > REBUILD_TAIL_MAX as u64 || tail > (self.indexed_len() / 4) as u64
     }
 }
 
@@ -484,6 +484,13 @@ mod tests {
         ];
         let idx = AnnIndex::build(rows, Metric::L2, 2).unwrap();
         assert_eq!(idx.snapshot_max, 10);
+    }
+
+    #[test]
+    fn sparse_tail_growth_uses_the_full_row_id_width() {
+        let index = AnnIndex::build(vec![(7, vec![1.0])], Metric::L2, 1).unwrap();
+        assert!(!index.tail_is_stale(7));
+        assert!(index.tail_is_stale(7 + (1u64 << 32)));
     }
 
     #[test]
