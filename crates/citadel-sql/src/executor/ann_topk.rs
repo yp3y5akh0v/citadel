@@ -27,8 +27,8 @@ use crate::types::*;
 
 use super::ann_persist;
 use super::helpers::{
-    check_cancel, check_cancel_at, eval_const_expr, eval_row_count, project_rows,
-    project_rows_with_cancel, sort_vec_by, SelectRowDecoder,
+    check_cancel, check_cancel_at, eval_const_expr, eval_row_count, project_rows_with_cancel,
+    sort_vec_by, SelectRowDecoder,
 };
 use super::window::has_any_window_function;
 
@@ -335,6 +335,16 @@ fn tail_distance_checked(
     Ok(Some(d))
 }
 
+// PRISM 0.3 bounds coordinates so its f32 distances remain representable.
+// SQL evaluates the distance operators in f64 over the full finite f32 domain.
+fn ann_coordinate_limit(dim: u16) -> f64 {
+    (f64::from(f32::MAX) / (8.0 * f64::from(dim))).sqrt()
+}
+
+fn exceeds_ann_limit(vector: &[f32], limit: f64) -> bool {
+    vector.iter().any(|x| f64::from(x.abs()) > limit)
+}
+
 impl AnnTopKPlan {
     pub(super) fn try_new(stmt: &SelectStmt, table_schema: &TableSchema) -> Result<Option<Self>> {
         if !topk_shape_ok(stmt) {
@@ -378,6 +388,11 @@ impl AnnTopKPlan {
                         v.len(),
                         dim
                     )));
+                }
+                if exceeds_ann_limit(&v, ann_coordinate_limit(dim))
+                    && v.iter().all(|x| x.is_finite())
+                {
+                    return Ok(None);
                 }
                 (col_idx, dim, op_metric, v.to_vec())
             }
@@ -476,7 +491,11 @@ impl AnnTopKPlan {
             }
             let Some(cached) = self.load_or_build_index(rtx, schema, &cache_key, table_schema)?
             else {
-                return empty_result(table_schema, stmt);
+                return VectorTopKPlan::from_stmt(stmt, self.k, self.offset).execute(
+                    rtx,
+                    table_schema,
+                    stmt,
+                );
             };
             match self.run_query(rtx, &cached, stmt, table_schema, !force_rebuild)? {
                 RunOutcome::Done(result) => return Ok(result),
@@ -648,7 +667,8 @@ impl AnnTopKPlan {
         let col_map = ColumnMap::new(&table_schema.columns);
         let mut out: Vec<RankedRow> = Vec::new();
         let mut seen: u64 = 0;
-        let mut over_threshold = false;
+        let mut needs_rebuild = false;
+        let coordinate_limit = ann_coordinate_limit(self.dim);
         let mut distance_work = 0usize;
 
         txn.ann_scan_from(
@@ -657,7 +677,7 @@ impl AnnTopKPlan {
             &mut |key, value| {
                 seen += 1;
                 if allow_rebuild && index.tail_is_stale(snapshot_max.saturating_add(seen)) {
-                    over_threshold = true;
+                    needs_rebuild = true;
                     return Ok(false);
                 }
                 let row = decoder.decode(key, value, cancel)?;
@@ -671,6 +691,11 @@ impl AnnTopKPlan {
                     }
                 }
                 let dist = match &row[self.col_idx] {
+                    Value::Vector(v) if exceeds_ann_limit(v, coordinate_limit) => {
+                        // Recheck the entire snapshot before mixing this tail with f32 index hits.
+                        needs_rebuild = true;
+                        return Ok(false);
+                    }
                     Value::Vector(v) => match tail_distance_with_cancel(
                         self.metric,
                         &self.query_vec,
@@ -693,7 +718,7 @@ impl AnnTopKPlan {
             },
         )?;
 
-        if over_threshold {
+        if needs_rebuild {
             return Ok(None);
         }
         check_cancel(cancel)?;
@@ -907,7 +932,7 @@ pub(super) fn take_ann_rebuilds() -> u64 {
     ANN_REBUILD_COUNT.with(|c| c.replace(0))
 }
 
-/// Build the index from a scan; `None` if there are no indexable rows.
+/// Build the index from a scan; `None` if the query must use a table scan.
 fn build_index(
     txn: &mut dyn AnnScan,
     table_schema: &TableSchema,
@@ -923,8 +948,17 @@ fn build_index(
     if outcome.rows.is_empty() {
         return Ok(None);
     }
+    let mut rows = Zeroizing::new(outcome.rows);
+    let limit = ann_coordinate_limit(spec.dim);
+    if rows.iter().any(|(_, v, _)| exceeds_ann_limit(v, limit))
+        && rows
+            .iter()
+            .all(|(_, v, _)| v.len() == usize::from(spec.dim) && v.iter().all(|x| x.is_finite()))
+    {
+        return Ok(None);
+    }
     let index = AnnIndex::build_with_attrs(
-        outcome.rows,
+        std::mem::take(&mut *rows),
         spec.filter_cols.len(),
         ann_metric_to_prism(spec.metric),
         spec.dim,
@@ -1299,14 +1333,19 @@ impl VectorTopKPlan {
             .transpose()?
             .unwrap_or(0);
 
-        Ok(Some(Self {
+        Ok(Some(Self::from_stmt(stmt, k, offset)))
+    }
+
+    fn from_stmt(stmt: &SelectStmt, k: usize, offset: usize) -> Self {
+        let ob = &stmt.order_by[0];
+        Self {
             order_expr: ob.expr.clone(),
             where_clause: stmt.where_clause.clone(),
             k,
             offset,
             // citadel defaults to NULLS FIRST for ascending order.
             nulls_first: ob.nulls_first.unwrap_or(true),
-        }))
+        }
     }
 
     pub(super) fn execute(
@@ -1550,14 +1589,6 @@ fn fold_and(mut leaves: Vec<Expr>) -> Option<Expr> {
         left: Box::new(acc),
         op: BinOp::And,
         right: Box::new(e),
-    }))
-}
-
-fn empty_result(table_schema: &TableSchema, stmt: &SelectStmt) -> Result<ExecutionResult> {
-    let (col_names, projected) = project_rows(&table_schema.columns, &stmt.columns, Vec::new())?;
-    Ok(ExecutionResult::Query(QueryResult {
-        columns: col_names,
-        rows: projected,
     }))
 }
 

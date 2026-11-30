@@ -66,6 +66,73 @@ fn status(conn: &Connection<'_>, table: &str) -> Option<AnnIndexSource> {
 }
 
 #[test]
+fn large_finite_vectors_match_a_table_scan() {
+    fn check(conn: &Connection<'_>) {
+        for (table, op) in [("tl", "<->"), ("ti", "<#>"), ("tc", "<=>")] {
+            for query in ["[1,2]", "[1e20,-2e20]"] {
+                let select = |table: &str| {
+                    format!("SELECT id FROM {table} ORDER BY v {op} '{query}'::VECTOR(2) LIMIT 20 OFFSET 1")
+                };
+                assert_eq!(
+                    ids(conn, &select(table)),
+                    ids(conn, &select("truth")),
+                    "{table}: {query}"
+                );
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    let tables = ["truth", "tl", "ti", "tc"];
+    for table in tables {
+        conn.execute(&format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, v VECTOR(2))"
+        ))
+        .unwrap();
+    }
+    for (table, metric) in [("tl", "l2"), ("ti", "ip"), ("tc", "cosine")] {
+        conn.execute(&format!(
+            "CREATE INDEX ix_{table} ON {table} USING ann (v) WITH (metric = '{metric}')"
+        ))
+        .unwrap();
+    }
+    check(&conn);
+    for table in tables {
+        for id in 1..=8 {
+            conn.execute(&format!(
+                "INSERT INTO {table} VALUES ({id}, '[{id},1]'::VECTOR(2))"
+            ))
+            .unwrap();
+        }
+    }
+    for table in ["tl", "ti", "tc"] {
+        conn.persist_ann_index(table, "v").unwrap();
+    }
+    check(&conn);
+    drop(conn);
+    drop(db);
+    let db = open_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    check(&conn);
+    // Almost collinear with row 3: mixing an f64 tail distance with f32
+    // index distances can swap their cosine order.
+    for table in tables {
+        conn.execute(&format!(
+            "INSERT INTO {table} VALUES (9, '[3e20,1e20]'::VECTOR(2))"
+        ))
+        .unwrap();
+    }
+    check(&conn); // Warm snapshot with one outlier in the append tail.
+    drop(conn);
+    drop(db);
+    let db = open_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    check(&conn); // Stale persisted snapshot must rebuild over the outlier.
+}
+
+#[test]
 fn persist_reopen_load_serves_identical_results() {
     let dir = tempfile::tempdir().unwrap();
     let db = create_db(dir.path());
