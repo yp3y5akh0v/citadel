@@ -545,11 +545,18 @@ impl Ctx<'_> {
         }
     }
 
+    fn goal_tasks(&self) -> AgentResult<Vec<(AtomId, Task)>> {
+        match self.goal_id {
+            Some(goal) => Ok(self.graph.tasks_for_goal(goal)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
     fn plan(&mut self) -> AgentResult<CognitionState> {
         // A replan re-attempts the EXISTING task DAG (reflect() reset unfinished tasks
         // to Pending); re-materializing the planner's tasks would duplicate them. So
         // re-attempt unless no tasks exist yet (a first plan that never materialized).
-        if !self.graph.tasks()?.is_empty() {
+        if !self.goal_tasks()?.is_empty() {
             return Ok(CognitionState::Execute);
         }
         let sys = self.config.prompt_library.resolve(PromptId::Planner);
@@ -571,9 +578,17 @@ impl Ctx<'_> {
         if self.goal_id.is_none() {
             let goal = parse_goal(&plan_args)?;
             let goal_id = self.graph.add_goal(&goal)?;
-            let mut sm = SelfModel::new("citadel-agent");
-            sm.goal_ref = Some(goal_id);
-            let self_model_id = self.graph.set_self_model(&sm)?;
+            let self_model_id = match self.graph.current_self_model()? {
+                Some(mut model) => {
+                    model.goal_ref = Some(goal_id);
+                    self.graph.supersede_self_model(&model)?
+                }
+                None => {
+                    let mut model = SelfModel::new("citadel-agent");
+                    model.goal_ref = Some(goal_id);
+                    self.graph.set_self_model(&model)?
+                }
+            };
             self.goal_id = Some(goal_id);
             self.self_model_id = Some(self_model_id);
         }
@@ -609,8 +624,7 @@ impl Ctx<'_> {
     /// No tasks produced: converge if anything is already done, else give up.
     fn no_plan_outcome(&self) -> AgentResult<CognitionState> {
         let any_done = self
-            .graph
-            .tasks()?
+            .goal_tasks()?
             .iter()
             .any(|(_, t)| t.status == TaskStatus::Done);
         Ok(if any_done {
@@ -635,7 +649,15 @@ impl Ctx<'_> {
             });
         }
 
-        let (task_id, task) = match self.graph.next_unblocked_tasks()?.into_iter().next() {
+        let Some(goal_id) = self.goal_id else {
+            return self.no_runnable_outcome();
+        };
+        let (task_id, task) = match self
+            .graph
+            .next_unblocked_tasks_for_goal(goal_id)?
+            .into_iter()
+            .next()
+        {
             Some(t) => t,
             None => return self.no_runnable_outcome(),
         };
@@ -704,21 +726,20 @@ impl Ctx<'_> {
         }
     }
 
-    /// Nothing runnable: a failed task means the plan stalled (replan), otherwise
-    /// every task is done (converge).
+    /// Recover a failed task, or finish incomplete if a prerequisite still blocks work.
     fn no_runnable_outcome(&self) -> AgentResult<CognitionState> {
-        let failed = self
-            .graph
-            .tasks()?
-            .into_iter()
-            .find(|(_, t)| t.status == TaskStatus::Failed)
-            .map(|(id, _)| id);
-        Ok(match failed {
-            Some(id) => CognitionState::Reflect {
-                reason: ReflectReason::TaskFailed(id),
-            },
-            None => CognitionState::Converge,
-        })
+        let tasks = self.goal_tasks()?;
+        if let Some((id, _)) = tasks.iter().find(|(_, t)| t.status == TaskStatus::Failed) {
+            return Ok(CognitionState::Reflect {
+                reason: ReflectReason::TaskFailed(*id),
+            });
+        }
+        if tasks.iter().any(|(_, t)| t.status != TaskStatus::Done) {
+            return Ok(CognitionState::Done {
+                terminated_by: TerminatedBy::Incomplete,
+            });
+        }
+        Ok(CognitionState::Converge)
     }
 
     fn assemble_context(
@@ -760,8 +781,7 @@ impl Ctx<'_> {
     /// the tasks still pending.
     fn budget_pressure(&self) -> AgentResult<bool> {
         let pending = self
-            .graph
-            .tasks()?
+            .goal_tasks()?
             .iter()
             .filter(|(_, t)| t.status == TaskStatus::Pending)
             .count() as u32;
@@ -1027,7 +1047,7 @@ impl Ctx<'_> {
         }
         if self.replans_used < self.config.max_replans {
             self.replans_used += 1;
-            for (id, task) in self.graph.tasks()? {
+            for (id, task) in self.goal_tasks()? {
                 if matches!(task.status, TaskStatus::InProgress | TaskStatus::Failed) {
                     self.graph.set_task_status(id, TaskStatus::Pending)?;
                 }
@@ -1183,7 +1203,7 @@ impl Ctx<'_> {
             }
         }
 
-        let tasks = self.graph.tasks()?;
+        let tasks = self.goal_tasks()?;
         let tasks_done = tasks
             .iter()
             .filter(|(_, t)| t.status == TaskStatus::Done)
@@ -3012,6 +3032,110 @@ mod tests {
             agent.graph().tasks().unwrap().len(),
             1,
             "exactly one task atom survives the replan"
+        );
+    }
+
+    #[test]
+    fn repeated_runs_schedule_reset_and_count_only_their_own_tasks() {
+        let replan = CompletionResponse::tool_calls(vec![ToolCall {
+            id: "request".into(),
+            name: "request_replan".into(),
+            arguments: json!({}),
+        }]);
+        let (_d, agent) = agent_with(
+            vec![
+                plan_response(&[], &["first task"]),
+                CompletionResponse::text("first answer"),
+                plan_response(&[], &["second task"]),
+                replan,
+                CompletionResponse::text("retry the second task"),
+                CompletionResponse::text("second answer"),
+                CompletionResponse::text("no plan"),
+            ],
+            AgentBudget::default(),
+        );
+        let first = agent.run("first prompt").unwrap();
+        let first_id = first.goal_id.unwrap();
+        assert_eq!(first.terminated_by, TerminatedBy::Success);
+        let graph = agent.graph();
+        let mut profile = graph.current_self_model().unwrap().unwrap();
+        profile.identity = "existing identity".into();
+        graph.supersede_self_model(&profile).unwrap();
+        let mut foreign = Vec::new();
+        for status in [
+            TaskStatus::Pending,
+            TaskStatus::InProgress,
+            TaskStatus::Failed,
+        ] {
+            let id = graph
+                .add_task(&Task::new("other work"), &[], first_id)
+                .unwrap();
+            graph.set_task_status(id, status).unwrap();
+            foreign.push((id, status));
+        }
+
+        let second = agent.run("second prompt").unwrap();
+        assert_eq!(second.terminated_by, TerminatedBy::Success);
+        assert_ne!(second.goal_id, first.goal_id);
+        assert_eq!(second.tasks_done, 1);
+        assert_eq!(second.final_answer.as_deref(), Some("second answer"));
+        assert!(second.chain_valid);
+        assert_eq!(
+            graph.current_self_model().unwrap().unwrap().goal_ref,
+            second.goal_id
+        );
+        assert_eq!(
+            graph.current_self_model().unwrap().unwrap().identity,
+            "existing identity"
+        );
+        graph.verify_self_model_chain().unwrap();
+        for (id, status) in foreign {
+            assert_eq!(graph.get_task(id).unwrap().unwrap().status, status);
+        }
+
+        let unplanned = agent.run("no plan").unwrap();
+        assert_eq!(unplanned.terminated_by, TerminatedBy::Incomplete);
+        assert!(unplanned.goal_id.is_none() && unplanned.final_answer.is_none());
+        assert_eq!(unplanned.tasks_done, 0);
+    }
+
+    #[test]
+    fn goal_executes_its_own_task_after_an_external_prerequisite_finishes() {
+        let (_d, agent) = agent_with(
+            vec![CompletionResponse::text("done")],
+            AgentBudget::default(),
+        );
+        let graph = agent.graph();
+        let previous = graph.add_goal(&Goal::new("previous")).unwrap();
+        let current = graph.add_goal(&Goal::new("current")).unwrap();
+        let prerequisite = graph
+            .add_task(&Task::new("external"), &[], previous)
+            .unwrap();
+        let local = graph
+            .add_task(&Task::new("local"), &[prerequisite], current)
+            .unwrap();
+        let mut ctx = agent.new_ctx("current".to_owned());
+        ctx.goal_id = Some(current);
+
+        assert!(matches!(
+            ctx.execute().unwrap(),
+            CognitionState::Done {
+                terminated_by: TerminatedBy::Incomplete
+            }
+        ));
+        assert_eq!(
+            graph.get_task(prerequisite).unwrap().unwrap().status,
+            TaskStatus::Pending
+        );
+        assert_eq!(
+            graph.get_task(local).unwrap().unwrap().status,
+            TaskStatus::Pending
+        );
+        graph
+            .set_task_status(prerequisite, TaskStatus::Done)
+            .unwrap();
+        assert!(
+            matches!(ctx.execute().unwrap(), CognitionState::Observe { task, .. } if task == local)
         );
     }
 
