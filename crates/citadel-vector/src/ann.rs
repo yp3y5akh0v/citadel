@@ -17,7 +17,7 @@ impl Drop for SensitiveAnnRows {
     }
 }
 
-/// Request `k * OVER_FETCH` candidates to offset PRISM recall below 1.0.
+/// Multiplier for the default approximate-search beam width.
 pub const OVER_FETCH: usize = 4;
 
 /// Post-snapshot tail past this many rows rebuilds instead of brute-force merging.
@@ -199,8 +199,7 @@ impl AnnIndex {
 
     /// Top-k search returning `(row_id, distance)` ascending, at the default ef.
     pub fn search(&self, query: &[f32], k: usize) -> Result<Vec<(u64, f32)>, PrismError> {
-        let ef = (k * OVER_FETCH).max(self.prism.config().beam_width);
-        self.search_with_ef(query, k, ef)
+        self.search_filtered_default_ef(query, k, &Filter::none())
     }
 
     /// Unfiltered search with an explicit beam width `ef`.
@@ -220,7 +219,9 @@ impl AnnIndex {
         k: usize,
         filter: &Filter,
     ) -> Result<Vec<(u64, f32)>, PrismError> {
-        let ef = (k * OVER_FETCH).max(self.prism.config().beam_width);
+        let ef = k
+            .saturating_mul(OVER_FETCH)
+            .max(self.prism.config().beam_width);
         self.search_filtered(query, k, ef, filter)
     }
 
@@ -237,7 +238,6 @@ impl AnnIndex {
         ef: usize,
         filter: &Filter,
     ) -> Result<Vec<(u64, f32)>, PrismError> {
-        debug_assert_eq!(query.len(), self.dim as usize);
         let sqrt_l2 = self.metric == Metric::L2;
         let outcome = self.prism.search(query, filter, k, ef)?;
         let hits = outcome.results;
@@ -316,6 +316,54 @@ impl AnnIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_rejects_wrong_dimensions_at_any_limit() {
+        let index = AnnIndex::build(vec![(9, vec![1.0, 2.0])], Metric::L2, 2).unwrap();
+        let filter = Filter::eq(0, 0);
+        for k in [0, 1] {
+            for result in [
+                index.search(&[1.0], k),
+                index.search_with_ef(&[1.0], k, 1),
+                index.search_filtered_default_ef(&[1.0], k, &filter),
+                index.search_filtered(&[1.0], k, 1, &filter),
+            ] {
+                assert!(matches!(result, Err(PrismError::InvalidInput(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn search_limits_larger_than_the_index_return_all_eligible_rows() {
+        let index = AnnIndex::build_with_attrs(
+            vec![
+                (90, vec![3.0], vec![0]),
+                (17, vec![1.0], vec![1]),
+                (40, vec![2.0], vec![0]),
+            ],
+            1,
+            Metric::L2,
+            1,
+        )
+        .unwrap();
+        let filter = Filter::eq(0, 0);
+        let all = [(17, 1.0), (40, 2.0), (90, 3.0)];
+        let filtered = [(40, 2.0), (90, 3.0)];
+        for k in [0, 1, 3, 4, usize::MAX] {
+            for hits in [
+                index.search(&[0.0], k),
+                index.search_with_ef(&[0.0], k, usize::MAX),
+            ] {
+                assert_eq!(hits.unwrap(), &all[..k.min(all.len())]);
+            }
+            for hits in [
+                index.search_filtered_default_ef(&[0.0], k, &filter),
+                index.search_filtered(&[0.0], k, usize::MAX, &filter),
+            ] {
+                assert_eq!(hits.unwrap(), &filtered[..k.min(filtered.len())]);
+            }
+        }
+    }
 
     #[test]
     fn tiny_l2_distances_select_the_right_rows_before_and_after_reopen() {
