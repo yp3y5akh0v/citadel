@@ -16,8 +16,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{json, Value};
 
 use citadel_mem::{
-    AtomHit, AtomId, AtomInput, Edge, EdgeKind, EvictionPolicy, EvictionReport, MemoryEngine,
-    RecallProfile, RecallQuery,
+    AtomHit, AtomId, AtomInput, Edge, EdgeKind, EvictionPolicy, EvictionReport, FetchQuery,
+    MemoryEngine, RecallProfile, RecallQuery,
 };
 
 use crate::verify::CheckerAttestation;
@@ -28,13 +28,11 @@ const MAX_TASKS: usize = 10_000;
 /// Verify-time backstop on audit-chain length (the real bound is the loop's
 /// drift-abort + budget caps; this only guards `verify_chain`/`export`).
 const MAX_AUDIT_CHECKS: usize = 1_000_000;
-/// Self-model version chains are tiny in practice; this is a generous ceiling.
-const MAX_SELF_MODEL_VERSIONS: usize = 4_096;
 /// Backstop on the discovery archive scan in `top_scored` (the real bound is the
 /// discovery budget caps; a run cannot accumulate anywhere near this).
 const MAX_DISCOVERY_ATOMS: usize = 1_000_000;
-/// Page size for complete region-local edge reads.
-const EDGE_PAGE_SIZE: usize = 1_024;
+/// Page size for complete region-local graph reads.
+const GRAPH_PAGE_SIZE: usize = 1_024;
 /// Canonical-encoding version stamped into every check (lets the format evolve).
 const CHECK_VERSION: u32 = 1;
 /// `prev_hash` of the first check in a chain.
@@ -599,7 +597,7 @@ impl BeliefGraph {
                 dst,
                 kind,
                 after,
-                EDGE_PAGE_SIZE,
+                GRAPH_PAGE_SIZE,
             )?;
             edges.extend(page.edges);
             let Some(next_after) = page.next_after else {
@@ -980,7 +978,7 @@ impl BeliefGraph {
         if let Some(id) = *self.self_model_head.lock().unwrap() {
             return Ok(Some(id));
         }
-        let head = self.seed_self_model_head()?;
+        let head = self.seed_self_model_head(GRAPH_PAGE_SIZE)?;
         if let Some(id) = head {
             *self.self_model_head.lock().unwrap() = Some(id);
         }
@@ -1001,33 +999,37 @@ impl BeliefGraph {
     /// Assert the self-model version chain is single-headed (acyclicity is already
     /// guaranteed by `link` on the acyclic `Supersedes` kind).
     pub fn verify_self_model_chain(&self) -> GraphResult<()> {
-        self.seed_self_model_head()?;
+        self.seed_self_model_head(GRAPH_PAGE_SIZE)?;
         Ok(())
     }
 
     /// Resolve the head from storage: the lone self-model not superseded by any
     /// `Supersedes` edge. Errors [`GraphError::SelfModelBranch`] if not exactly one.
-    fn seed_self_model_head(&self) -> GraphResult<Option<AtomId>> {
-        let atoms = self
-            .mem
-            .fetch(&self.region, "self_model", None, MAX_SELF_MODEL_VERSIONS)?;
-        if atoms.is_empty() {
+    fn seed_self_model_head(&self, page_size: usize) -> GraphResult<Option<AtomId>> {
+        let mut query = FetchQuery::new(page_size).with_kind("self_model");
+        let mut page = self.mem.fetch_page(&self.region, &query)?;
+        if page.atoms.is_empty() {
             return Ok(None);
         }
         let superseded: FxHashSet<AtomId> = self
             .fetch_edges(None, None, Some(EdgeKind::Supersedes))?
-            .iter()
+            .into_iter()
             .map(|e| e.dst_id)
             .collect();
-        let heads: Vec<AtomId> = atoms
-            .iter()
-            .map(|a| a.id)
-            .filter(|id| !superseded.contains(id))
-            .collect();
-        match heads.as_slice() {
-            [h] => Ok(Some(*h)),
-            _ => Err(GraphError::SelfModelBranch),
+        let mut head = None;
+        loop {
+            for atom in page.atoms {
+                if !superseded.contains(&atom.id) && head.replace(atom.id).is_some() {
+                    return Err(GraphError::SelfModelBranch);
+                }
+            }
+            let Some(after) = page.next_after_id else {
+                break;
+            };
+            query.after_id = Some(after);
+            page = self.mem.fetch_page(&self.region, &query)?;
         }
+        head.ok_or(GraphError::SelfModelBranch).map(Some)
     }
 
     /// Record a co-instantiation check as an immutable, hash-linked audit atom.
@@ -1771,6 +1773,7 @@ mod tests {
 
         let v3 = g.supersede_self_model(&SelfModel::new("v3")).unwrap();
         assert_eq!(g.current_self_model_id().unwrap(), Some(v3));
+        assert_eq!(g.seed_self_model_head(2).unwrap(), Some(v3));
         g.verify_self_model_chain().unwrap();
 
         // Older versions remain immutable and auditable.
@@ -1798,9 +1801,25 @@ mod tests {
         *g.self_model_head.lock().unwrap() = None; // force a re-seed
 
         assert!(matches!(
+            g.seed_self_model_head(2),
+            Err(GraphError::SelfModelBranch)
+        ));
+        assert!(matches!(
             g.current_self_model_id(),
             Err(GraphError::SelfModelBranch)
         ));
+        assert!(matches!(
+            g.verify_self_model_chain(),
+            Err(GraphError::SelfModelBranch)
+        ));
+    }
+
+    #[test]
+    fn self_model_without_a_live_head_is_rejected() {
+        let (_d, g) = graph();
+        let model = g.set_self_model(&SelfModel::new("v1")).unwrap();
+        let other = g.add_goal(&Goal::new("other")).unwrap();
+        g.link(other, model, EdgeKind::Supersedes, 1.0).unwrap();
         assert!(matches!(
             g.verify_self_model_chain(),
             Err(GraphError::SelfModelBranch)
