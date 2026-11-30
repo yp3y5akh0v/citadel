@@ -9532,23 +9532,60 @@ fn a_keyed_replace_leaves_one_atom_per_key() {
 }
 
 #[test]
-fn an_identical_keyed_replace_replays_instead_of_writing() {
+fn identical_keyed_replacements_preserve_the_persisted_index() {
     let dir = tempfile::tempdir().unwrap();
-    let eng = MemoryEngine::open(create_enc_db(dir.path())).unwrap();
-    eng.create_encrypted_region("r", Arc::new(MockEmbedder::new(8)))
-        .unwrap();
+    let db = create_enc_db(dir.path());
+    let eng = MemoryEngine::open(Arc::clone(&db)).unwrap();
+    let embedder = Arc::new(SideCountingEmbedder {
+        inner: MockEmbedder::new(8),
+        passages: 0.into(),
+        queries: 0.into(),
+    });
+    let region_id = eng.create_encrypted_region("r", embedder.clone()).unwrap();
+    let entries = || {
+        vec![
+            (keyed("note", "first", "a"), "a".into()),
+            (keyed("note", "second", "b"), "b".into()),
+        ]
+    };
+    let original = eng.remember_replacing_keyed_batch("r", entries()).unwrap();
+    let persisted = eng.persist_ann_index("r").unwrap();
 
-    let first = eng
-        .remember_replacing_keyed("r", keyed("note", "same", "a"), "k")
+    let mut retried = entries();
+    retried.reverse();
+    let outcomes = eng.remember_replacing_keyed_batch("r", retried).unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(
+        (outcomes[0].id, outcomes[1].id),
+        (original[1].id, original[0].id)
+    );
+    assert!(outcomes.iter().all(|outcome| !outcome.inserted));
+    assert_eq!(embedder.passages.load(Ordering::Relaxed), 2);
+    assert!(seg_tree_exists(&db, region_id, 8));
+
+    let invalid = keyed("note", "first", "a").with_embedding(vec![0.0; 3]);
+    assert!(eng.remember_replacing_keyed("r", invalid, "a").is_err());
+    assert_eq!(eng.count("r", "note").unwrap(), 2);
+    drop(eng);
+    drop(db);
+
+    let db = open_enc_db(dir.path());
+    let eng = MemoryEngine::open(Arc::clone(&db)).unwrap();
+    eng.attach_existing_region("r", embedder).unwrap();
+    let hits = eng.recall("r", RecallQuery::by_text("first", 1)).unwrap();
+    assert_eq!(hits[0].id, original[0].id);
+    assert!(matches!(
+        eng.ann_cache_status("r").unwrap(),
+        Some(AnnIndexSource::Loaded { segment_b3 }) if segment_b3 == persisted.segment_b3
+    ));
+
+    let replacement = eng
+        .remember_replacing_keyed("r", keyed("note", "changed", "a"), "a")
         .unwrap();
-    let retry = eng
-        .remember_replacing_keyed("r", keyed("note", "same", "a"), "k")
-        .unwrap();
-    // A retry is not an edit: it converges on the stored atom rather than
-    // superseding it, so the id a caller already holds stays valid.
-    assert_eq!(retry.id, first.id);
-    assert!(!retry.inserted);
-    assert_eq!(eng.count("r", "note").unwrap(), 1);
+    assert!(replacement.inserted);
+    assert_ne!(replacement.id, original[0].id);
+    assert!(eng.fetch_one("r", original[0].id).unwrap().is_none());
+    assert_segment_retired(&db, region_id, 8);
 }
 
 #[test]

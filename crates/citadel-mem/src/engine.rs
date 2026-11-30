@@ -4157,14 +4157,7 @@ impl MemoryEngine {
         let (atoms, keys): (Vec<AtomInput>, Vec<String>) = entries.into_iter().unzip();
         validate_distinct_idempotency_keys(&keys)?;
         let _provenance = self.reserve_region_provenance(&key, &h, cancel.as_ref())?;
-        for atom in &atoms {
-            validate_atom_input(atom)?;
-            if let Some(vector) = &atom.embedding {
-                validate_embedding(&key, h.dim, vector, "passage")?;
-            }
-        }
-        let KeyedBatchTags { kinds, tags } =
-            keyed_batch_tags(h.identity_mac.as_deref(), &atoms, &keys)?;
+        let identity = keyed_batch_tags(&h, &key, &atoms, &keys, cancel.as_ref())?;
 
         let conn = Connection::open(&self.db)?;
         // A lost-response retry should not run the model again. This short,
@@ -4172,29 +4165,13 @@ impl MemoryEngine {
         // snapshot. Mixed/fresh batches still recheck under the write txn after
         // inference, so this optimization cannot authorize a stale decision.
         let _peek_kl = h.atom_wrap.is_some().then(|| self.db.key_lifecycle_lock());
-        let replay = with_read_txn(&conn, |c| {
-            check_cancel(cancel.as_ref())?;
-            self.verify_region_live(c, &h, &key)?;
-            let mut outcomes = Vec::with_capacity(atoms.len());
-            let mut all_replayed = true;
-            for (kind, (key_tag, request_tag)) in kinds.iter().zip(&tags) {
-                check_cancel(cancel.as_ref())?;
-                match self.peek_keyed_identity_hit(c, &h, kind, key_tag, request_tag)? {
-                    Some(id) => outcomes.push(RememberOutcome {
-                        id,
-                        inserted: false,
-                    }),
-                    None => all_replayed = false,
-                }
-            }
-            check_cancel(cancel.as_ref())?;
-            Ok(all_replayed.then_some(outcomes))
-        })?;
+        let replay = self.peek_keyed_batch(&conn, &h, &key, &identity, false, cancel.as_ref())?;
         drop(_peek_kl);
         if let Some(outcomes) = replay {
             return Ok(outcomes);
         }
 
+        let KeyedBatchTags { kinds, tags } = identity;
         let vecs = self.vectorise_atoms(&key, &h, &atoms, cancel.as_ref())?;
         // Sealed inserts allocate keys before their rows commit; hold the guard
         // so a concurrent reconcile cannot reclaim them mid-span.
@@ -4322,12 +4299,18 @@ impl MemoryEngine {
         let (atoms, keys): (Vec<AtomInput>, Vec<String>) = entries.into_iter().unzip();
         validate_distinct_idempotency_keys(&keys)?;
         let _provenance = self.reserve_region_provenance(&key, &h, cancel.as_ref())?;
-        let vecs = self.vectorise_atoms(&key, &h, &atoms, cancel.as_ref())?;
-        let KeyedBatchTags { kinds, tags } =
-            keyed_batch_tags(h.identity_mac.as_deref(), &atoms, &keys)?;
-
+        let identity = keyed_batch_tags(&h, &key, &atoms, &keys, cancel.as_ref())?;
         let encrypted = h.atom_wrap.is_some();
         let conn = Connection::open(&self.db)?;
+        {
+            let _peek_kl = encrypted.then(|| self.db.key_lifecycle_lock());
+            if let Some(replay) =
+                self.peek_keyed_batch(&conn, &h, &key, &identity, true, cancel.as_ref())?
+            {
+                return Ok(replay);
+            }
+        }
+        let vecs = self.vectorise_atoms(&key, &h, &atoms, cancel.as_ref())?;
         // One span over both the inserts' key allocation and the supersedes'
         // destruction, so no reconcile reclaims either mid-replace.
         let _kl = encrypted.then(|| self.db.key_lifecycle_lock());
@@ -4336,10 +4319,24 @@ impl MemoryEngine {
         debug_fire_cancel_after_local_work();
         check_cancel(cancel.as_ref())?;
         if let Some(kl) = _kl.as_ref() {
-            self.ensure_keyed_replacements_unreserved(&conn, &h, &kinds, &tags, kl)?;
+            // A concurrent writer may have committed this entire request while
+            // we embedded it. A no-op must preserve the sealed index and its key.
+            if let Some(replay) =
+                self.peek_keyed_batch(&conn, &h, &key, &identity, true, cancel.as_ref())?
+            {
+                return Ok(replay);
+            }
+            self.ensure_keyed_replacements_unreserved(
+                &conn,
+                &h,
+                &identity.kinds,
+                &identity.tags,
+                kl,
+            )?;
             // Before the txn: a crash cannot leave erased codes under a live segment key.
             self.retire_sealed_segment(&h, &conn, kl)?;
         }
+        let KeyedBatchTags { kinds, tags } = identity;
         let mut pending = PendingAtomSlots::new(_kl.as_ref(), atoms.len());
         let result = with_write_txn(&conn, |c| {
             check_cancel(cancel.as_ref())?;
@@ -4458,6 +4455,41 @@ impl MemoryEngine {
             *h.ann.write().unwrap() = None;
         }
         Ok(out)
+    }
+
+    /// A batch replay needs neither inference nor an ANN or row write. For
+    /// insert-if-absent, scan past a missing key to surface any later conflict.
+    /// The caller holds the key-lifecycle guard for sealed regions.
+    fn peek_keyed_batch(
+        &self,
+        conn: &Connection<'_>,
+        h: &RegionHandle,
+        region: &str,
+        identity: &KeyedBatchTags,
+        replacing: bool,
+        cancel: Option<&citadel_core::CancelToken>,
+    ) -> Result<Option<Vec<RememberOutcome>>> {
+        with_read_txn(conn, |c| {
+            check_cancel(cancel)?;
+            self.verify_region_live(c, h, region)?;
+            let mut outcomes = Vec::with_capacity(identity.tags.len());
+            for (kind, (key_tag, request_tag)) in identity.kinds.iter().zip(&identity.tags) {
+                check_cancel(cancel)?;
+                match self.keyed_binding(c, h, kind, key_tag, false)? {
+                    Some((bound, id)) if &bound == request_tag => {
+                        outcomes.push(RememberOutcome {
+                            id,
+                            inserted: false,
+                        });
+                    }
+                    _ if replacing => return Ok(None),
+                    Some((_, atom_id)) => return Err(MemError::IdempotencyConflict { atom_id }),
+                    None => {}
+                }
+            }
+            check_cancel(cancel)?;
+            Ok((outcomes.len() == identity.tags.len()).then_some(outcomes))
+        })
     }
 
     fn ensure_keyed_replacements_unreserved(
@@ -12283,13 +12315,21 @@ struct KeyedBatchTags {
 }
 
 fn keyed_batch_tags(
-    mac: Option<&IdentityMacKey>,
+    region: &RegionHandle,
+    name: &str,
     atoms: &[AtomInput],
     keys: &[String],
+    cancel: Option<&citadel_core::CancelToken>,
 ) -> Result<KeyedBatchTags> {
+    let mac = region.identity_mac.as_deref();
     let kinds = atoms.iter().map(|atom| atom.kind.clone()).collect();
     let mut tags = Vec::with_capacity(atoms.len());
     for (atom, key) in atoms.iter().zip(keys) {
+        check_cancel(cancel)?;
+        validate_atom_input(atom)?;
+        if let Some(vector) = &atom.embedding {
+            validate_embedding(name, region.dim, vector, "passage")?;
+        }
         let payload_json = serde_json::to_string(&atom.payload)
             .map_err(|error| MemError::Invalid(format!("payload not serializable: {error}")))?;
         let key_tag = identity_key_tag(mac, &atom.kind, key);
