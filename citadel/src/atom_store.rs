@@ -31,6 +31,8 @@ use crate::key_codec::{
 /// Slots appended per growth step once the free list and pre-allocated run are exhausted.
 const GROW_SLOTS: u32 = ATOM_STORE_PREALLOC_SLOTS;
 const MAX_BINDING_GENERATION: u64 = i64::MAX as u64;
+// One scoped fetch can request thousands of slots. Bound scratch space per read.
+const SLOTS_PER_READ: usize = 64;
 
 fn generation_is_reusable(max_gen: u64) -> bool {
     max_gen < MAX_BINDING_GENERATION
@@ -305,19 +307,62 @@ impl AtomKeyStore {
         let mac_key = Zeroizing::new(mac_key);
         let mut file = OpenOptions::new().read(true).open(path)?;
         let slot_count = Self::existing_slot_count(&mut file, file_id, &mac_key)?;
-        Ok(slots
-            .iter()
-            .map(|&slot| {
-                if slot >= slot_count {
-                    return Err(Error::RegionStoreCorrupt(format!(
-                        "atom slot {slot} out of bounds"
-                    )));
+        Ok(Self::selected_records(
+            &mut file, slot_count, &mac_key, slots,
+        ))
+    }
+
+    fn selected_records(
+        file: &mut std::fs::File,
+        slot_count: u32,
+        mac_key: &[u8; KEY_SIZE],
+        mut slots: &[u32],
+    ) -> Vec<Result<SlotRecord>> {
+        let mut results = Vec::with_capacity(slots.len());
+        let mut bytes = Zeroizing::new(vec![0; slots.len().min(SLOTS_PER_READ) * 2 * BLOCK]);
+        while let Some(&first) = slots.first() {
+            if first >= slot_count {
+                results.push(Err(Error::RegionStoreCorrupt(format!(
+                    "atom slot {first} out of bounds"
+                ))));
+                slots = &slots[1..];
+                continue;
+            }
+            // Common path: atom IDs and key slots ascend together. Read only
+            // adjacent requested slots, so a sparse request never reads gaps.
+            let count = slots
+                .iter()
+                .take(SLOTS_PER_READ)
+                .enumerate()
+                .take_while(|&(offset, &slot)| {
+                    slot < slot_count && first.checked_add(offset as u32) == Some(slot)
+                })
+                .count();
+            let run = &slots[..count];
+            let buffer = &mut bytes[..count * 2 * BLOCK];
+            let read = file
+                .seek(SeekFrom::Start(slot_offset(first, false)))
+                .and_then(|_| file.read_exact(buffer));
+            if read.is_ok() {
+                let (pairs, _) = buffer.as_chunks::<{ 2 * BLOCK }>();
+                for (&slot, pair) in run.iter().zip(pairs) {
+                    results.push(
+                        pick_view(mac_key, slot, &pair[..BLOCK], &pair[BLOCK..]).map(|v| v.record),
+                    );
                 }
-                let a = Self::read_block_from(&mut file, slot_offset(slot, false))?;
-                let b = Self::read_block_from(&mut file, slot_offset(slot, true))?;
-                pick_view(&mac_key, slot, &a, &b).map(|view| view.record)
-            })
-            .collect())
+            } else {
+                // A short or failed range read must not hide readable neighbours.
+                for &slot in run {
+                    results.push((|| {
+                        let a = Self::read_block_from(file, slot_offset(slot, false))?;
+                        let b = Self::read_block_from(file, slot_offset(slot, true))?;
+                        pick_view(mac_key, slot, &a, &b).map(|v| v.record)
+                    })());
+                }
+            }
+            slots = &slots[count..];
+        }
+        results
     }
 
     /// Compare selected exact bindings with one file open and no wrapped-key result copies.
@@ -435,10 +480,12 @@ impl AtomKeyStore {
     /// Read selected records with one file open while retaining per-slot errors.
     pub(crate) fn read_slot_results(&self, slots: &[u32]) -> Result<Vec<Result<SlotRecord>>> {
         let mut file = OpenOptions::new().read(true).open(&self.path)?;
-        Ok(slots
-            .iter()
-            .map(|&slot| self.view_from_file(&mut file, slot).map(|view| view.record))
-            .collect())
+        Ok(Self::selected_records(
+            &mut file,
+            self.slot_count,
+            &self.mac_key,
+            slots,
+        ))
     }
 
     /// Compare exact bindings with one file open and no wrapped-key result copies.

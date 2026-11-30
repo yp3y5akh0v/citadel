@@ -86,6 +86,84 @@ fn selected_slot_batch_preserves_order_and_duplicates() {
 }
 
 #[test]
+fn selected_slot_runs_agree_with_scalar_reads_and_isolate_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path());
+    let boundary = SLOTS_PER_READ as u32;
+    let bad = boundary - 1;
+    install_authenticated_slot(&s, boundary, SlotState::Live, 81, 5, &wrapped(7));
+    let erased = build_slot_block(&MAC_KEY, SlotState::Tombstone, 81, 6, &wrapped(0));
+    overwrite_in_place(&s.path, slot_offset(boundary, true), &erased).unwrap();
+    for copy in [false, true] {
+        overwrite_in_place(&s.path, slot_offset(bad, copy), &[0; BLOCK]).unwrap();
+    }
+    // One damaged sibling is recoverable.
+    overwrite_in_place(&s.path, slot_offset(1, false), &[0; BLOCK]).unwrap();
+    let mut request: Vec<_> = (0..boundary + 3).collect();
+    request.extend([bad, 0, s.slot_count(), boundary, 1]);
+    let describe = |result: Result<SlotRecord>| {
+        result
+            .map(|r| (r.state, r.region_id, r.gen, r.wrapped))
+            .map_err(|e| e.to_string())
+    };
+    let oracle: Vec<_> = request
+        .iter()
+        .map(|&slot| describe(s.read_slot(slot)))
+        .collect();
+    for results in [
+        s.read_slot_results(&request).unwrap(),
+        AtomKeyStore::read_existing_slot_results(&s.path, FILE_ID, MAC_KEY, &request).unwrap(),
+    ] {
+        assert_eq!(
+            results.into_iter().map(describe).collect::<Vec<_>>(),
+            oracle
+        );
+    }
+    assert_eq!(
+        oracle[boundary as usize].as_ref().unwrap().0,
+        SlotState::Tombstone
+    );
+    // Enumerate all ordered triples, including duplicate, corrupt and invalid slots.
+    let alphabet = [0, 1, bad, boundary, s.slot_count()];
+    let scalar = alphabet.map(|slot| describe(s.read_slot(slot)));
+    for a in 0..alphabet.len() {
+        for b in 0..alphabet.len() {
+            for c in 0..alphabet.len() {
+                let request = [alphabet[a], alphabet[b], alphabet[c]];
+                let results = s.read_slot_results(&request).unwrap();
+                let actual: Vec<_> = results.into_iter().map(describe).collect();
+                assert_eq!(
+                    actual,
+                    [scalar[a].clone(), scalar[b].clone(), scalar[c].clone()]
+                );
+            }
+        }
+    }
+
+    // The open handle still knows its old slot count after a short file read.
+    // A valid prefix in the same range must survive the per-slot fallback.
+    OpenOptions::new()
+        .write(true)
+        .open(&s.path)
+        .unwrap()
+        .set_len(slot_offset(2, true))
+        .unwrap();
+    let request = [0, 1, 2, 3, 0];
+    let oracle: Vec<_> = request
+        .iter()
+        .map(|&slot| describe(s.read_slot(slot)))
+        .collect();
+    assert_eq!(
+        s.read_slot_results(&request)
+            .unwrap()
+            .into_iter()
+            .map(describe)
+            .collect::<Vec<_>>(),
+        oracle
+    );
+}
+
+#[test]
 fn allocate_write_scrubs_and_releases_a_post_write_failure() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = store(dir.path());
