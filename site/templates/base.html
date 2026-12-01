@@ -6,6 +6,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{% block title %}{{ config.title }}{% endblock %}</title>
     <meta name="description" content="{% block description %}{{ config.description }}{% endblock %}">
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="{{ config.title }}">
+    <meta property="og:title" content="{% if page %}{{ page.title }}{% elif section and section.title %}{{ section.title }}{% elif term %}{{ term.name }}{% else %}{{ config.title }}{% endif %}">
+    <meta property="og:description" content="{% if page and page.description %}{{ page.description }}{% else %}{{ config.description }}{% endif %}">
+    <meta property="og:url" content="{{ current_url | default(value=config.base_url) | safe }}">
+    <meta property="og:image" content="{{ get_url(path='social-preview.png') | safe }}">
+    <meta property="og:image:width" content="1280">
+    <meta property="og:image:height" content="640">
+    <meta property="og:image:alt" content="Citadel: local-first encrypted memory for AI agents">
+    <meta name="twitter:card" content="summary_large_image">
     <link rel="icon" href="{{ get_url(path='favicon.ico') }}" sizes="any">
     <link rel="icon" type="image/png" sizes="32x32" href="{{ get_url(path='favicon-32x32.png') }}">
     <link rel="icon" type="image/png" sizes="16x16" href="{{ get_url(path='favicon-16x16.png') }}">
