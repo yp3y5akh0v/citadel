@@ -1,0 +1,13 @@
+{
+  "name": "citadeldb-plugins",
+  "owner": {
+    "name": "Yuriy Peysakhov"
+  },
+  "description": "Citadel plugins for coding agents",
+  "plugins": [
+    {
+      "name": "citadeldb",
+      "source": "./plugin"
+    }
+  ]
+}

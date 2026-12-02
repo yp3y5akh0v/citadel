@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "memory": {
+      "command": "uvx",
+      "args": [
+        "--from", "citadeldb-mcp>=3.0,<4", "citadeldb-mcp",
+        "--db", "${user_config.folder}/memory.cdl",
+        "--embedder", "e5-large",
+        "--reranker", "ms-marco-minilm"
+      ],
+      "env": { "CITADEL_KEY": "${user_config.passphrase}" }
+    }
+  }
+}
