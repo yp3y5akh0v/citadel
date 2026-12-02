@@ -377,3 +377,49 @@ fn both_handshakes_carry_the_same_instructions() {
     assert!(instructions.contains("mem_recall"), "{instructions}");
     assert_eq!(discovered[0]["result"]["instructions"], instructions);
 }
+
+#[test]
+fn a_new_vault_gets_the_folder_its_path_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("not").join("there").join("memory.cdl");
+    let out = Command::new(env!("CARGO_BIN_EXE_citadeldb-mcp"))
+        .args(["--db", db.to_str().unwrap(), "--embedder", "mock"])
+        .env("CITADEL_KEY", "integration-test")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run citadeldb-mcp");
+
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(db.exists());
+}
+
+#[cfg(feature = "kodama-embed")]
+#[test]
+fn a_missing_local_model_does_not_leave_a_new_folder_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("not").join("there").join("memory.cdl");
+    let model = dir.path().join("model-does-not-exist");
+    let out = Command::new(env!("CARGO_BIN_EXE_citadeldb-mcp"))
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "--embedder",
+            "e5-large",
+            "--model-dir",
+            model.to_str().unwrap(),
+        ])
+        .env("CITADEL_KEY", "integration-test")
+        .output()
+        .expect("run citadeldb-mcp");
+
+    assert!(!out.status.success());
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "a model failure must not create the vault's folder"
+    );
+}

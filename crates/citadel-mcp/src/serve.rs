@@ -247,17 +247,27 @@ fn hold(
         .transpose()?;
     let db = match existing_database {
         Some(database) => database,
-        None => match database_builder(config, key.as_bytes()).create() {
-            Ok(database) => database,
-            // Another process created the vault while this one loaded its models.
-            Err(_) if Path::new(&config.db).exists() => {
-                let Some(database) = open_existing(config, key.as_bytes())? else {
-                    return Ok(None);
-                };
-                database
+        None => {
+            // The models are loaded: a folder made now cannot be left behind by a bad model.
+            if let Some(folder) = Path::new(&config.db)
+                .parent()
+                .filter(|folder| !folder.as_os_str().is_empty())
+            {
+                std::fs::create_dir_all(folder)
+                    .map_err(|e| format!("create {}: {e}", folder.display()))?;
             }
-            Err(e) => return Err(format!("open database {}: {e}", config.db)),
-        },
+            match database_builder(config, key.as_bytes()).create() {
+                Ok(database) => database,
+                // Another process created the vault while this one loaded its models.
+                Err(_) if Path::new(&config.db).exists() => {
+                    let Some(database) = open_existing(config, key.as_bytes())? else {
+                        return Ok(None);
+                    };
+                    database
+                }
+                Err(e) => return Err(format!("open database {}: {e}", config.db)),
+            }
+        }
     };
     let listening = match listening {
         Some(listening) => listening,
