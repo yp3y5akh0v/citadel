@@ -324,7 +324,8 @@ fn fingerprint_field(hasher: &mut blake3::Hasher, tag: u8, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).expect("fingerprint field length fits u64");
     hasher.update(&[tag]);
     hasher.update(&len.to_le_bytes());
-    hasher.update(bytes);
+    // The weights are over a gigabyte: every core hashes them, into the same digest.
+    hasher.update_rayon(bytes);
 }
 
 fn fingerprint_optional_field(hasher: &mut blake3::Hasher, tag: u8, value: Option<&str>) {
@@ -776,6 +777,18 @@ mod tests {
             device: Device::Cpu,
             precision: Precision::Float,
         }
+    }
+
+    #[test]
+    fn a_field_hashed_on_every_core_keeps_the_digest_of_one_thread() {
+        let bytes: Vec<u8> = (0..3usize << 20).map(|index| (index % 251) as u8).collect();
+        let mut field = blake3::Hasher::new();
+        fingerprint_field(&mut field, 7, &bytes);
+        let mut one_thread = blake3::Hasher::new();
+        one_thread.update(&[7]);
+        one_thread.update(&(bytes.len() as u64).to_le_bytes());
+        one_thread.update(&bytes);
+        assert_eq!(field.finalize(), one_thread.finalize());
     }
 
     #[test]

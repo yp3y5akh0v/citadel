@@ -50,5 +50,6 @@ harness = false
 
 [features]
 default = []
-# KodamaEmbed embedding and reranking models, on the processor or a GPU.
-kodama-embed = ["dep:kodamaembed"]
+# KodamaEmbed embedding and reranking models, on the processor or a GPU; every core hashes
+# their weights into the model identity.
+kodama-embed = ["dep:kodamaembed", "blake3/rayon"]
