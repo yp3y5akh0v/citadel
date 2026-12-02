@@ -8,13 +8,13 @@
 <div class="shell">
   <section class="dl-hero">
     <div>
-      <div class="kicker">Integrations / Citadel 2.2</div>
+      <div class="kicker">Integrations / {{ release.tag }}</div>
       <h1>Encrypted memory for <em>your framework</em>.</h1>
       <p class="sub">Framework-specific adapters for storage, sessions, and retrieval. Each requires an explicit embedder; search behavior and filters follow the adapter's interface.</p>
     </div>
     <aside class="card">
       <div class="row"><span class="k">frameworks</span><span class="v">{{ adapters | length }}</span></div>
-      <div class="row"><span class="k">2.2 core requirement</span><span class="v">citadeldb &gt;=2.2,&lt;3</span></div>
+      <div class="row"><span class="k">core requirement</span><span class="v">citadeldb {{ config.extra.adapter_core }}</span></div>
       <div class="row"><span class="k">embedder</span><span class="v">explicitly supplied</span></div>
       <div class="row"><span class="k">storage</span><span class="v">encrypted at rest</span></div>
     </aside>
@@ -24,7 +24,7 @@
     <div class="sec-head">
       <div class="eyebrow">Agent frameworks</div>
       <h2>Choose an adapter.</h2>
-      <p>Setup examples and supported operations are documented per package. The 2.2 APIs are available in the source tree; PyPI lists published versions.</p>
+      <p>Setup examples and supported operations are documented per package. PyPI lists published versions.</p>
     </div>
     <div class="bindings">
       {% for adapter in adapters %}

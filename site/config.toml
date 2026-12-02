@@ -25,6 +25,7 @@ locomo_ceiling = "94.5"
 longmemeval = "86.2"
 benchmarks = 59
 mcp_tools = 15
+adapter_core = ">=3.0,<4"
 
 adapters = [
   ["LangGraph", "BaseStore", "langgraph", "Namespace and keyed-item storage, TTL, and multi-field vector search."],
