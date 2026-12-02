@@ -16,6 +16,19 @@ fn run_session(requests: &str) -> Vec<Value> {
     )
 }
 
+/// A file of the repository around this crate; `None` in the published crate, which omits it.
+fn repository_file(path: &str) -> Option<String> {
+    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    // `cargo package` writes `Cargo.toml.orig`, so only the published crate has one.
+    if crate_dir.join("Cargo.toml.orig").exists() {
+        return None;
+    }
+    let path = crate_dir.join("../..").join(path);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    Some(text)
+}
+
 #[test]
 fn serving_without_an_embedder_is_refused_before_the_database_is_opened() {
     let dir = tempfile::tempdir().unwrap();
@@ -192,9 +205,8 @@ fn mock_reuses_an_existing_regions_persisted_vector_shape() {
 
 #[test]
 fn registry_manifest_requires_the_cli_embedder_argument() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server.json");
-    let Ok(source) = std::fs::read_to_string(path) else {
-        return; // The workspace manifest is intentionally outside the published crate.
+    let Some(source) = repository_file("server.json") else {
+        return;
     };
     let manifest: Value = serde_json::from_str(&source).unwrap();
     let arguments = manifest["packages"][0]["packageArguments"]
@@ -211,9 +223,8 @@ fn registry_manifest_requires_the_cli_embedder_argument() {
 #[cfg(feature = "hub")]
 #[test]
 fn plugin_launch_arguments_are_accepted_up_to_model_loading() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin/.mcp.json");
-    let Ok(source) = std::fs::read_to_string(path) else {
-        return; // The plugin is intentionally outside the published crate.
+    let Some(source) = repository_file("plugin/.mcp.json") else {
+        return;
     };
     let manifest: Value = serde_json::from_str(&source).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -251,10 +262,8 @@ fn plugin_launch_arguments_are_accepted_up_to_model_loading() {
 
 #[test]
 fn plugin_skill_names_only_tools_the_server_serves() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../plugin/skills/encrypted-memory/SKILL.md");
-    let Ok(skill) = std::fs::read_to_string(path) else {
-        return; // The plugin is intentionally outside the published crate.
+    let Some(skill) = repository_file("plugin/skills/encrypted-memory/SKILL.md") else {
+        return;
     };
     let responses = run_session(concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"stdio-test","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#,
@@ -278,6 +287,15 @@ fn plugin_skill_names_only_tools_the_server_serves() {
             "the skill names `{tool}`, which the server does not serve"
         );
     }
+}
+
+#[test]
+fn plugin_manifest_carries_the_release_version() {
+    let Some(source) = repository_file("plugin/.claude-plugin/plugin.json") else {
+        return;
+    };
+    let manifest: Value = serde_json::from_str(&source).unwrap();
+    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
 }
 
 #[cfg(feature = "kodama-embed")]
