@@ -3170,9 +3170,9 @@ dependencies = [
 
 [[package]]
 name = "kodamaembed"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "257f65b922f6c56ba7cc93e290c5309d0374d737f0034862e5694a87f4794d79"
+checksum = "63f98cfac6502d87ed46d1f0a3a09b4970c68d98d3fbec2a1fffd3bd0b11c9e7"
 dependencies = [
  "half",
  "kodamaembed-cpu",
@@ -3190,9 +3190,9 @@ dependencies = [
 
 [[package]]
 name = "kodamaembed-cpu"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1294de997b3b7a2ed458a31402f604f4dbd208432155375f5ff0441cc2ad5b09"
+checksum = "66d0fefb593c699a008c3b6d4743ef3256355fac6d6a5542d34e0791a199420c"
 dependencies = [
  "half",
  "kodamaembed-model",
@@ -3201,9 +3201,9 @@ dependencies = [
 
 [[package]]
 name = "kodamaembed-cuda"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2ba34c6a67822688c8f5efa6a92564102dc52c7c268993a131c97b7592effd7"
+checksum = "3a735189ab9925e346afa7c745caa5cf82aa5fffee80c2ca3d6297a150d01fce"
 dependencies = [
  "half",
  "kodamaembed-model",
@@ -3212,15 +3212,15 @@ dependencies = [
 
 [[package]]
 name = "kodamaembed-model"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0591eabcbb0025f3bbf34405f5d682b6c8b346fdb1266a9e6b69c8d1b0dcc5a"
+checksum = "5ecb27b3851acd43f12c941c42afa3c794dcd9d22823d0d90b756c84e624f8a8"
 
 [[package]]
 name = "kodamaembed-vulkan"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "582aa9bcf1d1519c334a67c3b00fec31467bca99b31bdae03d4c50a6f7e8eff6"
+checksum = "5ae1071a5125253e409cd0dc8a28582c232d189414fd8b8054bae617e1f40548"
 dependencies = [
  "ash",
  "half",
@@ -5650,7 +5650,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",

@@ -1,4 +1,6 @@
 #[cfg(feature = "hub")]
+use citadel_mem::ModelFile;
+#[cfg(feature = "hub")]
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +50,9 @@ pub(super) struct SnapshotSpec {
 #[derive(Debug)]
 #[cfg(feature = "hub")]
 pub(super) struct ModelArtifacts {
-    pub(super) config: Vec<u8>,
-    pub(super) tokenizer: Vec<u8>,
-    pub(super) weights: Vec<u8>,
+    pub(super) config: ModelFile<'static>,
+    pub(super) tokenizer: ModelFile<'static>,
+    pub(super) weights: ModelFile<'static>,
     pub(super) dir: PathBuf,
 }
 
@@ -233,6 +235,7 @@ pub(super) fn reranker_snapshot(name: &str) -> Option<&'static SnapshotSpec> {
 #[cfg(feature = "hub")]
 mod hub {
     use super::{ArtifactSpec, ModelArtifacts, SnapshotSpec};
+    use citadel_mem::ModelFile;
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
@@ -760,25 +763,24 @@ mod hub {
         )
     }
 
+    /// The file, whose SHA-256 was computed as it was read and is not computed again to load it.
     fn read_validated_artifact(
         dir: &Path,
         expected: &ArtifactSpec,
         recorded: &ManifestArtifact,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<ModelFile<'static>, String> {
         let path = dir.join(expected.name);
-        let bytes = fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
-        let size = u64::try_from(bytes.len())
+        let file =
+            ModelFile::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+        let size = u64::try_from(file.bytes().len())
             .map_err(|_| format!("file size does not fit u64 for {}", path.display()))?;
-        let mut sha256 = Sha256::new();
-        sha256.update(&bytes);
-        let actual_sha256 = hex_lower(&sha256.finalize());
         // On every core: the weights are over a gigabyte, and the digest is the same.
         let actual_blake3 = blake3::Hasher::new()
-            .update_rayon(&bytes)
+            .update_rayon(file.bytes())
             .finalize()
             .to_hex();
-        validate_hashes(expected, recorded, size, &actual_sha256, &actual_blake3)?;
-        Ok(bytes)
+        validate_hashes(expected, recorded, size, &file.sha256(), &actual_blake3)?;
+        Ok(file)
     }
 
     fn validate_hashes(
@@ -974,9 +976,9 @@ mod hub {
             assert_eq!(urls.lock().unwrap().len(), 3);
 
             let loaded = load_snapshot(temp.path(), &TEST_SPEC).unwrap();
-            assert_eq!(loaded.config, TEST_CONFIG);
-            assert_eq!(loaded.tokenizer, TEST_TOKENIZER);
-            assert_eq!(loaded.weights, TEST_WEIGHTS);
+            assert_eq!(loaded.config.bytes(), TEST_CONFIG);
+            assert_eq!(loaded.tokenizer.bytes(), TEST_TOKENIZER);
+            assert_eq!(loaded.weights.bytes(), TEST_WEIGHTS);
             assert_eq!(loaded.dir, final_dir);
         }
 
