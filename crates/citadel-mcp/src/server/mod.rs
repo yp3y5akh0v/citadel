@@ -1,6 +1,6 @@
 //! Hand-rolled synchronous MCP server: newline-delimited JSON-RPC 2.0 over stdio plus
 //! the method router. Only protocol messages go to stdout (diagnostics to stderr); one
-//! trusted local client at a time. [`dispatch`] is the pure router, [`serve_stdio`] the IO loop.
+//! trusted local client per session. [`dispatch`] is the pure router, [`serve_stdio`] the IO loop.
 
 mod memory;
 mod resource;
@@ -107,12 +107,67 @@ pub(crate) fn serve_stdio_with_policy(
     stdio::serve(
         mem,
         region,
+        policy(allow_protected_memory_erasure, tool_rate_limit_per_minute),
+    )
+}
+
+/// One client session over any pair of streams, under the policy stdio serves with.
+pub(crate) fn serve_streams_with_policy<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    mem: Arc<MemoryEngine>,
+    region: &str,
+    allow_protected_memory_erasure: bool,
+    tool_rate_limit_per_minute: u32,
+    drain: Option<&'static std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()>
+where
+    R: std::io::BufRead,
+    W: std::io::Write + Send,
+{
+    stdio::serve_streams(
+        reader,
+        writer,
+        mem,
+        region,
         stdio::Options {
-            allow_protected_memory_erasure,
-            tool_rate_limit_per_minute,
-            ..stdio::Options::default()
+            drain,
+            ..policy(allow_protected_memory_erasure, tool_rate_limit_per_minute)
         },
     )
+}
+
+/// Whether a request may be sent again when its first answer never arrived.
+pub(crate) fn repeatable(request: &Value) -> bool {
+    if request.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return true;
+    }
+    let params = request.get("params");
+    let arguments = params.and_then(|params| params.get("arguments"));
+    let keyed = |atom: &Value| atom.get("idempotency_key").is_some_and(Value::is_string);
+    match params
+        .and_then(|params| params.get("name"))
+        .and_then(Value::as_str)
+    {
+        Some("mem_remember") => arguments.is_some_and(keyed),
+        Some("mem_remember_batch") => arguments
+            .and_then(|arguments| arguments.get("atoms"))
+            .and_then(Value::as_array)
+            .is_some_and(|atoms| atoms.iter().all(keyed)),
+        // A name the server does not know is answered with the same error every time.
+        Some(name) => registry()
+            .get(name)
+            .is_none_or(|tool| tool.definition().annotations.idempotent_hint == Some(true)),
+        None => true,
+    }
+}
+
+fn policy(allow_protected_memory_erasure: bool, tool_rate_limit_per_minute: u32) -> stdio::Options {
+    stdio::Options {
+        allow_protected_memory_erasure,
+        tool_rate_limit_per_minute,
+        ..stdio::Options::default()
+    }
 }
 
 /// Parse one line and dispatch it; an unparseable line yields a parse-error response.

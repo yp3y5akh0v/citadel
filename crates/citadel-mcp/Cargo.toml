@@ -28,6 +28,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 rustc-hash = { workspace = true }
 zeroize = { workspace = true }
+snow = { workspace = true }
 blake3 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 # sync HTTPS (rustls, no tokio) for the `hub` pull subcommand.

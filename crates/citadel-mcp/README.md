@@ -81,6 +81,19 @@ The `citadeldb-mcp` binary reads the passphrase from `CITADEL_KEY` and serves on
 that region; the database remains encrypted at rest. Erasure does not revoke plaintext
 exports or keys retained in pre-erasure backups or snapshots.
 
+Several `citadeldb-mcp` processes can serve one vault, so every client session reaches the
+same memory. The first process holds the vault and loads the models. Each later process
+joins it over an encrypted loopback channel once both have proved the same passphrase, and
+loads no models. Every process must be started with the same `--region`, `--region-mode`,
+`--embedder`, `--reranker`, `--precision`, `--tool-rate-limit` and erasure opt-in, and be the
+same version.
+
+A holder that exits first answers every request it was sent. One of the joined processes
+then takes the vault over and loads the models, and every session continues without a new
+handshake. When a holder is killed instead, a waiting request that is safe to repeat is sent
+again: reads, idempotent tools, and `mem_remember` or `mem_remember_batch` calls that carry
+idempotency keys.
+
 Every server invocation must select an embedder. The
 [KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed) embedder and reranker are compiled
 into the standalone server's default build, the `citadeldb-mcp` Python package and the

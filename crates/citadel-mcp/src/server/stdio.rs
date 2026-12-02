@@ -39,6 +39,8 @@ pub(super) struct Options {
     pub max_frame_bytes: usize,
     pub tool_rate_limit_per_minute: u32,
     pub allow_protected_memory_erasure: bool,
+    /// True when this process, not the client, ended the input: requests already read finish.
+    pub drain: Option<&'static AtomicBool>,
 }
 
 impl Default for Options {
@@ -47,6 +49,7 @@ impl Default for Options {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             tool_rate_limit_per_minute: DEFAULT_TOOL_RATE_LIMIT_PER_MINUTE,
             allow_protected_memory_erasure: false,
+            drain: None,
         }
     }
 }
@@ -59,13 +62,26 @@ struct ExecutionContext {
 
 pub(super) fn serve(mem: Arc<MemoryEngine>, region: &str, options: Options) -> io::Result<()> {
     let stdin = io::stdin();
-    let mut reader = stdin.lock();
     // `Stdout` is movable to the scoped worker; the shared writer still makes each
     // JSON-RPC line and flush one indivisible transport operation.
-    let mut writer = io::stdout();
+    serve_streams(&mut stdin.lock(), &mut io::stdout(), mem, region, options)
+}
+
+/// One client session over any pair of streams, routed like stdio.
+pub(super) fn serve_streams<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    mem: Arc<MemoryEngine>,
+    region: &str,
+    options: Options,
+) -> io::Result<()>
+where
+    R: BufRead,
+    W: Write + Send,
+{
     serve_io(
-        &mut reader,
-        &mut writer,
+        reader,
+        writer,
         mem,
         region,
         options,
@@ -1156,7 +1172,12 @@ where
             &pending_bytes,
             options.max_frame_bytes,
         );
-        registry.cancel_all();
+        if !options
+            .drain
+            .is_some_and(|drain| drain.load(Ordering::Acquire))
+        {
+            registry.cancel_all();
+        }
         drop(sender);
         drop(outbound);
 
@@ -1199,6 +1220,7 @@ mod tests {
             max_frame_bytes: 1024,
             tool_rate_limit_per_minute: rate,
             allow_protected_memory_erasure: false,
+            drain: None,
         }
     }
 
