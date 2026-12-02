@@ -3,7 +3,7 @@
     "memory": {
       "command": "uvx",
       "args": [
-        "--from", "citadeldb-mcp>=3.0,<4", "citadeldb-mcp",
+        "--from", "citadeldb-mcp>=3.1,<4", "citadeldb-mcp",
         "--db", "${user_config.folder}/memory.cdl",
         "--embedder", "e5-large",
         "--reranker", "ms-marco-minilm"
