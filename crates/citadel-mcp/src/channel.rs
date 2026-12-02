@@ -4,10 +4,12 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use citadel::core::{ARGON2_SALT_SIZE, KEY_SIZE};
-use citadel::Argon2Profile;
+use citadel::core::{ARGON2_SALT_SIZE, KEY_SIZE, MAC_SIZE};
+use citadel::crypto::mac::{hmac_sha256, verify_hmac_sha256};
+use citadel::io::durable::read_regular_file_exact;
+use citadel::KdfAlgorithm;
 use snow::StatelessTransportState;
 use zeroize::Zeroizing;
 
@@ -15,10 +17,19 @@ use zeroize::Zeroizing;
 const NOISE_PATTERN: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
 const PROLOGUE: &[u8] = b"citadeldb-mcp shared serving 1";
 const SIDECAR_SUFFIX: &str = ".citadel-serve";
+/// The sidecar: the port, the key derivation and its salt, then the seal over the port.
+const KDF_AT: usize = 2;
+const SALT_AT: usize = KDF_AT + Kdf::SIZE;
+const SEAL_AT: usize = SALT_AT + ARGON2_SALT_SIZE;
+const SIDECAR_SIZE: usize = SEAL_AT + MAC_SIZE;
 const MAX_FRAME: usize = 65535;
 const TAG: usize = 16;
 const MAX_PAYLOAD: usize = MAX_FRAME - TAG;
+/// Each handshake message is one public key and one tag.
+pub(crate) const MAX_HANDSHAKE_FRAME: usize = 96;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A joining process speaks first and at once; a silent connection is not one.
+pub(crate) const OPENING_TIMEOUT: Duration = Duration::from_secs(2);
 /// A holder answers once its models are loaded, which can take longer than a handshake.
 const HOLDER_WAIT: Duration = Duration::from_secs(120);
 
@@ -30,11 +41,10 @@ pub(crate) enum ConnectError {
     Refused(String),
 }
 
-/// Where the process that holds a vault accepts the others, published beside the vault.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Where the process that holds a vault accepts the others, and the key they prove to it.
 pub(crate) struct Endpoint {
     pub port: u16,
-    pub salt: [u8; ARGON2_SALT_SIZE],
+    pub key: Zeroizing<[u8; KEY_SIZE]>,
 }
 
 impl Endpoint {
@@ -42,30 +52,50 @@ impl Endpoint {
         PathBuf::from(format!("{db}{SIDECAR_SUFFIX}"))
     }
 
-    /// Replace the sidecar in one step, so a reader never sees half of it.
-    pub fn publish(&self, db: &str) -> io::Result<()> {
-        let path = Self::path(db);
+    /// Publish `port` beside the vault, sealed with `passphrase` under a fresh salt. The salt is
+    /// half of the channel key, so only the owner may read the file; it is replaced in one step.
+    pub fn publish(db: &str, port: u16, passphrase: &[u8], kdf: Kdf) -> io::Result<Self> {
+        let salt = citadel::crypto::kdf::generate_salt();
+        let secret = Secret::derive(passphrase, &salt, kdf).map_err(io::Error::other)?;
+        let mut sidecar = [0u8; SIDECAR_SIZE];
+        sidecar[..KDF_AT].copy_from_slice(&port.to_le_bytes());
+        sidecar[KDF_AT..SALT_AT].copy_from_slice(&kdf.encode());
+        sidecar[SALT_AT..SEAL_AT].copy_from_slice(&salt);
+        sidecar[SEAL_AT..].copy_from_slice(&secret.seal(port));
+
         let staged = PathBuf::from(format!("{db}{SIDECAR_SUFFIX}.tmp"));
-        let salt: String = self.salt.iter().map(|byte| format!("{byte:02x}")).collect();
-        std::fs::write(&staged, format!("{} {salt}\n", self.port))?;
-        std::fs::rename(&staged, path)
+        // Never written through whatever a crashed or hostile process left at this name.
+        let _ = std::fs::remove_file(&staged);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(&staged)?.write_all(&sidecar)?;
+        std::fs::rename(&staged, Self::path(db))?;
+        Ok(Self {
+            port,
+            key: secret.channel_key(),
+        })
     }
 
-    /// `None` when no process has published one, or when the file is not an endpoint.
-    pub fn read(db: &str) -> Option<Self> {
-        let text = std::fs::read_to_string(Self::path(db)).ok()?;
-        let (port, salt_hex) = text.trim().split_once(' ')?;
-        let mut salt = [0u8; ARGON2_SALT_SIZE];
-        if salt_hex.len() != 2 * salt.len() || !salt_hex.is_ascii() {
-            return None;
+    /// `None` when no process has published one. A sidecar that `passphrase` did not seal is an
+    /// error: the key is never shown to a listener that anyone could have named there.
+    pub fn read(db: &str, passphrase: &[u8]) -> Result<Option<Self>, String> {
+        let Ok((sidecar, _)) = read_regular_file_exact::<SIDECAR_SIZE>(&Self::path(db)) else {
+            return Ok(None);
+        };
+        let Some(kdf) = Kdf::decode(&field(&sidecar, KDF_AT)) else {
+            return Ok(None);
+        };
+        let port = u16::from_le_bytes(field(&sidecar, 0));
+        let secret = Secret::derive(passphrase, &field(&sidecar, SALT_AT), kdf)?;
+        if !secret.seals(port, &field(&sidecar, SEAL_AT)) {
+            return Err(WRONG_KEY.to_string());
         }
-        for (byte, pair) in salt.iter_mut().zip(salt_hex.as_bytes().chunks(2)) {
-            *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-        }
-        Some(Self {
-            port: port.parse().ok()?,
-            salt,
-        })
+        Ok(Some(Self {
+            port,
+            key: secret.channel_key(),
+        }))
     }
 
     pub fn withdraw(db: &str) {
@@ -73,13 +103,87 @@ impl Endpoint {
     }
 }
 
-/// The channel key: only a process that holds the passphrase and can read the sidecar derives it.
-pub(crate) fn channel_key(
-    passphrase: &[u8],
-    salt: &[u8; ARGON2_SALT_SIZE],
-) -> Result<Zeroizing<[u8; KEY_SIZE]>, String> {
-    citadel::crypto::kdf::derive_mk_with_profile(passphrase, salt, Argon2Profile::Iot)
-        .map_err(|error| format!("derive the channel key: {error}"))
+/// The key derivation of a vault. Its endpoint asks the same work of a passphrase, so nothing
+/// in the sidecar or on the channel is cheaper to guess against than the vault's own key file.
+#[derive(Clone, Copy)]
+pub(crate) struct Kdf {
+    algorithm: KdfAlgorithm,
+    /// Argon2's memory, time and parallelism; PBKDF2 reads the first as its iterations.
+    costs: [u32; 3],
+}
+
+impl Kdf {
+    /// The algorithm's byte, then each cost where `COSTS_AT` says.
+    const SIZE: usize = 13;
+    const COSTS_AT: [usize; 3] = [1, 5, 9];
+
+    pub fn of(vault: &citadel::Database) -> Self {
+        let key_file = vault.key_file();
+        Self {
+            algorithm: key_file.kdf,
+            costs: [
+                key_file.kdf_m_cost,
+                key_file.kdf_t_cost,
+                key_file.kdf_p_cost,
+            ],
+        }
+    }
+
+    fn encode(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0u8; Self::SIZE];
+        bytes[0] = self.algorithm as u8;
+        for (at, cost) in Self::COSTS_AT.into_iter().zip(self.costs) {
+            bytes[at..at + 4].copy_from_slice(&cost.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// `None` for an algorithm this version does not know.
+    fn decode(bytes: &[u8; Self::SIZE]) -> Option<Self> {
+        Some(Self {
+            algorithm: KdfAlgorithm::from_u8(bytes[0])?,
+            costs: Self::COSTS_AT.map(|at| u32::from_le_bytes(field(bytes, at))),
+        })
+    }
+}
+
+/// The `N` bytes of `record` from `at` on.
+fn field<const N: usize>(record: &[u8], at: usize) -> [u8; N] {
+    let mut bytes = [0u8; N];
+    bytes.copy_from_slice(&record[at..at + N]);
+    bytes
+}
+
+/// What the passphrase and a sidecar's salt give: the seal of that sidecar and the channel key.
+struct Secret(Zeroizing<[u8; KEY_SIZE]>);
+
+impl Secret {
+    /// Fails for costs the engine refuses, which a sidecar that nobody sealed may ask.
+    fn derive(passphrase: &[u8], salt: &[u8; ARGON2_SALT_SIZE], kdf: Kdf) -> Result<Self, String> {
+        let [memory, time, parallelism] = kdf.costs;
+        citadel::crypto::kdf::derive_mk(kdf.algorithm, passphrase, salt, memory, time, parallelism)
+            .map(Self)
+            .map_err(|error| format!("derive the channel key: {error}"))
+    }
+
+    /// Proves that a process holding the passphrase published `port`.
+    fn seal(&self, port: u16) -> [u8; MAC_SIZE] {
+        hmac_sha256(&*self.0, &sealed(port))
+    }
+
+    fn seals(&self, port: u16, seal: &[u8; MAC_SIZE]) -> bool {
+        verify_hmac_sha256(&*self.0, &sealed(port), seal)
+    }
+
+    /// The key both ends of the channel prove to each other.
+    fn channel_key(&self) -> Zeroizing<[u8; KEY_SIZE]> {
+        Zeroizing::new(hmac_sha256(&*self.0, b"channel"))
+    }
+}
+
+/// What a seal covers; nothing else the secret authenticates starts like it.
+fn sealed(port: u16) -> Vec<u8> {
+    [b"endpoint".as_slice(), &port.to_le_bytes()].concat()
 }
 
 /// Reach the holder at `port` and prove `key` to it.
@@ -101,10 +205,8 @@ fn initiate(mut stream: TcpStream, key: &[u8; KEY_SIZE]) -> Result<(Reader, Writ
             .map_err(|error| format!("start the channel: {error}"))?;
         write_frame(stream, &buffer[..length]).map_err(|error| error.to_string())?;
         // A holder drops the connection of a process whose key it cannot verify.
-        let reply = read_frame(stream)
-            .ok()
-            .flatten()
-            .ok_or_else(|| WRONG_KEY.to_string())?;
+        let reply = read_handshake(stream, Instant::now() + HOLDER_WAIT)
+            .map_err(|_| WRONG_KEY.to_string())?;
         handshake
             .read_message(&reply, &mut buffer)
             .map_err(|_| WRONG_KEY.to_string())?;
@@ -115,9 +217,10 @@ fn initiate(mut stream: TcpStream, key: &[u8; KEY_SIZE]) -> Result<(Reader, Writ
     split(stream, noise)
 }
 
-/// Answer one process that reached this holder; it must prove `key`.
-pub(crate) fn accept(
+/// Answer a process whose opening message the holder has read; it must have made it with `key`.
+pub(crate) fn answer(
     mut stream: TcpStream,
+    opening: &[u8],
     key: &[u8; KEY_SIZE],
 ) -> Result<(Reader, Writer), String> {
     let mut handshake = builder(key)?
@@ -125,11 +228,8 @@ pub(crate) fn accept(
         .map_err(|error| format!("start the channel: {error}"))?;
     let mut buffer = [0u8; MAX_FRAME];
     let noise = with_handshake_timeout(&mut stream, HANDSHAKE_TIMEOUT, |stream| {
-        let opening = read_frame(stream)
-            .map_err(|error| error.to_string())?
-            .ok_or("the other process closed the channel")?;
         handshake
-            .read_message(&opening, &mut buffer)
+            .read_message(opening, &mut buffer)
             .map_err(|_| WRONG_KEY.to_string())?;
         let length = handshake
             .write_message(&[], &mut buffer)
@@ -187,6 +287,44 @@ fn split(stream: TcpStream, noise: StatelessTransportState) -> Result<(Reader, W
             nonce: 0,
         },
     ))
+}
+
+/// One handshake message, read against a deadline for the whole of it: sending a byte at a
+/// time gains no time, and a length no handshake has is refused before it is waited for.
+fn read_handshake(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, String> {
+    let mut length = [0u8; 2];
+    read_by(stream, &mut length, deadline)?;
+    let length = usize::from(u16::from_le_bytes(length));
+    if length > MAX_HANDSHAKE_FRAME {
+        return Err("the other process sent no handshake".to_string());
+    }
+    let mut frame = vec![0u8; length];
+    read_by(stream, &mut frame, deadline)?;
+    Ok(frame)
+}
+
+fn read_by(stream: &mut TcpStream, buffer: &mut [u8], deadline: Instant) -> Result<(), String> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("the other process did not finish its handshake in time".to_string());
+        }
+        stream
+            .set_read_timeout(Some(left))
+            .map_err(|error| error.to_string())?;
+        match stream.read(&mut buffer[filled..]) {
+            Ok(0) => return Err("the other process closed the channel".to_string()),
+            Ok(read) => filled += read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
 }
 
 fn write_frame(stream: &mut TcpStream, frame: &[u8]) -> io::Result<()> {
@@ -282,6 +420,12 @@ mod tests {
 
     type Joined<E> = Result<(Reader, Writer), E>;
 
+    /// The responder's side as one blocking call: read the opening, then answer it.
+    fn accept(mut stream: TcpStream, key: &[u8; KEY_SIZE]) -> Joined<String> {
+        let opening = read_handshake(&mut stream, Instant::now() + OPENING_TIMEOUT)?;
+        answer(stream, &opening, key)
+    }
+
     fn pair(
         holder_key: [u8; KEY_SIZE],
         relay_key: [u8; KEY_SIZE],
@@ -345,6 +489,47 @@ mod tests {
     }
 
     #[test]
+    fn an_opening_sent_a_byte_at_a_time_is_cut_off_at_the_deadline() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut slow = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+                for byte in [48u8, 0, 1, 2, 3, 4] {
+                    if slow.write_all(&[byte]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            });
+            let started = Instant::now();
+            let refused = accept(listener.accept().unwrap().0, &[7; KEY_SIZE]);
+            assert!(refused.is_err());
+            assert!(
+                started.elapsed() < OPENING_TIMEOUT + Duration::from_millis(700),
+                "each byte restarted the wait: {:?}",
+                started.elapsed()
+            );
+        });
+    }
+
+    #[test]
+    fn an_opening_longer_than_a_handshake_is_refused_unread() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut peer = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        peer.write_all(&u16::MAX.to_le_bytes()).unwrap();
+
+        let started = Instant::now();
+        let refused = accept(listener.accept().unwrap().0, &[7; KEY_SIZE]);
+        assert_eq!(
+            refused.err().unwrap(),
+            "the other process sent no handshake"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn a_tampered_frame_ends_the_read_with_an_error() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -362,40 +547,114 @@ mod tests {
         });
     }
 
-    #[test]
-    fn the_sidecar_round_trips_and_garbage_reads_as_absent() {
+    /// A vault path in a fresh folder, with the folder that keeps it alive.
+    fn vault() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("memory.cdl");
-        let db = db.to_str().unwrap();
-        assert_eq!(Endpoint::read(db), None);
+        let db = dir.path().join("memory.cdl").to_str().unwrap().to_owned();
+        (dir, db)
+    }
 
-        let endpoint = Endpoint {
-            port: 51234,
-            salt: std::array::from_fn(|index| index as u8 * 17),
-        };
-        endpoint.publish(db).unwrap();
-        assert_eq!(Endpoint::read(db), Some(endpoint));
+    /// A key derivation light enough for a test.
+    const LIGHT: Kdf = Kdf {
+        algorithm: KdfAlgorithm::Argon2id,
+        costs: [32, 1, 1],
+    };
 
-        std::fs::write(Endpoint::path(db), "not an endpoint").unwrap();
-        assert_eq!(Endpoint::read(db), None);
-        Endpoint::withdraw(db);
-        assert!(!Endpoint::path(db).exists());
+    #[test]
+    fn an_endpoint_gives_its_key_only_to_the_passphrase_that_sealed_it() {
+        let (_dir, db) = vault();
+        assert!(Endpoint::read(&db, b"passphrase").unwrap().is_none());
+
+        let published = Endpoint::publish(&db, 51234, b"passphrase", LIGHT).unwrap();
+        let read = Endpoint::read(&db, b"passphrase").unwrap().unwrap();
+        assert_eq!((read.port, *read.key), (51234, *published.key));
+        assert_eq!(Endpoint::read(&db, b"other").err().unwrap(), WRONG_KEY);
+
+        let again = Endpoint::publish(&db, 51234, b"passphrase", LIGHT).unwrap();
+        assert_ne!(
+            *again.key, *published.key,
+            "every endpoint has its own salt"
+        );
+        Endpoint::withdraw(&db);
+        assert!(!Endpoint::path(&db).exists());
     }
 
     #[test]
-    fn the_channel_key_depends_on_the_passphrase_and_on_the_salt() {
-        let key = channel_key(b"passphrase", &[1; ARGON2_SALT_SIZE]).unwrap();
-        assert_eq!(
-            *key,
-            *channel_key(b"passphrase", &[1; ARGON2_SALT_SIZE]).unwrap()
-        );
+    fn a_seal_covers_the_port_the_key_derivation_and_the_salt() {
+        let (_dir, db) = vault();
+        Endpoint::publish(&db, 51234, b"passphrase", LIGHT).unwrap();
+        let sealed = std::fs::read(Endpoint::path(&db)).unwrap();
+        assert_eq!(sealed.len(), SIDECAR_SIZE);
+
+        for moved in [0, KDF_AT + 1, SALT_AT, SEAL_AT] {
+            let mut sidecar = sealed.clone();
+            sidecar[moved] ^= 1;
+            std::fs::write(Endpoint::path(&db), sidecar).unwrap();
+            assert_eq!(
+                Endpoint::read(&db, b"passphrase").err().unwrap(),
+                WRONG_KEY,
+                "byte {moved}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_endpoint_asks_the_work_it_was_published_with() {
+        let (_dir, db) = vault();
+        let heavier = Kdf {
+            costs: [64, 2, 1],
+            ..LIGHT
+        };
+        let published = Endpoint::publish(&db, 51234, b"passphrase", heavier).unwrap();
+        let mut sidecar = std::fs::read(Endpoint::path(&db)).unwrap();
+        assert_eq!(sidecar[KDF_AT..SALT_AT], heavier.encode());
+        let read = Endpoint::read(&db, b"passphrase").unwrap().unwrap();
+        assert_eq!(*read.key, *published.key);
+
+        let key = |kdf| {
+            let secret = Secret::derive(b"passphrase", &[1; ARGON2_SALT_SIZE], kdf).unwrap();
+            *secret.channel_key()
+        };
         assert_ne!(
-            *key,
-            *channel_key(b"passphrase", &[2; ARGON2_SALT_SIZE]).unwrap()
+            key(LIGHT),
+            key(heavier),
+            "the work asked is part of the key"
         );
-        assert_ne!(
-            *key,
-            *channel_key(b"other", &[1; ARGON2_SALT_SIZE]).unwrap()
+
+        sidecar[KDF_AT] = 7;
+        std::fs::write(Endpoint::path(&db), &sidecar).unwrap();
+        assert!(
+            Endpoint::read(&db, b"passphrase").unwrap().is_none(),
+            "a derivation this version does not know"
         );
+
+        sidecar[KDF_AT] = KdfAlgorithm::Argon2id as u8;
+        sidecar[KDF_AT + 5] = citadel::core::ARGON2_MAX_T_COST as u8 + 1;
+        std::fs::write(Endpoint::path(&db), &sidecar).unwrap();
+        let refused = Endpoint::read(&db, b"passphrase").err().unwrap();
+        assert!(refused.contains("time cost too high"), "{refused}");
+    }
+
+    #[test]
+    fn only_a_regular_file_of_the_sidecars_size_is_an_endpoint() {
+        let (_dir, db) = vault();
+        std::fs::write(Endpoint::path(&db), "not an endpoint").unwrap();
+        assert!(Endpoint::read(&db, b"passphrase").unwrap().is_none());
+        Endpoint::withdraw(&db);
+
+        std::fs::create_dir(Endpoint::path(&db)).unwrap();
+        assert!(Endpoint::read(&db, b"passphrase").unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_endpoint_is_not_one() {
+        let (_dir, db) = vault();
+        let (_elsewhere, other) = vault();
+        Endpoint::publish(&other, 51234, b"passphrase", LIGHT).unwrap();
+        assert!(Endpoint::read(&other, b"passphrase").unwrap().is_some());
+
+        std::os::unix::fs::symlink(Endpoint::path(&other), Endpoint::path(&db)).unwrap();
+        assert!(Endpoint::read(&db, b"passphrase").unwrap().is_none());
     }
 }

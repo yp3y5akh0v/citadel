@@ -169,9 +169,8 @@ fn backend(
             }
         }
         locked = false;
-        if let Some(endpoint) = Endpoint::read(db) {
-            let key = channel::channel_key(passphrase, &endpoint.salt)?;
-            match channel::connect(endpoint.port, &key) {
+        if let Some(endpoint) = Endpoint::read(db, passphrase)? {
+            match channel::connect(endpoint.port, &endpoint.key) {
                 Ok((reader, writer)) => {
                     let backend = remote(reader, writer, terms)?;
                     eprintln!("citadeldb-mcp: joined the process that serves {db}");

@@ -229,7 +229,7 @@ fn hold(
         let Some(database) = open_existing(config, key.as_bytes())? else {
             return Ok(None);
         };
-        listening = Some(Listening::open(&config.db, key.as_bytes())?);
+        listening = Some(Listening::open(&config.db, key.as_bytes(), &database)?);
         Some(database)
     } else {
         None
@@ -271,7 +271,7 @@ fn hold(
     };
     let listening = match listening {
         Some(listening) => listening,
-        None => Listening::open(&config.db, key.as_bytes())?,
+        None => Listening::open(&config.db, key.as_bytes(), &db)?,
     };
 
     let mem = MemoryEngine::open(Arc::new(db)).map_err(|e| format!("open memory engine: {e}"))?;
