@@ -8,6 +8,8 @@ use citadel::{Argon2Profile, DatabaseBuilder};
 use citadel_mem::{Embedder, EmbeddingMetric, MemoryEngine, MockEmbedder};
 use zeroize::Zeroizing;
 
+use crate::holder::{Holding, Listening, Terms};
+
 /// Default mock dimension when the region has no persisted identity.
 const DEFAULT_MOCK_DIM: usize = 256;
 
@@ -182,16 +184,53 @@ pub fn serve_with_config(config: &ServeConfig) -> Result<(), String> {
     if key.is_empty() {
         return Err("CITADEL_KEY must not be empty".to_string());
     }
+    let terms = config.terms();
+    match hold(config, &selection, &key, &terms)? {
+        Some(holding) => {
+            drop(key);
+            let served = crate::server::serve_stdio_with_policy(
+                Arc::clone(&holding.mem),
+                &config.region,
+                config.allow_protected_memory_erasure,
+                config.tool_rate_limit_per_minute,
+            );
+            holding.leave();
+            served.map_err(|e| format!("serve: {e}"))
+        }
+        None => crate::relay::run(&config.db, key.as_bytes(), &terms, &|| {
+            hold(config, &selection, &key, &terms)
+        }),
+    }
+}
+
+/// `None` when another process holds the vault.
+fn open_existing(config: &ServeConfig, key: &[u8]) -> Result<Option<citadel::Database>, String> {
+    match database_builder(config, key).open() {
+        Ok(database) => Ok(Some(database)),
+        Err(citadel::Error::DatabaseLocked) => Ok(None),
+        Err(e) => Err(format!("open database {}: {e}", config.db)),
+    }
+}
+
+/// Open or create the vault, attach the region and share it with later processes; `None`
+/// when another process holds the vault.
+fn hold(
+    config: &ServeConfig,
+    selection: &ModelSelection<'_>,
+    key: &Zeroizing<String>,
+    terms: &Terms,
+) -> Result<Option<Holding>, String> {
     let embedder_name = selection.embedder;
 
     // Authenticate an existing vault before loading potentially large models. For a
     // new path the order is reversed, so a bad model can never leave a vault artifact.
+    let mut listening = None;
     let existing_database = if Path::new(&config.db).exists() {
-        Some(
-            database_builder(config, key.as_bytes())
-                .open()
-                .map_err(|e| format!("open database {}: {e}", config.db))?,
-        )
+        let Some(database) = open_existing(config, key.as_bytes())? else {
+            return Ok(None);
+        };
+        listening = Some(Listening::open(&config.db, key.as_bytes())?);
+        Some(database)
     } else {
         None
     };
@@ -199,7 +238,7 @@ pub fn serve_with_config(config: &ServeConfig) -> Result<(), String> {
     let embedder = if embedder_name == "mock" {
         None
     } else {
-        Some(build_real_embedder(&selection, config)?)
+        Some(build_real_embedder(selection, config)?)
     };
     #[cfg(feature = "kodama-embed")]
     let reranker = selection
@@ -208,11 +247,22 @@ pub fn serve_with_config(config: &ServeConfig) -> Result<(), String> {
         .transpose()?;
     let db = match existing_database {
         Some(database) => database,
-        None => database_builder(config, key.as_bytes())
-            .create()
-            .map_err(|e| format!("open database {}: {e}", config.db))?,
+        None => match database_builder(config, key.as_bytes()).create() {
+            Ok(database) => database,
+            // Another process created the vault while this one loaded its models.
+            Err(_) if Path::new(&config.db).exists() => {
+                let Some(database) = open_existing(config, key.as_bytes())? else {
+                    return Ok(None);
+                };
+                database
+            }
+            Err(e) => return Err(format!("open database {}: {e}", config.db)),
+        },
     };
-    drop(key);
+    let listening = match listening {
+        Some(listening) => listening,
+        None => Listening::open(&config.db, key.as_bytes())?,
+    };
 
     let mem = MemoryEngine::open(Arc::new(db)).map_err(|e| format!("open memory engine: {e}"))?;
     let embedder = match embedder {
@@ -245,13 +295,29 @@ pub fn serve_with_config(config: &ServeConfig) -> Result<(), String> {
         mem.set_reranker(reranker, RerankStrategy::default());
         eprintln!("citadeldb-mcp: reranker={name} (rrf)");
     }
-    crate::server::serve_stdio_with_policy(
-        Arc::new(mem),
-        &config.region,
-        config.allow_protected_memory_erasure,
-        config.tool_rate_limit_per_minute,
-    )
-    .map_err(|e| format!("serve: {e}"))
+    Ok(Some(listening.serve(Arc::new(mem), terms.clone())))
+}
+
+impl ServeConfig {
+    /// The options every process serving one vault must share, named as their flags.
+    fn terms(&self) -> Terms {
+        Terms {
+            region: self.region.clone(),
+            allow_protected_memory_erasure: self.allow_protected_memory_erasure,
+            tool_rate_limit_per_minute: self.tool_rate_limit_per_minute,
+            line: serde_json::json!({
+                "--region": self.region,
+                "--region-mode": if self.encrypted { "encrypted" } else { "plaintext" },
+                "--allow-protected-memory-erasure": self.allow_protected_memory_erasure,
+                "--tool-rate-limit": self.tool_rate_limit_per_minute,
+                "--embedder": self.embedder.trim(),
+                "--reranker": self.reranker.as_deref().map(str::trim),
+                "--precision": self.precision.as_deref().map_or("float", str::trim),
+                "version": env!("CARGO_PKG_VERSION"),
+            })
+            .to_string(),
+        }
+    }
 }
 
 fn database_builder(config: &ServeConfig, key: &[u8]) -> DatabaseBuilder {
