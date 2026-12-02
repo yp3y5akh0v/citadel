@@ -772,7 +772,11 @@ mod hub {
         let mut sha256 = Sha256::new();
         sha256.update(&bytes);
         let actual_sha256 = hex_lower(&sha256.finalize());
-        let actual_blake3 = blake3::hash(&bytes).to_hex();
+        // On every core: the weights are over a gigabyte, and the digest is the same.
+        let actual_blake3 = blake3::Hasher::new()
+            .update_rayon(&bytes)
+            .finalize()
+            .to_hex();
         validate_hashes(expected, recorded, size, &actual_sha256, &actual_blake3)?;
         Ok(bytes)
     }
