@@ -60,10 +60,11 @@ Add this to the MCP settings file (for Cline: `cline_mcp_settings.json`):
 - `mem_remember` / `mem_remember_batch` - store atoms (payload, importance, TTL, immutability)
 - `mem_recall` - hybrid retrieval (vector + keyword + recency + importance)
 - `mem_fetch` - deterministic listing of a kind (no embedding)
+- `mem_get` - read atoms by id, in request order
 - `mem_update` - replace a stored atom's payload in place
 - `mem_forget` - forget atoms by id and return a verifiable erasure receipt
 - `mem_evict` - selective forgetting by policy
-- `mem_link` / `mem_edges` - build and read the typed memory graph
+- `mem_link` / `mem_unlink` / `mem_edges` - add, remove and read the typed edges of the memory graph
 - `mem_evolve` - recompute an atom's neighbor links and score
 - `mem_profile` / `mem_summarize` - inspect what the memory knows about a query
 - `mem_verify` - re-authenticate atoms off disk (per-atom integrity verdict)
