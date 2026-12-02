@@ -184,8 +184,17 @@ pub fn serve_with_config(config: &ServeConfig) -> Result<(), String> {
     if key.is_empty() {
         return Err("CITADEL_KEY must not be empty".to_string());
     }
+    serve(config, &selection, key)
+}
+
+/// Serve `config` under the passphrase `key` until the client closes stdin.
+fn serve(
+    config: &ServeConfig,
+    selection: &ModelSelection<'_>,
+    key: Zeroizing<String>,
+) -> Result<(), String> {
     let terms = config.terms();
-    match hold(config, &selection, &key, &terms)? {
+    match hold(config, selection, &key, &terms)? {
         Some(holding) => {
             drop(key);
             let served = crate::server::serve_stdio_with_policy(
@@ -198,7 +207,7 @@ pub fn serve_with_config(config: &ServeConfig) -> Result<(), String> {
             served.map_err(|e| format!("serve: {e}"))
         }
         None => crate::relay::run(&config.db, key.as_bytes(), &terms, &|| {
-            hold(config, &selection, &key, &terms)
+            hold(config, selection, &key, &terms)
         }),
     }
 }
@@ -340,12 +349,46 @@ fn database_builder(config: &ServeConfig, key: &[u8]) -> DatabaseBuilder {
     builder
 }
 
-/// Dispatch the `pull` subcommand, otherwise serve a region over stdio.
+/// Dispatch the `pull` and `managed` subcommands, otherwise serve a region over stdio.
 pub fn run(argv: &[String]) -> Result<(), String> {
     match argv.first().map(String::as_str) {
         Some("pull") => run_pull(&argv[1..]),
+        Some("managed") => run_managed(&argv[1..]),
         _ => serve_with_config(&parse_serve_config(argv)?),
     }
+}
+
+/// `managed`: serve the vault that a plugin's options name, on the recommended models.
+#[cfg(feature = "hub")]
+fn run_managed(argv: &[String]) -> Result<(), String> {
+    if let Some(argument) = argv.first() {
+        return Err(format!("unknown managed argument: {argument}"));
+    }
+    // Anthropic's plugin directory accepts an option only under `CLAUDE_PLUGIN_OPTION_<KEY>`.
+    let folder = std::env::var("CLAUDE_PLUGIN_OPTION_FOLDER")
+        .ok()
+        .filter(|folder| !folder.trim().is_empty())
+        .ok_or("set the plugin's memory folder (CLAUDE_PLUGIN_OPTION_FOLDER)")?;
+    let key = Zeroizing::new(std::env::var("CLAUDE_PLUGIN_OPTION_PASSPHRASE").unwrap_or_default());
+    if key.is_empty() {
+        return Err("set the plugin's passphrase (CLAUDE_PLUGIN_OPTION_PASSPHRASE)".to_string());
+    }
+    let db = Path::new(&folder).join("memory.cdl").display().to_string();
+    let config = parse_serve_config(&[
+        "--db".to_string(),
+        db,
+        "--embedder".to_string(),
+        "e5-large".to_string(),
+        "--reranker".to_string(),
+        "ms-marco-minilm".to_string(),
+    ])?;
+    let selection = validate_serve_config(&config)?;
+    serve(&config, &selection, key)
+}
+
+#[cfg(not(feature = "hub"))]
+fn run_managed(_argv: &[String]) -> Result<(), String> {
+    Err("`managed` needs a build with --features hub (model download support)".to_string())
 }
 
 /// Parse serve argv into a [`ServeConfig`].
