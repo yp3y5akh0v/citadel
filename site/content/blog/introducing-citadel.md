@@ -40,7 +40,7 @@ Apps and agents keep a lot of long-lived, private context, and you do not want t
 
 - **Typed memory** - `citadel-mem` stores **atoms** in **regions**, linked by typed **edges**. They are stored and encrypted like normal rows.
 - **Vector recall** - a `VECTOR(N)` column with a filtered ANN index from <a href="https://github.com/yp3y5akh0v/prism" target="_blank" rel="noopener">PRISM</a>. Recall mixes vector distance, keyword match, and recency, with an optional reranker.
-- **MCP server** - `citadel-mcp` serves a memory region over MCP (JSON-RPC on stdio, 13 tools), so Claude Desktop or any MCP client can use it.
+- **MCP server** - `citadel-mcp` serves a memory region over MCP (JSON-RPC on stdio, {{ mcp_tools() }} tools), so Claude Desktop or any MCP client can use it.
 - **Forgetting** - to delete data you destroy its key instead of overwriting it. This works per atom, per region, or for the whole store, and returns a receipt. The ciphertext left behind cannot be read.
 
 It uses no LLM to build or search memory; it recalls with vectors, keywords, and a reranker. Historical encrypted-region results were {{ locomo() }}% on LoCoMo and {{ longmemeval() }}% on LongMemEval_S with a GPT-4o reader. The <a href="https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-membench/RESULTS.md">recorded configurations and limitations</a> describe those runs.
