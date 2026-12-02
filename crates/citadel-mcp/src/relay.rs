@@ -355,6 +355,7 @@ mod tests {
     const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
     const RECALL: &str = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mem_recall","arguments":{"query":"q"}}}"#;
     const FORGET: &str = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"mem_forget","arguments":{"ids":[1]}}}"#;
+    const REMEMBER: &str = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"mem_remember","arguments":{"text":"t"}}}"#;
 
     #[derive(Clone, Default)]
     struct Sent(Arc<Mutex<Vec<u8>>>);
@@ -395,15 +396,19 @@ mod tests {
 
     #[test]
     fn a_backend_that_stops_without_notice_loses_only_the_calls_unsafe_to_repeat() {
-        let (client, _) = client(&[INITIALIZE, RECALL, FORGET]);
+        let (client, _) = client(&[INITIALIZE, RECALL, FORGET, REMEMBER]);
 
-        assert_eq!(client.detach(), [json!(7)], "a recall is not repeatable");
+        assert_eq!(
+            client.detach(),
+            [json!(9)],
+            "a remember without a key is not repeatable"
+        );
         let next = Sent::default();
         client.attach(Box::new(next.clone()));
         assert_eq!(
             next.text(),
-            format!("{INITIALIZE}\n{FORGET}\n"),
-            "the open handshake and the idempotent call go to the next backend"
+            format!("{INITIALIZE}\n{RECALL}\n{FORGET}\n"),
+            "the open handshake, the recall and the idempotent call go to the next backend"
         );
     }
 

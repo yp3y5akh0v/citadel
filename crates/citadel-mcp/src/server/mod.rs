@@ -154,6 +154,8 @@ pub(crate) fn repeatable(request: &Value) -> bool {
             .and_then(|arguments| arguments.get("atoms"))
             .and_then(Value::as_array)
             .is_some_and(|atoms| atoms.iter().all(keyed)),
+        // A repeat can at most count one access twice, in the serving process's memory.
+        Some("mem_recall" | "mem_profile") => true,
         // A name the server does not know is answered with the same error every time.
         Some(name) => registry()
             .get(name)
