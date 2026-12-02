@@ -21,6 +21,8 @@
 //! processor; `--device auto|cuda[:N]|vulkan[:N]` moves them to a GPU, and
 //! `--precision quantized` runs e5-large's INT8 preset.
 //!
+//! `citadeldb-mcp managed` serves the folder and passphrase a plugin's options name.
+//!
 //! Claude Desktop config (claude_desktop_config.json):
 //! ```json
 //! { "mcpServers": { "citadel": {

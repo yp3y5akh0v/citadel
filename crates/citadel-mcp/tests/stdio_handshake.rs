@@ -298,6 +298,128 @@ fn plugin_manifest_carries_the_release_version() {
     assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
 }
 
+/// Run `managed` on an empty model cache with the plugin options given.
+#[cfg(feature = "hub")]
+fn run_managed(
+    models: &std::path::Path,
+    folder: Option<&std::path::Path>,
+    passphrase: Option<&str>,
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_citadeldb-mcp"));
+    command
+        .arg("managed")
+        .env("CITADEL_MODELS_DIR", models)
+        .env_remove("CLAUDE_PLUGIN_OPTION_FOLDER")
+        .env_remove("CLAUDE_PLUGIN_OPTION_PASSPHRASE");
+    if let Some(folder) = folder {
+        command.env("CLAUDE_PLUGIN_OPTION_FOLDER", folder);
+    }
+    if let Some(passphrase) = passphrase {
+        command.env("CLAUDE_PLUGIN_OPTION_PASSPHRASE", passphrase);
+    }
+    command.output().expect("run citadeldb-mcp")
+}
+
+/// The model cache is empty, so a launch that reaches the embedder has opened the vault.
+#[cfg(feature = "hub")]
+#[test]
+fn managed_opens_the_vault_in_the_plugin_folder_with_the_plugin_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("memory");
+    std::fs::create_dir(&folder).unwrap();
+    let vault = citadel::DatabaseBuilder::new(folder.join("memory.cdl"))
+        .passphrase(b"right-passphrase")
+        .argon2_profile(citadel::Argon2Profile::Iot)
+        .enable_region_keys(true)
+        .create()
+        .unwrap();
+    drop(vault);
+    let models = dir.path().join("models");
+
+    let refused = run_managed(&models, Some(&folder), Some("wrong-passphrase"));
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("open database"), "{stderr}");
+
+    let opened = run_managed(&models, Some(&folder), Some("right-passphrase"));
+    assert!(!opened.status.success());
+    let stderr = String::from_utf8(opened.stderr).unwrap();
+    assert!(
+        stderr.contains("embedder 'e5-large' is not downloaded"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("open database"), "{stderr}");
+}
+
+#[cfg(feature = "hub")]
+#[test]
+fn managed_names_the_plugin_option_it_misses() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = dir.path().join("memory");
+    let models = dir.path().join("models");
+    let blank = std::path::Path::new(" ");
+    for (folder, passphrase, missing) in [
+        (None, Some("passphrase"), "CLAUDE_PLUGIN_OPTION_FOLDER"),
+        (
+            Some(blank),
+            Some("passphrase"),
+            "CLAUDE_PLUGIN_OPTION_FOLDER",
+        ),
+        (
+            Some(memory.as_path()),
+            None,
+            "CLAUDE_PLUGIN_OPTION_PASSPHRASE",
+        ),
+        (
+            Some(memory.as_path()),
+            Some(""),
+            "CLAUDE_PLUGIN_OPTION_PASSPHRASE",
+        ),
+    ] {
+        let out = run_managed(&models, folder, passphrase);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(missing), "{stderr}");
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "a refused start must create nothing"
+    );
+}
+
+#[cfg(feature = "hub")]
+#[test]
+fn managed_takes_no_arguments() {
+    let out = Command::new(env!("CARGO_BIN_EXE_citadeldb-mcp"))
+        .args(["managed", "--db", "elsewhere.cdl"])
+        .output()
+        .expect("run citadeldb-mcp");
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("unknown managed argument: --db"),
+        "{stderr}"
+    );
+}
+
+#[cfg(not(feature = "hub"))]
+#[test]
+fn managed_needs_a_build_that_downloads_models() {
+    let out = Command::new(env!("CARGO_BIN_EXE_citadeldb-mcp"))
+        .arg("managed")
+        .output()
+        .expect("run citadeldb-mcp");
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("`managed` needs a build with --features hub"),
+        "{stderr}"
+    );
+}
+
 #[cfg(feature = "kodama-embed")]
 #[test]
 fn an_existing_vault_is_authenticated_before_models_are_loaded() {
