@@ -4,6 +4,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use citadel_core::CancelToken;
+pub use kodamaembed::ModelFile;
 use kodamaembed::{Batch, ModelSpec, StreamError};
 
 use crate::embed::{
@@ -15,9 +16,10 @@ fn backend(e: impl std::fmt::Display) -> EmbedError {
     EmbedError::Backend(e.to_string())
 }
 
-/// A model directory's `config.json`, `tokenizer.json` and `model.safetensors`, in that order.
-fn read_model_dir(dir: &Path) -> Result<[Vec<u8>; 3], EmbedError> {
-    let read = |name: &str| std::fs::read(dir.join(name)).map_err(backend);
+/// A model directory's `config.json`, `tokenizer.json` and `model.safetensors`, in that order,
+/// each hashed once as it is read.
+fn read_model_dir(dir: &Path) -> Result<[ModelFile<'static>; 3], EmbedError> {
+    let read = |name: &str| ModelFile::read(dir.join(name)).map_err(backend);
     Ok([
         read("config.json")?,
         read("tokenizer.json")?,
@@ -472,8 +474,22 @@ impl KodamaEmbedder {
         weights: &[u8],
         cfg: KodamaEmbedderConfig,
     ) -> Result<Self, EmbedError> {
+        let [config, tokenizer, weights] =
+            [config_json, tokenizer_json, weights].map(ModelFile::from_bytes);
+        Self::from_files(&config, &tokenizer, &weights, cfg)
+    }
+
+    /// Load from files read as [`ModelFile`]s: each was hashed once as it was read, so a
+    /// caller can compare its SHA-256 before anything parses it.
+    pub fn from_files(
+        config: &ModelFile<'_>,
+        tokenizer: &ModelFile<'_>,
+        weights: &ModelFile<'_>,
+        cfg: KodamaEmbedderConfig,
+    ) -> Result<Self, EmbedError> {
         let model_label = normalize_model_id_label(&cfg.model_id).map_err(EmbedError::Backend)?;
-        let fingerprint = pipeline_fingerprint(config_json, tokenizer_json, weights, &cfg);
+        let fingerprint =
+            pipeline_fingerprint(config.bytes(), tokenizer.bytes(), weights.bytes(), &cfg);
         let model_id = content_bound_model_id(&model_label, fingerprint, PIPELINE_REVISION);
 
         let spec = ModelSpec {
@@ -485,7 +501,7 @@ impl KodamaEmbedder {
         let engine = kodamaembed::Embedder::builder()
             .device(cfg.device.engine()?)
             .precision(cfg.precision.engine())
-            .build_from_bytes(config_json, tokenizer_json, weights, spec)
+            .build_from_files(config, tokenizer, weights, spec)
             .map_err(backend)?;
 
         Ok(Self {
@@ -499,7 +515,7 @@ impl KodamaEmbedder {
     /// `model.safetensors`.
     pub fn from_dir(dir: impl AsRef<Path>, cfg: KodamaEmbedderConfig) -> Result<Self, EmbedError> {
         let [config, tokenizer, weights] = read_model_dir(dir.as_ref())?;
-        Self::from_bytes(&config, &tokenizer, &weights, cfg)
+        Self::from_files(&config, &tokenizer, &weights, cfg)
     }
 
     /// The device and backend the model runs on, as the engine names them.
@@ -679,9 +695,21 @@ impl CrossEncoder {
         weights: &[u8],
         cfg: CrossEncoderConfig,
     ) -> Result<Self, EmbedError> {
+        let [config, tokenizer, weights] =
+            [config_json, tokenizer_json, weights].map(ModelFile::from_bytes);
+        Self::from_files(&config, &tokenizer, &weights, cfg)
+    }
+
+    /// Load from files read as [`ModelFile`]s, as [`KodamaEmbedder::from_files`].
+    pub fn from_files(
+        config: &ModelFile<'_>,
+        tokenizer: &ModelFile<'_>,
+        weights: &ModelFile<'_>,
+        cfg: CrossEncoderConfig,
+    ) -> Result<Self, EmbedError> {
         let engine = kodamaembed::Reranker::builder()
             .device(cfg.device.engine()?)
-            .build_from_bytes(config_json, tokenizer_json, weights, cfg.max_length)
+            .build_from_files(config, tokenizer, weights, cfg.max_length)
             .map_err(backend)?;
         Ok(Self {
             engine,
@@ -693,7 +721,7 @@ impl CrossEncoder {
     /// `model.safetensors`.
     pub fn from_dir(dir: impl AsRef<Path>, cfg: CrossEncoderConfig) -> Result<Self, EmbedError> {
         let [config, tokenizer, weights] = read_model_dir(dir.as_ref())?;
-        Self::from_bytes(&config, &tokenizer, &weights, cfg)
+        Self::from_files(&config, &tokenizer, &weights, cfg)
     }
 
     /// `cross-encoder/ms-marco-MiniLM-L-6-v2` from a directory.

@@ -27,8 +27,8 @@ pub use graph::{
 };
 #[cfg(feature = "kodama-embed")]
 pub use kodama::{
-    CrossEncoder, CrossEncoderConfig, Device, KodamaEmbedder, KodamaEmbedderConfig, Pooling,
-    Precision,
+    CrossEncoder, CrossEncoderConfig, Device, KodamaEmbedder, KodamaEmbedderConfig, ModelFile,
+    Pooling, Precision,
 };
 pub use profile::{RecallProfile, NARRATIVE_KINDS};
 pub use read_limits::MemoryReadLimits;

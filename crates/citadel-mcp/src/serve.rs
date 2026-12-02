@@ -588,7 +588,7 @@ fn build_real_embedder(
             weights,
             dir,
         } = crate::model_cache::load_snapshot(&root, snapshot)?;
-        KodamaEmbedder::from_bytes(&config, &tokenizer, &weights, cfg)
+        KodamaEmbedder::from_files(&config, &tokenizer, &weights, cfg)
             .map_err(|e| format!("load embedder '{name}' from {}: {e}", dir.display()))?
     };
     eprintln!(
@@ -658,7 +658,7 @@ fn build_reranker(
             weights,
             dir,
         } = crate::model_cache::load_snapshot(&root, snapshot)?;
-        CrossEncoder::from_bytes(&config, &tokenizer, &weights, cfg)
+        CrossEncoder::from_files(&config, &tokenizer, &weights, cfg)
             .map_err(|e| format!("load reranker '{name}' from {}: {e}", dir.display()))?
     };
     eprintln!(

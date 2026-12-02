@@ -31,7 +31,7 @@ rustc-hash = { workspace = true }
 sha2 = { workspace = true }
 unicode-segmentation = { workspace = true }
 # The engine behind `kodama-embed`; the default build stays light.
-kodamaembed = { version = "0.1", optional = true, default-features = false }
+kodamaembed = { version = "0.2", optional = true, default-features = false }
 
 # Browser RNG for getrandom, which the crypto and sync dependencies pull; mirrors citadel-wasm.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
