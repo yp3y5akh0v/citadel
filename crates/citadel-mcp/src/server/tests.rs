@@ -1,6 +1,6 @@
 use super::memory::MAX_RECALL_RESULTS;
 use super::{
-    dispatch, dispatch_with_policy, handle_line, registry, CLIENT_CAPABILITIES_META,
+    dispatch, dispatch_with_policy, handle_line, registry, repeatable, CLIENT_CAPABILITIES_META,
     CLIENT_INFO_META, LOG_LEVEL_META, PROTOCOL_VERSION_META,
 };
 use crate::protocol::{
@@ -522,6 +522,50 @@ fn tools_list_has_all_tools_with_expected_schemas() {
             "https://json-schema.org/draft/2020-12/schema"
         );
     }
+}
+
+#[test]
+fn a_call_is_repeatable_only_when_sending_it_twice_is_safe() {
+    let call = |name: &str, arguments: Value| {
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": name, "arguments": arguments}})
+    };
+    let without_a_key: Vec<&str> = registry()
+        .list()
+        .iter()
+        .map(|tool| tool.name)
+        .filter(|name| repeatable(&call(name, json!({}))))
+        .collect();
+    assert_eq!(
+        without_a_key,
+        [
+            "mem_recall",
+            "mem_fetch",
+            "mem_get",
+            "mem_edges",
+            "mem_profile",
+            "mem_summarize",
+            "mem_verify",
+            "mem_update",
+            "mem_link",
+            "mem_unlink",
+            "mem_forget",
+        ]
+    );
+
+    let keyed = json!({"text": "t", "idempotency_key": "k"});
+    assert!(repeatable(&call("mem_remember", keyed.clone())));
+    assert!(repeatable(&call(
+        "mem_remember_batch",
+        json!({"atoms": [keyed.clone()]})
+    )));
+    assert!(!repeatable(&call(
+        "mem_remember_batch",
+        json!({"atoms": [keyed, {"text": "u"}]})
+    )));
+    assert!(repeatable(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "resources/read"})
+    ));
 }
 
 #[test]
