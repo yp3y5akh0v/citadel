@@ -359,3 +359,21 @@ fn stdio_supports_stateless_discovery_and_deterministic_tools() {
     assert_eq!(tools_response["result"]["resultType"], "complete");
     assert_eq!(tools_response["result"]["cacheScope"], "public");
 }
+
+#[test]
+fn both_handshakes_carry_the_same_instructions() {
+    let initialized = run_session(concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"stdio-test","version":"1.0.0"}}}"#,
+        "\n",
+    ));
+    let discovered = run_session(concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"stdio-test","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+        "\n",
+    ));
+
+    let instructions = initialized[0]["result"]["instructions"]
+        .as_str()
+        .expect("initialize carries instructions");
+    assert!(instructions.contains("mem_recall"), "{instructions}");
+    assert_eq!(discovered[0]["result"]["instructions"], instructions);
+}

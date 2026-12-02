@@ -107,6 +107,7 @@ pub struct InitializeResult {
     pub protocol_version: &'static str,
     pub capabilities: Value,
     pub server_info: ServerInfo,
+    pub instructions: &'static str,
 }
 
 /// A `resources/templates/list` entry: a URI template a client can fill in to read
