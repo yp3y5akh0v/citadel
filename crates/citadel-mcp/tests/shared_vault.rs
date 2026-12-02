@@ -258,3 +258,111 @@ fn a_vault_held_by_a_program_that_does_not_serve_it_stays_locked() {
     assert!(stderr.contains("locked by another process"), "{stderr}");
     drop(held);
 }
+
+#[test]
+fn an_endpoint_asks_the_work_its_vault_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("memory.cdl");
+    let desktop = citadel::Argon2Profile::Desktop;
+    drop(
+        citadel::DatabaseBuilder::new(&db)
+            .passphrase(b"shared-vault")
+            .argon2_profile(desktop)
+            .enable_region_keys(true)
+            .create()
+            .unwrap(),
+    );
+
+    let mut holder = Server::initialized(&db);
+    let endpoint = std::fs::read(dir.path().join("memory.cdl.citadel-serve")).unwrap();
+    let asked: Vec<u32> = endpoint[3..15]
+        .chunks(4)
+        .map(|cost| u32::from_le_bytes(cost.try_into().unwrap()))
+        .collect();
+    assert_eq!(endpoint[2], citadel::KdfAlgorithm::Argon2id as u8);
+    assert_eq!(
+        asked,
+        [desktop.m_cost(), desktop.t_cost(), desktop.p_cost()],
+        "guessing against the endpoint must cost what guessing against the key file costs"
+    );
+
+    let mut joined = Server::initialized(&db);
+    joined.call("mem_remember", json!({"text": "the release tag is v7"}));
+    assert_eq!(holder.recalled("release tag"), ["the release tag is v7"]);
+    let (succeeded, stderr) = joined.close();
+    assert!(succeeded, "{stderr}");
+    let (succeeded, stderr) = holder.close();
+    assert!(succeeded, "{stderr}");
+}
+
+#[test]
+fn an_endpoint_the_passphrase_did_not_seal_is_never_contacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("memory.cdl");
+    let held = citadel::DatabaseBuilder::new(&db)
+        .passphrase(b"shared-vault")
+        .argon2_profile(citadel::Argon2Profile::Iot)
+        .create()
+        .unwrap();
+    let planted = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    planted.set_nonblocking(true).unwrap();
+    let port = planted.local_addr().unwrap().port();
+    // A port and the vault's key derivation, then a salt and a seal that no holder of the
+    // passphrase made.
+    let iot = citadel::Argon2Profile::Iot;
+    let mut endpoint = port.to_le_bytes().to_vec();
+    endpoint.push(citadel::KdfAlgorithm::Argon2id as u8);
+    for cost in [iot.m_cost(), iot.t_cost(), iot.p_cost()] {
+        endpoint.extend(cost.to_le_bytes());
+    }
+    endpoint.extend([0x5a; 48]);
+    std::fs::write(dir.path().join("memory.cdl.citadel-serve"), endpoint).unwrap();
+
+    let mut server = Server::start(&db, "shared-vault", &[]);
+    let contacted = loop {
+        let exited = server.child.try_wait().unwrap().is_some();
+        match planted.accept() {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            _ => break true,
+        }
+        if exited {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    if contacted {
+        server.kill();
+        panic!("the process showed its key to an endpoint that anyone could have written");
+    }
+    let (succeeded, stderr) = server.close();
+    assert!(!succeeded);
+    assert!(
+        stderr.contains("do not hold the same passphrase"),
+        "{stderr}"
+    );
+    drop(held);
+}
+
+#[test]
+fn connections_that_prove_nothing_do_not_keep_a_real_process_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("memory.cdl");
+    let mut holder = Server::initialized(&db);
+    let endpoint = std::fs::read(dir.path().join("memory.cdl.citadel-serve")).unwrap();
+    let port = u16::from_le_bytes([endpoint[0], endpoint[1]]);
+
+    let silent: Vec<_> = (0..40)
+        .filter_map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).ok())
+        .collect();
+    assert!(!silent.is_empty());
+
+    let mut joined = Server::initialized(&db);
+    joined.call("mem_remember", json!({"text": "the cache key is build-7"}));
+    assert_eq!(holder.recalled("cache key"), ["the cache key is build-7"]);
+
+    drop(silent);
+    let (succeeded, stderr) = joined.close();
+    assert!(succeeded, "{stderr}");
+    let (succeeded, stderr) = holder.close();
+    assert!(succeeded, "{stderr}");
+}

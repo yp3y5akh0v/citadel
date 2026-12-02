@@ -1,5 +1,6 @@
 //! The process that holds a vault serves the other `citadeldb-mcp` processes that ask for it.
 
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,7 +12,7 @@ use citadel_mem::MemoryEngine;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::channel::{self, Endpoint};
+use crate::channel::{self, Endpoint, Kdf};
 
 /// One line of a joining process: the terms it was started with.
 pub(crate) const MAX_TERMS_BYTES: u64 = 16 * 1024;
@@ -21,6 +22,9 @@ pub(crate) const LEAVING: &str = r#"{"jsonrpc":"2.0","method":"notifications/cit
 /// The last line of a session whose holder left in order: every request it read was answered.
 pub(crate) const DRAINED: &str = r#"{"jsonrpc":"2.0","method":"notifications/citadel/drained"}"#;
 const MAX_SESSIONS: usize = 32;
+/// Connections that have not proved the passphrase yet; they never count as sessions.
+const MAX_UNPROVEN: usize = 8;
+const OPENING_POLL: Duration = Duration::from_millis(5);
 /// A client that closed a server's input ends the process about two seconds later.
 const LEAVE_WAIT: Duration = Duration::from_millis(1500);
 
@@ -83,15 +87,12 @@ pub(crate) struct Listening {
 
 impl Listening {
     /// Publish before the models load, so a process that meets the lock queues instead of failing.
-    pub fn open(db: &str, passphrase: &[u8]) -> Result<Self, String> {
+    pub fn open(db: &str, passphrase: &[u8], vault: &citadel::Database) -> Result<Self, String> {
         let failed = |error: io::Error| format!("share {db} with other processes: {error}");
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(failed)?;
-        let endpoint = Endpoint {
-            port: listener.local_addr().map_err(failed)?.port(),
-            salt: citadel::crypto::kdf::generate_salt(),
-        };
-        let key = channel::channel_key(passphrase, &endpoint.salt)?;
-        endpoint.publish(db).map_err(failed)?;
+        let port = listener.local_addr().map_err(failed)?.port();
+        let Endpoint { key, .. } =
+            Endpoint::publish(db, port, passphrase, Kdf::of(vault)).map_err(failed)?;
         Ok(Self {
             listener,
             key,
@@ -115,23 +116,134 @@ impl Listening {
             sessions: Arc::clone(&sessions),
         };
         std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                if sessions.fetch_add(1, Ordering::AcqRel) >= MAX_SESSIONS {
-                    sessions.fetch_sub(1, Ordering::AcqRel);
-                    continue;
-                }
-                let (mem, terms, key) = (Arc::clone(&mem), terms.clone(), key.clone());
-                let (joined, sessions) = (Arc::clone(&joined), Arc::clone(&sessions));
-                std::thread::spawn(move || {
-                    if let Err(error) = session(stream, &key, mem, &terms, &joined) {
-                        eprintln!("citadeldb-mcp: a joined process was let go: {error}");
+            // A connection gets a thread only once its opening has arrived: one that sends
+            // nothing costs a socket for at most `OPENING_TIMEOUT` and never keeps another out.
+            let mut openings: VecDeque<Opening> = VecDeque::new();
+            loop {
+                // With nothing to watch the accept may block; otherwise it must not.
+                let arrived = listener
+                    .set_nonblocking(!openings.is_empty())
+                    .and_then(|()| listener.accept());
+                let mut progressed = false;
+                match arrived {
+                    Ok((stream, _)) => {
+                        // The newest caller is the one most likely to be real: the oldest goes.
+                        if openings.len() == MAX_UNPROVEN {
+                            openings.pop_front();
+                        }
+                        openings.extend(Opening::new(stream));
+                        progressed = true;
                     }
-                    sessions.fetch_sub(1, Ordering::AcqRel);
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(_) => std::thread::sleep(OPENING_POLL),
+                }
+                openings.retain_mut(|opening| match opening.advance() {
+                    Arrival::Waiting => true,
+                    Arrival::Gone => false,
+                    Arrival::Complete => {
+                        progressed = true;
+                        let (stream, message) = opening.take();
+                        let (mem, terms, key) = (Arc::clone(&mem), terms.clone(), key.clone());
+                        let (joined, sessions) = (Arc::clone(&joined), Arc::clone(&sessions));
+                        std::thread::spawn(move || {
+                            sessions.fetch_add(1, Ordering::AcqRel);
+                            let served = proven(stream, &message, &key)
+                                .and_then(|streams| session(streams, mem, &terms, &joined));
+                            sessions.fetch_sub(1, Ordering::AcqRel);
+                            if let Err(error) = served {
+                                eprintln!("citadeldb-mcp: a joining process was let go: {error}");
+                            }
+                        });
+                        false
+                    }
                 });
+                if !progressed && !openings.is_empty() {
+                    std::thread::sleep(OPENING_POLL);
+                }
             }
         });
         holding
     }
+}
+
+/// A connection whose opening message is still arriving.
+struct Opening {
+    stream: Option<TcpStream>,
+    message: Vec<u8>,
+    deadline: Instant,
+}
+
+enum Arrival {
+    Waiting,
+    Complete,
+    /// Closed, late, or not a handshake.
+    Gone,
+}
+
+impl Opening {
+    /// `None` when the socket cannot be watched without blocking.
+    fn new(stream: TcpStream) -> Option<Self> {
+        stream.set_nonblocking(true).ok()?;
+        Some(Self {
+            stream: Some(stream),
+            message: Vec::new(),
+            deadline: Instant::now() + channel::OPENING_TIMEOUT,
+        })
+    }
+
+    /// Take what has arrived, never past the end of the one message a handshake opens with.
+    fn advance(&mut self) -> Arrival {
+        let Some(stream) = self.stream.as_mut() else {
+            return Arrival::Gone;
+        };
+        loop {
+            let wanted = match self.message.len() {
+                length @ 0..2 => 2 - length,
+                length => {
+                    let announced =
+                        usize::from(u16::from_le_bytes([self.message[0], self.message[1]]));
+                    if announced > channel::MAX_HANDSHAKE_FRAME {
+                        return Arrival::Gone;
+                    }
+                    2 + announced - length
+                }
+            };
+            if wanted == 0 {
+                return Arrival::Complete;
+            }
+            let mut chunk = [0u8; 2 + channel::MAX_HANDSHAKE_FRAME];
+            match stream.read(&mut chunk[..wanted]) {
+                Ok(0) => return Arrival::Gone,
+                Ok(read) => self.message.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return if Instant::now() < self.deadline {
+                        Arrival::Waiting
+                    } else {
+                        Arrival::Gone
+                    };
+                }
+                Err(_) => return Arrival::Gone,
+            }
+        }
+    }
+
+    /// The connection and its opening message, once `advance` reported it complete.
+    fn take(&mut self) -> (TcpStream, Vec<u8>) {
+        let stream = self.stream.take().expect("taken once");
+        (stream, self.message.split_off(2))
+    }
+}
+
+/// The channel with a process whose opening message arrived.
+fn proven(
+    stream: TcpStream,
+    opening: &[u8],
+    key: &[u8; KEY_SIZE],
+) -> Result<(channel::Reader, channel::Writer), String> {
+    stream
+        .set_nonblocking(false)
+        .map_err(|error| error.to_string())?;
+    channel::answer(stream, opening, key)
 }
 
 /// What every process serving one vault must agree on.
@@ -165,13 +277,11 @@ impl Write for Lines {
 }
 
 fn session(
-    stream: TcpStream,
-    key: &[u8; KEY_SIZE],
+    (reader, writer): (channel::Reader, channel::Writer),
     mem: Arc<MemoryEngine>,
     terms: &Terms,
     joined: &Joined,
 ) -> Result<(), String> {
-    let (reader, writer) = channel::accept(stream, key)?;
     let writer = Arc::new(Mutex::new(writer));
     let mut lines = Lines {
         writer: Arc::clone(&writer),
@@ -185,6 +295,9 @@ fn session(
         .read_line(&mut offered)
         .map_err(|error| error.to_string())?;
     let verdict = match difference(&terms.line, offered.trim_end()) {
+        None if locked(joined).len() >= MAX_SESSIONS => {
+            "too many processes already share this vault".to_string()
+        }
         None => ACCEPTED.to_string(),
         Some(name) => format!("this vault is already served with a different {name}"),
     };
@@ -236,7 +349,62 @@ fn difference(held: &str, offered: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::difference;
+    use super::*;
+
+    /// What an opening comes to within a second of polling.
+    fn settled(opening: &mut Opening) -> Arrival {
+        let waited = Instant::now();
+        loop {
+            match opening.advance() {
+                Arrival::Waiting if waited.elapsed() < Duration::from_secs(1) => {
+                    std::thread::sleep(OPENING_POLL);
+                }
+                arrival => return arrival,
+            }
+        }
+    }
+
+    #[test]
+    fn an_opening_is_taken_whole_and_anything_else_is_let_go() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pair = || {
+            let peer = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            (peer, Opening::new(listener.accept().unwrap().0).unwrap())
+        };
+
+        let (mut peer, mut opening) = pair();
+        peer.write_all(&[3, 0, 7, 8]).unwrap();
+        assert!(matches!(settled(&mut opening), Arrival::Waiting));
+        peer.write_all(&[9, 1, 2]).unwrap();
+        assert!(matches!(settled(&mut opening), Arrival::Complete));
+        let (mut stream, message) = opening.take();
+        assert_eq!(message, [7, 8, 9]);
+        let mut later = [0u8; 2];
+        stream.set_nonblocking(false).unwrap();
+        stream.read_exact(&mut later).unwrap();
+        assert_eq!(
+            later,
+            [1, 2],
+            "bytes after the opening stay for the channel"
+        );
+
+        let (mut peer, mut opening) = pair();
+        peer.write_all(&u16::MAX.to_le_bytes()).unwrap();
+        assert!(
+            matches!(settled(&mut opening), Arrival::Gone),
+            "not a handshake"
+        );
+
+        let (peer, mut opening) = pair();
+        drop(peer);
+        assert!(matches!(settled(&mut opening), Arrival::Gone), "closed");
+
+        let (mut peer, mut opening) = pair();
+        peer.write_all(&[3]).unwrap();
+        opening.deadline = Instant::now();
+        assert!(matches!(settled(&mut opening), Arrival::Gone), "late");
+    }
 
     #[test]
     fn terms_differ_by_the_first_named_option_or_by_their_shape() {
