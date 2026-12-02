@@ -207,6 +207,79 @@ fn registry_manifest_requires_the_cli_embedder_argument() {
     assert_eq!(embedder["isRequired"], true);
 }
 
+/// The model cache is empty, so the launch stops at the embedder once every argument is accepted.
+#[cfg(feature = "hub")]
+#[test]
+fn plugin_launch_arguments_are_accepted_up_to_model_loading() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin/.mcp.json");
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return; // The plugin is intentionally outside the published crate.
+    };
+    let manifest: Value = serde_json::from_str(&source).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("memory");
+    std::fs::create_dir(&folder).unwrap();
+    let arguments: Vec<String> = manifest["mcpServers"]["memory"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|argument| argument.as_str().unwrap())
+        .skip_while(|argument| *argument != "citadeldb-mcp")
+        .skip(1)
+        .map(|argument| argument.replace("${user_config.folder}", folder.to_str().unwrap()))
+        .collect();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_citadeldb-mcp"))
+        .args(&arguments)
+        .env("CITADEL_KEY", "integration-test")
+        .env("CITADEL_MODELS_DIR", dir.path().join("models"))
+        .output()
+        .expect("run citadeldb-mcp");
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("embedder 'e5-large' is not downloaded"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&folder).unwrap().count(),
+        0,
+        "a missing model must not create a database"
+    );
+}
+
+#[test]
+fn plugin_skill_names_only_tools_the_server_serves() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugin/skills/encrypted-memory/SKILL.md");
+    let Ok(skill) = std::fs::read_to_string(path) else {
+        return; // The plugin is intentionally outside the published crate.
+    };
+    let responses = run_session(concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"stdio-test","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+        "\n",
+    ));
+    let served: Vec<&str> = responses[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+
+    let named: Vec<&str> = skill
+        .split(|character: char| !character.is_ascii_lowercase() && character != '_')
+        .filter(|word| word.len() > "mem_".len() && word.starts_with("mem_"))
+        .collect();
+    assert!(!named.is_empty(), "the skill names no tool");
+    for tool in named {
+        assert!(
+            served.contains(&tool),
+            "the skill names `{tool}`, which the server does not serve"
+        );
+    }
+}
+
 #[cfg(feature = "kodama-embed")]
 #[test]
 fn an_existing_vault_is_authenticated_before_models_are_loaded() {
