@@ -237,21 +237,26 @@ jobs:
           bash scripts/publish-wasm.sh
           npm pack ./crates/citadel-wasm/pkg --dry-run --ignore-scripts
 
-  # Build the wheel, run pytest, and type-check the stubs/facades.
+  # Build the wheel, run pytest, and type-check the stubs/facades, on the oldest and the
+  # newest Python the wheels cover.
   python:
     runs-on: ubuntu-latest
-    name: python bindings
+    name: python bindings (py${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.15"]
     steps:
       - uses: actions/checkout@v5
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          key: python
+          key: python-${{ matrix.python }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
       - name: Install tooling
         run: pip install maturin pytest pytest-asyncio numpy mypy
       - name: Build the wheel
@@ -275,7 +280,9 @@ jobs:
         run: |
           pip install --constraint "$RUNNER_TEMP/citadeldb-constraint.txt" ./packaging/citadeldb-langgraph
           pytest packaging/citadeldb-langgraph/tests -q
+      # crewai caps at <3.14.
       - name: crewai backend
+        if: matrix.python == '3.10'
         run: |
           pip install --constraint "$RUNNER_TEMP/citadeldb-constraint.txt" ./packaging/citadeldb-crewai
           pytest packaging/citadeldb-crewai/tests -q

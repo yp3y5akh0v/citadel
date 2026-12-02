@@ -7,8 +7,8 @@ name = "citadeldb-crewai"
 dynamic = ["version"]
 description = "CrewAI memory backed by Citadel: encrypted at rest, with deletes that destroy the key"
 readme = "README.md"
-# Upper bound mirrors crewai's own, so 3.14 fails with a clear error.
-requires-python = ">=3.10,<3.14"
+# No upper bound: crewai's own applies, and when crewai raises it nothing changes here.
+requires-python = ">=3.10"
 license = "Apache-2.0"
 authors = [{ name = "Yuriy Peysakhov" }]
 keywords = ["crewai", "agents", "memory", "agent", "store", "encryption"]
