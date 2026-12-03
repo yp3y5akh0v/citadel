@@ -102,7 +102,9 @@ the server under these names.
 A server started with `--db` must select an embedder. The
 [KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed) embedder and reranker are compiled
 into the standalone server's default build, the `citadeldb-mcp` Python package and the
-`citadeldb` library wheel. Models are fetched only on explicit `pull`.
+`citadeldb` library wheel. Models are fetched only on explicit `pull`. A `pull` that stops
+early continues from its saved bytes on the next run, and two pulls of one model download it
+once.
 
 Embedder pull names: `e5-large` (recommended), `e5-large-v2`, `bge-small`, `bge-base`,
 `bge-large`, `minilm`. Reranker: `ms-marco-minilm`. Or point `--model-dir` at a
