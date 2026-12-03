@@ -239,16 +239,19 @@ mod hub {
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
-    use std::fs::{self, File, OpenOptions};
-    use std::io::{BufReader, BufWriter, Read, Write};
+    use std::fs::{self, File, OpenOptions, TryLockError};
+    use std::io::{BufReader, Read, Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime};
 
     const MANIFEST_VERSION: u32 = 1;
     const MANIFEST_FILE: &str = "citadel-model.json";
     const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
     const COPY_BUFFER_BYTES: usize = 64 * 1024;
-    static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    /// A connection that delivers nothing for this long has failed.
+    const STALL_LIMIT: Duration = Duration::from_secs(60);
+    /// A per-process staging folder that nothing wrote to for this long has no owner.
+    const ABANDONED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
     #[derive(Debug, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -272,51 +275,136 @@ mod hub {
 
     struct FetchResponse {
         reader: Box<dyn Read>,
-        content_length: Option<u64>,
+        /// Where in the file the reader starts: the position asked for, or 0 for the whole file.
+        offset: u64,
     }
 
-    struct StagingDir {
-        path: PathBuf,
-        armed: bool,
+    /// One artifact in the staging folder, with the digests of the bytes it holds so far.
+    struct Partial<'a> {
+        file: File,
+        path: &'a Path,
+        expected: &'a ArtifactSpec,
+        size: u64,
+        sha256: Sha256,
+        blake3: blake3::Hasher,
     }
 
-    impl StagingDir {
-        fn create(parent: &Path, revision: &str) -> Result<Self, String> {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("create model cache {}: {error}", parent.display()))?;
-            for _ in 0..1024 {
-                let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-                let path = parent.join(format!(
-                    ".{revision}.partial-{}-{sequence}",
-                    std::process::id()
-                ));
-                match fs::create_dir(&path) {
-                    Ok(()) => return Ok(Self { path, armed: true }),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => {
-                        return Err(format!(
-                            "create model staging directory {}: {error}",
-                            path.display()
-                        ));
+    impl<'a> Partial<'a> {
+        /// Open the artifact with the bytes an earlier attempt saved.
+        fn open(path: &'a Path, expected: &'a ArtifactSpec) -> Result<Self, String> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|error| format!("open {}: {error}", path.display()))?;
+            let mut partial = Self {
+                file,
+                path,
+                expected,
+                size: 0,
+                sha256: Sha256::new(),
+                blake3: blake3::Hasher::new(),
+            };
+            let mut buffer = [0u8; COPY_BUFFER_BYTES];
+            loop {
+                let read = partial
+                    .file
+                    .read(&mut buffer)
+                    .map_err(|error| format!("read {}: {error}", path.display()))?;
+                if read == 0 {
+                    break;
+                }
+                partial.digest(&buffer[..read]);
+            }
+            if partial.size > expected.size {
+                partial.restart()?;
+            }
+            Ok(partial)
+        }
+
+        fn digest(&mut self, bytes: &[u8]) {
+            self.sha256.update(bytes);
+            self.blake3.update(bytes);
+            self.size += bytes.len() as u64;
+        }
+
+        /// Drop the saved bytes: no answer can continue them.
+        fn restart(&mut self) -> Result<(), String> {
+            self.file
+                .set_len(0)
+                .and_then(|()| self.file.seek(SeekFrom::Start(0)))
+                .map_err(|error| format!("truncate {}: {error}", self.path.display()))?;
+            self.size = 0;
+            self.sha256 = Sha256::new();
+            self.blake3 = blake3::Hasher::new();
+            Ok(())
+        }
+
+        /// Append what the host sends, never past the pinned size.
+        fn append(&mut self, mut reader: Box<dyn Read>, url: &str) -> Result<(), String> {
+            let mut buffer = [0u8; COPY_BUFFER_BYTES];
+            let mut last_percent = u64::MAX;
+            loop {
+                let read = reader.read(&mut buffer).map_err(|error| {
+                    // The system's wording for a read that timed out differs by platform.
+                    if error.kind() == std::io::ErrorKind::TimedOut {
+                        format!("read {url}: the connection went silent")
+                    } else {
+                        format!("read {url}: {error}")
                     }
+                })?;
+                if read == 0 {
+                    return Ok(());
+                }
+                if self.size + read as u64 > self.expected.size {
+                    self.restart()?;
+                    return Err(format!(
+                        "downloaded {} is larger than the catalog size of {} bytes",
+                        self.expected.name, self.expected.size
+                    ));
+                }
+                self.file
+                    .write_all(&buffer[..read])
+                    .map_err(|error| format!("write {}: {error}", self.path.display()))?;
+                self.digest(&buffer[..read]);
+                let percent = self.size.saturating_mul(100) / self.expected.size;
+                if percent != last_percent {
+                    eprint!("\r  {} {percent}%", self.expected.name);
+                    let _ = std::io::stderr().flush();
+                    last_percent = percent;
                 }
             }
-            Err(format!(
-                "could not allocate a unique staging directory below {}",
-                parent.display()
-            ))
         }
 
-        fn finalize(mut self) {
-            self.armed = false;
-        }
-    }
-
-    impl Drop for StagingDir {
-        fn drop(&mut self) {
-            if self.armed {
-                let _ = fs::remove_dir_all(&self.path);
+        /// The manifest entry of the complete artifact. Bytes that fail verification are dropped.
+        fn finish(mut self) -> Result<ManifestArtifact, String> {
+            let expected = self.expected;
+            if self.size < expected.size {
+                return Err(format!(
+                    "download of {} stopped at {} of {} bytes",
+                    expected.name, self.size, expected.size
+                ));
             }
+            let sha256 = hex_lower(&self.sha256.finalize_reset());
+            if sha256 != expected.sha256 {
+                self.restart()?;
+                return Err(format!(
+                    "downloaded {} failed SHA-256 verification: expected {}, got {sha256}",
+                    expected.name, expected.sha256
+                ));
+            }
+            self.file
+                .sync_all()
+                .map_err(|error| format!("sync {}: {error}", self.path.display()))?;
+            eprintln!("\r  {} ({} bytes)", expected.name, self.size);
+            Ok(ManifestArtifact {
+                name: expected.name.to_string(),
+                size: self.size,
+                sha256,
+                blake3: self.blake3.finalize().to_hex().to_string(),
+            })
         }
     }
 
@@ -369,7 +457,10 @@ mod hub {
         models_root: &Path,
         spec: &SnapshotSpec,
     ) -> Result<PathBuf, String> {
-        pull_snapshot_with(models_root, spec, fetch_url)
+        let agent = hub_agent(STALL_LIMIT);
+        pull_snapshot_with(models_root, spec, |url, offset| {
+            fetch_url(&agent, url, offset)
+        })
     }
 
     fn pull_snapshot_with<F>(
@@ -378,39 +469,45 @@ mod hub {
         mut fetch: F,
     ) -> Result<PathBuf, String>
     where
-        F: FnMut(&str) -> Result<FetchResponse, String>,
+        F: FnMut(&str, u64) -> Result<FetchResponse, String>,
     {
         let destination = snapshot_dir(models_root, spec);
         if path_exists(&destination)? {
-            verify_snapshot(&destination, spec)
-                .map_err(|error| invalid_snapshot_error(&destination, spec, &error))?;
-            return Ok(destination);
+            return verified(destination, spec);
         }
 
         let parent = models_root.join(spec.name);
-        let staging = StagingDir::create(&parent, spec.revision)?;
-        let mut files = Vec::with_capacity(spec.files.len());
+        fs::create_dir_all(&parent)
+            .map_err(|error| format!("create model cache {}: {error}", parent.display()))?;
+        let _lock = lock_revision(&parent, spec)?;
+        // Another process may have finished the snapshot while this one waited for the lock.
+        if path_exists(&destination)? {
+            return verified(destination, spec);
+        }
+        remove_abandoned_staging(&parent, spec.revision, SystemTime::now());
+
+        let staging = parent.join(format!(".{}.partial", spec.revision));
+        fs::create_dir_all(&staging).map_err(|error| {
+            format!(
+                "create model staging directory {}: {error}",
+                staging.display()
+            )
+        })?;
         eprintln!(
             "citadeldb-mcp: pulling '{}' at {} from huggingface.co",
             spec.repo, spec.revision
         );
+        let mut files = Vec::with_capacity(spec.files.len());
         for artifact in &spec.files {
             let url = hub_url(spec, artifact.name);
-            let response = fetch(&url)?;
-            files.push(write_downloaded_artifact(
-                response,
-                &staging.path.join(artifact.name),
-                artifact,
-                &url,
-            )?);
+            let target = staging.join(artifact.name);
+            files.push(download_artifact(&mut fetch, &url, &target, artifact)?);
         }
-        write_manifest(&staging.path, spec, files)?;
+        write_manifest(&staging, spec, files)?;
 
-        match fs::rename(&staging.path, &destination) {
-            Ok(()) => {
-                staging.finalize();
-                Ok(destination)
-            }
+        match fs::rename(&staging, &destination) {
+            Ok(()) => Ok(destination),
+            // A release that downloads without the lock finalized the same snapshot first.
             Err(finalize_error) if path_exists(&destination)? => {
                 verify_snapshot(&destination, spec).map_err(|winner_error| {
                     format!(
@@ -419,6 +516,8 @@ mod hub {
                         destination.display()
                     )
                 })?;
+                fs::remove_dir_all(&staging)
+                    .map_err(|error| format!("remove {}: {error}", staging.display()))?;
                 Ok(destination)
             }
             Err(error) => Err(format!(
@@ -426,6 +525,101 @@ mod hub {
                 destination.display()
             )),
         }
+    }
+
+    /// The snapshot at `destination`, once it passes verification.
+    fn verified(destination: PathBuf, spec: &SnapshotSpec) -> Result<PathBuf, String> {
+        verify_snapshot(&destination, spec)
+            .map_err(|error| invalid_snapshot_error(&destination, spec, &error))?;
+        Ok(destination)
+    }
+
+    /// The lock one download of this revision holds; it ends with the returned handle.
+    fn lock_revision(parent: &Path, spec: &SnapshotSpec) -> Result<File, String> {
+        let path = parent.join(format!(".{}.lock", spec.revision));
+        let failed = |error: std::io::Error| format!("lock {}: {error}", path.display());
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(failed)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                eprintln!(
+                    "citadeldb-mcp: another process is downloading '{}'; waiting for it",
+                    spec.name
+                );
+                file.lock().map_err(failed)?;
+            }
+            Err(TryLockError::Error(error)) => return Err(failed(error)),
+        }
+        Ok(file)
+    }
+
+    /// Remove the per-process staging folders of earlier releases that nothing wrote to for a day.
+    fn remove_abandoned_staging(parent: &Path, revision: &str, now: SystemTime) {
+        let prefix = format!(".{revision}.partial-");
+        let Ok(entries) = fs::read_dir(parent) else {
+            return;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            let per_process = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix));
+            let abandoned = per_process
+                && last_write(&path)
+                    .and_then(|written| now.duration_since(written).ok())
+                    .is_some_and(|idle| idle >= ABANDONED_AFTER);
+            if abandoned {
+                if let Err(error) = fs::remove_dir_all(&path) {
+                    eprintln!("citadeldb-mcp: remove {}: {error}", path.display());
+                }
+            }
+        }
+    }
+
+    /// The latest write to a folder's files, or to the folder itself while it is empty.
+    fn last_write(dir: &Path) -> Option<SystemTime> {
+        let written = |metadata: fs::Metadata| metadata.modified().ok();
+        fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| written(entry.metadata().ok()?))
+            .max()
+            .or_else(|| written(fs::metadata(dir).ok()?))
+    }
+
+    /// Bring one staged artifact to its pinned content, continuing the bytes already saved.
+    fn download_artifact<F>(
+        fetch: &mut F,
+        url: &str,
+        target: &Path,
+        expected: &ArtifactSpec,
+    ) -> Result<ManifestArtifact, String>
+    where
+        F: FnMut(&str, u64) -> Result<FetchResponse, String>,
+    {
+        let mut partial = Partial::open(target, expected)?;
+        if partial.size < expected.size {
+            let response = fetch(url, partial.size)?;
+            match response.offset {
+                // The host sent the whole file: the saved bytes are not part of this answer.
+                0 => partial.restart()?,
+                offset if offset != partial.size => {
+                    return Err(format!(
+                        "GET {url}: asked from byte {}, answered from byte {offset}",
+                        partial.size
+                    ));
+                }
+                _ => {}
+            }
+            partial.append(response.reader, url)?;
+        }
+        partial.finish()
     }
 
     fn snapshot_dir(models_root: &Path, spec: &SnapshotSpec) -> PathBuf {
@@ -468,100 +662,35 @@ mod hub {
         )
     }
 
-    fn fetch_url(url: &str) -> Result<FetchResponse, String> {
-        let response = ureq::get(url)
+    fn hub_agent(stall_limit: Duration) -> ureq::Agent {
+        ureq::AgentBuilder::new().timeout_read(stall_limit).build()
+    }
+
+    /// Ask for the file from `offset` on; a host without range support answers with all of it.
+    fn fetch_url(agent: &ureq::Agent, url: &str, offset: u64) -> Result<FetchResponse, String> {
+        let mut request = agent.get(url);
+        if offset > 0 {
+            request = request.set("Range", &format!("bytes={offset}-"));
+        }
+        let response = request
             .call()
             .map_err(|error| format!("GET {url}: {error}"))?;
-        let content_length = response
-            .header("Content-Length")
-            .and_then(|value| value.parse().ok());
+        let offset = if response.status() == 206 {
+            range_start(response.header("Content-Range"))
+                .ok_or_else(|| format!("GET {url}: a partial answer without its position"))?
+        } else {
+            0
+        };
         Ok(FetchResponse {
             reader: response.into_reader(),
-            content_length,
+            offset,
         })
     }
 
-    fn write_downloaded_artifact(
-        mut response: FetchResponse,
-        target: &Path,
-        expected: &ArtifactSpec,
-        url: &str,
-    ) -> Result<ManifestArtifact, String> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(target)
-            .map_err(|error| format!("create {}: {error}", target.display()))?;
-        let mut writer = BufWriter::new(file);
-        let mut sha256 = Sha256::new();
-        let mut blake3 = blake3::Hasher::new();
-        let mut buffer = [0u8; COPY_BUFFER_BYTES];
-        let mut size = 0u64;
-        let mut last_percent = u64::MAX;
-        loop {
-            let read = response
-                .reader
-                .read(&mut buffer)
-                .map_err(|error| format!("read {url}: {error}"))?;
-            if read == 0 {
-                break;
-            }
-            size = size
-                .checked_add(read as u64)
-                .ok_or_else(|| format!("downloaded size overflow for {url}"))?;
-            if size > expected.size {
-                return Err(format!(
-                    "downloaded {} is larger than the catalog size: expected {} bytes, received \
-                     more than {size}",
-                    expected.name, expected.size
-                ));
-            }
-            writer
-                .write_all(&buffer[..read])
-                .map_err(|error| format!("write {}: {error}", target.display()))?;
-            sha256.update(&buffer[..read]);
-            blake3.update(&buffer[..read]);
-            if let Some(total) = response.content_length.filter(|total| *total > 0) {
-                let percent = size.saturating_mul(100) / total;
-                if percent != last_percent {
-                    eprint!("\r  {} {percent}%", expected.name);
-                    let _ = std::io::stderr().flush();
-                    last_percent = percent;
-                }
-            }
-        }
-        writer
-            .flush()
-            .map_err(|error| format!("flush {}: {error}", target.display()))?;
-
-        if size != expected.size {
-            return Err(format!(
-                "downloaded {} has the wrong size: expected {} bytes, received {size}",
-                expected.name, expected.size
-            ));
-        }
-        let actual_sha256 = hex_lower(&sha256.finalize());
-        if actual_sha256 != expected.sha256 {
-            return Err(format!(
-                "downloaded {} failed SHA-256 verification: expected {}, got {actual_sha256}",
-                expected.name, expected.sha256
-            ));
-        }
-        writer
-            .get_ref()
-            .sync_all()
-            .map_err(|error| format!("sync {}: {error}", target.display()))?;
-        if response.content_length.is_some_and(|length| length > 0) {
-            eprintln!();
-        } else {
-            eprintln!("  {} ({size} bytes)", expected.name);
-        }
-        Ok(ManifestArtifact {
-            name: expected.name.to_string(),
-            size,
-            sha256: actual_sha256,
-            blake3: blake3.finalize().to_hex().to_string(),
-        })
+    /// The first position of a `Content-Range: bytes <first>-<last>/<size>` header.
+    fn range_start(header: Option<&str>) -> Option<u64> {
+        let (first, _) = header?.strip_prefix("bytes ")?.split_once('-')?;
+        first.parse().ok()
     }
 
     fn write_manifest(
@@ -581,11 +710,9 @@ mod hub {
             .map_err(|error| format!("serialize model manifest: {error}"))?;
         bytes.push(b'\n');
         let path = dir.join(MANIFEST_FILE);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|error| format!("create {}: {error}", path.display()))?;
+        // An attempt that ended between this write and the rename left a manifest here.
+        let mut file =
+            File::create(&path).map_err(|error| format!("create {}: {error}", path.display()))?;
         file.write_all(&bytes)
             .map_err(|error| format!("write {}: {error}", path.display()))?;
         file.sync_all()
@@ -832,7 +959,10 @@ mod hub {
         use crate::model_cache::{reranker_snapshot, ModelKind, SnapshotSpec, SNAPSHOTS};
         use std::collections::HashSet;
         use std::io::Cursor;
-        use std::sync::{Arc, Barrier, Mutex};
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::thread::JoinHandle;
 
         const TEST_CONFIG: &[u8] = b"config";
         const TEST_TOKENIZER: &[u8] = b"tokenizer";
@@ -875,29 +1005,93 @@ mod hub {
 
         fn fetch_bytes(bytes: Vec<u8>) -> FetchResponse {
             FetchResponse {
-                content_length: Some(bytes.len() as u64),
                 reader: Box::new(Cursor::new(bytes)),
+                offset: 0,
+            }
+        }
+
+        /// The answer of a host that continues from the position it was asked for.
+        fn fetch_rest(url: &str, offset: u64) -> FetchResponse {
+            let rest = body_for_url(url).split_off(usize::try_from(offset).unwrap());
+            FetchResponse {
+                reader: Box::new(Cursor::new(rest)),
+                offset,
             }
         }
 
         fn pull_test_snapshot(root: &Path) -> PathBuf {
-            pull_snapshot_with(root, &TEST_SPEC, |url| Ok(fetch_bytes(body_for_url(url)))).unwrap()
+            pull_snapshot_with(root, &TEST_SPEC, |url, _| {
+                Ok(fetch_bytes(body_for_url(url)))
+            })
+            .unwrap()
         }
 
-        fn staging_entries(root: &Path) -> Vec<PathBuf> {
-            let parent = root.join(TEST_SPEC.name);
-            match fs::read_dir(parent) {
-                Ok(entries) => entries
-                    .map(|entry| entry.unwrap().path())
-                    .filter(|path| {
-                        path.file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| name.starts_with('.'))
-                    })
-                    .collect(),
+        fn staging_dir(root: &Path) -> PathBuf {
+            root.join(TEST_SPEC.name)
+                .join(format!(".{}.partial", TEST_SPEC.revision))
+        }
+
+        /// What the staging folder holds of one artifact: nothing while the file is absent.
+        fn staged(root: &Path, name: &str) -> Vec<u8> {
+            match fs::read(staging_dir(root).join(name)) {
+                Ok(bytes) => bytes,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(error) => panic!("list staging entries: {error}"),
+                Err(error) => panic!("read staged {name}: {error}"),
             }
+        }
+
+        /// A connection that delivers `wei` and then fails.
+        struct Broken(Cursor<&'static [u8]>, std::io::ErrorKind);
+
+        impl Read for Broken {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.read(buffer)? {
+                    0 => Err(self.1.into()),
+                    read => Ok(read),
+                }
+            }
+        }
+
+        /// A pull whose download of the weights fails with `failure` after `wei`.
+        fn interrupt_the_weights(root: &Path, failure: std::io::ErrorKind) -> String {
+            pull_snapshot_with(root, &TEST_SPEC, |url, _| {
+                Ok(if url.ends_with("/model.safetensors") {
+                    FetchResponse {
+                        reader: Box::new(Broken(Cursor::new(b"wei"), failure)),
+                        offset: 0,
+                    }
+                } else {
+                    fetch_bytes(body_for_url(url))
+                })
+            })
+            .unwrap_err()
+        }
+
+        /// A host that reads one request, lets `answer` reply, and hands the request back.
+        fn host(
+            answer: impl FnOnce(&mut TcpStream) + Send + 'static,
+        ) -> (String, JoinHandle<String>) {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = format!("http://{}", listener.local_addr().unwrap());
+            let served = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0u8];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                answer(&mut stream);
+                String::from_utf8(request).unwrap().to_ascii_lowercase()
+            });
+            (address, served)
+        }
+
+        fn read_all(response: FetchResponse) -> std::io::Result<Vec<u8>> {
+            let mut body = Vec::new();
+            let mut reader = response.reader;
+            reader.read_to_end(&mut body)?;
+            Ok(body)
         }
 
         #[test]
@@ -962,7 +1156,7 @@ mod hub {
             let final_dir = snapshot_dir(temp.path(), &TEST_SPEC);
             let urls = Arc::new(Mutex::new(Vec::new()));
             let seen = Arc::clone(&urls);
-            let pulled = pull_snapshot_with(temp.path(), &TEST_SPEC, |url| {
+            let pulled = pull_snapshot_with(temp.path(), &TEST_SPEC, |url, _| {
                 assert!(
                     !final_dir.exists(),
                     "staging became visible before finalization"
@@ -983,11 +1177,11 @@ mod hub {
         }
 
         #[test]
-        fn a_failed_download_is_never_finalized_and_staging_is_removed() {
+        fn a_failed_download_is_never_finalized_and_keeps_its_finished_files() {
             for failed_index in 0..3 {
                 let temp = tempfile::tempdir().unwrap();
                 let mut index = 0usize;
-                let error = pull_snapshot_with(temp.path(), &TEST_SPEC, |url| {
+                let error = pull_snapshot_with(temp.path(), &TEST_SPEC, |url, _| {
                     let current = index;
                     index += 1;
                     if current == failed_index {
@@ -999,38 +1193,167 @@ mod hub {
                 .unwrap_err();
                 assert!(error.contains("injected failure"), "{error}");
                 assert!(!snapshot_dir(temp.path(), &TEST_SPEC).exists());
-                assert!(staging_entries(temp.path()).is_empty());
+                for (position, file) in TEST_SPEC.files.iter().enumerate() {
+                    let finished = if position < failed_index {
+                        body_for_url(&hub_url(&TEST_SPEC, file.name))
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(staged(temp.path(), file.name), finished, "{}", file.name);
+                }
+
+                let mut asked = Vec::new();
+                pull_snapshot_with(temp.path(), &TEST_SPEC, |url, offset| {
+                    asked.push(url.to_string());
+                    Ok(fetch_rest(url, offset))
+                })
+                .unwrap();
+                let missing: Vec<_> = TEST_SPEC.files[failed_index..]
+                    .iter()
+                    .map(|file| hub_url(&TEST_SPEC, file.name))
+                    .collect();
+                assert_eq!(asked, missing, "a finished file is not fetched again");
+                load_snapshot(temp.path(), &TEST_SPEC).unwrap();
             }
         }
 
         #[test]
-        fn first_download_rejects_wrong_size_and_sha256() {
+        fn a_download_that_ends_early_keeps_its_bytes() {
+            let temp = tempfile::tempdir().unwrap();
+            let error = pull_snapshot_with(temp.path(), &TEST_SPEC, |url, _| {
+                Ok(fetch_bytes(if url.ends_with("/model.safetensors") {
+                    b"weight".to_vec()
+                } else {
+                    body_for_url(url)
+                }))
+            })
+            .unwrap_err();
+            assert!(error.contains("stopped at 6 of 7 bytes"), "{error}");
+            assert!(!snapshot_dir(temp.path(), &TEST_SPEC).exists());
+            assert_eq!(staged(temp.path(), "model.safetensors"), b"weight");
+        }
+
+        #[test]
+        fn a_download_with_wrong_bytes_is_emptied() {
             for (corrupt, expected_error) in [
-                (b"weight".to_vec(), "wrong size"),
                 (b"weights!".to_vec(), "larger than"),
                 (b"weightx".to_vec(), "SHA-256"),
             ] {
                 let temp = tempfile::tempdir().unwrap();
-                let error = pull_snapshot_with(temp.path(), &TEST_SPEC, |url| {
-                    let bytes = if url.ends_with("model.safetensors") {
+                let error = pull_snapshot_with(temp.path(), &TEST_SPEC, |url, _| {
+                    Ok(fetch_bytes(if url.ends_with("/model.safetensors") {
                         corrupt.clone()
                     } else {
                         body_for_url(url)
-                    };
-                    Ok(fetch_bytes(bytes))
+                    }))
                 })
                 .unwrap_err();
                 assert!(error.contains(expected_error), "{error}");
                 assert!(!snapshot_dir(temp.path(), &TEST_SPEC).exists());
-                assert!(staging_entries(temp.path()).is_empty());
+                assert!(staged(temp.path(), "model.safetensors").is_empty());
+                assert_eq!(staged(temp.path(), "tokenizer.json"), TEST_TOKENIZER);
             }
+        }
+
+        #[test]
+        fn an_interrupted_download_continues_from_its_saved_bytes() {
+            let temp = tempfile::tempdir().unwrap();
+            let error = interrupt_the_weights(temp.path(), std::io::ErrorKind::ConnectionReset);
+            assert!(error.contains("connection reset"), "{error}");
+            assert_eq!(staged(temp.path(), "model.safetensors"), b"wei");
+
+            let mut asked = Vec::new();
+            pull_snapshot_with(temp.path(), &TEST_SPEC, |url, offset| {
+                asked.push((url.to_string(), offset));
+                Ok(fetch_rest(url, offset))
+            })
+            .unwrap();
+            assert_eq!(asked, [(hub_url(&TEST_SPEC, "model.safetensors"), 3)]);
+            let loaded = load_snapshot(temp.path(), &TEST_SPEC).unwrap();
+            assert_eq!(loaded.weights.bytes(), TEST_WEIGHTS);
+        }
+
+        #[test]
+        fn a_connection_that_goes_silent_keeps_its_bytes() {
+            let temp = tempfile::tempdir().unwrap();
+            let error = interrupt_the_weights(temp.path(), std::io::ErrorKind::TimedOut);
+            assert!(error.contains("the connection went silent"), "{error}");
+            assert_eq!(staged(temp.path(), "model.safetensors"), b"wei");
+        }
+
+        #[test]
+        fn a_host_that_sends_the_whole_file_replaces_the_saved_bytes() {
+            let temp = tempfile::tempdir().unwrap();
+            interrupt_the_weights(temp.path(), std::io::ErrorKind::ConnectionReset);
+
+            pull_test_snapshot(temp.path());
+            let loaded = load_snapshot(temp.path(), &TEST_SPEC).unwrap();
+            assert_eq!(loaded.weights.bytes(), TEST_WEIGHTS);
+        }
+
+        #[test]
+        fn saved_bytes_that_fail_verification_are_dropped() {
+            let temp = tempfile::tempdir().unwrap();
+            fs::create_dir_all(staging_dir(temp.path())).unwrap();
+            fs::write(staging_dir(temp.path()).join("model.safetensors"), b"xxx").unwrap();
+
+            let error = pull_snapshot_with(temp.path(), &TEST_SPEC, |url, offset| {
+                Ok(fetch_rest(url, offset))
+            })
+            .unwrap_err();
+            assert!(error.contains("SHA-256"), "{error}");
+            assert!(staged(temp.path(), "model.safetensors").is_empty());
+
+            pull_snapshot_with(temp.path(), &TEST_SPEC, |url, offset| {
+                Ok(fetch_rest(url, offset))
+            })
+            .unwrap();
+            load_snapshot(temp.path(), &TEST_SPEC).unwrap();
+        }
+
+        #[test]
+        fn an_answer_from_another_position_is_refused() {
+            let temp = tempfile::tempdir().unwrap();
+            interrupt_the_weights(temp.path(), std::io::ErrorKind::ConnectionReset);
+
+            let error = pull_snapshot_with(temp.path(), &TEST_SPEC, |url, _| {
+                Ok(FetchResponse {
+                    offset: 5,
+                    ..fetch_bytes(body_for_url(url))
+                })
+            })
+            .unwrap_err();
+            assert!(
+                error.contains("asked from byte 3, answered from byte 5"),
+                "{error}"
+            );
+            assert_eq!(staged(temp.path(), "model.safetensors"), b"wei");
+        }
+
+        #[test]
+        fn a_finished_staging_folder_is_finalized_without_a_download() {
+            let temp = tempfile::tempdir().unwrap();
+            let staging = staging_dir(temp.path());
+            fs::create_dir_all(&staging).unwrap();
+            for file in &TEST_SPEC.files {
+                let body = body_for_url(&hub_url(&TEST_SPEC, file.name));
+                fs::write(staging.join(file.name), body).unwrap();
+            }
+            // The manifest of an attempt that ended between writing it and the rename.
+            fs::write(staging.join(MANIFEST_FILE), b"left behind").unwrap();
+
+            pull_snapshot_with(temp.path(), &TEST_SPEC, |_, _| {
+                panic!("every file is already in the staging folder")
+            })
+            .unwrap();
+            load_snapshot(temp.path(), &TEST_SPEC).unwrap();
         }
 
         #[test]
         fn a_valid_snapshot_makes_pull_idempotent_without_network() {
             let temp = tempfile::tempdir().unwrap();
             let expected = pull_test_snapshot(temp.path());
-            let actual = pull_snapshot_with(temp.path(), &TEST_SPEC, |_| {
+            let actual = pull_snapshot_with(temp.path(), &TEST_SPEC, |_, _| {
                 panic!("a valid immutable snapshot must not be downloaded twice")
             })
             .unwrap();
@@ -1038,30 +1361,223 @@ mod hub {
         }
 
         #[test]
-        fn concurrent_pulls_finalize_one_complete_snapshot() {
+        fn concurrent_pulls_share_one_download() {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().to_path_buf();
-            let barrier = Arc::new(Barrier::new(2));
-            let mut workers = Vec::new();
-            for _ in 0..2 {
-                let root = root.clone();
-                let barrier = Arc::clone(&barrier);
-                workers.push(std::thread::spawn(move || {
-                    let mut first = true;
-                    pull_snapshot_with(&root, &TEST_SPEC, |url| {
-                        if first {
-                            first = false;
-                            barrier.wait();
+            let fetched = Arc::new(AtomicUsize::new(0));
+            let (entered, first_is_downloading) = mpsc::channel();
+            let (resume, may_continue) = mpsc::channel::<()>();
+
+            let first = {
+                let (root, fetched) = (root.clone(), Arc::clone(&fetched));
+                std::thread::spawn(move || {
+                    pull_snapshot_with(&root, &TEST_SPEC, |url, _| {
+                        if fetched.fetch_add(1, Ordering::SeqCst) == 0 {
+                            entered.send(()).unwrap();
+                            may_continue.recv().unwrap();
                         }
                         Ok(fetch_bytes(body_for_url(url)))
                     })
-                }));
-            }
-            let left = workers.remove(0).join().unwrap().unwrap();
-            let right = workers.remove(0).join().unwrap().unwrap();
+                })
+            };
+            first_is_downloading.recv().unwrap();
+            let second = {
+                let (root, fetched) = (root.clone(), Arc::clone(&fetched));
+                std::thread::spawn(move || {
+                    pull_snapshot_with(&root, &TEST_SPEC, |url, _| {
+                        fetched.fetch_add(1, Ordering::SeqCst);
+                        Ok(fetch_bytes(body_for_url(url)))
+                    })
+                })
+            };
+            // Long enough for the second pull to start a download of its own, if it could.
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(fetched.load(Ordering::SeqCst), 1);
+            resume.send(()).unwrap();
+
+            let left = first.join().unwrap().unwrap();
+            let right = second.join().unwrap().unwrap();
             assert_eq!(left, right);
+            assert_eq!(fetched.load(Ordering::SeqCst), TEST_SPEC.files.len());
             load_snapshot(&root, &TEST_SPEC).unwrap();
-            assert!(staging_entries(&root).is_empty());
+            assert!(!staging_dir(&root).exists());
+        }
+
+        #[test]
+        fn a_snapshot_finalized_by_a_process_without_the_lock_is_accepted() {
+            let elsewhere = tempfile::tempdir().unwrap();
+            let finished = pull_test_snapshot(elsewhere.path());
+            let temp = tempfile::tempdir().unwrap();
+            let destination = snapshot_dir(temp.path(), &TEST_SPEC);
+
+            let pulled = pull_snapshot_with(temp.path(), &TEST_SPEC, |url, _| {
+                if url.ends_with("/model.safetensors") {
+                    fs::create_dir(&destination).unwrap();
+                    for entry in fs::read_dir(&finished).unwrap() {
+                        let entry = entry.unwrap();
+                        fs::copy(entry.path(), destination.join(entry.file_name())).unwrap();
+                    }
+                }
+                Ok(fetch_bytes(body_for_url(url)))
+            })
+            .unwrap();
+            assert_eq!(pulled, destination);
+            load_snapshot(temp.path(), &TEST_SPEC).unwrap();
+            assert!(!staging_dir(temp.path()).exists());
+        }
+
+        #[test]
+        fn per_process_staging_is_removed_once_nothing_wrote_to_it_for_a_day() {
+            let temp = tempfile::tempdir().unwrap();
+            let parent = temp.path();
+            let revision = TEST_SPEC.revision;
+            let with_file = parent.join(format!(".{revision}.partial-7-0"));
+            let empty = parent.join(format!(".{revision}.partial-7-1"));
+            let current = parent.join(format!(".{revision}.partial"));
+            let other_revision = parent.join(format!(".{}.partial-7-0", "f".repeat(40)));
+            for dir in [&with_file, &empty, &current, &other_revision] {
+                fs::create_dir(dir).unwrap();
+            }
+            fs::write(with_file.join("model.safetensors"), b"wei").unwrap();
+            let minute = Duration::from_secs(60);
+            let now = SystemTime::now();
+
+            remove_abandoned_staging(parent, revision, now + ABANDONED_AFTER - minute);
+            assert!(with_file.exists() && empty.exists());
+
+            remove_abandoned_staging(parent, revision, now + ABANDONED_AFTER + minute);
+            assert!(!with_file.exists() && !empty.exists());
+            assert!(current.exists() && other_revision.exists());
+        }
+
+        #[test]
+        fn a_pull_removes_abandoned_staging() {
+            let temp = tempfile::tempdir().unwrap();
+            let abandoned = temp
+                .path()
+                .join(TEST_SPEC.name)
+                .join(format!(".{}.partial-7-0", TEST_SPEC.revision));
+            fs::create_dir_all(&abandoned).unwrap();
+            let file = File::create(abandoned.join("model.safetensors")).unwrap();
+            file.set_modified(SystemTime::now() - ABANDONED_AFTER * 2)
+                .unwrap();
+            drop(file);
+
+            pull_test_snapshot(temp.path());
+            assert!(!abandoned.exists());
+        }
+
+        #[test]
+        fn a_continued_fetch_asks_for_the_missing_bytes() {
+            let (address, served) = host(|stream| {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-6/7\r\n\
+                          Content-Length: 4\r\n\r\nghts",
+                    )
+                    .unwrap();
+            });
+            let url = format!("{address}/weights");
+            let response =
+                fetch_url(&hub_agent(STALL_LIMIT), &url, 3).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(response.offset, 3);
+            assert_eq!(read_all(response).unwrap(), b"ghts");
+            assert!(served.join().unwrap().contains("range: bytes=3-\r\n"));
+        }
+
+        #[test]
+        fn a_first_fetch_asks_for_the_whole_file() {
+            let (address, served) = host(|stream| {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nweights")
+                    .unwrap();
+            });
+            let url = format!("{address}/weights");
+            let response =
+                fetch_url(&hub_agent(STALL_LIMIT), &url, 0).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(response.offset, 0);
+            assert_eq!(read_all(response).unwrap(), b"weights");
+            assert!(!served.join().unwrap().contains("range:"));
+        }
+
+        #[test]
+        fn a_host_that_ignores_the_range_is_read_from_the_start() {
+            let (address, served) = host(|stream| {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nweights")
+                    .unwrap();
+            });
+            let url = format!("{address}/weights");
+            let response =
+                fetch_url(&hub_agent(STALL_LIMIT), &url, 3).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(response.offset, 0);
+            assert_eq!(read_all(response).unwrap(), b"weights");
+            assert!(served.join().unwrap().contains("range: bytes=3-\r\n"));
+        }
+
+        #[test]
+        fn a_redirect_carries_the_range_to_the_next_host() {
+            let (storage, stored) = host(|stream| {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-6/7\r\n\
+                          Content-Length: 4\r\n\r\nghts",
+                    )
+                    .unwrap();
+            });
+            let (address, served) = host(move |stream| {
+                write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nLocation: {storage}/blob\r\nContent-Length: 0\r\n\r\n"
+                )
+                .unwrap();
+            });
+            let url = format!("{address}/weights");
+            let response =
+                fetch_url(&hub_agent(STALL_LIMIT), &url, 3).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(response.offset, 3);
+            assert_eq!(read_all(response).unwrap(), b"ghts");
+            served.join().unwrap();
+            assert!(stored.join().unwrap().contains("range: bytes=3-\r\n"));
+        }
+
+        #[test]
+        fn a_partial_answer_without_its_position_is_refused() {
+            let (address, served) = host(|stream| {
+                stream
+                    .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nghts")
+                    .unwrap();
+            });
+            let url = format!("{address}/weights");
+            let error = fetch_url(&hub_agent(STALL_LIMIT), &url, 3)
+                .err()
+                .expect("a position is required");
+            assert!(error.contains("without its position"), "{error}");
+            served.join().unwrap();
+        }
+
+        #[test]
+        fn a_host_that_goes_silent_ends_the_read() {
+            let (address, served) = host(|stream| {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nwe")
+                    .unwrap();
+                // Keeps the connection open without a byte until the client gives up.
+                let _ = stream.read(&mut [0u8]);
+            });
+            let (done, finished) = mpsc::channel();
+            std::thread::spawn(move || {
+                let agent = hub_agent(Duration::from_millis(200));
+                let response = fetch_url(&agent, &format!("{address}/weights"), 0)
+                    .unwrap_or_else(|error| panic!("{error}"));
+                let _ = done.send(read_all(response));
+            });
+            let error = finished
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the read of a silent connection never ended")
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+            served.join().unwrap();
         }
 
         #[test]
@@ -1073,7 +1589,7 @@ mod hub {
             let error = load_snapshot(temp.path(), &TEST_SPEC).unwrap_err();
             assert!(error.contains("SHA-256"), "{error}");
             assert!(error.contains("remove that revision directory"), "{error}");
-            let error = pull_snapshot_with(temp.path(), &TEST_SPEC, |_| {
+            let error = pull_snapshot_with(temp.path(), &TEST_SPEC, |_, _| {
                 panic!("an invalid immutable snapshot must not be overwritten")
             })
             .unwrap_err();
