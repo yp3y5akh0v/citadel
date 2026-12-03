@@ -8,12 +8,7 @@ no account and no API key.
 ## Requirements
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/), which provides
-`uvx`, and pull the embedder and the reranker once:
-
-```console
-uvx citadeldb-mcp pull e5-large
-uvx citadeldb-mcp pull ms-marco-minilm
-```
+`uvx`.
 
 ## Claude Code
 
@@ -28,9 +23,20 @@ Claude Code asks for two values:
 | Setting | Value |
 |---|---|
 | Passphrase | Derives the key that encrypts the memory. Reuse the same passphrase to open it again. |
-| Memory folder | An existing folder. The plugin keeps `memory.cdl` and its companion files there. |
+| Memory folder | Where the plugin keeps `memory.cdl` and its companion files. Empty: `.citadel/memory` in your home folder. |
 
 `/plugin configure citadeldb@citadeldb-plugins` changes them later.
+
+## First start
+
+The plugin starts the `citadeldb-mcp` server from PyPI through `uvx`, at the version this
+plugin release names.
+
+The first start downloads the embedder `e5-large` and the reranker `ms-marco-minilm`, about
+1.4 GB, from `huggingface.co` into `.citadel/models` in your home folder. Each file is
+checked against a pinned SHA-256. The session opens at once: the memory tools report the
+progress of the download and serve the memory when it finishes. An interrupted download
+continues at the next start.
 
 Sessions that use the same memory folder share it: the first session loads the models and
 the others join it.
@@ -52,4 +58,4 @@ claude plugin update citadeldb@citadeldb-plugins
 claude plugin uninstall citadeldb@citadeldb-plugins
 ```
 
-Removing the plugin leaves the memory folder in place.
+Removing the plugin leaves the memory folder and the models in place.

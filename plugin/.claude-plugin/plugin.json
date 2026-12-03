@@ -10,7 +10,7 @@
   "license": "Apache-2.0",
   "keywords": ["memory", "encryption", "mcp", "local-first", "vector-search"],
   "network": {
-    "hosts": ["pypi.org", "files.pythonhosted.org"]
+    "hosts": ["pypi.org", "files.pythonhosted.org", "huggingface.co", "*.hf.co"]
   },
   "userConfig": {
     "passphrase": {
@@ -23,8 +23,7 @@
     "folder": {
       "type": "directory",
       "title": "Memory folder",
-      "description": "An existing folder for the encrypted memory files.",
-      "required": true
+      "description": "Where the encrypted memory files are kept. Empty: .citadel/memory in your home folder."
     }
   }
 }
