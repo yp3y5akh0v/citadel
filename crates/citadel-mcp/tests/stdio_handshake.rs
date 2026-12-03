@@ -351,6 +351,30 @@ fn plugin_manifest_carries_the_release_version() {
     assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
 }
 
+/// Users receive the plugin from the branch that a published release moves.
+#[test]
+fn the_marketplace_serves_the_plugin_from_the_branch_a_release_moves() {
+    let Some(marketplace) = repository_file(".claude-plugin/marketplace.json") else {
+        return;
+    };
+    let marketplace: Value = serde_json::from_str(&marketplace).unwrap();
+    let source = &marketplace["plugins"][0]["source"];
+    assert_eq!(source["source"], "git-subdir");
+    assert_eq!(source["path"], "plugin");
+
+    let plugin = repository_file("plugin/.claude-plugin/plugin.json").unwrap();
+    let plugin: Value = serde_json::from_str(&plugin).unwrap();
+    let repository = plugin["repository"].as_str().unwrap();
+    assert_eq!(source["url"], format!("{repository}.git"));
+
+    let branch = source["ref"].as_str().unwrap();
+    let workflow = repository_file(".github/workflows/release-plugin.yml").unwrap();
+    assert!(
+        workflow.contains(&format!("git/refs/heads/{branch}")),
+        "the release workflow does not move `{branch}`"
+    );
+}
+
 /// The pinned revision of `e5-large`, which names the lock file its download takes.
 #[cfg(feature = "hub")]
 const E5_LARGE_REVISION: &str = "4dc6d853a804b9c8886ede6dda8a073b7dc08a81";

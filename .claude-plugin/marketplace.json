@@ -7,7 +7,12 @@
   "plugins": [
     {
       "name": "citadeldb",
-      "source": "./plugin"
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/yp3y5akh0v/citadel.git",
+        "path": "plugin",
+        "ref": "stable"
+      }
     }
   ]
 }
