@@ -55,6 +55,10 @@
       <p>The standalone server includes local KodamaEmbed models and runs over stdio. Supply a vault path, passphrase, and embedder. A cross-encoder reranker is optional.</p>
     </div>
     <div class="int-code">
+      <pre><code>/plugin install citadeldb --marketplace yp3y5akh0v/citadel</code></pre>
+    </div>
+    <p class="dl-note">In Claude Code, the <code>citadeldb</code> plugin connects the server and adds a skill that tells the agent when to recall, store, correct, and forget. It asks for a passphrase and downloads its models at the first start. Other agents install the skill with <code>npx skills add yp3y5akh0v/citadel</code> and start the server as below.</p>
+    <div class="int-code">
       <pre><code>uvx citadeldb-mcp pull e5-large
 uvx citadeldb-mcp pull ms-marco-minilm</code></pre>
     </div>

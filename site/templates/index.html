@@ -103,7 +103,7 @@
         <li><code>VECTOR(N)</code> type with a <a class="ilink" href="https://github.com/yp3y5akh0v/prism" target="_blank" rel="noopener">PRISM</a>-backed filtered ANN index</li>
         <li>Hybrid recall: vector ANN + BM25 keyword + recency + optional cross-encoder reranker</li>
         <li>Cryptographic forgetting: erase an atom or region by destroying its key</li>
-        <li>{{ config.extra.mcp_tools }}-tool MCP server; historical scores of {{ config.extra.locomo }}% on LoCoMo and {{ config.extra.longmemeval }}% on LongMemEval-S (gpt-4o)</li>
+        <li>{{ config.extra.memory_tools | length }}-tool MCP server and a Claude Code plugin; historical scores of {{ config.extra.locomo }}% on LoCoMo and {{ config.extra.longmemeval }}% on LongMemEval-S (gpt-4o)</li>
       </ul>
     </div>
     <div class="pillar">
@@ -151,7 +151,7 @@
     <div class="feat">
       <svg class="feat-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>
       <h3>MCP server</h3>
-      <p>Expose encrypted memory to Claude Desktop or any MCP client over stdio. {{ config.extra.mcp_tools }} tools for recall, remember, link, evolve, and forget.</p>
+      <p>Expose encrypted memory to Claude Code, Claude Desktop, or any MCP client over stdio. {{ config.extra.memory_tools | length }} tools to recall, remember, link, verify, and forget.</p>
     </div>
     <div class="feat">
       <svg class="feat-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 3l8 4v5c0 5-3.5 7.5-8 9-4.5-1.5-8-4-8-9V7z"/><path d="M9 12l2 2 4-4"/></svg>
@@ -365,15 +365,9 @@
   </div>
 
   <div class="ops">
-    <div class="op"><div class="name">remember</div><div class="desc">Store an atom with its embedding, payload, score, and TTL.</div></div>
-    <div class="op"><div class="name">recall</div><div class="desc">Hybrid retrieval: ANN + BM25 + recency + optional reranker.</div></div>
-    <div class="op"><div class="name">fetch</div><div class="desc">Deterministic listing by kind, no ranking.</div></div>
-    <div class="op"><div class="name">update</div><div class="desc">Replace an atom's payload in place.</div></div>
-    <div class="op"><div class="name">link</div><div class="desc">Typed directed edges between atoms; cycles rejected on DAG kinds.</div></div>
-    <div class="op"><div class="name">evolve</div><div class="desc">Recompute neighbors and decay scores over time.</div></div>
-    <div class="op"><div class="name">summarize</div><div class="desc">Per-kind digest of a region.</div></div>
-    <div class="op"><div class="name">evict</div><div class="desc">Selective forgetting by policy.</div></div>
-    <div class="op"><div class="name">forget</div><div class="desc">Cryptographic erasure with a verifiable receipt.</div></div>
+    {% for tool in config.extra.memory_tools %}
+    <div class="op"><div class="top"><span class="name">{{ tool[1] }}</span><span class="kind">{{ tool[0] }}</span></div><div class="desc">{{ tool[2] }}</div></div>
+    {% endfor %}
   </div>
 
   <div class="arch" style="margin-top:36px">
@@ -397,39 +391,24 @@
 <section class="block shell" id="mcp">
   <div class="sec-head">
     <div class="eyebrow">Model Context Protocol</div>
-    <h2>Plug encrypted memory into Claude Desktop.</h2>
-    <p>citadeldb-mcp exposes a memory region as {{ config.extra.mcp_tools }} MCP tools over JSON-RPC 2.0 on stdio, so Claude Desktop, an IDE, or any other MCP client can read and write it directly.</p>
+    <h2>Plug encrypted memory into your agent.</h2>
+    <p>citadeldb-mcp serves the {{ config.extra.memory_tools | length }} operations above as MCP tools, from <code>mem_recall</code> to <code>mem_forget</code>, over JSON-RPC 2.0 on stdio. Claude Code installs it as a plugin; Claude Desktop, an IDE, or any other MCP client starts it from its configuration.</p>
   </div>
 
   <div class="qs">
-    <div class="sql-caps cols-2">
-      <div class="sql-cap">
-        <h5>Read tools</h5>
-        <ul>
-          <li>mem_recall</li>
-          <li>mem_fetch</li>
-          <li>mem_get</li>
-          <li>mem_edges</li>
-          <li>mem_profile</li>
-          <li>mem_summarize</li>
-          <li>mem_verify</li>
-        </ul>
-      </div>
-      <div class="sql-cap">
-        <h5>Write &amp; forget tools</h5>
-        <ul>
-          <li>mem_remember</li>
-          <li>mem_remember_batch</li>
-          <li>mem_update</li>
-          <li>mem_link</li>
-          <li>mem_unlink</li>
-          <li>mem_evolve</li>
-          <li>mem_evict</li>
-          <li>mem_forget</li>
-        </ul>
+    <div>
+      <div class="qs-steps">
+        <div class="qs-step"><div class="n">1</div><div><h4>Install the plugin</h4><p>Run the command inside a Claude Code session. It starts the server through <code>uvx</code>, which <a class="ilink" href="https://docs.astral.sh/uv/getting-started/installation/" target="_blank" rel="noopener">uv</a> provides.</p></div></div>
+        <div class="qs-step"><div class="n">2</div><div><h4>Set a passphrase</h4><p>Claude Code asks for it once. It derives the key that encrypts the memory, and the same passphrase opens it again.</p></div></div>
+        <div class="qs-step"><div class="n">3</div><div><h4>Start working</h4><p>The first start downloads the two models, about 1.4 GB, while the session is already open. A skill tells the agent when to recall, store, correct, and forget.</p></div></div>
+        <div class="qs-step"><div class="n">4</div><div><h4>Open more sessions</h4><p>Sessions that use the same memory folder share one memory: the first holds the vault and the others join it.</p></div></div>
       </div>
     </div>
     <div>
+      <div class="qs-code-wrap">
+        <div class="bar"><span>Claude Code</span></div>
+        <pre class="code">/plugin install citadeldb --marketplace yp3y5akh0v/citadel</pre>
+      </div>
       <div class="qs-code-wrap">
         <div class="bar"><span>claude_desktop_config.json</span></div>
         <pre class="code">{% raw %}{
@@ -446,7 +425,7 @@
   }
 }{% endraw %}</pre>
       </div>
-      <p class="bench-note">Install with <code>pip install citadeldb-mcp</code>, then run <code>citadeldb-mcp pull e5-large</code> and <code>citadeldb-mcp pull ms-marco-minilm</code>. Pulls need no vault key; serving requires <code>CITADEL_KEY</code>, <code>--db</code>, and <code>--embedder</code>. Managed model downloads are pinned and verified. Recall hits include provenance and integrity results. See <a href="{{ get_url(path='@/integrations/_index.md') }}#mcp">MCP setup</a>.</p>
+      <p class="bench-note">For other MCP clients, install with <code>pip install citadeldb-mcp</code>, then run <code>citadeldb-mcp pull e5-large</code> and <code>citadeldb-mcp pull ms-marco-minilm</code>. Pulls need no vault key; serving requires <code>CITADEL_KEY</code>, <code>--db</code>, and <code>--embedder</code>. Managed model downloads are pinned and verified. Recall hits include provenance and integrity results. Other agents install the skill with <code>npx skills add yp3y5akh0v/citadel</code>. See <a href="{{ get_url(path='@/integrations/_index.md') }}#mcp">MCP setup</a>.</p>
     </div>
   </div>
 </section>
@@ -510,7 +489,7 @@
         <div><span class="crate">citadel-mcp</span><span class="desc">MCP server</span></div>
         <div><span class="crate">citadel-llm</span><span class="desc">LLM client layer</span></div>
         <div><span class="crate">citadel-ai</span><span class="desc">agent runtime</span></div>
-        <div><span class="crate">citadel-membench</span><span class="desc">LoCoMo harness</span></div>
+        <div><span class="crate">citadel-membench</span><span class="desc">memory benchmarks</span></div>
         <div><span class="crate">citadel-swe</span><span class="desc">mini-SWE harness</span></div>
       </div>
       <div class="arch-row"><span class="crate">citadel-mem</span><span class="desc">regions / atoms / edges</span></div>
@@ -695,12 +674,13 @@
       <h5>Statements</h5>
       <ul>
         <li>CREATE / DROP / ALTER TABLE</li>
+        <li>TEMP tables</li>
         <li>CREATE INDEX (partial / expr)</li>
         <li>CREATE VIEW / MATERIALIZED VIEW</li>
-        <li>CREATE TRIGGER</li>
+        <li>CREATE TRIGGER (INSTEAD OF)</li>
         <li>UPSERT (ON CONFLICT)</li>
         <li>RETURNING (OLD / NEW)</li>
-        <li>TRUNCATE / SAVEPOINT</li>
+        <li>TRUNCATE / SAVEPOINT / REINDEX</li>
         <li>PREPARED / $1, $2, ...</li>
         <li>EXPLAIN / EXPLAIN ANALYZE</li>
       </ul>
@@ -716,6 +696,7 @@
         <li>WITH-DML (RETURNING)</li>
         <li>UNION / INTERSECT / EXCEPT</li>
         <li>GROUP BY / HAVING</li>
+        <li>Aggregate FILTER (WHERE ...)</li>
         <li>Window frames (ROWS / RANGE)</li>
       </ul>
     </div>
@@ -725,7 +706,8 @@
         <li>14 PostgreSQL operators</li>
         <li><code>-&gt;</code> / <code>-&gt;&gt;</code> / <code>#&gt;</code> / <code>#&gt;&gt;</code></li>
         <li><code>@&gt;</code> / <code>&lt;@</code> / <code>?</code> / <code>?|</code> / <code>?&amp;</code></li>
-        <li>16 scalar / 4 aggregate fns</li>
+        <li>SQL/JSON path functions</li>
+        <li>SQL:2023 item methods</li>
         <li>GIN indexes on JSONB</li>
         <li>FTS: tsvector / ts_rank / phrase</li>
         <li><code>VECTOR(N)</code> + ANN index</li>
@@ -736,6 +718,7 @@
       <h5>Types / constraints / windows</h5>
       <ul>
         <li>INT / REAL / TEXT / BLOB / BOOL</li>
+        <li>ARRAY / JSON / JSONB</li>
         <li>DATE / TIME / TIMESTAMP(TZ)</li>
         <li>INTERVAL / IANA zones (jiff)</li>
         <li>Generated cols (STORED / VIRTUAL)</li>
@@ -744,6 +727,7 @@
         <li>FK: CASCADE / SET NULL / DEFERRABLE</li>
         <li>ROW_NUMBER / RANK / LAG / LEAD</li>
         <li>SUM / AVG OVER / PARTITION BY</li>
+        <li>Catalog: information_schema</li>
       </ul>
     </div>
   </div>
@@ -787,7 +771,7 @@
 <section class="block shell" id="bindings">
   <div class="sec-head">
     <div class="eyebrow">Distribution</div>
-    <h2>Desktop, CLI, and language bindings.</h2>
+    <h2>Desktop, CLI, language bindings, and a plugin.</h2>
   </div>
   <div class="bindings">
     <div class="binding">
@@ -797,7 +781,7 @@
     </div>
     <div class="binding">
       <div class="top"><h4>Python</h4><span class="ver">PyPI / citadeldb</span></div>
-      <p>Encrypted SQL, vector search, and memory with type stubs. Bring your own embedder; the standalone MCP server is a separate package.</p>
+      <p>Encrypted SQL, vector search, and memory with local KodamaEmbed models and type stubs. Model files are a separate download; the MCP server is a separate package.</p>
       <div class="inst"><span class="prompt">$</span> pip install citadeldb</div>
     </div>
     <div class="binding">
@@ -814,6 +798,11 @@
       <div class="top"><h4>CLI</h4><span class="ver">crates.io / citadeldb-cli</span></div>
       <p>An interactive SQL shell with tab completion, syntax highlighting, and 27 dot-commands.</p>
       <div class="inst"><span class="prompt">$</span> cargo install citadeldb-cli</div>
+    </div>
+    <div class="binding">
+      <div class="top"><h4>Claude Code</h4><span class="ver">plugin / citadeldb</span></div>
+      <p>The MCP server and a memory skill in one install. It asks for a passphrase and downloads its models at the first start.</p>
+      <div class="inst"><span class="prompt">&gt;</span> /plugin install citadeldb <span class="arg">--marketplace yp3y5akh0v/citadel</span></div>
     </div>
   </div>
 </section>

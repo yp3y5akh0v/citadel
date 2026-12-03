@@ -89,13 +89,13 @@
           <div class="crate"><div class="name">citadel-mem</div><div class="desc">Memory engine: regions, atoms, edges, traces.</div></div>
           <div class="crate"><div class="name">citadel-llm</div><div class="desc">Provider-neutral LLM client layer: Claude, OpenAI, Ollama, Gemini.</div></div>
           <div class="crate"><div class="name">citadel-ai</div><div class="desc">Agent runtime: ReAct + Reflexion, budget caps.</div></div>
-          <div class="crate"><div class="name">citadel-mcp</div><div class="desc">MCP server exposing memory as {{ config.extra.mcp_tools }} tools.</div></div>
+          <div class="crate"><div class="name">citadel-mcp</div><div class="desc">MCP server exposing memory as {{ config.extra.memory_tools | length }} tools.</div></div>
           <div class="crate"><div class="name">citadel-cli</div><div class="desc">REPL with 27 dot-commands, tab completion.</div></div>
           <div class="crate"><div class="name">citadel-studio</div><div class="desc">Native SQL, stored-memory, and vault inspection client.</div></div>
           <div class="crate"><div class="name">citadel-ffi</div><div class="desc">Panic-safe C ABI. cbindgen header.</div></div>
           <div class="crate"><div class="name">citadel-wasm</div><div class="desc">WebAssembly build. <code>@citadeldb/wasm</code> on npm.</div></div>
           <div class="crate"><div class="name">citadel-python</div><div class="desc">PyO3 bindings. <code>citadeldb</code> wheel on PyPI.</div></div>
-          <div class="crate"><div class="name">citadel-membench</div><div class="desc">LoCoMo long-memory benchmark harness.</div></div>
+          <div class="crate"><div class="name">citadel-membench</div><div class="desc">LoCoMo and LongMemEval benchmark harness.</div></div>
           <div class="crate"><div class="name">citadel-swe</div><div class="desc">Mini-SWE agent benchmark harness.</div></div>
         </div>
       </div>
@@ -119,7 +119,7 @@
           <div class="spec-row"><div class="k">Commit</div><div class="v">Shadow paging / god-byte flip</div><div class="note">no WAL</div></div>
           <div class="spec-row"><div class="k">Isolation</div><div class="v">Snapshot / CoW B+tree</div><div class="note">single-writer MVCC</div></div>
           <div class="spec-row"><div class="k">FFI surface</div><div class="v"><span class="ac">Panic-safe</span> C ABI</div><div class="note">citadel-ffi</div></div>
-          <div class="spec-row"><div class="k">MCP tools</div><div class="v"><span class="ac">{{ config.extra.mcp_tools }}</span> over stdio</div><div class="note">citadel-mcp</div></div>
+          <div class="spec-row"><div class="k">MCP tools</div><div class="v"><span class="ac">{{ config.extra.memory_tools | length }}</span> over stdio</div><div class="note">citadel-mcp</div></div>
           <div class="spec-row"><div class="k">LoCoMo score</div><div class="v"><span class="ac">{{ config.extra.locomo }}%</span> (3-run mean)</div><div class="note">historical / encrypted</div></div>
           <div class="spec-row"><div class="k">LongMemEval-S</div><div class="v"><span class="ac">{{ config.extra.longmemeval }}%</span> (gpt-4o, full-haystack)</div><div class="note">historical / single run</div></div>
         </div>
