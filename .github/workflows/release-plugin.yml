@@ -1,0 +1,46 @@
+name: Release Plugin
+
+# Marketplace installs and Anthropic's plugin directory read the plugin from the branch
+# `stable`. A published release moves that branch once PyPI serves the server it pins.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-plugin
+  cancel-in-progress: false
+
+jobs:
+  stable:
+    name: move stable to the release
+    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          persist-credentials: false
+      - name: Check that PyPI serves the server the plugin pins
+        run: |
+          pin="$(jq -er '.mcpServers.memory.args[0]' plugin/.mcp.json)"
+          version="${pin#citadeldb-mcp==}"
+          if [ "$version" = "$pin" ]; then
+            echo "plugin/.mcp.json pins no exact citadeldb-mcp version: $pin" >&2
+            exit 1
+          fi
+          curl --fail --silent --show-error --location --output /dev/null \
+            "https://pypi.org/pypi/citadeldb-mcp/$version/json"
+      - name: Move stable forward to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api --method PATCH "repos/$GH_REPO/git/refs/heads/stable" \
+            -f sha="$(git rev-parse HEAD)" -F force=false
