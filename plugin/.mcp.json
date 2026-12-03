@@ -2,13 +2,11 @@
   "mcpServers": {
     "memory": {
       "command": "uvx",
-      "args": [
-        "--from", "citadeldb-mcp>=3.1,<4", "citadeldb-mcp",
-        "--db", "${user_config.folder}/memory.cdl",
-        "--embedder", "e5-large",
-        "--reranker", "ms-marco-minilm"
-      ],
-      "env": { "CITADEL_KEY": "${user_config.passphrase}" }
+      "args": ["citadeldb-mcp==3.1.0", "managed"],
+      "env": {
+        "CLAUDE_PLUGIN_OPTION_FOLDER": "${user_config.folder}",
+        "CLAUDE_PLUGIN_OPTION_PASSPHRASE": "${user_config.passphrase}"
+      }
     }
   }
 }

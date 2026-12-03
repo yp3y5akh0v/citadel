@@ -233,15 +233,15 @@ To install the executable instead, run `pip install citadeldb-mcp` or
 ### Claude Code
 
 The [`citadeldb` plugin](plugin) connects the MCP server and adds a skill that tells the
-agent when to recall, store, correct and forget. Pull the models as above, then run inside
-a session:
+agent when to recall, store, correct and forget. Run inside a session:
 
 ```text
 /plugin install citadeldb --marketplace yp3y5akh0v/citadel
 ```
 
-Claude Code asks for the passphrase and an existing folder for the memory files. Other
-agents install the skill with `npx skills add yp3y5akh0v/citadel`.
+Claude Code asks for the passphrase and a folder for the memory files. The first start
+downloads the two models. Other agents install the skill with
+`npx skills add yp3y5akh0v/citadel`.
 
 ## Historical memory benchmarks
 

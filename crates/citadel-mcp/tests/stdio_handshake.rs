@@ -219,29 +219,17 @@ fn registry_manifest_requires_the_cli_embedder_argument() {
     assert_eq!(embedder["isRequired"], true);
 }
 
-/// The model cache is empty, so the launch stops at the embedder once every argument is accepted.
 #[cfg(feature = "hub")]
 #[test]
-fn plugin_launch_arguments_are_accepted_up_to_model_loading() {
-    let Some(source) = repository_file("plugin/.mcp.json") else {
-        return;
-    };
-    let manifest: Value = serde_json::from_str(&source).unwrap();
+fn a_server_started_with_db_downloads_no_model() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("memory");
     std::fs::create_dir(&folder).unwrap();
-    let arguments: Vec<String> = manifest["mcpServers"]["memory"]["args"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|argument| argument.as_str().unwrap())
-        .skip_while(|argument| *argument != "citadeldb-mcp")
-        .skip(1)
-        .map(|argument| argument.replace("${user_config.folder}", folder.to_str().unwrap()))
-        .collect();
+    let db = folder.join("memory.cdl");
 
     let out = Command::new(env!("CARGO_BIN_EXE_citadeldb-mcp"))
-        .args(&arguments)
+        .args(["--db", db.to_str().unwrap()])
+        .args(["--embedder", "e5-large", "--reranker", "ms-marco-minilm"])
         .env("CITADEL_KEY", "integration-test")
         .env("CITADEL_MODELS_DIR", dir.path().join("models"))
         .output()
@@ -253,11 +241,76 @@ fn plugin_launch_arguments_are_accepted_up_to_model_loading() {
         stderr.contains("embedder 'e5-large' is not downloaded"),
         "{stderr}"
     );
+    assert!(
+        !dir.path().join("models").exists(),
+        "nothing was fetched into the model cache"
+    );
     assert_eq!(
         std::fs::read_dir(&folder).unwrap().count(),
         0,
         "a missing model must not create a database"
     );
+}
+
+/// The plugin's own start command and environment, run on this build with the values Claude
+/// Code hands over.
+#[cfg(feature = "hub")]
+#[test]
+fn plugin_start_command_opens_a_session_of_the_server_it_is_released_with() {
+    let Some(source) = repository_file("plugin/.mcp.json") else {
+        return;
+    };
+    let manifest: Value = serde_json::from_str(&source).unwrap();
+    let server = &manifest["mcpServers"]["memory"];
+    assert_eq!(server["command"], "uvx");
+    let arguments: Vec<&str> = server["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|argument| argument.as_str().unwrap())
+        .collect();
+    let (package, arguments) = arguments.split_first().unwrap();
+    assert_eq!(
+        *package,
+        concat!("citadeldb-mcp==", env!("CARGO_PKG_VERSION"))
+    );
+    let started = |home: &std::path::Path, folder: &str| {
+        let mut command = in_home(home);
+        command.args(arguments);
+        for (name, value) in server["env"].as_object().unwrap() {
+            let value = value
+                .as_str()
+                .unwrap()
+                .replace("${user_config.passphrase}", "plugin-passphrase")
+                .replace("${user_config.folder}", folder);
+            command.env(name, value);
+        }
+        command
+    };
+
+    // Claude Code hands over an empty value for the folder the user left unset.
+    let home = tempfile::tempdir().unwrap();
+    let mut session = ManagedSession::spawn(started(home.path(), ""));
+    assert!(session.initialize()["result"]["protocolVersion"].is_string());
+    let (status, stderr) = session.end();
+    assert!(status.success(), "{stderr}");
+
+    // A vault under another passphrase in the named folder: a refusal proves the folder is used.
+    let folder = home.path().join("named");
+    std::fs::create_dir(&folder).unwrap();
+    let vault = citadel::DatabaseBuilder::new(folder.join("memory.cdl"))
+        .passphrase(b"another-passphrase")
+        .argon2_profile(citadel::Argon2Profile::Iot)
+        .enable_region_keys(true)
+        .create()
+        .unwrap();
+    drop(vault);
+    let refused = started(home.path(), folder.to_str().unwrap())
+        .output()
+        .expect("run citadeldb-mcp");
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("open database"), "{stderr}");
 }
 
 #[test]
@@ -302,15 +355,11 @@ fn plugin_manifest_carries_the_release_version() {
 #[cfg(feature = "hub")]
 const E5_LARGE_REVISION: &str = "4dc6d853a804b9c8886ede6dda8a073b7dc08a81";
 
-/// `managed` in the home folder `home`, which holds no models, with the plugin options given.
+/// The server in the home folder `home`, which holds no models and no plugin options.
 /// A folder sits where the download of `e5-large` opens its lock file, so a start that gets
 /// as far as downloading fails there, before a request leaves the computer.
 #[cfg(feature = "hub")]
-fn managed(
-    home: &std::path::Path,
-    folder: Option<&std::path::Path>,
-    passphrase: Option<&str>,
-) -> Command {
+fn in_home(home: &std::path::Path) -> Command {
     let lock = home
         .join(".citadel")
         .join("models")
@@ -319,12 +368,23 @@ fn managed(
     std::fs::create_dir_all(lock).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_citadeldb-mcp"));
     command
-        .arg("managed")
         .env("USERPROFILE", home)
         .env("HOME", home)
         .env_remove("CITADEL_MODELS_DIR")
         .env_remove("CLAUDE_PLUGIN_OPTION_FOLDER")
         .env_remove("CLAUDE_PLUGIN_OPTION_PASSPHRASE");
+    command
+}
+
+/// `managed` in the home folder `home` with the plugin options given.
+#[cfg(feature = "hub")]
+fn managed(
+    home: &std::path::Path,
+    folder: Option<&std::path::Path>,
+    passphrase: Option<&str>,
+) -> Command {
+    let mut command = in_home(home);
+    command.arg("managed");
     if let Some(folder) = folder {
         command.env("CLAUDE_PLUGIN_OPTION_FOLDER", folder);
     }
@@ -358,9 +418,13 @@ struct ManagedSession {
 #[cfg(feature = "hub")]
 impl ManagedSession {
     fn start(home: &std::path::Path, folder: Option<&std::path::Path>, passphrase: &str) -> Self {
+        Self::spawn(managed(home, folder, Some(passphrase)))
+    }
+
+    fn spawn(mut command: Command) -> Self {
         use std::process::Stdio;
 
-        let mut server = managed(home, folder, Some(passphrase))
+        let mut server = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
