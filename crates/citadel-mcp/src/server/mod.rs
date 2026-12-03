@@ -186,7 +186,7 @@ pub(crate) fn repeatable(request: &Value) -> bool {
         // A name the server does not know is answered with the same error every time.
         Some(name) => registry()
             .get(name)
-            .is_none_or(|tool| tool.definition().annotations.idempotent_hint == Some(true)),
+            .is_none_or(|tool| tool.definition().annotations.idempotent_hint),
         None => true,
     }
 }

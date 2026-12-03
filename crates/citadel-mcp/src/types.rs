@@ -16,18 +16,16 @@ pub struct Tool {
     pub output_schema: Option<Value>,
 }
 
-/// MCP tool behavior hints. Absent hints are omitted (no spec defaults baked in).
-#[derive(Serialize, Default)]
+/// The name a client shows for a tool and MCP's hints about its behavior. Every tool states
+/// all of them: Anthropic's directory requires the title and the first two hints.
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolAnnotations {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub read_only_hint: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub destructive_hint: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub idempotent_hint: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub open_world_hint: Option<bool>,
+    pub title: &'static str,
+    pub read_only_hint: bool,
+    pub destructive_hint: bool,
+    pub idempotent_hint: bool,
+    pub open_world_hint: bool,
 }
 
 /// A content block in a tool result; the `type` tag drives the wire shape.
