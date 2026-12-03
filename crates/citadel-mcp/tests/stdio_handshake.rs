@@ -298,17 +298,19 @@ fn plugin_manifest_carries_the_release_version() {
     assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
 }
 
-/// Run `managed` on an empty model cache with the plugin options given.
+/// Run `managed` in the home folder `home`, which holds no models, with the plugin options given.
 #[cfg(feature = "hub")]
 fn run_managed(
-    models: &std::path::Path,
+    home: &std::path::Path,
     folder: Option<&std::path::Path>,
     passphrase: Option<&str>,
 ) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_citadeldb-mcp"));
     command
         .arg("managed")
-        .env("CITADEL_MODELS_DIR", models)
+        .env("USERPROFILE", home)
+        .env("HOME", home)
+        .env_remove("CITADEL_MODELS_DIR")
         .env_remove("CLAUDE_PLUGIN_OPTION_FOLDER")
         .env_remove("CLAUDE_PLUGIN_OPTION_PASSPHRASE");
     if let Some(folder) = folder {
@@ -334,14 +336,13 @@ fn managed_opens_the_vault_in_the_plugin_folder_with_the_plugin_passphrase() {
         .create()
         .unwrap();
     drop(vault);
-    let models = dir.path().join("models");
 
-    let refused = run_managed(&models, Some(&folder), Some("wrong-passphrase"));
+    let refused = run_managed(dir.path(), Some(&folder), Some("wrong-passphrase"));
     assert!(!refused.status.success());
     let stderr = String::from_utf8(refused.stderr).unwrap();
     assert!(stderr.contains("open database"), "{stderr}");
 
-    let opened = run_managed(&models, Some(&folder), Some("right-passphrase"));
+    let opened = run_managed(dir.path(), Some(&folder), Some("right-passphrase"));
     assert!(!opened.status.success());
     let stderr = String::from_utf8(opened.stderr).unwrap();
     assert!(
@@ -351,38 +352,80 @@ fn managed_opens_the_vault_in_the_plugin_folder_with_the_plugin_passphrase() {
     assert!(!stderr.contains("open database"), "{stderr}");
 }
 
+/// The one vault is in `.citadel/memory` of the home folder, so a refused passphrase proves
+/// that this is the vault a start without a folder opens.
 #[cfg(feature = "hub")]
 #[test]
-fn managed_names_the_plugin_option_it_misses() {
-    let dir = tempfile::tempdir().unwrap();
-    let memory = dir.path().join("memory");
-    let models = dir.path().join("models");
-    let blank = std::path::Path::new(" ");
-    for (folder, passphrase, missing) in [
-        (None, Some("passphrase"), "CLAUDE_PLUGIN_OPTION_FOLDER"),
-        (
-            Some(blank),
-            Some("passphrase"),
-            "CLAUDE_PLUGIN_OPTION_FOLDER",
-        ),
-        (
-            Some(memory.as_path()),
-            None,
-            "CLAUDE_PLUGIN_OPTION_PASSPHRASE",
-        ),
-        (
-            Some(memory.as_path()),
-            Some(""),
-            "CLAUDE_PLUGIN_OPTION_PASSPHRASE",
-        ),
+fn managed_keeps_the_memory_in_the_home_folder_when_the_plugin_names_no_folder() {
+    let home = tempfile::tempdir().unwrap();
+
+    let fresh = run_managed(home.path(), None, Some("right-passphrase"));
+    assert!(!fresh.status.success());
+    let stderr = String::from_utf8(fresh.stderr).unwrap();
+    assert!(
+        stderr.contains("embedder 'e5-large' is not downloaded"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_dir(home.path()).unwrap().count(),
+        0,
+        "a start without models must create nothing"
+    );
+
+    let folder = home.path().join(".citadel").join("memory");
+    std::fs::create_dir_all(&folder).unwrap();
+    let vault = citadel::DatabaseBuilder::new(folder.join("memory.cdl"))
+        .passphrase(b"right-passphrase")
+        .argon2_profile(citadel::Argon2Profile::Iot)
+        .enable_region_keys(true)
+        .create()
+        .unwrap();
+    drop(vault);
+    for unnamed in [None, Some(std::path::Path::new(" "))] {
+        let refused = run_managed(home.path(), unnamed, Some("wrong-passphrase"));
+        assert!(!refused.status.success());
+        let stderr = String::from_utf8(refused.stderr).unwrap();
+        assert!(stderr.contains("open database"), "{stderr}");
+    }
+}
+
+#[cfg(feature = "hub")]
+#[test]
+fn managed_names_the_folder_option_when_no_home_folder_is_known() {
+    let out = Command::new(env!("CARGO_BIN_EXE_citadeldb-mcp"))
+        .arg("managed")
+        .env_remove("USERPROFILE")
+        .env_remove("HOME")
+        .env_remove("CLAUDE_PLUGIN_OPTION_FOLDER")
+        .env("CLAUDE_PLUGIN_OPTION_PASSPHRASE", "passphrase")
+        .output()
+        .expect("run citadeldb-mcp");
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("CLAUDE_PLUGIN_OPTION_FOLDER"), "{stderr}");
+}
+
+#[cfg(feature = "hub")]
+#[test]
+fn managed_needs_the_plugin_passphrase() {
+    let home = tempfile::tempdir().unwrap();
+    let memory = home.path().join("memory");
+    for (folder, passphrase) in [
+        (None, None),
+        (Some(memory.as_path()), None),
+        (Some(memory.as_path()), Some("")),
     ] {
-        let out = run_managed(&models, folder, passphrase);
+        let out = run_managed(home.path(), folder, passphrase);
         assert!(!out.status.success());
         let stderr = String::from_utf8(out.stderr).unwrap();
-        assert!(stderr.contains(missing), "{stderr}");
+        assert!(
+            stderr.contains("CLAUDE_PLUGIN_OPTION_PASSPHRASE"),
+            "{stderr}"
+        );
     }
     assert_eq!(
-        std::fs::read_dir(dir.path()).unwrap().count(),
+        std::fs::read_dir(home.path()).unwrap().count(),
         0,
         "a refused start must create nothing"
     );

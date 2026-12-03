@@ -365,15 +365,20 @@ fn run_managed(argv: &[String]) -> Result<(), String> {
         return Err(format!("unknown managed argument: {argument}"));
     }
     // Anthropic's plugin directory accepts an option only under `CLAUDE_PLUGIN_OPTION_<KEY>`.
-    let folder = std::env::var("CLAUDE_PLUGIN_OPTION_FOLDER")
-        .ok()
-        .filter(|folder| !folder.trim().is_empty())
-        .ok_or("set the plugin's memory folder (CLAUDE_PLUGIN_OPTION_FOLDER)")?;
     let key = Zeroizing::new(std::env::var("CLAUDE_PLUGIN_OPTION_PASSPHRASE").unwrap_or_default());
     if key.is_empty() {
         return Err("set the plugin's passphrase (CLAUDE_PLUGIN_OPTION_PASSPHRASE)".to_string());
     }
-    let db = Path::new(&folder).join("memory.cdl").display().to_string();
+    let folder = match std::env::var_os("CLAUDE_PLUGIN_OPTION_FOLDER") {
+        Some(folder) if !os_string_is_blank(&folder) => std::path::PathBuf::from(folder),
+        _ => citadel_home()
+            .ok_or(
+                "cannot locate the home folder: set the plugin's memory folder \
+                 (CLAUDE_PLUGIN_OPTION_FOLDER)",
+            )?
+            .join("memory"),
+    };
+    let db = folder.join("memory.cdl").display().to_string();
     let config = parse_serve_config(&[
         "--db".to_string(),
         db,
@@ -754,14 +759,21 @@ fn resolve_models_dir(override_dir: Option<&str>) -> Result<std::path::PathBuf, 
         }
         return Ok(PathBuf::from(dir));
     }
+    citadel_home()
+        .map(|home| home.join("models"))
+        .ok_or_else(|| {
+            "cannot locate home directory - set CITADEL_MODELS_DIR or pass --models-dir".to_string()
+        })
+}
+
+/// `.citadel` in the user's home folder: where the models and a plugin's memory go by default.
+#[cfg(feature = "hub")]
+fn citadel_home() -> Option<std::path::PathBuf> {
     let home = ["USERPROFILE", "HOME"]
         .into_iter()
         .filter_map(std::env::var_os)
-        .find(|value| !os_string_is_blank(value))
-        .ok_or_else(|| {
-            "cannot locate home directory - set CITADEL_MODELS_DIR or pass --models-dir".to_string()
-        })?;
-    Ok(PathBuf::from(home).join(".citadel").join("models"))
+        .find(|value| !os_string_is_blank(value))?;
+    Some(std::path::PathBuf::from(home).join(".citadel"))
 }
 
 #[cfg(feature = "hub")]

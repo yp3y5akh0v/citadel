@@ -97,7 +97,8 @@ idempotency keys.
 `citadeldb-mcp managed` serves `memory.cdl` in the folder named by
 `CLAUDE_PLUGIN_OPTION_FOLDER` under the passphrase in `CLAUDE_PLUGIN_OPTION_PASSPHRASE`, with
 `e5-large` and `ms-marco-minilm`. A plugin passes its `folder` and `passphrase` options to
-the server under these names.
+the server under these names. Without a folder the vault is in `.citadel/memory` in the home
+folder.
 
 A server started with `--db` must select an embedder. The
 [KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed) embedder and reranker are compiled
