@@ -98,14 +98,16 @@ idempotency keys.
 `CLAUDE_PLUGIN_OPTION_FOLDER` under the passphrase in `CLAUDE_PLUGIN_OPTION_PASSPHRASE`, with
 `e5-large` and `ms-marco-minilm`. A plugin passes its `folder` and `passphrase` options to
 the server under these names. Without a folder the vault is in `.citadel/memory` in the home
-folder.
+folder. `managed` downloads the two models when the cache lacks them. It answers its client
+from the start, a memory tool reports the progress of the download, and the same session
+serves the memory once the models are ready.
 
 A server started with `--db` must select an embedder. The
 [KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed) embedder and reranker are compiled
 into the standalone server's default build, the `citadeldb-mcp` Python package and the
-`citadeldb` library wheel. Models are fetched only on explicit `pull`. A `pull` that stops
-early continues from its saved bytes on the next run, and two pulls of one model download it
-once.
+`citadeldb` library wheel. A server started with `--db` loads its models from the cache, and
+`pull` fetches them. A `pull` that stops early continues from its saved bytes on the next run,
+and two pulls of one model download it once.
 
 Embedder pull names: `e5-large` (recommended), `e5-large-v2`, `bge-small`, `bge-base`,
 `bge-large`, `minilm`. Reranker: `ms-marco-minilm`. Or point `--model-dir` at a

@@ -137,6 +137,33 @@ where
     )
 }
 
+/// One client session of a server whose engine is still being prepared: every use of the
+/// memory is answered with `notice()`. Setting `drain` before the input ends finishes the
+/// requests already read.
+#[cfg(feature = "hub")]
+pub(crate) fn serve_preparing_streams<R, W, N>(
+    reader: &mut R,
+    writer: &mut W,
+    tool_rate_limit_per_minute: u32,
+    drain: &'static std::sync::atomic::AtomicBool,
+    notice: &N,
+) -> std::io::Result<()>
+where
+    R: std::io::BufRead,
+    W: std::io::Write + Send,
+    N: Fn() -> String + Sync,
+{
+    stdio::serve_preparing_streams(
+        reader,
+        writer,
+        stdio::Options {
+            drain: Some(drain),
+            ..policy(false, tool_rate_limit_per_minute)
+        },
+        notice,
+    )
+}
+
 /// Whether a request may be sent again when its first answer never arrived.
 pub(crate) fn repeatable(request: &Value) -> bool {
     if request.get("method").and_then(Value::as_str) != Some("tools/call") {
@@ -204,6 +231,31 @@ fn dispatch_with_policy(
     req: &Value,
     allow_protected_memory_erasure: bool,
 ) -> Option<Value> {
+    let ctx = tool::ToolCtx {
+        mem,
+        region,
+        allow_protected_memory_erasure,
+    };
+    dispatch_on(Memory::Engine(&ctx), req)
+}
+
+/// Answer one request of a session whose engine is still being prepared: every use of the
+/// memory gets `notice`.
+#[cfg(feature = "hub")]
+fn dispatch_preparing(notice: &str, req: &Value) -> Option<Value> {
+    dispatch_on(Memory::Preparing(notice), req)
+}
+
+/// What `tools/call` and `resources/read` run on.
+#[derive(Clone, Copy)]
+enum Memory<'a> {
+    Engine(&'a tool::ToolCtx<'a>),
+    /// No engine yet: every use of the memory is answered with this text.
+    #[cfg_attr(not(feature = "hub"), allow(dead_code))]
+    Preparing(&'a str),
+}
+
+fn dispatch_on(memory: Memory<'_>, req: &Value) -> Option<Value> {
     let Some(request) = req.as_object() else {
         return Some(error_response(
             Value::Null,
@@ -290,15 +342,18 @@ fn dispatch_with_policy(
             }
             json!({ "tools": registry().list() })
         }
-        "tools/call" => match call_tool(mem, region, req, allow_protected_memory_erasure) {
-            Ok(result) => to_result(result),
-            Err(CallToolError::InvalidParams(message)) => {
-                return Some(error_response(id, INVALID_PARAMS, &message))
-            }
-            Err(CallToolError::Internal(diagnostic)) => {
-                eprintln!("citadeldb-mcp: internal tool failure: {diagnostic}");
-                return Some(error_response(id, INTERNAL_ERROR, "internal server error"));
-            }
+        "tools/call" => match memory {
+            Memory::Engine(ctx) => match call_tool(ctx, req) {
+                Ok(result) => to_result(result),
+                Err(CallToolError::InvalidParams(message)) => {
+                    return Some(error_response(id, INVALID_PARAMS, &message))
+                }
+                Err(CallToolError::Internal(diagnostic)) => {
+                    eprintln!("citadeldb-mcp: internal tool failure: {diagnostic}");
+                    return Some(error_response(id, INTERNAL_ERROR, "internal server error"));
+                }
+            },
+            Memory::Preparing(notice) => to_result(CallToolResult::error(notice.to_string())),
         },
         "resources/list" => {
             if let Err(message) = validate_unpaginated_list(req) {
@@ -317,15 +372,14 @@ fn dispatch_with_policy(
                 .get("params")
                 .and_then(|p| p.get("uri"))
                 .and_then(Value::as_str);
+            let ctx = match memory {
+                Memory::Engine(ctx) => ctx,
+                Memory::Preparing(notice) => {
+                    return Some(error_response(id, INTERNAL_ERROR, notice))
+                }
+            };
             match uri {
-                Some(uri) => match resources().read(
-                    &tool::ToolCtx {
-                        mem,
-                        region,
-                        allow_protected_memory_erasure,
-                    },
-                    uri,
-                ) {
+                Some(uri) => match resources().read(ctx, uri) {
                     Ok(contents) => json!({ "contents": contents }),
                     Err(err) => return Some(resource_error_response(id, uri, era, err)),
                 },
@@ -382,12 +436,7 @@ enum CallToolError {
     Internal(String),
 }
 
-fn call_tool(
-    mem: &MemoryEngine,
-    region: &str,
-    req: &Value,
-    allow_protected_memory_erasure: bool,
-) -> Result<CallToolResult, CallToolError> {
+fn call_tool(ctx: &tool::ToolCtx<'_>, req: &Value) -> Result<CallToolResult, CallToolError> {
     let params = req.get("params");
     let Some(name) = params
         .and_then(|params| params.get("name"))
@@ -414,14 +463,9 @@ fn call_tool(
             "unknown tool: {name}"
         )));
     };
-    let ctx = tool::ToolCtx {
-        mem,
-        region,
-        allow_protected_memory_erasure,
-    };
-    match handler.call(&ctx, args) {
+    match handler.call(ctx, args) {
         Ok(value) => {
-            let links = handler.links(&ctx, &value);
+            let links = handler.links(ctx, &value);
             if links.is_empty() {
                 Ok(CallToolResult::ok(value))
             } else {

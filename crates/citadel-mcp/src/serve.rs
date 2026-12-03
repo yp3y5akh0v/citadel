@@ -388,7 +388,74 @@ fn run_managed(argv: &[String]) -> Result<(), String> {
         "ms-marco-minilm".to_string(),
     ])?;
     let selection = validate_serve_config(&config)?;
-    serve(&config, &selection, key)
+    let models = resolve_models_dir(None)?;
+    let missing = missing_models(&models, &selection)?;
+    if missing.is_empty() {
+        return serve(&config, &selection, key);
+    }
+    if Path::new(&config.db).exists() {
+        match open_existing(&config, key.as_bytes())? {
+            // The passphrase is right: only now is a download worth starting.
+            Some(vault) => drop(vault),
+            // The session that holds the vault has the models in memory.
+            None => return serve(&config, &selection, key),
+        }
+    }
+    eprintln!("citadeldb-mcp: downloading the models; the client is answered meanwhile");
+    let preparation = download(models, missing);
+    let terms = config.terms();
+    crate::relay::run_preparing(
+        &config.db,
+        key.as_bytes(),
+        &terms,
+        &|| hold(&config, &selection, &key, &terms),
+        &preparation,
+    )
+}
+
+/// The selected models that are not in the cache.
+#[cfg(feature = "hub")]
+fn missing_models(
+    models: &Path,
+    selection: &ModelSelection<'_>,
+) -> Result<Vec<&'static crate::model_cache::SnapshotSpec>, String> {
+    let embedder = model_spec(selection.embedder).map(|(_, snapshot)| snapshot);
+    let reranker = selection.reranker.and_then(reranker_spec);
+    let mut missing = Vec::new();
+    for snapshot in embedder.into_iter().chain(reranker) {
+        if !crate::model_cache::snapshot_present(models, snapshot)? {
+            missing.push(snapshot);
+        }
+    }
+    Ok(missing)
+}
+
+/// Pull `missing` into `models` in the background, attempt after attempt.
+#[cfg(feature = "hub")]
+fn download(
+    models: std::path::PathBuf,
+    missing: Vec<&'static crate::model_cache::SnapshotSpec>,
+) -> Arc<crate::preparing::Preparation> {
+    use crate::model_cache::{pull_snapshot, saved_bytes, total_bytes};
+
+    let pull = {
+        let (models, missing) = (models.clone(), missing.clone());
+        move || {
+            for snapshot in &missing {
+                pull_snapshot(&models, snapshot)?;
+            }
+            Ok(())
+        }
+    };
+    let progress = move || {
+        missing.iter().fold((0, 0), |(saved, total), snapshot| {
+            (
+                saved + saved_bytes(&models, snapshot),
+                total + total_bytes(snapshot),
+            )
+        })
+    };
+    crate::preparing::Preparation::start(pull, progress)
 }
 
 #[cfg(not(feature = "hub"))]
@@ -799,7 +866,8 @@ pub fn pull_model(name: &str, models_dir: Option<&str>) -> Result<(), String> {
         .or_else(|| reranker_spec(name))
         .ok_or_else(|| unknown_pullable(name))?;
     let root = resolve_models_dir(models_dir)?;
-    let dest = crate::model_cache::pull_snapshot(&root, snapshot)?;
+    let dest =
+        crate::model_cache::pull_snapshot(&root, snapshot).map_err(|error| error.to_string())?;
     eprintln!("citadeldb-mcp: pulled '{name}' to {}", dest.display());
     let flag = if reranker_spec(name).is_some() {
         "--reranker"
