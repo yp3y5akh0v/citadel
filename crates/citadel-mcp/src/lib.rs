@@ -5,6 +5,8 @@ mod channel;
 mod holder;
 #[cfg(feature = "kodama-embed")]
 mod model_cache;
+#[cfg(feature = "hub")]
+mod preparing;
 pub mod protocol;
 mod relay;
 pub mod serve;

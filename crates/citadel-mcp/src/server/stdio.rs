@@ -98,6 +98,25 @@ fn engine_dispatch(
     })
 }
 
+/// One client session of a server whose engine is still being prepared: every use of the
+/// memory is answered with `notice()`.
+#[cfg(feature = "hub")]
+pub(super) fn serve_preparing_streams<R, W, N>(
+    reader: &mut R,
+    writer: &mut W,
+    options: Options,
+    notice: &N,
+) -> io::Result<()>
+where
+    R: BufRead,
+    W: Write + Send,
+    N: Fn() -> String + Sync,
+{
+    serve_io(reader, writer, options, &|request, _| {
+        super::dispatch_preparing(&notice(), request)
+    })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Frame {
     Eof,
@@ -1443,6 +1462,47 @@ mod tests {
         assert_eq!(output.len(), 1, "{output:?}");
         assert_eq!(output[0]["id"], 1);
         assert_eq!(output[0]["result"]["protocolVersion"], "2025-11-25");
+    }
+
+    #[cfg(feature = "hub")]
+    #[test]
+    fn a_session_without_an_engine_is_served_by_the_same_loop() {
+        // As when this process ends the input: what was read is answered.
+        static DRAINING: AtomicBool = AtomicBool::new(true);
+        let input = format!(
+            "{}\n{}\n{}\n",
+            legacy_initialize(1),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({
+                "jsonrpc":"2.0",
+                "id":2,
+                "method":"tools/call",
+                "params":{"name":"mem_recall","arguments":{"query":"q"}}
+            })
+        );
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        serve_preparing_streams(
+            &mut reader,
+            &mut output,
+            Options {
+                max_frame_bytes: 16 * 1024,
+                drain: Some(&DRAINING),
+                ..test_options(120)
+            },
+            &|| "the models are on their way".to_string(),
+        )
+        .unwrap();
+
+        let output = responses(&output);
+        assert_eq!(output.len(), 2, "{output:?}");
+        assert_eq!(output[0]["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(output[1]["id"], 2);
+        assert_eq!(output[1]["result"]["isError"], true);
+        assert_eq!(
+            output[1]["result"]["content"][0]["text"],
+            "the models are on their way"
+        );
     }
 
     #[test]

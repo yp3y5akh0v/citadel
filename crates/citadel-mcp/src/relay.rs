@@ -2,6 +2,8 @@
 //! when the holder leaves.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(feature = "hub")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -9,6 +11,8 @@ use serde_json::Value;
 
 use crate::channel::{self, ConnectError, Endpoint};
 use crate::holder::{Holding, Terms, ACCEPTED, DRAINED, LEAVING, MAX_TERMS_BYTES};
+#[cfg(feature = "hub")]
+use crate::preparing::Preparation;
 use crate::protocol::{error_response, INTERNAL_ERROR};
 
 /// A holder publishes its endpoint right after it takes the lock; this covers the gap between.
@@ -17,6 +21,10 @@ const ENDPOINT_POLL: Duration = Duration::from_millis(50);
 const MAX_LINE_BYTES: u64 = 10 * 1024 * 1024;
 const INTERRUPTED: &str = "the memory server stopped before answering; the call may or may not \
                            have been applied";
+/// Set once the models are ready, before the preparing session's input ends: the session then
+/// answers the requests it read.
+#[cfg(feature = "hub")]
+static PREPARED: AtomicBool = AtomicBool::new(false);
 
 /// Where the client's lines go and where its answers come from.
 struct Backend {
@@ -108,6 +116,19 @@ impl Client {
         state.in_flight = kept;
         lost.into_iter().map(|(id, _)| id).collect()
     }
+
+    /// End the flow to the attached backend. The client's later lines wait for the next one.
+    #[cfg(feature = "hub")]
+    fn withhold(&self) {
+        let mut state = self.state();
+        while state.input.is_none() && !state.finished {
+            state = self
+                .attached
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        state.input = None;
+    }
 }
 
 /// Serve this process's client through whichever process holds the vault, until the client ends.
@@ -117,19 +138,49 @@ pub(crate) fn run(
     terms: &Terms,
     hold: &dyn Fn() -> Result<Option<Holding>, String>,
 ) -> Result<(), String> {
+    serve(db, passphrase, terms, hold, |_| None)
+}
+
+/// As [`run`], for a server whose models are still being prepared: until they are ready this
+/// process answers its client itself.
+#[cfg(feature = "hub")]
+pub(crate) fn run_preparing(
+    db: &str,
+    passphrase: &[u8],
+    terms: &Terms,
+    hold: &dyn Fn() -> Result<Option<Holding>, String>,
+    preparation: &Arc<Preparation>,
+) -> Result<(), String> {
+    serve(db, passphrase, terms, hold, |client| {
+        Some(preparing(preparation, terms, client))
+    })
+}
+
+fn serve(
+    db: &str,
+    passphrase: &[u8],
+    terms: &Terms,
+    hold: &dyn Fn() -> Result<Option<Holding>, String>,
+    first: impl FnOnce(&Arc<Client>) -> Option<Backend>,
+) -> Result<(), String> {
     let client = Arc::new(Client::default());
     {
         let client = Arc::clone(&client);
         std::thread::spawn(move || pump_client(&client));
     }
     let mut stdout = io::stdout();
-    let mut met_lock = true;
+    let mut first = first(&client);
+    // A process that starts without a backend of its own has just met the vault's lock.
+    let mut met_lock = first.is_none();
     loop {
         let Backend {
             input,
             mut output,
             holding,
-        } = backend(db, passphrase, terms, hold, met_lock)?;
+        } = match first.take() {
+            Some(own) => own,
+            None => backend(db, passphrase, terms, hold, met_lock)?,
+        };
         met_lock = false;
         client.attach(input);
         let client_left = pump_backend(&client, &mut output, &mut stdout);
@@ -242,6 +293,38 @@ fn local(holding: Holding, terms: &Terms) -> Backend {
     }
 }
 
+/// This process answering its client while the models are prepared. It ends once they are
+/// ready, with every request it read answered.
+#[cfg(feature = "hub")]
+fn preparing(preparation: &Arc<Preparation>, terms: &Terms, client: &Arc<Client>) -> Backend {
+    let (requests, input) = io::pipe().expect("create a pipe");
+    let (output, mut answers) = io::pipe().expect("create a pipe");
+    let tool_rate_limit_per_minute = terms.tool_rate_limit_per_minute;
+    {
+        let preparation = Arc::clone(preparation);
+        std::thread::spawn(move || {
+            let _ = crate::server::serve_preparing_streams(
+                &mut BufReader::new(requests),
+                &mut answers,
+                tool_rate_limit_per_minute,
+                &PREPARED,
+                &|| preparation.notice(),
+            );
+        });
+    }
+    let (preparation, client) = (Arc::clone(preparation), Arc::clone(client));
+    std::thread::spawn(move || {
+        preparation.wait_until_ready();
+        PREPARED.store(true, Ordering::Release);
+        client.withhold();
+    });
+    Backend {
+        input: Box::new(input),
+        output: Box::new(BufReader::new(output)),
+        holding: None,
+    }
+}
+
 /// Hand each client line to the attached backend, remembering what a later backend must receive.
 fn pump_client(client: &Client) {
     let stdin = io::stdin();
@@ -264,6 +347,8 @@ fn pump_client(client: &Client) {
     let mut state = client.state();
     state.finished = true;
     state.input = None;
+    // A thread that waits for a backend to be attached learns that none will be.
+    client.attached.notify_all();
 }
 
 fn deliver(client: &Client, text: &str) {
@@ -392,6 +477,78 @@ mod tests {
         let mut stdout = Vec::new();
         assert!(!pump_backend(client, &mut answers.as_bytes(), &mut stdout));
         String::from_utf8(stdout).unwrap()
+    }
+
+    #[cfg(feature = "hub")]
+    #[test]
+    fn the_preparing_backend_answers_until_the_download_succeeds_and_loses_no_request() {
+        let (release, released) = std::sync::mpsc::channel();
+        let preparation = Preparation::start(
+            move || {
+                released.recv().unwrap();
+                Ok(())
+            },
+            || (0, 0),
+        );
+        let terms = Terms {
+            region: "default".to_string(),
+            allow_protected_memory_erasure: false,
+            tool_rate_limit_per_minute: 120,
+            line: String::new(),
+        };
+        let client = Arc::new(Client::default());
+        // A handshake the real session loop accepts.
+        let handshake = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
+
+        let Backend {
+            input, mut output, ..
+        } = preparing(&preparation, &terms, &client);
+        client.attach(input);
+        for line in [handshake, INITIALIZED, RECALL] {
+            deliver(&client, line);
+        }
+        let (ended, pumped) = std::sync::mpsc::channel();
+        {
+            let client = Arc::clone(&client);
+            std::thread::spawn(move || {
+                let mut stdout = Vec::new();
+                let client_left = pump_backend(&client, &mut output, &mut stdout);
+                let _ = ended.send((client_left, String::from_utf8(stdout).unwrap()));
+            });
+        }
+        release.send(()).unwrap();
+        let (client_left, answers) = pumped
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the preparing backend never ended");
+
+        assert!(!client_left);
+        let answers: Vec<Value> = answers
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        assert_eq!(answers[0]["id"], 1);
+        assert!(answers[0]["result"]["protocolVersion"].is_string());
+        assert_eq!(answers[1]["id"], 7);
+        assert_eq!(answers[1]["result"]["isError"], true);
+        assert!(answers[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Citadel "));
+
+        assert!(client.detach().is_empty());
+        let later = {
+            let client = Arc::clone(&client);
+            std::thread::spawn(move || deliver(&client, FORGET))
+        };
+        let next = Sent::default();
+        client.attach(Box::new(next.clone()));
+        later.join().unwrap();
+        assert_eq!(
+            next.text(),
+            format!("{handshake}\n{INITIALIZED}\n{FORGET}\n"),
+            "the engine gets the handshake again and the line that waited for it"
+        );
     }
 
     #[test]

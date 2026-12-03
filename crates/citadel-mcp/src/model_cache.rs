@@ -279,6 +279,27 @@ mod hub {
         offset: u64,
     }
 
+    /// Why a pull ended without a snapshot.
+    #[derive(Debug)]
+    pub(crate) enum PullError {
+        /// The host sent bytes that are not the pinned file. They were dropped.
+        WrongContent(String),
+        Failed(String),
+    }
+
+    impl std::fmt::Display for PullError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let (Self::WrongContent(reason) | Self::Failed(reason)) = self;
+            formatter.write_str(reason)
+        }
+    }
+
+    impl From<String> for PullError {
+        fn from(reason: String) -> Self {
+            Self::Failed(reason)
+        }
+    }
+
     /// One artifact in the staging folder, with the digests of the bytes it holds so far.
     struct Partial<'a> {
         file: File,
@@ -343,7 +364,7 @@ mod hub {
         }
 
         /// Append what the host sends, never past the pinned size.
-        fn append(&mut self, mut reader: Box<dyn Read>, url: &str) -> Result<(), String> {
+        fn append(&mut self, mut reader: Box<dyn Read>, url: &str) -> Result<(), PullError> {
             let mut buffer = [0u8; COPY_BUFFER_BYTES];
             let mut last_percent = u64::MAX;
             loop {
@@ -360,10 +381,10 @@ mod hub {
                 }
                 if self.size + read as u64 > self.expected.size {
                     self.restart()?;
-                    return Err(format!(
+                    return Err(PullError::WrongContent(format!(
                         "downloaded {} is larger than the catalog size of {} bytes",
                         self.expected.name, self.expected.size
-                    ));
+                    )));
                 }
                 self.file
                     .write_all(&buffer[..read])
@@ -379,21 +400,21 @@ mod hub {
         }
 
         /// The manifest entry of the complete artifact. Bytes that fail verification are dropped.
-        fn finish(mut self) -> Result<ManifestArtifact, String> {
+        fn finish(mut self) -> Result<ManifestArtifact, PullError> {
             let expected = self.expected;
             if self.size < expected.size {
-                return Err(format!(
+                return Err(PullError::Failed(format!(
                     "download of {} stopped at {} of {} bytes",
                     expected.name, self.size, expected.size
-                ));
+                )));
             }
             let sha256 = hex_lower(&self.sha256.finalize_reset());
             if sha256 != expected.sha256 {
                 self.restart()?;
-                return Err(format!(
+                return Err(PullError::WrongContent(format!(
                     "downloaded {} failed SHA-256 verification: expected {}, got {sha256}",
                     expected.name, expected.sha256
-                ));
+                )));
             }
             self.file
                 .sync_all()
@@ -456,24 +477,50 @@ mod hub {
     pub(super) fn pull_snapshot(
         models_root: &Path,
         spec: &SnapshotSpec,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, PullError> {
         let agent = hub_agent(STALL_LIMIT);
         pull_snapshot_with(models_root, spec, |url, offset| {
             fetch_url(&agent, url, offset)
         })
     }
 
+    /// Whether the snapshot's folder is in the cache; its content is verified when it is loaded.
+    pub(crate) fn snapshot_present(
+        models_root: &Path,
+        spec: &SnapshotSpec,
+    ) -> Result<bool, String> {
+        path_exists(&snapshot_dir(models_root, spec))
+    }
+
+    pub(crate) fn total_bytes(spec: &SnapshotSpec) -> u64 {
+        spec.files.iter().map(|file| file.size).sum()
+    }
+
+    /// The bytes of the snapshot on disk: all of them once it is finalized, else what a pull saved.
+    pub(crate) fn saved_bytes(models_root: &Path, spec: &SnapshotSpec) -> u64 {
+        if snapshot_dir(models_root, spec).is_dir() {
+            return total_bytes(spec);
+        }
+        let staging = staging_dir(models_root, spec);
+        spec.files
+            .iter()
+            .map(|file| {
+                fs::metadata(staging.join(file.name)).map_or(0, |saved| saved.len().min(file.size))
+            })
+            .sum()
+    }
+
     fn pull_snapshot_with<F>(
         models_root: &Path,
         spec: &SnapshotSpec,
         mut fetch: F,
-    ) -> Result<PathBuf, String>
+    ) -> Result<PathBuf, PullError>
     where
         F: FnMut(&str, u64) -> Result<FetchResponse, String>,
     {
         let destination = snapshot_dir(models_root, spec);
         if path_exists(&destination)? {
-            return verified(destination, spec);
+            return Ok(verified(destination, spec)?);
         }
 
         let parent = models_root.join(spec.name);
@@ -482,11 +529,11 @@ mod hub {
         let _lock = lock_revision(&parent, spec)?;
         // Another process may have finished the snapshot while this one waited for the lock.
         if path_exists(&destination)? {
-            return verified(destination, spec);
+            return Ok(verified(destination, spec)?);
         }
         remove_abandoned_staging(&parent, spec.revision, SystemTime::now());
 
-        let staging = parent.join(format!(".{}.partial", spec.revision));
+        let staging = staging_dir(models_root, spec);
         fs::create_dir_all(&staging).map_err(|error| {
             format!(
                 "create model staging directory {}: {error}",
@@ -520,10 +567,10 @@ mod hub {
                     .map_err(|error| format!("remove {}: {error}", staging.display()))?;
                 Ok(destination)
             }
-            Err(error) => Err(format!(
+            Err(error) => Err(PullError::Failed(format!(
                 "finalize model snapshot {}: {error}",
                 destination.display()
-            )),
+            ))),
         }
     }
 
@@ -599,7 +646,7 @@ mod hub {
         url: &str,
         target: &Path,
         expected: &ArtifactSpec,
-    ) -> Result<ManifestArtifact, String>
+    ) -> Result<ManifestArtifact, PullError>
     where
         F: FnMut(&str, u64) -> Result<FetchResponse, String>,
     {
@@ -610,10 +657,10 @@ mod hub {
                 // The host sent the whole file: the saved bytes are not part of this answer.
                 0 => partial.restart()?,
                 offset if offset != partial.size => {
-                    return Err(format!(
+                    return Err(PullError::Failed(format!(
                         "GET {url}: asked from byte {}, answered from byte {offset}",
                         partial.size
-                    ));
+                    )));
                 }
                 _ => {}
             }
@@ -624,6 +671,13 @@ mod hub {
 
     fn snapshot_dir(models_root: &Path, spec: &SnapshotSpec) -> PathBuf {
         models_root.join(spec.name).join(spec.revision)
+    }
+
+    /// Where one pull at a time assembles the snapshot before it is renamed into place.
+    fn staging_dir(models_root: &Path, spec: &SnapshotSpec) -> PathBuf {
+        models_root
+            .join(spec.name)
+            .join(format!(".{}.partial", spec.revision))
     }
 
     fn path_exists(path: &Path) -> Result<bool, String> {
@@ -1027,8 +1081,7 @@ mod hub {
         }
 
         fn staging_dir(root: &Path) -> PathBuf {
-            root.join(TEST_SPEC.name)
-                .join(format!(".{}.partial", TEST_SPEC.revision))
+            super::staging_dir(root, &TEST_SPEC)
         }
 
         /// What the staging folder holds of one artifact: nothing while the file is absent.
@@ -1065,6 +1118,7 @@ mod hub {
                 })
             })
             .unwrap_err()
+            .to_string()
         }
 
         /// A host that reads one request, lets `answer` reply, and hands the request back.
@@ -1190,7 +1244,8 @@ mod hub {
                         Ok(fetch_bytes(body_for_url(url)))
                     }
                 })
-                .unwrap_err();
+                .unwrap_err()
+                .to_string();
                 assert!(error.contains("injected failure"), "{error}");
                 assert!(!snapshot_dir(temp.path(), &TEST_SPEC).exists());
                 for (position, file) in TEST_SPEC.files.iter().enumerate() {
@@ -1228,7 +1283,11 @@ mod hub {
                 }))
             })
             .unwrap_err();
-            assert!(error.contains("stopped at 6 of 7 bytes"), "{error}");
+            assert!(matches!(error, PullError::Failed(_)), "{error}");
+            assert!(
+                error.to_string().contains("stopped at 6 of 7 bytes"),
+                "{error}"
+            );
             assert!(!snapshot_dir(temp.path(), &TEST_SPEC).exists());
             assert_eq!(staged(temp.path(), "model.safetensors"), b"weight");
         }
@@ -1248,7 +1307,8 @@ mod hub {
                     }))
                 })
                 .unwrap_err();
-                assert!(error.contains(expected_error), "{error}");
+                assert!(matches!(error, PullError::WrongContent(_)), "{error}");
+                assert!(error.to_string().contains(expected_error), "{error}");
                 assert!(!snapshot_dir(temp.path(), &TEST_SPEC).exists());
                 assert!(staged(temp.path(), "model.safetensors").is_empty());
                 assert_eq!(staged(temp.path(), "tokenizer.json"), TEST_TOKENIZER);
@@ -1301,7 +1361,8 @@ mod hub {
                 Ok(fetch_rest(url, offset))
             })
             .unwrap_err();
-            assert!(error.contains("SHA-256"), "{error}");
+            assert!(matches!(error, PullError::WrongContent(_)), "{error}");
+            assert!(error.to_string().contains("SHA-256"), "{error}");
             assert!(staged(temp.path(), "model.safetensors").is_empty());
 
             pull_snapshot_with(temp.path(), &TEST_SPEC, |url, offset| {
@@ -1322,7 +1383,8 @@ mod hub {
                     ..fetch_bytes(body_for_url(url))
                 })
             })
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
             assert!(
                 error.contains("asked from byte 3, answered from byte 5"),
                 "{error}"
@@ -1592,8 +1654,25 @@ mod hub {
             let error = pull_snapshot_with(temp.path(), &TEST_SPEC, |_, _| {
                 panic!("an invalid immutable snapshot must not be overwritten")
             })
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
             assert!(error.contains("SHA-256"), "{error}");
+        }
+
+        #[test]
+        fn progress_counts_the_bytes_a_pull_has_saved() {
+            let temp = tempfile::tempdir().unwrap();
+            assert_eq!(total_bytes(&TEST_SPEC), 22);
+            assert!(!snapshot_present(temp.path(), &TEST_SPEC).unwrap());
+            assert_eq!(saved_bytes(temp.path(), &TEST_SPEC), 0);
+
+            interrupt_the_weights(temp.path(), std::io::ErrorKind::ConnectionReset);
+            assert!(!snapshot_present(temp.path(), &TEST_SPEC).unwrap());
+            assert_eq!(saved_bytes(temp.path(), &TEST_SPEC), 6 + 9 + 3);
+
+            pull_test_snapshot(temp.path());
+            assert!(snapshot_present(temp.path(), &TEST_SPEC).unwrap());
+            assert_eq!(saved_bytes(temp.path(), &TEST_SPEC), 22);
         }
 
         #[test]
@@ -1682,6 +1761,9 @@ pub(super) fn load_snapshot(
 pub(super) fn pull_snapshot(
     models_root: &std::path::Path,
     spec: &SnapshotSpec,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, PullError> {
     hub::pull_snapshot(models_root, spec)
 }
+
+#[cfg(feature = "hub")]
+pub(super) use hub::{saved_bytes, snapshot_present, total_bytes, PullError};

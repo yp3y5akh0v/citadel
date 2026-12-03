@@ -298,13 +298,25 @@ fn plugin_manifest_carries_the_release_version() {
     assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
 }
 
-/// Run `managed` in the home folder `home`, which holds no models, with the plugin options given.
+/// The pinned revision of `e5-large`, which names the lock file its download takes.
 #[cfg(feature = "hub")]
-fn run_managed(
+const E5_LARGE_REVISION: &str = "4dc6d853a804b9c8886ede6dda8a073b7dc08a81";
+
+/// `managed` in the home folder `home`, which holds no models, with the plugin options given.
+/// A folder sits where the download of `e5-large` opens its lock file, so a start that gets
+/// as far as downloading fails there, before a request leaves the computer.
+#[cfg(feature = "hub")]
+fn managed(
     home: &std::path::Path,
     folder: Option<&std::path::Path>,
     passphrase: Option<&str>,
-) -> std::process::Output {
+) -> Command {
+    let lock = home
+        .join(".citadel")
+        .join("models")
+        .join("e5-large")
+        .join(format!(".{E5_LARGE_REVISION}.lock"));
+    std::fs::create_dir_all(lock).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_citadeldb-mcp"));
     command
         .arg("managed")
@@ -319,10 +331,154 @@ fn run_managed(
     if let Some(passphrase) = passphrase {
         command.env("CLAUDE_PLUGIN_OPTION_PASSPHRASE", passphrase);
     }
-    command.output().expect("run citadeldb-mcp")
+    command
 }
 
-/// The model cache is empty, so a launch that reaches the embedder has opened the vault.
+/// Run `managed` to its end.
+#[cfg(feature = "hub")]
+fn run_managed(
+    home: &std::path::Path,
+    folder: Option<&std::path::Path>,
+    passphrase: Option<&str>,
+) -> std::process::Output {
+    managed(home, folder, passphrase)
+        .output()
+        .expect("run citadeldb-mcp")
+}
+
+/// A `managed` server that is asked one request at a time.
+#[cfg(feature = "hub")]
+struct ManagedSession {
+    server: std::process::Child,
+    requests: std::process::ChildStdin,
+    answers: std::io::BufReader<std::process::ChildStdout>,
+    asked: u64,
+}
+
+#[cfg(feature = "hub")]
+impl ManagedSession {
+    fn start(home: &std::path::Path, folder: Option<&std::path::Path>, passphrase: &str) -> Self {
+        use std::process::Stdio;
+
+        let mut server = managed(home, folder, Some(passphrase))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn citadeldb-mcp");
+        Self {
+            requests: server.stdin.take().unwrap(),
+            answers: std::io::BufReader::new(server.stdout.take().unwrap()),
+            server,
+            asked: 0,
+        }
+    }
+
+    fn send(&mut self, message: &Value) {
+        use std::io::Write;
+
+        writeln!(self.requests, "{message}").unwrap();
+        self.requests.flush().unwrap();
+    }
+
+    /// The answer to `method`, read before anything else is sent.
+    fn ask(&mut self, method: &str, params: Value) -> Value {
+        use std::io::BufRead;
+
+        self.asked += 1;
+        self.send(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": self.asked,
+            "method": method,
+            "params": params
+        }));
+        let mut line = String::new();
+        assert_ne!(
+            self.answers.read_line(&mut line).unwrap(),
+            0,
+            "the server closed before answering {method}"
+        );
+        let answer: Value = serde_json::from_str(line.trim()).expect("a JSON-RPC line");
+        assert_eq!(answer["id"], self.asked, "{answer}");
+        answer
+    }
+
+    /// Open the session the way a client does.
+    fn initialize(&mut self) -> Value {
+        let answer = self.ask(
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "stdio-test", "version": "1.0.0"}
+            }),
+        );
+        self.send(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }));
+        answer
+    }
+
+    /// Close the server's input: how the server ended and what it logged.
+    fn end(self) -> (std::process::ExitStatus, String) {
+        let Self {
+            server,
+            requests,
+            answers,
+            ..
+        } = self;
+        drop(requests);
+        let output = server.wait_with_output().expect("wait for citadeldb-mcp");
+        drop(answers);
+        (output.status, String::from_utf8(output.stderr).unwrap())
+    }
+}
+
+/// The handshake does not wait for the models: a session opens at once, and its memory tools
+/// say why they cannot work yet.
+#[cfg(feature = "hub")]
+#[test]
+fn managed_answers_its_client_while_its_models_cannot_be_downloaded() {
+    let home = tempfile::tempdir().unwrap();
+    let mut session = ManagedSession::start(home.path(), None, "passphrase");
+    assert!(session.initialize()["result"]["protocolVersion"].is_string());
+    let tools = session.ask("tools/list", serde_json::json!({}));
+    assert!(!tools["result"]["tools"].as_array().unwrap().is_empty());
+
+    // A call that arrives before the first attempt has failed reports a running download.
+    let mut notice = String::new();
+    for _ in 0..20 {
+        let answer = session.ask(
+            "tools/call",
+            serde_json::json!({"name": "mem_recall", "arguments": {"query": "anything"}}),
+        );
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        notice = answer["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if notice.contains("could not download") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(
+        notice.starts_with("Citadel could not download its models: lock "),
+        "{notice}"
+    );
+    assert!(notice.contains("0 of 1366 MB are saved"), "{notice}");
+
+    let (status, stderr) = session.end();
+    assert!(status.success(), "{stderr}");
+    assert!(
+        !home.path().join(".citadel").join("memory").exists(),
+        "a vault is created after its models"
+    );
+}
+
+/// A start that answers its client has opened the vault: the passphrase is checked before the
+/// models are prepared.
 #[cfg(feature = "hub")]
 #[test]
 fn managed_opens_the_vault_in_the_plugin_folder_with_the_plugin_passphrase() {
@@ -342,13 +498,10 @@ fn managed_opens_the_vault_in_the_plugin_folder_with_the_plugin_passphrase() {
     let stderr = String::from_utf8(refused.stderr).unwrap();
     assert!(stderr.contains("open database"), "{stderr}");
 
-    let opened = run_managed(dir.path(), Some(&folder), Some("right-passphrase"));
-    assert!(!opened.status.success());
-    let stderr = String::from_utf8(opened.stderr).unwrap();
-    assert!(
-        stderr.contains("embedder 'e5-large' is not downloaded"),
-        "{stderr}"
-    );
+    let mut opened = ManagedSession::start(dir.path(), Some(&folder), "right-passphrase");
+    assert!(opened.initialize()["result"]["protocolVersion"].is_string());
+    let (status, stderr) = opened.end();
+    assert!(status.success(), "{stderr}");
     assert!(!stderr.contains("open database"), "{stderr}");
 }
 
@@ -358,19 +511,6 @@ fn managed_opens_the_vault_in_the_plugin_folder_with_the_plugin_passphrase() {
 #[test]
 fn managed_keeps_the_memory_in_the_home_folder_when_the_plugin_names_no_folder() {
     let home = tempfile::tempdir().unwrap();
-
-    let fresh = run_managed(home.path(), None, Some("right-passphrase"));
-    assert!(!fresh.status.success());
-    let stderr = String::from_utf8(fresh.stderr).unwrap();
-    assert!(
-        stderr.contains("embedder 'e5-large' is not downloaded"),
-        "{stderr}"
-    );
-    assert_eq!(
-        std::fs::read_dir(home.path()).unwrap().count(),
-        0,
-        "a start without models must create nothing"
-    );
 
     let folder = home.path().join(".citadel").join("memory");
     std::fs::create_dir_all(&folder).unwrap();
@@ -424,10 +564,9 @@ fn managed_needs_the_plugin_passphrase() {
             "{stderr}"
         );
     }
-    assert_eq!(
-        std::fs::read_dir(home.path()).unwrap().count(),
-        0,
-        "a refused start must create nothing"
+    assert!(
+        !memory.exists() && !home.path().join(".citadel").join("memory").exists(),
+        "a refused start must create no vault"
     );
 }
 

@@ -130,6 +130,42 @@ fn legacy_initialize(version: &str) -> Value {
     })
 }
 
+#[cfg(feature = "hub")]
+#[test]
+fn a_session_without_an_engine_answers_like_the_engine_except_for_the_memory() {
+    let (_d, eng) = engine();
+    let notice = "Citadel is downloading its models.";
+    for request in [
+        legacy_initialize("2025-11-25"),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        modern_request("server/discover", json!({})),
+        modern_request("tools/list", json!({})),
+        modern_request("resources/templates/list", json!({})),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "no/such/method"}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    ] {
+        assert_eq!(
+            super::dispatch_preparing(notice, &request),
+            dispatch(&eng, "r", &request),
+            "{request}"
+        );
+    }
+
+    let call = modern_request(
+        "tools/call",
+        json!({"name": "mem_recall", "arguments": {"query": "q"}}),
+    );
+    let answer = super::dispatch_preparing(notice, &call).unwrap();
+    assert_eq!(answer["result"]["isError"], true);
+    assert_eq!(answer["result"]["content"][0]["text"], notice);
+
+    let read = modern_request("resources/read", json!({"uri": "memory://atom/1"}));
+    let answer = super::dispatch_preparing(notice, &read).unwrap();
+    assert_eq!(answer["error"]["code"], crate::protocol::INTERNAL_ERROR);
+    assert_eq!(answer["error"]["message"], notice);
+}
+
 #[test]
 fn initialize_reports_protocol_and_server_info() {
     let (_d, eng) = engine();
