@@ -560,6 +560,57 @@ fn tools_list_has_all_tools_with_expected_schemas() {
     }
 }
 
+/// Anthropic's directory policy asks every tool for a title and for both hints.
+#[test]
+fn every_tool_carries_its_title_and_both_behavior_hints() {
+    let (_d, eng) = engine();
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let resp = dispatch(&eng, "r", &req).unwrap();
+    let tools = resp["result"]["tools"].as_array().unwrap();
+
+    let titles: Vec<(&str, &str)> = tools
+        .iter()
+        .map(|tool| {
+            (
+                tool["name"].as_str().unwrap(),
+                tool["annotations"]["title"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            ("mem_recall", "Recall memories"),
+            ("mem_fetch", "List memories"),
+            ("mem_get", "Get memories by id"),
+            ("mem_edges", "List links between memories"),
+            ("mem_profile", "Show what is known about a topic"),
+            ("mem_summarize", "Show memory statistics by kind"),
+            ("mem_verify", "Verify memory integrity"),
+            ("mem_remember", "Store a memory"),
+            ("mem_remember_batch", "Store several memories at once"),
+            ("mem_update", "Replace a memory's payload"),
+            ("mem_link", "Link two memories"),
+            ("mem_unlink", "Remove a link between two memories"),
+            (
+                "mem_evolve",
+                "Recompute a memory's neighbor links and importance"
+            ),
+            ("mem_evict", "Forget memories by policy"),
+            ("mem_forget", "Forget memories by id"),
+        ]
+    );
+    for tool in tools {
+        let annotations = &tool["annotations"];
+        assert!(annotations["readOnlyHint"].is_boolean(), "{}", tool["name"]);
+        assert!(
+            annotations["destructiveHint"].is_boolean(),
+            "{}",
+            tool["name"]
+        );
+    }
+}
+
 #[test]
 fn a_call_is_repeatable_only_when_sending_it_twice_is_safe() {
     let call = |name: &str, arguments: Value| {

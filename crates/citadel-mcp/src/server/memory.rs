@@ -236,22 +236,24 @@ fn nullable(schema: Value) -> Value {
 }
 
 /// Annotations for a pure read tool.
-fn read_only() -> ToolAnnotations {
+fn read_only(title: &'static str) -> ToolAnnotations {
     ToolAnnotations {
-        read_only_hint: Some(true),
-        idempotent_hint: Some(true),
-        open_world_hint: Some(false),
-        ..Default::default()
+        title,
+        read_only_hint: true,
+        destructive_hint: false,
+        idempotent_hint: true,
+        open_world_hint: false,
     }
 }
 
 /// Annotations for an additive write (stores data, not destructive).
-fn additive() -> ToolAnnotations {
+fn additive(title: &'static str) -> ToolAnnotations {
     ToolAnnotations {
-        read_only_hint: Some(false),
-        destructive_hint: Some(false),
-        idempotent_hint: Some(false),
-        open_world_hint: Some(false),
+        title,
+        read_only_hint: false,
+        destructive_hint: false,
+        idempotent_hint: false,
+        open_world_hint: false,
     }
 }
 
@@ -298,12 +300,13 @@ fn edge_row(e: &Edge) -> Value {
 }
 
 /// Recall changes only in-process access accounting used by later eviction/evolution.
-fn access_tracking_read() -> ToolAnnotations {
+fn access_tracking_read(title: &'static str) -> ToolAnnotations {
     ToolAnnotations {
-        read_only_hint: Some(false),
-        destructive_hint: Some(false),
-        idempotent_hint: Some(false),
-        open_world_hint: Some(false),
+        title,
+        read_only_hint: false,
+        destructive_hint: false,
+        idempotent_hint: false,
+        open_world_hint: false,
     }
 }
 
@@ -607,7 +610,7 @@ impl Tool for MemRecall {
                 },
                 "required": ["query"]
             }),
-            annotations: access_tracking_read(),
+            annotations: access_tracking_read("Recall memories"),
             output_schema: Some(json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -799,7 +802,7 @@ impl Tool for MemFetch {
                     "required": ["after_id", "newest"]
                 }
             }),
-            annotations: read_only(),
+            annotations: read_only("List memories"),
             output_schema: Some(json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -896,7 +899,7 @@ impl Tool for MemGet {
                 },
                 "required": ["ids"]
             }),
-            annotations: read_only(),
+            annotations: read_only("Get memories by id"),
             output_schema: Some(json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -1053,7 +1056,7 @@ impl Tool for MemEdges {
                               "description": "maximum edges (default 50)"}
                 }
             }),
-            annotations: read_only(),
+            annotations: read_only("List links between memories"),
             output_schema: Some(json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -1132,7 +1135,7 @@ impl Tool for MemProfile {
                 },
                 "required": ["query"]
             }),
-            annotations: access_tracking_read(),
+            annotations: access_tracking_read("Show what is known about a topic"),
             output_schema: Some(json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -1226,7 +1229,7 @@ impl Tool for MemSummarize {
                               "description": "maximum kinds in this page"}
                 }
             }),
-            annotations: read_only(),
+            annotations: read_only("Show memory statistics by kind"),
             output_schema: Some(json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -1356,7 +1359,7 @@ impl Tool for MemRemember {
                           atomic and rejects changed inputs; optional source ids create \
                           derived_from provenance in the same transaction.",
             input_schema: remember_input_schema(),
-            annotations: additive(),
+            annotations: additive("Store a memory"),
             output_schema: Some(json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -1476,7 +1479,7 @@ impl Tool for MemRememberBatch {
                 },
                 "required": ["atoms"]
             }),
-            annotations: additive(),
+            annotations: additive("Store several memories at once"),
             output_schema: Some(json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -1580,11 +1583,12 @@ impl Tool for MemLink {
                 "required": ["src", "dst", "kind"]
             }),
             annotations: ToolAnnotations {
-                read_only_hint: Some(false),
+                title: "Link two memories",
+                read_only_hint: false,
                 // Re-linking replaces an existing edge's weight and evidence.
-                destructive_hint: Some(true),
-                idempotent_hint: Some(true),
-                open_world_hint: Some(false),
+                destructive_hint: true,
+                idempotent_hint: true,
+                open_world_hint: false,
             },
             output_schema: Some(json!({
                 "type": "object",
@@ -1645,10 +1649,11 @@ impl Tool for MemUnlink {
                 "required": ["src", "dst", "kind"]
             }),
             annotations: ToolAnnotations {
-                read_only_hint: Some(false),
-                destructive_hint: Some(true),
-                idempotent_hint: Some(true),
-                open_world_hint: Some(false),
+                title: "Remove a link between two memories",
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: true,
+                open_world_hint: false,
             },
             output_schema: Some(json!({
                 "type": "object",
@@ -1712,10 +1717,11 @@ impl Tool for MemEvolve {
                 "required": ["atom_id", "max_distance"]
             }),
             annotations: ToolAnnotations {
-                read_only_hint: Some(false),
-                destructive_hint: Some(true),
-                idempotent_hint: Some(false),
-                open_world_hint: Some(false),
+                title: "Recompute a memory's neighbor links and importance",
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: false,
+                open_world_hint: false,
             },
             output_schema: Some(json!({
                 "type": "object",
@@ -1912,10 +1918,11 @@ impl Tool for MemEvict {
                 ]
             }),
             annotations: ToolAnnotations {
-                read_only_hint: Some(false),
-                destructive_hint: Some(true),
-                idempotent_hint: Some(false),
-                open_world_hint: Some(false),
+                title: "Forget memories by policy",
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: false,
+                open_world_hint: false,
             },
             output_schema: Some(json!({
                 "type": "object",
@@ -2010,11 +2017,12 @@ impl Tool for MemForget {
                 }
             }),
             annotations: ToolAnnotations {
-                read_only_hint: Some(false),
-                destructive_hint: Some(true),
+                title: "Forget memories by id",
+                read_only_hint: false,
+                destructive_hint: true,
                 // Re-forgetting an already-erased id is a no-op (0 further erasures).
-                idempotent_hint: Some(true),
-                open_world_hint: Some(false),
+                idempotent_hint: true,
+                open_world_hint: false,
             },
             output_schema: Some(json!({
                 "type": "object",
@@ -2115,7 +2123,7 @@ impl Tool for MemVerify {
                 "required": ["ids"]
             }),
             // Re-authentication only reads; it has no side effects.
-            annotations: read_only(),
+            annotations: read_only("Verify memory integrity"),
             output_schema: Some(json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -2169,11 +2177,12 @@ impl Tool for MemUpdate {
                 "required": ["id", "payload"]
             }),
             annotations: ToolAnnotations {
-                read_only_hint: Some(false),
-                destructive_hint: Some(true),
+                title: "Replace a memory's payload",
+                read_only_hint: false,
+                destructive_hint: true,
                 // Re-applying the same payload yields the same state.
-                idempotent_hint: Some(true),
-                open_world_hint: Some(false),
+                idempotent_hint: true,
+                open_world_hint: false,
             },
             output_schema: Some(json!({
                 "type": "object",
