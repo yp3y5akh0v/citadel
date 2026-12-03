@@ -54,12 +54,6 @@ impl Default for Options {
     }
 }
 
-struct ExecutionContext {
-    mem: Arc<MemoryEngine>,
-    region: String,
-    options: Options,
-}
-
 pub(super) fn serve(mem: Arc<MemoryEngine>, region: &str, options: Options) -> io::Result<()> {
     let stdin = io::stdin();
     // `Stdout` is movable to the scoped worker; the shared writer still makes each
@@ -79,16 +73,29 @@ where
     R: BufRead,
     W: Write + Send,
 {
-    serve_io(
-        reader,
-        writer,
-        mem,
-        region,
-        options,
-        &|mem, region, request, allow_erasure, _cancel| {
-            super::dispatch_with_policy(mem, region, request, allow_erasure)
-        },
-    )
+    serve_io(reader, writer, options, &|request, token| {
+        engine_dispatch(&mem, region, options, request, token)
+    })
+}
+
+/// Answer `request` on the engine, under its cancel token and the frame's read limits.
+fn engine_dispatch(
+    mem: &MemoryEngine,
+    region: &str,
+    options: Options,
+    request: &Value,
+    token: &CancelToken,
+) -> Option<Value> {
+    mem.with_cancel_token(token.clone(), |mem| {
+        mem.with_read_limits(memory_read_limits(options.max_frame_bytes), |mem| {
+            super::dispatch_with_policy(
+                mem,
+                region,
+                request,
+                options.allow_protected_memory_erasure,
+            )
+        })
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -673,17 +680,12 @@ fn worker_loop<D>(
     outbound: SyncSender<Outbound>,
     registry: Arc<RequestRegistry>,
     shutdown: Arc<AtomicBool>,
-    execution: ExecutionContext,
+    options: Options,
     dispatch: &D,
 ) -> io::Result<()>
 where
-    D: Fn(&MemoryEngine, &str, &Value, bool, &CancelToken) -> Option<Value> + Sync,
+    D: Fn(&Value, &CancelToken) -> Option<Value> + Sync,
 {
-    let ExecutionContext {
-        mem,
-        region,
-        options,
-    } = execution;
     let mut limiter = TokenBucket::new(options.tool_rate_limit_per_minute, Instant::now());
     while let Ok(job) = receiver.recv() {
         if job
@@ -701,11 +703,11 @@ where
             && job.request.get("method").and_then(Value::as_str) == Some("tools/call");
         let response = if is_tool_call {
             match limiter.acquire(Instant::now()) {
-                Ok(()) => execute_job(&mem, &region, &job, options, dispatch, id),
+                Ok(()) => execute_job(&job, dispatch, id),
                 Err(retry_after_ms) => Some(rate_limit_response(id, &limiter, retry_after_ms)),
             }
         } else {
-            execute_job(&mem, &region, &job, options, dispatch, id)
+            execute_job(&job, dispatch, id)
         };
 
         if let Some(response) = response {
@@ -778,12 +780,12 @@ fn worker_loop_with_writer<W, D>(
     writer: &mut W,
     registry: Arc<RequestRegistry>,
     shutdown: Arc<AtomicBool>,
-    execution: ExecutionContext,
+    options: Options,
     dispatch: &D,
 ) -> io::Result<()>
 where
     W: Write + Send,
-    D: Fn(&MemoryEngine, &str, &Value, bool, &CancelToken) -> Option<Value> + Sync,
+    D: Fn(&Value, &CancelToken) -> Option<Value> + Sync,
 {
     let (outbound, receiver_outbound) = mpsc::sync_channel(MAX_OUTBOUND_MESSAGES);
     std::thread::scope(|scope| {
@@ -792,7 +794,7 @@ where
             let shutdown = Arc::clone(&shutdown);
             scope.spawn(move || writer_loop(receiver_outbound, writer, registry, shutdown))
         };
-        let worker = worker_loop(receiver, outbound, registry, shutdown, execution, dispatch);
+        let worker = worker_loop(receiver, outbound, registry, shutdown, options, dispatch);
         let output = output
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("test writer panicked")));
@@ -842,35 +844,16 @@ fn send_outbound_blocking(
     }
 }
 
-fn execute_job<D>(
-    mem: &MemoryEngine,
-    region: &str,
-    job: &Job,
-    options: Options,
-    dispatch: &D,
-    id: Value,
-) -> Option<Value>
+fn execute_job<D>(job: &Job, dispatch: &D, id: Value) -> Option<Value>
 where
-    D: Fn(&MemoryEngine, &str, &Value, bool, &CancelToken) -> Option<Value> + Sync,
+    D: Fn(&Value, &CancelToken) -> Option<Value> + Sync,
 {
     let token = job
         .registered
         .as_ref()
         .map(|registered| registered.control.token.clone())
         .unwrap_or_default();
-    match catch_unwind(AssertUnwindSafe(|| {
-        mem.with_cancel_token(token.clone(), |mem| {
-            mem.with_read_limits(memory_read_limits(options.max_frame_bytes), |mem| {
-                dispatch(
-                    mem,
-                    region,
-                    &job.request,
-                    options.allow_protected_memory_erasure,
-                    &token,
-                )
-            })
-        })
-    })) {
+    match catch_unwind(AssertUnwindSafe(|| dispatch(&job.request, &token))) {
         Ok(response) => response,
         Err(_) => {
             eprintln!("citadeldb-mcp: request handler panicked");
@@ -1113,15 +1096,13 @@ fn reader_loop(
 fn serve_io<R, W, D>(
     reader: &mut R,
     writer: &mut W,
-    mem: Arc<MemoryEngine>,
-    region: &str,
     options: Options,
     dispatch: &D,
 ) -> io::Result<()>
 where
     R: BufRead,
     W: Write + Send,
-    D: Fn(&MemoryEngine, &str, &Value, bool, &CancelToken) -> Option<Value> + Sync,
+    D: Fn(&Value, &CancelToken) -> Option<Value> + Sync,
 {
     if options.max_frame_bytes < MIN_FRAME_BYTES || options.tool_rate_limit_per_minute == 0 {
         return Err(io::Error::new(
@@ -1135,7 +1116,6 @@ where
     let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_REQUESTS);
     let (outbound, outbound_receiver) = mpsc::sync_channel(MAX_OUTBOUND_MESSAGES);
     let pending_bytes = PendingByteBudget::new(MAX_PENDING_BYTES);
-    let region = region.to_owned();
 
     std::thread::scope(|scope| {
         let worker = {
@@ -1148,11 +1128,7 @@ where
                     worker_outbound,
                     registry,
                     shutdown,
-                    ExecutionContext {
-                        mem,
-                        region,
-                        options,
-                    },
+                    options,
                     dispatch,
                 )
             })
@@ -1451,7 +1427,7 @@ mod tests {
         );
         let mut reader = Cursor::new(input.into_bytes());
         let mut output = Vec::new();
-        serve_io(
+        serve_streams(
             &mut reader,
             &mut output,
             mem,
@@ -1459,9 +1435,6 @@ mod tests {
             Options {
                 max_frame_bytes: 16 * 1024,
                 ..test_options(120)
-            },
-            &|mem, region, request, allow_erasure, _cancel| {
-                super::super::dispatch_with_policy(mem, region, request, allow_erasure)
             },
         )
         .unwrap();
@@ -1474,24 +1447,16 @@ mod tests {
 
     #[test]
     fn stdio_rejects_pre_initialize_work_without_dispatching_it() {
-        let (_dir, mem) = engine();
         let mut reader = Cursor::new(
             b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_forget\",\"arguments\":{\"ids\":[1]}}}\n"
                 .to_vec(),
         );
         let calls = AtomicUsize::new(0);
         let mut output = Vec::new();
-        serve_io(
-            &mut reader,
-            &mut output,
-            mem,
-            "r",
-            test_options(120),
-            &|_, _, _, _, _| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                Some(json!({"jsonrpc":"2.0","id":1,"result":{}}))
-            },
-        )
+        serve_io(&mut reader, &mut output, test_options(120), &|_, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Some(json!({"jsonrpc":"2.0","id":1,"result":{}}))
+        })
         .unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         let output = responses(&output);
@@ -1505,17 +1470,7 @@ mod tests {
         let mut reader =
             Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}\n".to_vec());
         let mut output = Vec::new();
-        serve_io(
-            &mut reader,
-            &mut output,
-            mem,
-            "r",
-            test_options(120),
-            &|mem, region, request, allow_erasure, _cancel| {
-                super::super::dispatch_with_policy(mem, region, request, allow_erasure)
-            },
-        )
-        .unwrap();
+        serve_streams(&mut reader, &mut output, mem, "r", test_options(120)).unwrap();
 
         let output = responses(&output);
         assert_eq!(output.len(), 1);
@@ -1593,7 +1548,7 @@ mod tests {
 
         let job = registered_job(&registry, json!(1), "tools/call");
         let control = Arc::clone(&job.registered.as_ref().unwrap().control);
-        let dispatch = |mem: &MemoryEngine, _: &str, request: &Value, _: bool, _: &CancelToken| {
+        let dispatch = |request: &Value, _: &CancelToken| {
             let atom_id = mem
                 .remember("r", AtomInput::new("fact", "durable before transport"))
                 .unwrap();
@@ -1610,18 +1565,13 @@ mod tests {
                 let worker = {
                     let registry = Arc::clone(&registry);
                     let shutdown = Arc::clone(&shutdown);
-                    let mem = Arc::clone(&mem);
                     scope.spawn(move || {
                         worker_loop(
                             receiver,
                             outbound,
                             registry,
                             shutdown,
-                            ExecutionContext {
-                                mem,
-                                region: "r".to_string(),
-                                options: test_options(120),
-                            },
+                            test_options(120),
                             &dispatch,
                         )
                     })
@@ -1781,41 +1731,34 @@ mod tests {
 
     #[test]
     fn a_running_request_can_be_cancelled_and_the_next_request_still_runs() {
-        let (_dir, mem) = engine();
         let registry = Arc::new(RequestRegistry::default());
         let shutdown = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::sync_channel(4);
         let (started_sender, started_receiver) = mpsc::sync_channel(0);
         let calls = AtomicUsize::new(0);
-        let dispatch =
-            |_: &MemoryEngine, _: &str, request: &Value, _: bool, token: &CancelToken| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                if request["id"] == json!(1) {
-                    started_sender.send(()).unwrap();
-                    while !token.is_cancelled() {
-                        std::thread::yield_now();
-                    }
+        let dispatch = |request: &Value, token: &CancelToken| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            if request["id"] == json!(1) {
+                started_sender.send(()).unwrap();
+                while !token.is_cancelled() {
+                    std::thread::yield_now();
                 }
-                Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{}}))
-            };
+            }
+            Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{}}))
+        };
         let mut output = Vec::new();
         std::thread::scope(|scope| {
             let output = &mut output;
             let worker = {
                 let registry = Arc::clone(&registry);
                 let shutdown = Arc::clone(&shutdown);
-                let mem = Arc::clone(&mem);
                 scope.spawn(move || {
                     worker_loop_with_writer(
                         receiver,
                         output,
                         registry,
                         shutdown,
-                        ExecutionContext {
-                            mem,
-                            region: "r".to_string(),
-                            options: test_options(120),
-                        },
+                        test_options(120),
                         &dispatch,
                     )
                 })
@@ -1842,14 +1785,13 @@ mod tests {
 
     #[test]
     fn queued_cancellation_skips_dispatch_without_affecting_the_running_request() {
-        let (_dir, mem) = engine();
         let registry = Arc::new(RequestRegistry::default());
         let shutdown = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::sync_channel(4);
         let (started_sender, started_receiver) = mpsc::sync_channel(0);
         let release = Arc::new(AtomicBool::new(false));
         let calls = AtomicUsize::new(0);
-        let dispatch = |_: &MemoryEngine, _: &str, request: &Value, _: bool, _: &CancelToken| {
+        let dispatch = |request: &Value, _: &CancelToken| {
             calls.fetch_add(1, Ordering::Relaxed);
             if request["id"] == json!(1) {
                 started_sender.send(()).unwrap();
@@ -1865,18 +1807,13 @@ mod tests {
             let worker = {
                 let registry = Arc::clone(&registry);
                 let shutdown = Arc::clone(&shutdown);
-                let mem = Arc::clone(&mem);
                 scope.spawn(move || {
                     worker_loop_with_writer(
                         receiver,
                         output,
                         registry,
                         shutdown,
-                        ExecutionContext {
-                            mem,
-                            region: "r".to_string(),
-                            options: test_options(120),
-                        },
+                        test_options(120),
                         &dispatch,
                     )
                 })
@@ -1904,11 +1841,10 @@ mod tests {
 
     #[test]
     fn handler_panic_is_sanitized_and_does_not_poison_the_next_request() {
-        let (_dir, mem) = engine();
         let registry = Arc::new(RequestRegistry::default());
         let shutdown = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::sync_channel(4);
-        let dispatch = |_: &MemoryEngine, _: &str, request: &Value, _: bool, _: &CancelToken| {
+        let dispatch = |request: &Value, _: &CancelToken| {
             if request["id"] == json!(1) {
                 panic!("sensitive panic detail")
             }
@@ -1920,18 +1856,13 @@ mod tests {
             let worker = {
                 let registry = Arc::clone(&registry);
                 let shutdown = Arc::clone(&shutdown);
-                let mem = Arc::clone(&mem);
                 scope.spawn(move || {
                     worker_loop_with_writer(
                         receiver,
                         output,
                         registry,
                         shutdown,
-                        ExecutionContext {
-                            mem,
-                            region: "r".to_string(),
-                            options: test_options(120),
-                        },
+                        test_options(120),
                         &dispatch,
                     )
                 })
@@ -1958,11 +1889,10 @@ mod tests {
 
     #[test]
     fn oversized_response_becomes_a_bounded_error_and_the_next_request_runs() {
-        let (_dir, mem) = engine();
         let registry = Arc::new(RequestRegistry::default());
         let shutdown = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::sync_channel(4);
-        let dispatch = |_: &MemoryEngine, _: &str, request: &Value, _: bool, _: &CancelToken| {
+        let dispatch = |request: &Value, _: &CancelToken| {
             let result = if request["id"] == json!(1) {
                 json!({"text": "x".repeat(4096)})
             } else {
@@ -1978,19 +1908,9 @@ mod tests {
             let worker = {
                 let registry = Arc::clone(&registry);
                 let shutdown = Arc::clone(&shutdown);
-                let mem = Arc::clone(&mem);
                 scope.spawn(move || {
                     worker_loop_with_writer(
-                        receiver,
-                        output,
-                        registry,
-                        shutdown,
-                        ExecutionContext {
-                            mem,
-                            region: "r".to_string(),
-                            options,
-                        },
-                        &dispatch,
+                        receiver, output, registry, shutdown, options, &dispatch,
                     )
                 })
             };
@@ -2040,17 +1960,11 @@ mod tests {
         });
         let options = test_options(120);
 
-        let response = execute_job(
-            &mem,
-            "r",
-            &job,
-            options,
-            &|mem, region, request, allow_erasure, _cancel| {
-                super::super::dispatch_with_policy(mem, region, request, allow_erasure)
-            },
-            json!(1),
-        )
-        .unwrap();
+        let on_engine = |request: &Value, token: &CancelToken| {
+            engine_dispatch(&mem, "r", options, request, token)
+        };
+
+        let response = execute_job(&job, &on_engine, json!(1)).unwrap();
         assert_eq!(response["result"]["isError"], true);
         assert!(response["result"]["content"][0]["text"]
             .as_str()
@@ -2072,17 +1986,7 @@ mod tests {
             "method": "resources/read",
             "params": {"uri": format!("memory://atom/{atom}")}
         });
-        let response = execute_job(
-            &mem,
-            "r",
-            &resource_job,
-            options,
-            &|mem, region, request, allow_erasure, _cancel| {
-                super::super::dispatch_with_policy(mem, region, request, allow_erasure)
-            },
-            json!(2),
-        )
-        .unwrap();
+        let response = execute_job(&resource_job, &on_engine, json!(2)).unwrap();
         assert_eq!(response["error"]["code"], INTERNAL_ERROR);
         assert!(response["error"]["message"]
             .as_str()
@@ -2131,11 +2035,10 @@ mod tests {
 
     #[test]
     fn rate_limit_applies_only_to_tool_invocations() {
-        let (_dir, mem) = engine();
         let registry = Arc::new(RequestRegistry::default());
         let shutdown = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::sync_channel(4);
-        let dispatch = |_: &MemoryEngine, _: &str, request: &Value, _: bool, _: &CancelToken| {
+        let dispatch = |request: &Value, _: &CancelToken| {
             Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{}}))
         };
         let mut output = Vec::new();
@@ -2144,18 +2047,13 @@ mod tests {
             let worker = {
                 let registry = Arc::clone(&registry);
                 let shutdown = Arc::clone(&shutdown);
-                let mem = Arc::clone(&mem);
                 scope.spawn(move || {
                     worker_loop_with_writer(
                         receiver,
                         output,
                         registry,
                         shutdown,
-                        ExecutionContext {
-                            mem,
-                            region: "r".to_string(),
-                            options: test_options(1),
-                        },
+                        test_options(1),
                         &dispatch,
                     )
                 })
@@ -2220,7 +2118,6 @@ mod tests {
 
     #[test]
     fn eof_cancels_active_work_and_suppresses_its_response() {
-        let (_dir, mem) = engine();
         let started = Arc::new((Mutex::new(false), Condvar::new()));
         let mut reader = EofAfterStart {
             bytes: br#"{"jsonrpc":"2.0","id":1,"method":"test/block","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
@@ -2229,26 +2126,17 @@ mod tests {
             offset: 0,
             started: Arc::clone(&started),
         };
-        let dispatch =
-            |_: &MemoryEngine, _: &str, request: &Value, _: bool, token: &CancelToken| {
-                let (started, ready) = &*started;
-                *started.lock().unwrap() = true;
-                ready.notify_one();
-                while !token.is_cancelled() {
-                    std::thread::yield_now();
-                }
-                Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{}}))
-            };
+        let dispatch = |request: &Value, token: &CancelToken| {
+            let (started, ready) = &*started;
+            *started.lock().unwrap() = true;
+            ready.notify_one();
+            while !token.is_cancelled() {
+                std::thread::yield_now();
+            }
+            Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{}}))
+        };
         let mut output = Vec::new();
-        serve_io(
-            &mut reader,
-            &mut output,
-            mem,
-            "r",
-            test_options(120),
-            &dispatch,
-        )
-        .unwrap();
+        serve_io(&mut reader, &mut output, test_options(120), &dispatch).unwrap();
         assert!(output.is_empty());
     }
 }
