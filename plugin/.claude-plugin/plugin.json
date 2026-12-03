@@ -1,6 +1,6 @@
 {
   "name": "citadeldb",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "description": "Encrypted local memory for coding agents: recall, store, correct and cryptographically forget facts across sessions. Runs on your machine with no account and no API key.",
   "author": {
     "name": "Yuriy Peysakhov"
