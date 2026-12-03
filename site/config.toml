@@ -24,8 +24,26 @@ locomo = "87.2"
 locomo_ceiling = "94.5"
 longmemeval = "86.2"
 benchmarks = 59
-mcp_tools = 15
 adapter_core = ">=3.0,<4"
+
+# [kind, name, what it does]. The MCP server serves each one as `mem_<name>`.
+memory_tools = [
+  ["read", "recall", "Hybrid retrieval: ANN + BM25 + recency + optional reranker."],
+  ["read", "fetch", "Deterministic listing by kind, no ranking."],
+  ["read", "get", "Read atoms by id, in request order."],
+  ["read", "edges", "List the typed edges between atoms by source, destination, or kind."],
+  ["read", "profile", "What is known about a topic: its atoms and the edges between them."],
+  ["read", "summarize", "Per-kind digest of a region."],
+  ["read", "verify", "Re-authenticate atoms from disk, with a verdict for each."],
+  ["write", "remember", "Store an atom with its embedding, payload, score, and TTL."],
+  ["write", "remember_batch", "Store several atoms in one transaction, all or none."],
+  ["write", "update", "Replace an atom's payload in place."],
+  ["write", "link", "Typed directed edges between atoms; cycles rejected on DAG kinds."],
+  ["write", "unlink", "Remove one directed edge."],
+  ["write", "evolve", "Recompute an atom's neighbor links and importance."],
+  ["forget", "evict", "Selective forgetting by policy."],
+  ["forget", "forget", "Cryptographic erasure with a verifiable receipt."],
+]
 
 adapters = [
   ["LangGraph", "BaseStore", "langgraph", "Namespace and keyed-item storage, TTL, and multi-field vector search."],
