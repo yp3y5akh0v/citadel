@@ -177,6 +177,21 @@ fn recall_search_window_preserves_ann_breadth() {
 }
 
 #[test]
+fn rerank_pool_follows_the_requested_hits_between_its_bounds() {
+    for (k, expected) in [
+        (1, 128),
+        (16, 128),
+        (17, 136),
+        (31, 248),
+        (32, 256),
+        (50, 256),
+        (usize::MAX, 256),
+    ] {
+        assert_eq!(rerank_pool(k), expected);
+    }
+}
+
+#[test]
 fn create_region_is_idempotent_reattach() {
     let dir = tempfile::tempdir().unwrap();
     let eng = MemoryEngine::open(create_db(dir.path())).unwrap();
@@ -6299,6 +6314,81 @@ fn encrypted_reranker_callbacks_reserve_the_region_and_atom_keys() {
 }
 
 #[test]
+fn merged_reranker_callbacks_reserve_every_held_atom_key() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct Holding {
+        passages: std::sync::Mutex<Vec<String>>,
+        release: AtomicBool,
+    }
+    impl Reranker for Holding {
+        fn model_id(&self) -> &str {
+            "holding"
+        }
+        fn rerank_with_cancel(
+            &self,
+            _: &str,
+            passages: &[&str],
+            _: Option<&citadel_core::CancelToken>,
+        ) -> std::result::Result<Vec<f32>, crate::EmbedError> {
+            *self.passages.lock().unwrap() = passages.iter().copied().map(String::from).collect();
+            while !self.release.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            Ok(vec![0.0; passages.len()])
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(MemoryEngine::open(create_enc_db(dir.path())).unwrap());
+    engine
+        .create_encrypted_region("merged-keys", Arc::new(MockEmbedder::new(8)))
+        .unwrap();
+    let texts: Vec<String> = (0..130).map(|n| format!("memory number {n}")).collect();
+    let atoms = texts
+        .iter()
+        .map(|text| AtomInput::new("fact", text.as_str()))
+        .collect();
+    let ids = engine.remember_batch("merged-keys", atoms).unwrap();
+    let holding = Arc::new(Holding {
+        passages: std::sync::Mutex::default(),
+        release: AtomicBool::new(false),
+    });
+    engine.set_reranker(holding.clone(), RerankStrategy::default());
+
+    let recall = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            let multi = MultiRecallQuery::new(vec![RecallQuery::by_text("memory", 130)], 1)
+                .with_rerank_query("memory");
+            engine.recall_many("merged-keys", multi)
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while holding.passages.lock().unwrap().is_empty() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    let held = holding.passages.lock().unwrap().clone();
+    let refused = held
+        .iter()
+        .filter(|&text| {
+            let id = ids[texts.iter().position(|known| known == text).unwrap()];
+            matches!(
+                engine.forget_atoms("merged-keys", &[id], false),
+                Err(MemError::Core(citadel_core::Error::AtomInUse { atom_id })) if atom_id == id as u64
+            )
+        })
+        .count();
+    holding.release.store(true, Ordering::SeqCst);
+    let hits = recall.join().unwrap().unwrap();
+
+    assert!(held.len() > 1, "the reranker held one passage at most");
+    assert_eq!(refused, held.len(), "a held atom was forgotten");
+    assert_eq!(hits.len(), 1);
+}
+
+#[test]
 fn a_panicking_batched_reranker_releases_its_key_reservations() {
     let dir = tempfile::tempdir().unwrap();
     let db = create_enc_db(dir.path());
@@ -7433,6 +7523,65 @@ fn stored_payload_and_text_decoders_reject_malformed_non_null_values() {
     assert_eq!(opt_ts(&Value::Null).unwrap(), None);
     assert_eq!(opt_ts(&Value::Timestamp(9)).unwrap(), Some(9));
     assert!(opt_ts(&Value::Text("never".into())).is_err());
+}
+
+#[test]
+fn reranker_scores_a_pool_sized_to_the_requested_hits() {
+    struct Counting {
+        pairs: std::sync::Mutex<Vec<usize>>,
+    }
+    impl Reranker for Counting {
+        fn model_id(&self) -> &str {
+            "counting"
+        }
+        fn rerank_with_cancel(
+            &self,
+            _: &str,
+            passages: &[&str],
+            _: Option<&citadel_core::CancelToken>,
+        ) -> std::result::Result<Vec<f32>, crate::EmbedError> {
+            self.pairs.lock().unwrap().push(passages.len());
+            Ok(vec![0.0; passages.len()])
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = MemoryEngine::open(create_enc_db(dir.path())).unwrap();
+    engine
+        .create_region("plain", Arc::new(MockEmbedder::new(8)))
+        .unwrap();
+    engine
+        .create_encrypted_region("sealed", Arc::new(MockEmbedder::new(8)))
+        .unwrap();
+    let counting = Arc::new(Counting {
+        pairs: std::sync::Mutex::default(),
+    });
+    for region in ["plain", "sealed"] {
+        let atoms = (0..300)
+            .map(|n| AtomInput::new("fact", format!("memory number {n}")))
+            .collect();
+        engine.remember_batch(region, atoms).unwrap();
+        for strategy in [RerankStrategy::default(), RerankStrategy::Replace] {
+            engine.set_reranker(counting.clone(), strategy);
+            for (k, pool) in [(1, 128), (17, 136), (50, 256)] {
+                let single = engine
+                    .recall(region, RecallQuery::by_text("memory", k))
+                    .unwrap();
+                let multi = MultiRecallQuery::new(vec![RecallQuery::by_text("memory", 300)], k)
+                    .with_rerank_query("memory");
+                let merged = engine.recall_many(region, multi).unwrap();
+                assert_eq!(
+                    (single.len(), merged.len()),
+                    (k, k),
+                    "{region}, {strategy:?}, k = {k}"
+                );
+                assert_eq!(
+                    std::mem::take(&mut *counting.pairs.lock().unwrap()),
+                    [pool, pool],
+                    "{region}, {strategy:?}, k = {k}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

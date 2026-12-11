@@ -29,7 +29,6 @@ use crate::embed::{Embedder, EmbeddingMetric, Reranker};
 use crate::error::{MemError, Result};
 use crate::fusion::{
     fuse_rank, fuse_rerank, recency_score, rerank_hits, rrf_merge, Candidate, RerankContext,
-    RERANK_POOL,
 };
 use crate::plaintext::{zeroize_atom_content, zeroize_json_strings, ProtectedHit};
 use crate::read_limits::{
@@ -66,6 +65,12 @@ const CAND_OVERFETCH: usize = 4;
 const MIN_CANDIDATES: usize = 4096;
 const ANN_SEARCH_OVERFETCH: usize = 8;
 const MIN_ANN_SEARCH_CANDIDATES: usize = 64;
+/// Fused candidates a cross-encoder scores per requested hit; each one is a model pass.
+const RERANK_OVERFETCH: usize = 8;
+/// Floor on cross-encoded candidates (small-k ranking stability).
+const MIN_RERANK_POOL: usize = 128;
+/// Ceiling on cross-encoded candidates; a deeper pool costs time without ranking better.
+const MAX_RERANK_POOL: usize = 256;
 
 fn recall_candidate_limit(k: usize) -> usize {
     k.saturating_mul(CAND_OVERFETCH).max(MIN_CANDIDATES)
@@ -76,6 +81,11 @@ fn recall_search_window(k: usize, candidate_limit: usize) -> usize {
     k.saturating_mul(ANN_SEARCH_OVERFETCH)
         .max(MIN_ANN_SEARCH_CANDIDATES)
         .max(candidate_limit)
+}
+
+fn rerank_pool(k: usize) -> usize {
+    k.saturating_mul(RERANK_OVERFETCH)
+        .clamp(MIN_RERANK_POOL, MAX_RERANK_POOL)
 }
 
 #[cfg(test)]
@@ -6904,10 +6914,11 @@ impl MemoryEngine {
         let hits = match (reranker.as_ref(), &q.rerank_query) {
             (Some((r, strategy)), Some(text)) => {
                 check_cancel(cancel.as_ref())?;
+                let pool = rerank_pool(q.k);
                 let _callback = self.reserve_plaintext_atoms(
                     &key,
                     &h,
-                    merged.iter().take(RERANK_POOL).map(|hit| hit.id),
+                    merged.iter().take(pool).map(|hit| hit.id),
                 )?;
                 check_cancel(cancel.as_ref())?;
                 let reranked = rerank_hits(
@@ -6916,7 +6927,7 @@ impl MemoryEngine {
                     RerankContext {
                         query: text,
                         strategy: *strategy,
-                        k: RERANK_POOL,
+                        pool,
                         cancel: cancel.as_ref(),
                     },
                 );
@@ -7019,7 +7030,7 @@ impl MemoryEngine {
                         RerankContext {
                             query: text,
                             strategy: *strategy,
-                            k: RERANK_POOL,
+                            pool: rerank_pool(q.k),
                             cancel: cancel.as_ref(),
                         },
                     );
@@ -7156,7 +7167,7 @@ impl MemoryEngine {
                     RerankContext {
                         query: text,
                         strategy: *strategy,
-                        k: RERANK_POOL,
+                        pool: rerank_pool(q.k),
                         cancel: cancel.as_ref(),
                     },
                 );

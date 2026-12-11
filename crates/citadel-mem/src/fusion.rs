@@ -13,9 +13,6 @@ use crate::types::{AtomHit, AtomId, FusionWeights, RerankStrategy};
 
 const RECENCY_HALF_LIFE_DAYS: f32 = 30.0;
 
-/// Cross-encoding every candidate is CPU-bound; rerank pre-trims to this pool.
-pub(crate) const RERANK_POOL: usize = 256;
-
 /// An ANN candidate with the raw signals recall projected for it.
 pub(crate) struct Candidate {
     pub id: AtomId,
@@ -66,7 +63,8 @@ impl Drop for Candidate {
 pub(crate) struct RerankContext<'a> {
     pub query: &'a str,
     pub strategy: RerankStrategy,
-    pub k: usize,
+    /// How many leading candidates the cross-encoder scores; all of them come back reranked.
+    pub pool: usize,
     pub cancel: Option<&'a CancelToken>,
 }
 
@@ -205,7 +203,7 @@ fn validate_reranker_scores(scores: &[f32], passages: usize) -> Result<(), Embed
     Ok(())
 }
 
-/// Re-rank candidates with a cross-encoder, then keep the top `k`. `strategy` is
+/// Re-rank the best `pool` candidates of the fusion order with a cross-encoder. `strategy` is
 /// Replace (trust the logit) or Rrf (blend cross-encoder and fusion ranks).
 pub(crate) fn fuse_rerank(
     reranker: &dyn Reranker,
@@ -218,7 +216,7 @@ pub(crate) fn fuse_rerank(
         return Ok(Vec::new());
     }
     let mut admission_scores = None;
-    if cands.len() > RERANK_POOL {
+    if cands.len() > context.pool {
         let pre = fusion_scores(&cands, w, now_micros);
         let mut idx: Vec<usize> = (0..cands.len()).collect();
         idx.sort_by(|&a, &b| {
@@ -227,10 +225,10 @@ pub(crate) fn fuse_rerank(
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a.cmp(&b))
         });
-        idx.truncate(RERANK_POOL);
+        idx.truncate(context.pool);
         idx.sort_unstable();
-        let mut kept = Vec::with_capacity(RERANK_POOL);
-        let mut kept_scores = Vec::with_capacity(RERANK_POOL);
+        let mut kept = Vec::with_capacity(context.pool);
+        let mut kept_scores = Vec::with_capacity(context.pool);
         for ((i, c), score) in cands.into_iter().enumerate().zip(pre) {
             if idx.binary_search(&i).is_ok() {
                 kept.push(c);
@@ -268,7 +266,6 @@ pub(crate) fn fuse_rerank(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.id.cmp(&b.id))
     });
-    scored.truncate(context.k);
     Ok(scored)
 }
 
@@ -302,7 +299,7 @@ pub(crate) fn rrf_merge(lists: Vec<Vec<ProtectedHit>>, rrf_k: f32) -> Vec<Protec
     merged
 }
 
-/// One cross-encoder pass over the merged pool: pre-trim, Replace/Rrf-blend, top k.
+/// One cross-encoder pass over the leading `pool` merged hits: Replace or Rrf-blend.
 pub(crate) fn rerank_hits(
     reranker: &dyn Reranker,
     mut hits: Vec<ProtectedHit>,
@@ -311,7 +308,7 @@ pub(crate) fn rerank_hits(
     if hits.is_empty() {
         return Ok(Vec::new());
     }
-    hits.truncate(RERANK_POOL);
+    hits.truncate(context.pool);
     let passages: Vec<&str> = hits.iter().map(|h| h.text.as_str()).collect();
     let ce_scores = reranker.rerank_with_cancel(context.query, &passages, context.cancel)?;
     validate_reranker_scores(&ce_scores, passages.len())?;
@@ -339,7 +336,6 @@ pub(crate) fn rerank_hits(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.id.cmp(&b.id))
     });
-    hits.truncate(context.k);
     Ok(hits)
 }
 
@@ -347,6 +343,9 @@ pub(crate) fn rerank_hits(
 mod tests {
     use super::*;
     use crate::embed::MockReranker;
+
+    /// The pool the pre-trim fixtures are sized around.
+    const RERANK_POOL: usize = 256;
 
     fn cand_text(id: AtomId, text: &str) -> Candidate {
         Candidate {
@@ -564,7 +563,7 @@ mod tests {
                 RerankContext {
                     query: "target",
                     strategy: RerankStrategy::Replace,
-                    k: 1,
+                    pool: RERANK_POOL,
                     cancel: None,
                 },
             )
@@ -638,7 +637,7 @@ mod tests {
             RerankContext {
                 query: "q",
                 strategy: RerankStrategy::Replace,
-                k: 5,
+                pool: 5,
                 cancel: None,
             },
         )
@@ -662,13 +661,13 @@ mod tests {
             RerankContext {
                 query: "quick brown fox",
                 strategy: RerankStrategy::Replace,
-                k: 2,
+                pool: 2,
                 cancel: None,
             },
         )
         .unwrap();
         assert_eq!(hits[0].id, 2, "most word overlap ranks first");
-        assert_eq!(hits.len(), 2, "truncated to k");
+        assert_eq!(hits.len(), 2, "bounded by the pool");
         assert!(
             hits[0].relevance >= hits[1].relevance,
             "relevance descending"
@@ -697,7 +696,7 @@ mod tests {
             RerankContext {
                 query: "quick brown fox",
                 strategy: RerankStrategy::Rrf { k: 60.0 },
-                k: 3,
+                pool: 3,
                 cancel: None,
             },
         )
@@ -785,7 +784,7 @@ mod tests {
                 RerankContext {
                     query: "query",
                     strategy: RerankStrategy::Rrf { k: 20.0 },
-                    k: retained,
+                    pool: retained,
                     cancel: None,
                 },
             )
@@ -819,7 +818,7 @@ mod tests {
                 RerankContext {
                     query: "query",
                     strategy: RerankStrategy::Replace,
-                    k: retained,
+                    pool: retained,
                     cancel: None,
                 },
             )
@@ -857,7 +856,7 @@ mod tests {
                 RerankContext {
                     query: "query",
                     strategy,
-                    k: RERANK_POOL,
+                    pool: RERANK_POOL,
                     cancel: None,
                 },
             )
@@ -886,7 +885,7 @@ mod tests {
                 RerankContext {
                     query: "query",
                     strategy,
-                    k: 1,
+                    pool: RERANK_POOL,
                     cancel: Some(&cancel),
                 },
             )
@@ -946,7 +945,7 @@ mod tests {
         let context = RerankContext {
             query: "query",
             strategy,
-            k: 1,
+            pool: 1,
             cancel: None,
         };
         match path {
@@ -1055,7 +1054,7 @@ mod tests {
             RerankContext {
                 query: "quick brown fox",
                 strategy: RerankStrategy::Replace,
-                k: 2,
+                pool: 2,
                 cancel: None,
             },
         )
@@ -1064,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn rerank_hits_truncates_to_k() {
+    fn rerank_hits_keeps_only_the_pool() {
         let pool = vec![hit(1, "a b"), hit(2, "c d"), hit(3, "e f")];
         let hits = rerank_hits(
             &MockReranker,
@@ -1072,7 +1071,7 @@ mod tests {
             RerankContext {
                 query: "a b",
                 strategy: RerankStrategy::Replace,
-                k: 1,
+                pool: 1,
                 cancel: None,
             },
         )
@@ -1093,7 +1092,7 @@ mod tests {
             RerankContext {
                 query: "quick brown fox",
                 strategy: RerankStrategy::Rrf { k: 60.0 },
-                k: 2,
+                pool: 2,
                 cancel: None,
             },
         )
@@ -1122,7 +1121,7 @@ mod tests {
                         RerankContext {
                             query: "query",
                             strategy: RerankStrategy::Replace,
-                            k: 1,
+                            pool: 1,
                             cancel: None,
                         },
                     )
@@ -1151,7 +1150,7 @@ mod tests {
                 let context = RerankContext {
                     query: "query",
                     strategy: RerankStrategy::Replace,
-                    k: 1,
+                    pool: RERANK_POOL,
                     cancel: None,
                 };
                 match path {
@@ -1211,7 +1210,7 @@ mod tests {
                     RerankContext {
                         query: "query",
                         strategy: RerankStrategy::Replace,
-                        k: 1,
+                        pool: 2,
                         cancel: None,
                     },
                 )
