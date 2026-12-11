@@ -7436,6 +7436,161 @@ fn stored_payload_and_text_decoders_reject_malformed_non_null_values() {
 }
 
 #[test]
+fn rerank_delivery_expiry_backfills_single_and_merged_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = MemoryEngine::open(create_enc_db(dir.path())).unwrap();
+    engine
+        .create_region("plain", Arc::new(MockEmbedder::new(8)))
+        .unwrap();
+    engine
+        .create_encrypted_region("sealed", Arc::new(MockEmbedder::new(8)))
+        .unwrap();
+    engine.set_reranker(
+        Arc::new(crate::embed::MockReranker),
+        RerankStrategy::Replace,
+    );
+    // Candidate acquisition sees an unexpired record. Move the delivery clock to
+    // its exact expiry without sleeping or bounding how long the test can run.
+    let expires = now_micros() + 86_400_000_000;
+    for region in ["plain", "sealed"] {
+        let old = engine
+            .remember(
+                region,
+                AtomInput::new("fact", "orchard").with_expires_at(expires),
+            )
+            .unwrap();
+        let live = engine
+            .remember(region, AtomInput::new("fact", "plum"))
+            .unwrap();
+        let query = RecallQuery::by_text("orchard", 1).with_as_of(1);
+        let before = engine.recall(region, query.clone()).unwrap();
+        assert_eq!(before[0].id, old);
+        graph_snapshot::with_test_clock(expires, || {
+            let single = engine.recall(region, query).unwrap();
+            assert_eq!(single.iter().map(|hit| hit.id).collect::<Vec<_>>(), [live]);
+            let multi = MultiRecallQuery::new(vec![RecallQuery::by_text("orchard", 2)], 1)
+                .with_rerank_query("orchard");
+            let merged = engine.recall_many(region, multi).unwrap();
+            assert_eq!(merged.iter().map(|hit| hit.id).collect::<Vec<_>>(), [live]);
+        });
+    }
+}
+
+#[test]
+fn unrelated_commits_during_rerank_revalidation_preserve_live_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = MemoryEngine::open(create_enc_db(dir.path())).unwrap();
+    engine
+        .create_region("plain", Arc::new(MockEmbedder::new(8)))
+        .unwrap();
+    engine
+        .create_encrypted_region("sealed", Arc::new(MockEmbedder::new(8)))
+        .unwrap();
+    let writer = Connection::open(&engine.db).unwrap();
+    writer
+        .execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY, n INTEGER)")
+        .unwrap();
+    writer
+        .execute("INSERT INTO unrelated VALUES (1, 0)")
+        .unwrap();
+    for region in ["plain", "sealed"] {
+        let id = engine
+            .remember(region, AtomInput::new("fact", "kept"))
+            .unwrap();
+        let hit = engine.fetch_one(region, id).unwrap().unwrap();
+        let observed = engine.rerank_version();
+        // Enter the changed-storage branch, then interleave a second unrelated
+        // commit as the engine assembles the IDs for the revalidation snapshot.
+        writer
+            .execute("UPDATE unrelated SET n = n + 1 WHERE id = 1")
+            .unwrap();
+        let result = engine
+            .live_reranked(
+                region,
+                vec![ProtectedHit::new(hit)],
+                observed,
+                1,
+                |_| {
+                    writer
+                        .execute("UPDATE unrelated SET n = n + 1 WHERE id = 1")
+                        .unwrap();
+                    false
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(result.iter().map(|hit| hit.id).collect::<Vec<_>>(), [id]);
+    }
+}
+
+#[test]
+fn rerank_delivery_backfills_sources_changed_by_callback() {
+    struct Edit {
+        engine: std::sync::Weak<MemoryEngine>,
+        ids: Vec<AtomId>,
+    }
+    impl Reranker for Edit {
+        fn model_id(&self) -> &str {
+            "rerank-with-edits"
+        }
+        fn rerank_with_cancel(
+            &self,
+            _: &str,
+            passages: &[&str],
+            _: Option<&citadel_core::CancelToken>,
+        ) -> std::result::Result<Vec<f32>, crate::EmbedError> {
+            let engine = self.engine.upgrade().unwrap();
+            engine.forget_atoms("r", &[self.ids[0]], false).unwrap();
+            engine
+                .update_atom_payload("r", self.ids[1], &serde_json::json!({"scope":"other"}))
+                .unwrap();
+            engine
+                .link_in_region("r", self.ids[3], self.ids[2], EdgeKind::Supersedes, 1.0)
+                .unwrap();
+            Ok(passages
+                .iter()
+                .map(|p| if *p == "live" { 0.0 } else { 1.0 })
+                .collect())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(MemoryEngine::open(create_db(dir.path())).unwrap());
+    engine
+        .create_region("r", Arc::new(MockEmbedder::new(8)))
+        .unwrap();
+    let scope = serde_json::json!({"scope":"initial"});
+    let ids: Vec<_> = ["removed", "modified", "superseded", "live"]
+        .into_iter()
+        .map(|text| {
+            engine
+                .remember(
+                    "r",
+                    AtomInput::new("fact", text).with_payload(scope.clone()),
+                )
+                .unwrap()
+        })
+        .collect();
+    let expected = ids[3];
+    engine.set_reranker(
+        Arc::new(Edit {
+            engine: Arc::downgrade(&engine),
+            ids,
+        }),
+        RerankStrategy::Replace,
+    );
+    let result = engine
+        .recall(
+            "r",
+            RecallQuery::by_text("fact", 1).with_payload_filter(scope),
+        )
+        .unwrap();
+    assert_eq!(
+        result.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+        [expected]
+    );
+}
+
+#[test]
 fn recall_fusion_arm_uses_reranker_replace_scores() {
     let dir = tempfile::tempdir().unwrap();
     let eng = MemoryEngine::open(create_db(dir.path())).unwrap();

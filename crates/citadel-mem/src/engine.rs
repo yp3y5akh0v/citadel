@@ -393,7 +393,14 @@ fn charge_returned_hits(hits: &mut [AtomHit]) -> Result<()> {
     Ok(())
 }
 
-fn export_recall_hits(hits: Vec<ProtectedHit>) -> Result<Vec<AtomHit>> {
+fn retain_unexpired(hits: &mut Vec<ProtectedHit>) {
+    let now = graph_snapshot::snapshot_now_micros();
+    hits.retain(|hit| hit.expires_at.is_none_or(|expiry| expiry > now));
+}
+
+fn export_recall_hits(mut hits: Vec<ProtectedHit>) -> Result<Vec<AtomHit>> {
+    // MMR and graph expansion can outlast a ranked source's remaining lifetime.
+    retain_unexpired(&mut hits);
     for hit in &hits {
         charge_returned_atom_content(&hit.kind, &hit.text, &hit.payload)?;
     }
@@ -6699,6 +6706,71 @@ impl MemoryEngine {
         Ok(result)
     }
 
+    fn rerank_version(&self) -> (u64, u64) {
+        (self.db.manager().commit_generation(), self.db.cache_epoch())
+    }
+
+    /// The callback scores an admitted pool, not a durable snapshot of its sources.
+    /// Revalidate changed storage, then apply wall-clock expiry before choosing k.
+    fn live_reranked(
+        &self,
+        region: &str,
+        mut hits: Vec<ProtectedHit>,
+        version: (u64, u64),
+        k: usize,
+        permits_history: impl Fn(&ProtectedHit) -> bool,
+        cancel: Option<&citadel_core::CancelToken>,
+    ) -> Result<Vec<ProtectedHit>> {
+        if self.rerank_version() != version && !hits.is_empty() {
+            let ids: Vec<_> = hits.iter().map(|hit| hit.id).collect();
+            let current_only: Vec<_> = hits
+                .iter()
+                .filter(|hit| !permits_history(hit))
+                .map(|hit| hit.id)
+                .collect();
+            let h = self.region_handle(region)?;
+            // Rows and supersession edges must describe the same committed state.
+            // Sealed reads also hold the key lifecycle guard throughout the snapshot.
+            let mut recheck = |conn: &Connection<'_>, wrap: Option<&AtomWrapKey>| {
+                with_read_txn(conn, |c| {
+                    let stale = superseded_ids(&self.db, c, &h, &current_only, cancel)?;
+                    let mut rows = match wrap {
+                        Some(wrap) => fetch_atoms_by_ids_sealed(
+                            &self.db, c, h.id, &h.table, wrap, &ids, cancel,
+                        )?,
+                        None => fetch_atoms_by_ids_plain(c, h.id, &h.table, &ids, cancel)?,
+                    };
+                    hits.retain(|hit| {
+                        let Some(row) = rows.remove(&hit.id).map(ProtectedHit::new) else {
+                            return false;
+                        };
+                        hit.kind == row.kind
+                            && hit.text == row.text
+                            && hit.payload == row.payload
+                            && hit.importance == row.importance
+                            && hit.confidence == row.confidence
+                            && hit.created_at == row.created_at
+                            && hit.expires_at == row.expires_at
+                            && hit.immutable == row.immutable
+                            && !stale.contains(&hit.id)
+                    });
+                    Ok(())
+                })
+            };
+            if h.atom_wrap.is_some() {
+                self.with_live_sealed_read(region, &h, |conn, wrap, _kl| {
+                    recheck(conn, Some(wrap))
+                })?;
+            } else {
+                self.with_live_plain_access(region, &h, |conn| recheck(conn, None))?;
+            }
+        }
+        retain_unexpired(&mut hits);
+        hits.truncate(k);
+        check_cancel(cancel)?;
+        Ok(hits)
+    }
+
     fn finish_recall_hits(
         &self,
         region_id: RegionId,
@@ -6810,15 +6882,20 @@ impl MemoryEngine {
                 validate_embedding(&key, h.dim, vector, "query")?;
             }
         }
+        let version = self.rerank_version();
+        let mut history = FxHashSet::default();
         let mut lists = Vec::with_capacity(queries.len());
         for sq in queries {
-            lists.push(self.recall_impl(
-                region,
-                sq,
-                RecallMode::SUBQUERY,
-                None,
-                cancel.as_ref(),
-            )?);
+            let allow_history = sq.include_superseded;
+            let list = self.recall_impl(region, sq, RecallMode::SUBQUERY, None, cancel.as_ref())?;
+            if reranker.is_some() {
+                history.extend(
+                    list.iter()
+                        .filter(|hit| allow_history || hit.graph_depth.is_some())
+                        .map(|hit| hit.id),
+                );
+            }
+            lists.push(list);
             check_cancel(cancel.as_ref())?;
         }
         let mut merged = rrf_merge(lists, q.rrf_k);
@@ -6839,14 +6916,22 @@ impl MemoryEngine {
                     RerankContext {
                         query: text,
                         strategy: *strategy,
-                        k: q.k,
+                        k: RERANK_POOL,
                         cancel: cancel.as_ref(),
                     },
                 );
                 check_cancel(cancel.as_ref())?;
-                reranked?
+                self.live_reranked(
+                    &key,
+                    reranked?,
+                    version,
+                    q.k,
+                    |hit| history.contains(&hit.id),
+                    cancel.as_ref(),
+                )?
             }
             _ => {
+                retain_unexpired(&mut merged);
                 merged.truncate(q.k);
                 check_cancel(cancel.as_ref())?;
                 merged
@@ -6899,6 +6984,7 @@ impl MemoryEngine {
         };
         validate_embedding(&key, h.dim, &qvec, "query")?;
 
+        let version = self.rerank_version();
         if h.atom_wrap.is_some() {
             let cands = self.with_live_sealed_read(&key, &h, |conn, _atom_wrap, _kl| {
                 self.recall_sealed_candidates(
@@ -6933,12 +7019,19 @@ impl MemoryEngine {
                         RerankContext {
                             query: text,
                             strategy: *strategy,
-                            k: q.k,
+                            k: RERANK_POOL,
                             cancel: cancel.as_ref(),
                         },
                     );
                     check_cancel(cancel.as_ref())?;
-                    reranked?
+                    self.live_reranked(
+                        &key,
+                        reranked?,
+                        version,
+                        q.k,
+                        |_| q.include_superseded,
+                        cancel.as_ref(),
+                    )?
                 }
                 _ => fuse_rank(cands, q.weights, as_of, q.k),
             };
@@ -7063,12 +7156,19 @@ impl MemoryEngine {
                     RerankContext {
                         query: text,
                         strategy: *strategy,
-                        k: q.k,
+                        k: RERANK_POOL,
                         cancel: cancel.as_ref(),
                     },
                 );
                 check_cancel(cancel.as_ref())?;
-                reranked?
+                self.live_reranked(
+                    &key,
+                    reranked?,
+                    version,
+                    q.k,
+                    |_| q.include_superseded,
+                    cancel.as_ref(),
+                )?
             }
             _ => fuse_rank(cands, q.weights, as_of, q.k),
         };

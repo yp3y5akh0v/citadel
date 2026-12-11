@@ -7,7 +7,7 @@ std::thread_local! {
     static CLOCK: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
 }
 
-fn graph_now_micros() -> i64 {
+pub(super) fn snapshot_now_micros() -> i64 {
     #[cfg(test)]
     if let Some(now) = CLOCK.with(std::cell::Cell::get) {
         return now;
@@ -86,7 +86,7 @@ impl MemoryEngine {
                 conn,
                 region: &handle,
                 revision,
-                now: graph_now_micros(),
+                now: snapshot_now_micros(),
                 cancel,
             };
             snapshot.check_current()?;
@@ -140,7 +140,7 @@ impl GraphSnapshot<'_, '_> {
         if !self.is_live(liveness)?
             || liveness
                 .expires_at
-                .is_some_and(|expiry| expiry <= graph_now_micros())
+                .is_some_and(|expiry| expiry <= snapshot_now_micros())
         {
             return Err(MemError::Invalid(
                 "memory graph liveness changed during the read; retry the operation".into(),
