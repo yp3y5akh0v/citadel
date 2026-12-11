@@ -22,6 +22,7 @@ pub mod fts_phrase;
 pub mod fts_rank;
 pub mod full_outer_join;
 pub mod group_by;
+pub mod in_list;
 pub mod insert;
 pub mod insert_gen_stored;
 pub mod insert_gen_virtual;

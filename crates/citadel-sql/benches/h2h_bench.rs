@@ -9,6 +9,7 @@ criterion_group!(
     benches,
     h2h::count::bench,
     h2h::point::bench,
+    h2h::in_list::bench,
     h2h::scan::bench,
     h2h::wide_proj::bench,
     h2h::filter::bench,
