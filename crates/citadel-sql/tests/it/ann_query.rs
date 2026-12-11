@@ -106,6 +106,146 @@ fn vector_topk_materializes_referenced_virtual_columns_for_hits_and_tail() {
 }
 
 #[test]
+fn ann_orders_float32_score_ties_by_the_sql_distance() {
+    for (metric, operator, query, farther, closer) in [
+        ("l2", "<->", "[0,0]", "[1,0.001]", "[1,0.00099]"),
+        ("inner", "<#>", "[1,1]", "[1,0]", "[1,0.00000001]"),
+        ("cosine", "<=>", "[1,0]", "[0.00000001,1]", "[0.00000002,1]"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = create_db(dir.path());
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v VECTOR(2), category INTEGER)")
+            .unwrap();
+        // A large tied prefix precedes the actual nearest row. Include one
+        // distracting row for the pushed filter and another for the residual.
+        for id in 1..=9 {
+            let vector = if id >= 7 { closer } else { farther };
+            let category = if id == 8 { 0 } else { 1 };
+            conn.execute(&format!(
+                "INSERT INTO t VALUES ({id}, '{vector}'::VECTOR(2), {category})"
+            ))
+            .unwrap();
+        }
+        let distance = format!("v {operator} '{query}'::VECTOR(2)");
+        let statements: Vec<_> = ["", "WHERE category=1 AND id<>7"]
+            .iter()
+            .flat_map(|predicate| {
+                ["LIMIT 1", "LIMIT 2 OFFSET 1", "LIMIT 9"].map(|limit| {
+                    format!("SELECT id, {distance} FROM t {predicate} ORDER BY {distance} {limit}")
+                })
+            })
+            .collect();
+        let expected: Vec<_> = statements
+            .iter()
+            .map(|sql| conn.query(sql).unwrap().rows)
+            .collect();
+        assert_eq!(expected[0][0][0], Value::Integer(7));
+        assert_eq!(expected[3][0][0], Value::Integer(9));
+        conn.execute(&format!(
+            "CREATE INDEX ix ON t USING ann (v) WITH (metric='{metric}', filters='category')"
+        ))
+        .unwrap();
+        for (sql, rows) in statements.iter().zip(expected) {
+            assert_eq!(conn.query(sql).unwrap().rows, rows, "{sql}");
+        }
+        assert!(conn.ann_cache_status("t", "v").unwrap().is_some());
+    }
+}
+
+#[test]
+fn ann_rechecks_distinct_scores_that_can_reverse_sql_order() {
+    for (metric, op, dim, query, vectors, winner) in [
+        (
+            "l2",
+            "<->",
+            7,
+            "[0,0,0,0,0,0,0]",
+            // The third row sorts beyond the first two index candidates.
+            // The L2 kernel loses low-order squared terms on the first two rows.
+            [
+                "[1,0.00022,0.00022,0.00022,0.00022,0.00022,0.00022]",
+                "[0.00045,0,1,0.00022,0.00022,0.00022,0.00022]",
+                "[0.00045,0,0,0,0,0,1]",
+            ],
+            3,
+        ),
+        (
+            "cosine",
+            "<=>",
+            3,
+            "[1,0.45,0.72]",
+            // Normalizing the original f32 vectors changes the order of these
+            // two distinct (non-tied) index scores.
+            [
+                "[0.30412063,0.13381341,0.21896668]",
+                "[1.1155032,0.4908228,0.80316234]",
+                "[0,1,0]",
+            ],
+            2,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = create_db(dir.path());
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(&format!(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v VECTOR({dim}))"
+        ))
+        .unwrap();
+        for (i, vector) in vectors.iter().enumerate() {
+            conn.execute(&format!(
+                "INSERT INTO t VALUES ({}, '{vector}'::VECTOR({dim}))",
+                i + 1
+            ))
+            .unwrap();
+        }
+        let distance = format!("v {op} '{query}'::VECTOR({dim})");
+        let queries = ["", "WHERE id <> 99"].map(|predicate| {
+            format!("SELECT id, {distance} FROM t {predicate} ORDER BY {distance} LIMIT 1")
+        });
+        let references = queries.each_ref().map(|q| conn.query(q).unwrap().rows);
+        assert_eq!(references[0][0][0], Value::Integer(winner));
+        conn.execute(&format!(
+            "CREATE INDEX ix ON t USING ann(v) WITH (metric='{metric}')"
+        ))
+        .unwrap();
+        for (q, expected) in queries.iter().zip(references) {
+            assert_eq!(conn.query(q).unwrap().rows, expected, "{q}");
+        }
+    }
+}
+
+#[test]
+fn ann_merges_snapshot_and_tail_using_the_same_sql_precision() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v VECTOR(2))")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO t VALUES (1,'[1,0.001]'::VECTOR(2)), (2,'[2,2]'::VECTOR(2)),
+        (3,'[3,3]'::VECTOR(2)), (4,'[4,4]'::VECTOR(2))",
+    )
+    .unwrap();
+    conn.execute("CREATE INDEX ix ON t USING ann (v) WITH (metric='l2')")
+        .unwrap();
+    let sql =
+        "SELECT id, v <-> '[0,0]'::VECTOR(2) FROM t ORDER BY v <-> '[0,0]'::VECTOR(2) LIMIT 2";
+    assert_eq!(conn.query(sql).unwrap().rows[0][0], Value::Integer(1));
+    conn.execute("INSERT INTO t VALUES (5,'[1,0.00099]'::VECTOR(2))")
+        .unwrap();
+    assert!(conn.ann_cache_status("t", "v").unwrap().is_some());
+    let ranked = conn.query(sql).unwrap().rows;
+    // Force ordinary SQL sorting to provide an independent f64 oracle.
+    let exact = conn
+        .query(&sql.replace(" LIMIT 2", ", id LIMIT 2"))
+        .unwrap()
+        .rows;
+    assert_eq!(exact[0][0], Value::Integer(5));
+    assert_eq!(ranked, exact);
+}
+
+#[test]
 fn order_by_l2_limit_returns_top_k() {
     let dir = tempfile::tempdir().unwrap();
     let db = create_db(dir.path());

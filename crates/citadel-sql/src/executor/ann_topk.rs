@@ -360,6 +360,32 @@ fn exceeds_ann_limit(vector: &[f32], limit: f64) -> bool {
     vector.iter().any(|x| f64::from(x.abs()) > limit)
 }
 
+/// Can SQL reverse the order of two ascending index distances? PRISM reports
+/// f32 distances, while SQL evaluates the original f32 coordinates in f64.
+fn ann_scores_overlap(metric: AnnMetric, dim: u16, cutoff: f32, last: f32) -> bool {
+    let epsilon = f64::from(f32::EPSILON);
+    let gap = f64::from(last) - f64::from(cutoff);
+    let allowance = match metric {
+        // The dot product is summed in f64 in both kernels. Its final rounding
+        // to f32 is monotonic, so only equal scores can conceal a reversal.
+        AnnMetric::Inner => 0.0,
+        // Rounding the normalized row and query to f32 perturbs each unit
+        // vector by at most about epsilon in L2. Allow for both endpoints,
+        // their renormalization, and rounding the reported distance in [0, 2].
+        AnnMetric::Cosine => 8.0 * epsilon,
+        // Each nonnegative squared component passes through at most dim + 4
+        // f32 operations (subtraction, square, accumulation and square root).
+        // Four epsilons per operation cover both scores' relative errors
+        // for any u16 dimension. Underflow adds an absolute distance error.
+        AnnMetric::L2 => {
+            let dim = f64::from(dim);
+            4.0 * (dim + 4.0) * epsilon * f64::from(last)
+                + 4.0 * (dim * f64::from(f32::from_bits(1))).sqrt()
+        }
+    };
+    gap <= allowance
+}
+
 impl AnnTopKPlan {
     pub(super) fn try_new(stmt: &SelectStmt, table_schema: &TableSchema) -> Result<Option<Self>> {
         if !topk_shape_ok(stmt) {
@@ -614,7 +640,8 @@ impl AnnTopKPlan {
         })))
     }
 
-    /// Index hits passing the residual recheck, over-fetched until `want` survive.
+    /// Fetch through any overlap in the index scores at the accepted cutoff.
+    /// Rerank all returned candidates by the SQL distance on original vectors.
     fn collect_survivors(
         &self,
         txn: &mut dyn AnnScan,
@@ -628,18 +655,30 @@ impl AnnTopKPlan {
         let want = self.k.saturating_add(self.offset).max(1);
         let max_target = index.indexed_len().max(1);
         let mut key_buf: Vec<u8> = Vec::with_capacity(10);
-        let mut target = want;
-        loop {
+        let mut target = want.saturating_add(1).min(max_target);
+        let mut distance_work = 0;
+        let survivors = loop {
             check_cancel(cancel)?;
-            target = target.min(max_target);
             let hits = index
                 .search_filtered_default_ef(&self.query_vec, target, filter)
                 .map_err(|e| SqlError::InvalidValue(format!("ANN search failed: {e}")))?;
             check_cancel(cancel)?;
-            let mut survivors: Vec<RankedRow> = Vec::with_capacity(want.min(hits.len()));
-            for (hit_idx, (id, dist)) in hits.iter().enumerate() {
+            let exhausted = target == max_target || hits.len() < target;
+            // In the common unfiltered/restriction-pushed case the cutoff is
+            // known before reading rows. Widen once per probe, with no repeated
+            // table lookups for a long run of tied index scores.
+            if self.residual.is_none()
+                && !exhausted
+                && ann_scores_overlap(self.metric, self.dim, hits[want - 1].1, hits[target - 1].1)
+            {
+                target = target.saturating_mul(2).min(max_target);
+                continue;
+            }
+            let mut survivors = BinaryHeap::new();
+            let mut cutoff = None;
+            for (hit_idx, &(id, index_distance)) in hits.iter().enumerate() {
                 check_cancel_at(cancel, hit_idx)?;
-                encode_int_key_into(*id as i64, &mut key_buf);
+                encode_int_key_into(id as i64, &mut key_buf);
                 let Some(row_bytes) = txn.ann_get(table_schema.name.as_bytes(), &key_buf)? else {
                     continue;
                 };
@@ -652,18 +691,51 @@ impl AnnTopKPlan {
                     }
                 };
                 if keep {
-                    survivors.push((*dist as f64, *id as i64, row));
-                    if survivors.len() >= want {
-                        break;
+                    let dist = self.row_distance(&row, cancel, &mut distance_work)?;
+                    Ranked {
+                        dist,
+                        seq: id as i64,
+                        row,
+                    }
+                    .retain_best(&mut survivors, want);
+                    if cutoff.is_none() && survivors.len() == want {
+                        cutoff = Some(index_distance);
                     }
                 }
             }
-            // Stop when satisfied, the index is exhausted, or PRISM returns fewer than asked.
-            if survivors.len() >= want || target >= max_target || hits.len() < target {
-                return Ok(survivors);
+            if exhausted
+                || cutoff.is_some_and(|distance| {
+                    !ann_scores_overlap(self.metric, self.dim, distance, hits[target - 1].1)
+                })
+            {
+                break survivors;
             }
-            target = target.saturating_mul(2);
-        }
+            target = target.saturating_mul(2).min(max_target);
+        };
+        Ok(survivors
+            .into_iter()
+            .map(|candidate| (candidate.dist, candidate.seq, candidate.row))
+            .collect())
+    }
+
+    fn row_distance(
+        &self,
+        row: &[Value],
+        cancel: Option<&CancelToken>,
+        work: &mut usize,
+    ) -> Result<f64> {
+        let distance = match &row[self.col_idx] {
+            Value::Vector(vector) => {
+                tail_distance_with_cancel(self.metric, &self.query_vec, vector, cancel, work)?
+            }
+            Value::Null => None,
+            _ => {
+                return Err(SqlError::InvalidValue(
+                    "ANN column produced non-vector value".into(),
+                ))
+            }
+        };
+        Ok(distance.unwrap_or_else(|| null_distance(self.nulls_first)))
     }
 
     /// Exact-rank rows appended past the snapshot; `None` when the tail is too long.
@@ -712,31 +784,13 @@ impl AnnTopKPlan {
                         return Ok(true);
                     }
                 }
-                let dist = match &row[self.col_idx] {
-                    Value::Vector(v) if exceeds_ann_limit(v, coordinate_limit) => {
-                        // Recheck the entire snapshot before mixing this tail with f32 index hits.
-                        needs_rebuild = true;
-                        return Ok(false);
-                    }
-                    Value::Vector(v) => tail_distance_with_cancel(
-                        self.metric,
-                        &self.query_vec,
-                        v,
-                        cancel,
-                        &mut distance_work,
-                    )?,
-                    Value::Null => None,
-                    _ => {
-                        return Err(SqlError::InvalidValue(
-                            "ANN column produced non-vector value".into(),
-                        ))
-                    }
-                };
-                out.push((
-                    dist.unwrap_or_else(|| null_distance(self.nulls_first)),
-                    decode_pk_integer(key)?,
-                    row,
-                ));
+                if matches!(&row[self.col_idx], Value::Vector(v) if exceeds_ann_limit(v, coordinate_limit)) {
+                    // Recheck the snapshot before applying PRISM to an unsupported coordinate.
+                    needs_rebuild = true;
+                    return Ok(false);
+                }
+                let dist = self.row_distance(&row, cancel, &mut distance_work)?;
+                out.push((dist, decode_pk_integer(key)?, row));
                 Ok(true)
             },
         )?;
@@ -1326,30 +1380,41 @@ pub(super) struct VectorTopKPlan {
     nulls_first: bool,
 }
 
-/// A candidate keyed by (distance, scan position); `seq` breaks ties by scan
-/// order so the bounded heap matches the stable sort.
-struct Ranked {
+/// A candidate keyed by distance followed by scan position or signed row ID.
+struct Ranked<T> {
     dist: f64,
-    seq: u64,
+    seq: T,
     row: Vec<Value>,
 }
 
-impl PartialEq for Ranked {
+impl<T: Ord> PartialEq for Ranked<T> {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
-impl Eq for Ranked {}
-impl PartialOrd for Ranked {
+impl<T: Ord> Eq for Ranked<T> {}
+impl<T: Ord> PartialOrd for Ranked<T> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-impl Ord for Ranked {
+impl<T: Ord> Ord for Ranked<T> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.dist
             .total_cmp(&other.dist)
             .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+impl<T: Ord> Ranked<T> {
+    fn retain_best(self, heap: &mut BinaryHeap<Self>, want: usize) {
+        if heap.len() < want {
+            heap.push(self);
+        } else if let Some(mut worst) = heap.peek_mut() {
+            if self < *worst {
+                *worst = self;
+            }
+        }
     }
 }
 
@@ -1420,7 +1485,7 @@ impl VectorTopKPlan {
         let decoder = SelectRowDecoder::new(table_schema, stmt, cancel)?;
         // NULL distances sort like NULLs under the requested ordering.
         let null_dist = null_distance(self.nulls_first);
-        let mut heap: BinaryHeap<Ranked> = BinaryHeap::new();
+        let mut heap = BinaryHeap::new();
         let mut seq: u64 = 0;
 
         txn.ann_scan(table_schema.name.as_bytes(), &mut |key, value| {
@@ -1445,12 +1510,7 @@ impl VectorTopKPlan {
             let cand = Ranked { dist, seq, row };
             seq += 1;
             // `seq` only grows, so ties never evict an earlier row (stable-sort order).
-            if heap.len() < want {
-                heap.push(cand);
-            } else if heap.peek().is_some_and(|top| cand < *top) {
-                heap.pop();
-                heap.push(cand);
-            }
+            cand.retain_best(&mut heap, want);
             Ok(true)
         })?;
         check_cancel(cancel)?;
