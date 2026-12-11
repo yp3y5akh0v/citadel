@@ -4119,15 +4119,19 @@ pub fn referenced_columns(expr: &Expr, columns: &[ColumnDef]) -> Vec<usize> {
 
 fn collect_column_refs(expr: &Expr, columns: &[ColumnDef], out: &mut Vec<usize>) {
     match expr {
+        // A column of exactly this name is the one it means. Without one it may mean any
+        // column it ends, and resolution must see them all to call the name ambiguous.
         Expr::Column(name) => {
             for (i, c) in columns.iter().enumerate() {
-                if c.name == *name
-                    || (c.name.len() > name.len()
-                        && c.name.as_bytes()[c.name.len() - name.len() - 1] == b'.'
-                        && c.name.ends_with(name.as_str()))
-                {
+                if c.name == *name {
                     out.push(i);
                     break;
+                }
+                if c.name.len() > name.len()
+                    && c.name.as_bytes()[c.name.len() - name.len() - 1] == b'.'
+                    && c.name.ends_with(name.as_str())
+                {
+                    out.push(i);
                 }
             }
         }

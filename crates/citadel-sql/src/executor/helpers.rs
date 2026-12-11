@@ -1609,11 +1609,15 @@ pub(super) fn try_resolve_flat_sort_col(
         let idx = col_map.resolve(&name.to_ascii_lowercase()).ok()?;
         return (!col_map.collation_at(idx).folds_text()).then_some(idx);
     }
-    match &order_by[0].expr {
-        Expr::Column(name) => {
-            let idx = col_map.resolve(&name.to_ascii_lowercase()).ok()?;
-            (!col_map.collation_at(idx).folds_text()).then_some(idx)
-        }
+    let idx = sort_column(&order_by[0].expr, col_map)?;
+    (!col_map.collation_at(idx).folds_text()).then_some(idx)
+}
+
+/// The row position of a sort key that is one column, named bare or through its table.
+fn sort_column(expr: &Expr, col_map: &ColumnMap) -> Option<usize> {
+    match expr {
+        Expr::Column(name) => col_map.resolve(&name.to_ascii_lowercase()).ok(),
+        Expr::QualifiedColumn { table, column } => col_map.resolve_qualified(table, column).ok(),
         _ => None,
     }
 }
@@ -1635,19 +1639,14 @@ pub(super) fn try_resolve_collated_flat_sort(
         return coll.folds_text().then_some((idx, coll));
     }
     match &order_by[0].expr {
-        Expr::Collate { expr: e, collation } => match e.as_ref() {
-            Expr::Column(name) => {
-                let idx = col_map.resolve(&name.to_ascii_lowercase()).ok()?;
-                Some((idx, *collation))
-            }
-            _ => None,
-        },
-        Expr::Column(name) => {
-            let idx = col_map.resolve(&name.to_ascii_lowercase()).ok()?;
+        Expr::Collate { expr: e, collation } => {
+            sort_column(e, col_map).map(|idx| (idx, *collation))
+        }
+        expr => {
+            let idx = sort_column(expr, col_map)?;
             let coll = col_map.collation_at(idx);
             coll.folds_text().then_some((idx, coll))
         }
-        _ => None,
     }
 }
 

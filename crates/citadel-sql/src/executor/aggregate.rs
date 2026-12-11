@@ -571,8 +571,11 @@ fn resolve_group_by_exprs<'a>(
                     )),
                 }
             }
-            // Bare identifier: base column wins (PG precedence), else a matching alias.
-            Expr::Column(name) if col_map.resolve(name).is_err() => {
+            // Bare identifier: a base column wins (PG precedence); an alias serves only when
+            // no base column has the name, never to settle one that two of them share.
+            Expr::Column(name)
+                if matches!(col_map.resolve(name), Err(SqlError::ColumnNotFound(_))) =>
+            {
                 let aliased = select_cols.iter().find_map(|sc| match sc {
                     SelectColumn::Expr {
                         expr,

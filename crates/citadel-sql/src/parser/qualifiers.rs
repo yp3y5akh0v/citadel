@@ -181,6 +181,13 @@ impl Resolver {
                 }
             }
             r.projections(&mut select.columns)?;
+            if !select.joins.is_empty() {
+                for item in &mut select.order_by {
+                    if let Some(column) = output_column(item, &select.columns) {
+                        item.expr = column;
+                    }
+                }
+            }
             for expr in select
                 .where_clause
                 .iter_mut()
@@ -402,4 +409,27 @@ impl Resolver {
         }
         Ok(())
     }
+}
+
+/// The column `ORDER BY <name>` reads in a join, where two tables can share the name: the
+/// output column of that name, which the select list names through a qualified column.
+/// `None` for any other item, and when no single such column has the name.
+fn output_column(item: &OrderByItem, columns: &[SelectColumn]) -> Option<Expr> {
+    let Expr::Column(name) = &item.expr else {
+        return None;
+    };
+    let mut tables = columns.iter().filter_map(|column| match column {
+        SelectColumn::Expr {
+            expr: Expr::QualifiedColumn { table, column },
+            alias: None,
+        } if column == name => Some(table),
+        _ => None,
+    });
+    let table = tables.next()?;
+    tables
+        .all(|other| other == table)
+        .then(|| Expr::QualifiedColumn {
+            table: table.clone(),
+            column: name.clone(),
+        })
 }

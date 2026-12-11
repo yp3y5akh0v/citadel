@@ -1179,81 +1179,6 @@ pub(super) fn collect_all_rows_write(
     collect_rows_write(wtx, table_schema, &None, None).map(|(rows, _)| rows)
 }
 
-pub(super) fn has_ambiguous_bare_ref(expr: &Expr, columns: &[ColumnDef]) -> bool {
-    match expr {
-        Expr::Column(name) => {
-            let lower = name.to_ascii_lowercase();
-            let lower_bytes = lower.as_bytes();
-            columns
-                .iter()
-                .filter(|c| {
-                    c.name == lower
-                        || (c.name.len() > lower.len()
-                            && c.name.as_bytes()[c.name.len() - lower.len() - 1] == b'.'
-                            && c.name.as_bytes().ends_with(lower_bytes))
-                })
-                .count()
-                > 1
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            has_ambiguous_bare_ref(left, columns) || has_ambiguous_bare_ref(right, columns)
-        }
-        Expr::UnaryOp { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
-            has_ambiguous_bare_ref(inner, columns)
-        }
-        Expr::Function { args, filter, .. } => {
-            args.iter().any(|a| has_ambiguous_bare_ref(a, columns))
-                || filter
-                    .as_deref()
-                    .is_some_and(|filter| has_ambiguous_bare_ref(filter, columns))
-        }
-        Expr::Coalesce(args) => args.iter().any(|a| has_ambiguous_bare_ref(a, columns)),
-        Expr::Between {
-            expr: e, low, high, ..
-        } => {
-            has_ambiguous_bare_ref(e, columns)
-                || has_ambiguous_bare_ref(low, columns)
-                || has_ambiguous_bare_ref(high, columns)
-        }
-        Expr::InList { expr: e, list, .. } => {
-            has_ambiguous_bare_ref(e, columns)
-                || list.iter().any(|a| has_ambiguous_bare_ref(a, columns))
-        }
-        Expr::IsDistinctFrom { left, right, .. } => {
-            has_ambiguous_bare_ref(left, columns) || has_ambiguous_bare_ref(right, columns)
-        }
-        Expr::Like {
-            expr: e,
-            pattern,
-            escape,
-            ..
-        } => {
-            has_ambiguous_bare_ref(e, columns)
-                || has_ambiguous_bare_ref(pattern, columns)
-                || escape
-                    .as_ref()
-                    .is_some_and(|esc| has_ambiguous_bare_ref(esc, columns))
-        }
-        Expr::Cast { expr: inner, .. } => has_ambiguous_bare_ref(inner, columns),
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            operand
-                .as_ref()
-                .is_some_and(|o| has_ambiguous_bare_ref(o, columns))
-                || conditions.iter().any(|(w, t)| {
-                    has_ambiguous_bare_ref(w, columns) || has_ambiguous_bare_ref(t, columns)
-                })
-                || else_result
-                    .as_ref()
-                    .is_some_and(|e| has_ambiguous_bare_ref(e, columns))
-        }
-        _ => false,
-    }
-}
-
 pub(super) struct JoinColumnPlan {
     pub(super) per_table: Vec<Vec<usize>>,
     pub(super) output_combined: Vec<usize>,
@@ -1270,14 +1195,6 @@ pub(super) fn compute_join_needed_columns(
     }
 
     let combined_cols = build_joined_columns(tables);
-
-    for sel in &stmt.columns {
-        if let SelectColumn::Expr { expr, .. } = sel {
-            if has_ambiguous_bare_ref(expr, &combined_cols) {
-                return None;
-            }
-        }
-    }
 
     let mut output_combined: Vec<usize> = Vec::new();
     for sel in &stmt.columns {

@@ -120,6 +120,7 @@ mod script_execution;
 mod script_torture;
 mod select_point;
 mod session_timezone_clock;
+mod shared_columns;
 mod signed_zero_hashing;
 mod sqlite_differential;
 mod stream_group_order;
