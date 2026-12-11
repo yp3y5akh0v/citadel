@@ -18,11 +18,28 @@ pub(super) enum Unresolved {
     Keep,
 }
 
+/// What a column of a row the statement supplies reads: the row's name, then the column's.
+pub(super) type RowValues<'a> = &'a dyn Fn(&str, &str) -> Result<Expr>;
+
 pub(super) fn resolve_qualifiers(stmt: &mut Statement, unresolved: Unresolved) -> Result<()> {
     Resolver {
         scopes: Vec::new(),
         rows: Vec::new(),
+        values: None,
         unresolved,
+    }
+    .statement(stmt)
+}
+
+/// Resolves a statement of a row trigger's stored body for one firing. Each column it reads
+/// from OLD or NEW becomes the expression `values` gives, so that nothing later can take the
+/// reference for a column of a table the statement reads.
+pub(super) fn resolve_trigger_body(stmt: &mut Statement, values: RowValues<'_>) -> Result<()> {
+    Resolver {
+        scopes: Vec::new(),
+        rows: vec!["old", "new"],
+        values: Some(values),
+        unresolved: Unresolved::Keep,
     }
     .statement(stmt)
 }
@@ -54,16 +71,18 @@ enum Resolution<'a> {
     Unknown,
 }
 
-struct Resolver {
+struct Resolver<'a> {
     /// The sources of each enclosing query, innermost last.
     scopes: Vec<Vec<Source>>,
     /// Rows the statement supplies without a source: OLD and NEW in a trigger
     /// body or a RETURNING clause. A source of the same name wins.
     rows: Vec<&'static str>,
+    /// What the columns of `rows` read, when the rows are those of a trigger's firing.
+    values: Option<RowValues<'a>>,
     unresolved: Unresolved,
 }
 
-impl Resolver {
+impl Resolver<'_> {
     fn in_scope<T>(
         &mut self,
         sources: Vec<Source>,
@@ -260,11 +279,13 @@ impl Resolver {
     }
 
     /// RETURNING may also read the row before and after the change as OLD and
-    /// NEW.
+    /// NEW: the statement's own rows, also inside a trigger's body.
     fn returning(&mut self, columns: Option<&mut [SelectColumn]>) -> Result<()> {
         let rows = std::mem::replace(&mut self.rows, vec!["old", "new"]);
+        let values = self.values.take();
         let result = columns.map_or(Ok(()), |columns| self.projections(columns));
         self.rows = rows;
+        self.values = values;
         result
     }
 
@@ -292,7 +313,11 @@ impl Resolver {
                         *table = canonical.to_owned();
                     }
                 }
-                Resolution::Row => {}
+                Resolution::Row => {
+                    if let Some(values) = self.values {
+                        *expr = values(table, column)?;
+                    }
+                }
                 Resolution::Ambiguous if self.unresolved == Unresolved::Reject => {
                     return Err(SqlError::AmbiguousColumn(format!("{table}.{column}")));
                 }

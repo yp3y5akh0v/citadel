@@ -1,6 +1,7 @@
 use crate::error::{Result, SqlError};
 use crate::parser::{
-    CreateTriggerStmt, DropTriggerStmt, Statement, TriggerEvent, TriggerGranularity, TriggerTiming,
+    CreateTriggerStmt, DropTriggerStmt, Expr, Statement, TriggerEvent, TriggerGranularity,
+    TriggerTiming,
 };
 use crate::schema::SchemaManager;
 use crate::types::{Collation, ExecutionResult, TriggerDef, Value};
@@ -210,16 +211,16 @@ fn validate_trigger_shape(stmt: &CreateTriggerStmt, schema: &SchemaManager) -> R
     Ok(())
 }
 
-#[derive(Default, Clone)]
-pub(crate) struct TriggerBindings {
-    pub old_row: Option<Vec<Value>>,
-    pub new_row: Option<Vec<Value>>,
-    pub old_columns: Vec<crate::types::ColumnDef>,
-    pub new_columns: Vec<crate::types::ColumnDef>,
+#[derive(Default)]
+struct TriggerBindings {
+    old_row: Option<Vec<Value>>,
+    new_row: Option<Vec<Value>>,
+    old_columns: Vec<crate::types::ColumnDef>,
+    new_columns: Vec<crate::types::ColumnDef>,
 }
 
 impl TriggerBindings {
-    pub fn for_row_insert(new: Vec<Value>, cols: Vec<crate::types::ColumnDef>) -> Self {
+    fn for_row_insert(new: Vec<Value>, cols: Vec<crate::types::ColumnDef>) -> Self {
         Self {
             old_row: None,
             new_row: Some(new),
@@ -227,7 +228,7 @@ impl TriggerBindings {
             new_columns: cols,
         }
     }
-    pub fn for_row_update(
+    fn for_row_update(
         old: Vec<Value>,
         new: Vec<Value>,
         cols: Vec<crate::types::ColumnDef>,
@@ -239,7 +240,7 @@ impl TriggerBindings {
             new_columns: cols,
         }
     }
-    pub fn for_row_delete(old: Vec<Value>, cols: Vec<crate::types::ColumnDef>) -> Self {
+    fn for_row_delete(old: Vec<Value>, cols: Vec<crate::types::ColumnDef>) -> Self {
         Self {
             old_row: Some(old),
             new_row: None,
@@ -247,28 +248,26 @@ impl TriggerBindings {
             new_columns: vec![],
         }
     }
-}
 
-thread_local! {
-    static CURRENT_BINDINGS: std::cell::RefCell<Option<TriggerBindings>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Restores any prior bindings on drop so nested triggers stack correctly.
-fn with_bindings<R>(bindings: TriggerBindings, f: impl FnOnce() -> R) -> R {
-    let prev = CURRENT_BINDINGS.with(|cell| cell.replace(Some(bindings)));
-    struct Restore(Option<TriggerBindings>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            CURRENT_BINDINGS.with(|cell| *cell.borrow_mut() = self.0.take());
-        }
+    /// What `row.column` reads in this firing, `row` being OLD or NEW: the column's value,
+    /// which keeps the column's collation.
+    fn value(&self, row: &str, column: &str) -> Result<Expr> {
+        let (columns, values) = if row.eq_ignore_ascii_case("old") {
+            (&self.old_columns, &self.old_row)
+        } else {
+            (&self.new_columns, &self.new_row)
+        };
+        let index = columns
+            .iter()
+            .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
+            .ok_or_else(|| SqlError::ColumnNotFound(column.to_ascii_lowercase()))?;
+        Ok(Expr::BoundColumn {
+            value: values
+                .as_ref()
+                .map_or(Value::Null, |values| values[index].clone()),
+            collation: columns[index].collation,
+        })
     }
-    let _restore = Restore(prev);
-    f()
-}
-
-pub(crate) fn current_bindings() -> Option<TriggerBindings> {
-    CURRENT_BINDINGS.with(|cell| cell.borrow().clone())
 }
 
 /// `UPDATE OF col_list` narrows: fires only when an affected column appears in the list.
@@ -385,9 +384,7 @@ pub(crate) fn fire_row_triggers(
         if !pre_when_pass {
             continue;
         }
-        with_bindings(bindings.clone(), || -> Result<()> {
-            execute_trigger_body(wtx, schema, &td.body_sql)
-        })?;
+        execute_trigger_body(wtx, schema, &td.body_sql, Some(&bindings))?;
         if td.timing == TriggerTiming::InsteadOf {
             handled_instead_of = true;
         }
@@ -491,7 +488,7 @@ pub(crate) fn fire_statement_triggers(
             Some(crate::schema::push_transition_tables(aliases.clone()))
         };
 
-        let body_res = execute_trigger_body(wtx, schema, &td.body_sql);
+        let body_res = execute_trigger_body(wtx, schema, &td.body_sql, None);
 
         drop(_trans_guard);
         for storage in &storages {
@@ -563,12 +560,20 @@ fn provision_transition_table(
     Ok(())
 }
 
+/// Runs a trigger's stored body. A row trigger passes the rows of its firing, which the
+/// body's statements read as OLD and NEW.
 fn execute_trigger_body(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     schema: &SchemaManager,
     body_sql: &str,
+    rows: Option<&TriggerBindings>,
 ) -> Result<()> {
-    let stmts = crate::parser::parse_sql_multi(body_sql)?;
+    let stmts = match rows {
+        Some(rows) => {
+            crate::parser::parse_trigger_body(body_sql, &|row, column| rows.value(row, column))?
+        }
+        None => crate::parser::parse_sql_multi(body_sql)?,
+    };
     for stmt in stmts {
         match &stmt {
             Statement::Insert(ins) => {

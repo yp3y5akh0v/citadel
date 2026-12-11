@@ -529,21 +529,6 @@ fn eval_expr_inner(expr: &Expr, ctx: &EvalFrame<'_, '_>) -> Result<Value> {
                     return Ok(on.new_row.map(|r| r[idx].clone()).unwrap_or(Value::Null));
                 }
             }
-            // Trigger-body fallback: nested executor calls don't carry `ctx.old_new`.
-            if table.eq_ignore_ascii_case("old") || table.eq_ignore_ascii_case("new") {
-                if let Some(b) = crate::executor::triggers::current_bindings() {
-                    let lowered = column.to_ascii_lowercase();
-                    if table.eq_ignore_ascii_case("old") {
-                        let cm = ColumnMap::new(&b.old_columns);
-                        let idx = cm.resolve(&lowered)?;
-                        return Ok(b.old_row.map(|r| r[idx].clone()).unwrap_or(Value::Null));
-                    } else {
-                        let cm = ColumnMap::new(&b.new_columns);
-                        let idx = cm.resolve(&lowered)?;
-                        return Ok(b.new_row.map(|r| r[idx].clone()).unwrap_or(Value::Null));
-                    }
-                }
-            }
             let idx = ctx.col_map.resolve_qualified(table, column)?;
             Ok(ctx.row[idx].clone())
         }

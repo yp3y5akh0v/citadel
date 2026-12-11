@@ -14,7 +14,7 @@ mod qualifiers;
 pub(crate) use expr_name::expr_display_name;
 #[cfg(test)]
 pub(crate) use expr_name::op_symbol;
-use qualifiers::{resolve_qualifiers, Unresolved};
+use qualifiers::{resolve_qualifiers, resolve_trigger_body, RowValues, Unresolved};
 
 #[derive(Debug, Clone)]
 pub enum Statement {
@@ -757,11 +757,17 @@ pub fn parse_submitted(sql: &str) -> Result<Statement> {
 }
 
 pub fn parse_sql_multi(sql: &str) -> Result<Vec<Statement>> {
-    parse_resolved_multi(sql, Unresolved::Keep)
+    parse_multi(sql, |stmt| resolve_qualifiers(stmt, Unresolved::Keep))
 }
 
 pub fn parse_submitted_multi(sql: &str) -> Result<Vec<Statement>> {
-    parse_resolved_multi(sql, Unresolved::Reject)
+    parse_multi(sql, |stmt| resolve_qualifiers(stmt, Unresolved::Reject))
+}
+
+/// Parses the stored body of a row trigger for one firing: each column it reads from OLD or
+/// NEW becomes the expression `values` gives for that row and column.
+pub(crate) fn parse_trigger_body(sql: &str, values: RowValues<'_>) -> Result<Vec<Statement>> {
+    parse_multi(sql, |stmt| resolve_trigger_body(stmt, values))
 }
 
 fn parse_resolved(sql: &str, unresolved: Unresolved) -> Result<Statement> {
@@ -785,7 +791,10 @@ fn parse_resolved(sql: &str, unresolved: Unresolved) -> Result<Statement> {
     Ok(converted)
 }
 
-fn parse_resolved_multi(sql: &str, unresolved: Unresolved) -> Result<Vec<Statement>> {
+fn parse_multi(
+    sql: &str,
+    resolve: impl Fn(&mut Statement) -> Result<()>,
+) -> Result<Vec<Statement>> {
     let (rewritten, no_data_flags) = strip_matview_with_no_data(sql);
     let mut out: Vec<Statement> = Vec::new();
     for (start, end) in split_statement_spans(&rewritten) {
@@ -804,9 +813,7 @@ fn parse_resolved_multi(sql: &str, unresolved: Unresolved) -> Result<Vec<Stateme
         return Err(SqlError::Parse("empty SQL".into()));
     }
     apply_no_data_flags(&mut out, &no_data_flags);
-    for stmt in &mut out {
-        resolve_qualifiers(stmt, unresolved)?;
-    }
+    out.iter_mut().try_for_each(resolve)?;
     Ok(out)
 }
 
