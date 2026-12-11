@@ -515,6 +515,25 @@ impl SelectScanDecodePlan {
             .map(|output| Self { output, predicate }))
     }
 
+    /// A plan for rows that pass `filter` and keep only the `needed` columns.
+    pub(super) fn filtered(
+        schema: &TableSchema,
+        needed: &[usize],
+        filter: &Expr,
+        cancel: Option<&citadel::CancelToken>,
+    ) -> Result<Self> {
+        let input = PartialDecodeCtx::new_with_cancel(
+            schema,
+            &referenced_columns(filter, &schema.columns),
+            cancel,
+        )?;
+        let remaining = PartialDecodeCtx::new(schema, needed).remaining_after(&input);
+        Ok(Self {
+            output: PartialDecodeCtx::new(schema, needed),
+            predicate: Some(PredicateDecode { input, remaining }),
+        })
+    }
+
     pub(super) fn bind<'a>(
         &'a self,
         schema: &'a TableSchema,
@@ -1052,7 +1071,8 @@ pub(super) fn collect_rows_write(
     where_clause: &Option<Expr>,
     limit: Option<usize>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
-    collect_rows_write_decoded(wtx, table_schema, where_clause, limit, None)
+    let plan = planner::plan_select(table_schema, where_clause);
+    collect_rows_write_decoded(wtx, table_schema, where_clause, limit, plan, None)
 }
 
 pub(super) fn collect_select_rows_write(
@@ -1066,25 +1086,27 @@ pub(super) fn collect_select_rows_write(
     let projection = decode_plan
         .as_ref()
         .map(|plan| plan.bind(table_schema, stmt.where_clause.as_ref()));
+    let plan = planner::plan_select(table_schema, &stmt.where_clause);
     collect_rows_write_decoded(
         wtx,
         table_schema,
         &stmt.where_clause,
         limit,
+        plan,
         projection.as_ref(),
     )
 }
 
-fn collect_rows_write_decoded(
+pub(super) fn collect_rows_write_decoded(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
     limit: Option<usize>,
+    plan: ScanPlan,
     projection: Option<&SelectScanDecoder<'_>>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
-    let plan = planner::plan_select(table_schema, where_clause);
     let lower_name = &table_schema.name;
     let columns = &table_schema.columns;
     let decode =

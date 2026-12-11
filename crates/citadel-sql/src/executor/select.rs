@@ -5936,6 +5936,54 @@ fn execute_cached_join_with_read(
     let snapshot_gen = rtx.commit_generation();
     let rtx = &mut rtx.view();
 
+    let from_alias = super::join::table_alias_or_name(&sel.from, &sel.from_alias);
+    let mut all_refs: Vec<(String, &TableSchema)> =
+        vec![(from_alias, plan.table_schemas[0].as_ref())];
+    for (idx, join) in sel.joins.iter().enumerate() {
+        let alias = super::join::table_alias_or_name(&join.table.name, &join.table.alias);
+        all_refs.push((alias, plan.table_schemas[idx + 1].as_ref()));
+    }
+
+    let outer_schema = &plan.table_schemas[0];
+    let outer_key = match &plan.outer_point {
+        Some(sources) => resolve_point_key(sources, outer_schema)?,
+        None => None,
+    };
+    let (mut outer_rows, in_key_order) = if let Some(key) = outer_key {
+        let found = match rtx
+            .table_get(outer_schema.name.as_bytes(), &key)
+            .map_err(SqlError::Storage)?
+        {
+            Some(value) => {
+                let row = if outer_schema.has_virtual_columns()
+                    || outer_schema
+                        .columns
+                        .iter()
+                        .any(|column| column.default_expr.is_some())
+                {
+                    PartialDecodeCtx::new_with_cancel(
+                        outer_schema,
+                        &plan.needed_per_table[0],
+                        cancel,
+                    )?
+                    .decode_with_cancel(&key, &value, cancel)?
+                } else {
+                    decode_full_row_with_cancel(outer_schema, &key, &value, cancel)?
+                };
+                vec![row]
+            }
+            None => Vec::new(),
+        };
+        (found, true)
+    } else {
+        super::join::from_table_rows(rtx, sel, &all_refs, Some(&plan.needed_per_table[0]))?
+    };
+    // Before the cache below reads every inner table for nothing.
+    if outer_rows.is_empty() && super::join::none_keeps_right_rows(&sel.joins) {
+        let columns = super::join::build_joined_columns(&all_refs);
+        return process_select(outer_rows, SelectCtx::new(&columns, sel, cancel));
+    }
+
     let cached: Arc<CachedJoin> = {
         let mut slot = cache.write();
         match slot.as_ref() {
@@ -5960,53 +6008,7 @@ fn execute_cached_join_with_read(
         }
     };
 
-    let outer_schema = &plan.table_schemas[0];
-    let outer_key = match &plan.outer_point {
-        Some(sources) => resolve_point_key(sources, outer_schema)?,
-        None => None,
-    };
-    let mut outer_rows = if let Some(key) = outer_key {
-        match rtx
-            .table_get(outer_schema.name.as_bytes(), &key)
-            .map_err(SqlError::Storage)?
-        {
-            Some(value) => {
-                let row = if outer_schema.has_virtual_columns()
-                    || outer_schema
-                        .columns
-                        .iter()
-                        .any(|column| column.default_expr.is_some())
-                {
-                    PartialDecodeCtx::new_with_cancel(
-                        outer_schema,
-                        &plan.needed_per_table[0],
-                        cancel,
-                    )?
-                    .decode_with_cancel(&key, &value, cancel)?
-                } else {
-                    decode_full_row_with_cancel(outer_schema, &key, &value, cancel)?
-                };
-                vec![row]
-            }
-            None => Vec::new(),
-        }
-    } else {
-        super::join::collect_rows_partial(rtx, outer_schema, &plan.needed_per_table[0])?
-    };
-
-    let mut cur_outer_pk_col: Option<usize> = if outer_schema.primary_key_columns.len() == 1 {
-        Some(outer_schema.primary_key_columns[0] as usize)
-    } else {
-        None
-    };
-
-    let from_alias = super::join::table_alias_or_name(&sel.from, &sel.from_alias);
-    let mut all_refs: Vec<(String, &TableSchema)> =
-        vec![(from_alias, plan.table_schemas[0].as_ref())];
-    for (idx, join) in sel.joins.iter().enumerate() {
-        let alias = super::join::table_alias_or_name(&join.table.name, &join.table.alias);
-        all_refs.push((alias, plan.table_schemas[idx + 1].as_ref()));
-    }
+    let mut cur_outer_pk_col = super::join::sorted_key_column(outer_schema, in_key_order);
     let mut combined_cols = super::join::build_joined_columns(&all_refs[..1]);
 
     let num_joins = sel.joins.len();

@@ -7,6 +7,9 @@ use crate::eval::{
     eval_expr_with_resolver, is_truthy, referenced_columns, ColumnMap, EvalCtx, InputResolver,
 };
 use crate::parser::*;
+use crate::planner::{
+    flatten_and, plan_preserves_pk_order, plan_select, resolve_literal, ScanPlan,
+};
 use crate::schema::SchemaManager;
 use crate::types::*;
 
@@ -1466,6 +1469,14 @@ pub(super) trait JoinRead {
         schema: &TableSchema,
         needed: Option<&[usize]>,
     ) -> Result<Vec<Vec<Value>>>;
+    /// The rows `filter` keeps, read by its `plan` and decoded as `join_table_rows` does.
+    fn join_filtered_rows(
+        &mut self,
+        schema: &TableSchema,
+        needed: Option<&[usize]>,
+        filter: &Option<Expr>,
+        plan: ScanPlan,
+    ) -> Result<Vec<Vec<Value>>>;
 }
 
 impl JoinRead for ReadView<'_, '_> {
@@ -1482,6 +1493,23 @@ impl JoinRead for ReadView<'_, '_> {
             Some(needed) => collect_rows_partial(self, schema, needed),
             None => collect_all_rows_raw(self, schema),
         }
+    }
+
+    fn join_filtered_rows(
+        &mut self,
+        schema: &TableSchema,
+        needed: Option<&[usize]>,
+        filter: &Option<Expr>,
+        plan: ScanPlan,
+    ) -> Result<Vec<Vec<Value>>> {
+        let cancel = self.cancel_token().cloned();
+        let decode = filtered_decode_plan(schema, needed, filter, cancel.as_ref())?;
+        let decoder = decode
+            .as_ref()
+            .map(|decode| decode.bind(schema, filter.as_ref()));
+        let (rows, _) =
+            collect_rows_with_read_decoded(self, schema, filter, None, plan, decoder.as_ref())?;
+        Ok(rows)
     }
 }
 
@@ -1500,6 +1528,166 @@ impl JoinRead for citadel_txn::write_txn::WriteTxn<'_> {
             None => collect_all_rows_write(self, schema),
         }
     }
+
+    fn join_filtered_rows(
+        &mut self,
+        schema: &TableSchema,
+        needed: Option<&[usize]>,
+        filter: &Option<Expr>,
+        plan: ScanPlan,
+    ) -> Result<Vec<Vec<Value>>> {
+        let cancel = self.cancel_token().cloned();
+        let decode = filtered_decode_plan(schema, needed, filter, cancel.as_ref())?;
+        let decoder = decode
+            .as_ref()
+            .map(|decode| decode.bind(schema, filter.as_ref()));
+        let (rows, _) =
+            collect_rows_write_decoded(self, schema, filter, None, plan, decoder.as_ref())?;
+        Ok(rows)
+    }
+}
+
+/// How a filtered read decodes its rows: the `needed` columns alone, or in full without them.
+fn filtered_decode_plan(
+    schema: &TableSchema,
+    needed: Option<&[usize]>,
+    filter: &Option<Expr>,
+    cancel: Option<&citadel::CancelToken>,
+) -> Result<Option<SelectScanDecodePlan>> {
+    match (needed, filter) {
+        (Some(needed), Some(filter)) => {
+            SelectScanDecodePlan::filtered(schema, needed, filter, cancel).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The FROM table's rows a join starts from, and whether they come in primary-key order.
+pub(super) fn from_table_rows(
+    txn: &mut impl JoinRead,
+    stmt: &SelectStmt,
+    tables: &[(String, &TableSchema)],
+    needed: Option<&[usize]>,
+) -> Result<(Vec<Vec<Value>>, bool)> {
+    let schema = tables[0].1;
+    let filter = from_table_filter(stmt, tables);
+    if filter.is_none() {
+        return Ok((txn.join_table_rows(schema, needed)?, true));
+    }
+    let plan = plan_select(schema, &filter);
+    let in_key_order = plan_preserves_pk_order(schema, &plan);
+    let rows = txn.join_filtered_rows(schema, needed, &filter, plan)?;
+    Ok((rows, in_key_order))
+}
+
+/// The column the FROM table's rows are sorted by: its single-column primary key, when
+/// they were read in key order.
+pub(super) fn sorted_key_column(schema: &TableSchema, in_key_order: bool) -> Option<usize> {
+    match schema.primary_key_columns[..] {
+        [column] if in_key_order => Some(column as usize),
+        _ => None,
+    }
+}
+
+/// The WHERE conjuncts the FROM table's own read can apply, as one filter: comparisons of
+/// its columns with constants, NULL tests, and AND, OR and NOT of those. A comparison
+/// answers true, false or NULL for any two values and never raises, so the filter raises
+/// nothing itself and removes only rows the WHERE rejects; the whole WHERE still runs on
+/// the joined rows that remain. `None` when a join can null-extend the FROM table, because
+/// a row removed below that join is one it would keep.
+pub(super) fn from_table_filter(
+    stmt: &SelectStmt,
+    tables: &[(String, &TableSchema)],
+) -> Option<Expr> {
+    let where_clause = stmt.where_clause.as_ref()?;
+    let (from, joined) = tables.split_first()?;
+    if !none_keeps_right_rows(&stmt.joins) || joined.iter().any(|(alias, _)| *alias == from.0) {
+        return None;
+    }
+    flatten_and(where_clause)
+        .into_iter()
+        .filter(|conjunct| applies_to_from_alone(conjunct, from, joined))
+        .cloned()
+        .reduce(|left, right| Expr::BinaryOp {
+            left: Box::new(left),
+            op: BinOp::And,
+            right: Box::new(right),
+        })
+}
+
+/// Whether no join keeps its unmatched right rows. Then nothing null-extends the tables to
+/// a join's left, and an empty left side stays empty.
+pub(super) fn none_keeps_right_rows(joins: &[JoinClause]) -> bool {
+    joins.iter().all(|join| {
+        matches!(
+            join.join_type,
+            JoinType::Inner | JoinType::Cross | JoinType::Left
+        )
+    })
+}
+
+/// Whether `expr` is one of the conditions `from_table_filter` describes.
+fn applies_to_from_alone(
+    expr: &Expr,
+    from: &(String, &TableSchema),
+    joined: &[(String, &TableSchema)],
+) -> bool {
+    match expr {
+        Expr::BinaryOp {
+            left,
+            op: BinOp::And | BinOp::Or,
+            right,
+        } => {
+            applies_to_from_alone(left, from, joined) && applies_to_from_alone(right, from, joined)
+        }
+        Expr::UnaryOp {
+            op: UnaryOp::Not,
+            expr,
+        } => applies_to_from_alone(expr, from, joined),
+        Expr::IsNull(inner) | Expr::IsNotNull(inner) => is_from_column(inner, from, joined),
+        Expr::BinaryOp {
+            left,
+            op: BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq,
+            right,
+        } => {
+            (is_from_column(left, from, joined) && is_constant(right))
+                || (is_constant(left) && is_from_column(right, from, joined))
+        }
+        Expr::InList { expr, list, .. } => {
+            is_from_column(expr, from, joined) && list.iter().all(is_constant)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => is_from_column(expr, from, joined) && is_constant(low) && is_constant(high),
+        _ => false,
+    }
+}
+
+/// Whether `expr` names a column of the FROM table: by the table's own alias, or bare when
+/// no joined table has a column of that name.
+fn is_from_column(
+    expr: &Expr,
+    from: &(String, &TableSchema),
+    joined: &[(String, &TableSchema)],
+) -> bool {
+    let (alias, schema) = from;
+    match expr {
+        Expr::Column(name) => {
+            schema.column_index(name).is_some()
+                && joined
+                    .iter()
+                    .all(|(_, other)| other.column_index(name).is_none())
+        }
+        Expr::QualifiedColumn { table, column } => {
+            table.eq_ignore_ascii_case(alias) && schema.column_index(column).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a value the statement fixes before it reads a row.
+fn is_constant(expr: &Expr) -> bool {
+    resolve_literal(expr).is_some()
 }
 
 /// The joined rows with the columns that describe them. A plan limits the
@@ -1524,17 +1712,19 @@ pub(super) fn join_rows(
             .map(Vec::as_slice)
     };
 
-    let mut outer_rows = txn.join_table_rows(from_schema, needed(0))?;
+    let (mut outer_rows, in_key_order) = from_table_rows(txn, stmt, all_tables, needed(0))?;
 
-    let mut cur_outer_pk_col: Option<usize> = if from_schema.primary_key_columns.len() == 1 {
-        Some(from_schema.primary_key_columns[0] as usize)
-    } else {
-        None
-    };
+    let mut cur_outer_pk_col = sorted_key_column(from_schema, in_key_order);
 
     let num_joins = stmt.joins.len();
     let mut combined_cols: Vec<ColumnDef> = build_joined_columns(&all_tables[..1]);
     for (ji, join) in stmt.joins.iter().enumerate() {
+        if outer_rows.is_empty() && none_keeps_right_rows(&stmt.joins[ji..]) {
+            for table in &all_tables[ji + 1..] {
+                extend_joined_columns(&mut combined_cols, table);
+            }
+            break;
+        }
         let inner_schema = all_tables[ji + 1].1;
         let mut inner_rows = txn.join_table_rows(inner_schema, needed(ji + 1))?;
 

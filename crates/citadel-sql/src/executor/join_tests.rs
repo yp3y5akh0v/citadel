@@ -1133,3 +1133,32 @@ fn empty_generic_joins_do_not_reserve_result_rows() {
         }
     }
 }
+
+/// Stored SQL keeps a qualifier that names two tables for the join to refuse.
+#[test]
+fn from_table_filter_leaves_a_name_two_tables_share_to_the_join() {
+    let people = schema(
+        "people",
+        cols(&[("id", DataType::Integer), ("boss", DataType::Integer)]),
+    );
+    let filter = |sql: &str, aliases: [&str; 2]| {
+        let crate::parser::Statement::Select(query) = crate::parser::parse_sql(sql).unwrap() else {
+            panic!("not a query: {sql}");
+        };
+        let crate::parser::QueryBody::Select(select) = query.body else {
+            panic!("not a plain select: {sql}");
+        };
+        let tables = aliases.map(|alias| (alias.to_string(), &people));
+        from_table_filter(&select, &tables)
+    };
+    assert!(filter(
+        "SELECT 1 FROM people JOIN people ON 1 = 1 WHERE people.id = 7",
+        ["people", "people"],
+    )
+    .is_none());
+    assert!(filter(
+        "SELECT 1 FROM people p JOIN people q ON q.id = p.boss WHERE p.id = 7",
+        ["p", "q"],
+    )
+    .is_some());
+}

@@ -76,6 +76,7 @@ mod integration;
 mod interval_joins;
 mod is_distinct_from;
 mod join_function_sources;
+mod join_reads;
 mod join_torture;
 mod joins;
 mod json_suite;

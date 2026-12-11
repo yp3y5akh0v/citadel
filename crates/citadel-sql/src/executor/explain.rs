@@ -357,7 +357,21 @@ pub(super) fn explain_select_cte(
             None => lines.push(line),
         }
     } else {
-        let from_plan = planner::plan_select(from_schema, &None);
+        // The filter a join of base tables reads its first table through, as the executor
+        // decides it.
+        let joins_a_cte = stmt.joins.iter().any(|join| {
+            cte_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&join.table.name))
+        });
+        let from_filter = if joins_a_cte {
+            None
+        } else {
+            super::join_tables(schema, stmt)
+                .ok()
+                .and_then(|tables| super::from_table_filter(stmt, &tables))
+        };
+        let from_plan = planner::plan_select(from_schema, &from_filter);
         let n = ctx.row_count(&from_schema.name)?;
         lines.push(format_scan_line(
             &lower_from,
