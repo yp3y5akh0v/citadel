@@ -817,6 +817,25 @@ pub(super) fn collect_rows_with_read_decoded(
             }
         }
 
+        ScanPlan::PkInList { keys, residual } => {
+            let mut rows = Vec::new();
+            for key in &keys {
+                if limit.is_some_and(|limit| rows.len() >= limit) {
+                    break;
+                }
+                let key = encode_composite_key(std::slice::from_ref(key));
+                if let Some(value) = rtx
+                    .table_get(lower_name.as_bytes(), &key)
+                    .map_err(SqlError::Storage)?
+                {
+                    if let Some(row) = read_row(&key, &value, residual.as_ref())? {
+                        rows.push(row);
+                    }
+                }
+            }
+            Ok((rows, true))
+        }
+
         ScanPlan::PkPrefixScan { prefix, .. } => {
             let mut rows = Vec::new();
             let mut scan_err = None;
@@ -1209,6 +1228,25 @@ fn collect_rows_write_decoded(
             }
         }
 
+        ScanPlan::PkInList { keys, residual } => {
+            let mut rows = Vec::new();
+            for key in &keys {
+                if limit.is_some_and(|limit| rows.len() >= limit) {
+                    break;
+                }
+                let key = encode_composite_key(std::slice::from_ref(key));
+                if let Some(value) = wtx
+                    .table_get(lower_name.as_bytes(), &key)
+                    .map_err(SqlError::Storage)?
+                {
+                    if let Some(row) = read_row(&key, &value, residual.as_ref())? {
+                        rows.push(row);
+                    }
+                }
+            }
+            Ok((rows, true))
+        }
+
         ScanPlan::PkPrefixScan { prefix, .. } => {
             let mut rows = Vec::new();
             let mut scan_err = None;
@@ -1355,6 +1393,21 @@ pub(super) fn collect_keyed_rows_write(
                 }
                 None => Ok(vec![]),
             }
+        }
+
+        ScanPlan::PkInList { keys, .. } => {
+            let mut rows = Vec::with_capacity(keys.len());
+            for key in &keys {
+                let key = encode_composite_key(std::slice::from_ref(key));
+                if let Some(value) = wtx
+                    .table_get(lower_name.as_bytes(), &key)
+                    .map_err(SqlError::Storage)?
+                {
+                    let row = decode(&key, &value)?;
+                    rows.push((key, row));
+                }
+            }
+            Ok(rows)
         }
 
         ScanPlan::PkPrefixScan { prefix, .. } => {

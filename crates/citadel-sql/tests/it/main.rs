@@ -96,6 +96,7 @@ mod overflow_rows;
 mod parallel_agg;
 mod parameter_scope;
 mod parameters;
+mod pk_in_list;
 mod pk_prefix;
 mod pk_range_bounds;
 mod planner;

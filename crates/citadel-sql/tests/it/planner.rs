@@ -60,6 +60,7 @@ fn assert_plan(db: &citadel::Database, sql: &str, expected: &str) {
     let plan_name = match &plan {
         ScanPlan::SeqScan => "SeqScan",
         ScanPlan::PkLookup { .. } => "PkLookup",
+        ScanPlan::PkInList { .. } => "PkInList",
         ScanPlan::PkPrefixScan { .. } => "PkPrefixScan",
         ScanPlan::PkRangeScan { .. } => "PkRangeScan",
         ScanPlan::IndexScan { index_name, .. } => {

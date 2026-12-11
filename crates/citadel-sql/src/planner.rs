@@ -156,6 +156,13 @@ pub enum ScanPlan {
         /// otherwise a superset prefilter: consumers must re-apply the WHERE.
         full_cover: bool,
     },
+    /// One point lookup per listed key, distinct and in key order.
+    PkInList {
+        keys: Vec<Value>,
+        /// The predicate's other conjuncts, which a found row must still pass.
+        /// `None` when the list is the ENTIRE predicate.
+        residual: Option<Expr>,
+    },
     PkPrefixScan {
         prefix: Vec<u8>,
         prefix_values: Vec<Value>,
@@ -321,6 +328,7 @@ impl ScanPlan {
     pub fn covers_where(&self) -> bool {
         match self {
             ScanPlan::PkLookup { full_cover, .. } => *full_cover,
+            ScanPlan::PkInList { residual, .. } => residual.is_none(),
             ScanPlan::PkRangeScan { full_cover, .. } => *full_cover,
             _ => false,
         }
@@ -352,6 +360,10 @@ fn plan_select_inner(
         .collect();
 
     if let Some(plan) = try_pk_lookup(schema, &simple) {
+        return plan;
+    }
+
+    if let Some(plan) = try_pk_in_list(schema, &predicates) {
         return plan;
     }
 
@@ -763,6 +775,64 @@ fn try_pk_lookup(schema: &TableSchema, predicates: &[Option<SimplePredicate>]) -
     }
 }
 
+/// `pk IN (constants)` on a single-column primary key. An item that `=` would have to
+/// convert leaves the list to the scan, so no comparison rule is restated here.
+fn try_pk_in_list(schema: &TableSchema, predicates: &[&Expr]) -> Option<ScanPlan> {
+    let [pk_col] = schema.primary_key_columns[..] else {
+        return None;
+    };
+    if !schema.primary_key_has_binary_collation() {
+        return None;
+    }
+    let pk_col = pk_col as usize;
+    let data_type = schema.columns[pk_col].data_type;
+    for (index, predicate) in predicates.iter().enumerate() {
+        let Expr::InList {
+            expr,
+            list,
+            negated: false,
+        } = predicate
+        else {
+            continue;
+        };
+        if resolve_column_name(expr).and_then(|name| schema.column_index(name)) != Some(pk_col) {
+            continue;
+        }
+        let Some(keys) = in_list_keys(data_type, list) else {
+            continue;
+        };
+        // The list holds for every row its keys find, so only the other conjuncts remain.
+        let residual = predicates
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .map(|(_, rest)| Expr::clone(rest))
+            .reduce(|left, right| Expr::BinaryOp {
+                left: Box::new(left),
+                op: BinOp::And,
+                right: Box::new(right),
+            });
+        return Some(ScanPlan::PkInList { keys, residual });
+    }
+    None
+}
+
+/// The distinct keys a list names, in key order. NULL equals nothing and is dropped.
+fn in_list_keys(data_type: DataType, list: &[Expr]) -> Option<Vec<Value>> {
+    let mut keys = Vec::with_capacity(list.len());
+    for item in list {
+        let value = resolve_literal(item)?;
+        if value.is_null() {
+            continue;
+        }
+        let (_, key) = key_predicate(data_type, BinOp::Eq, &value)?;
+        keys.push((encode_composite_key(std::slice::from_ref(&key)), key));
+    }
+    keys.sort_by(|left, right| left.0.cmp(&right.0));
+    keys.dedup_by(|later, earlier| later.0 == earlier.0);
+    Some(keys.into_iter().map(|(_, key)| key).collect())
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct IndexScore {
     num_equality: usize,
@@ -1147,6 +1217,15 @@ pub fn describe_plan(plan: &ScanPlan, table_schema: &TableSchema) -> String {
                 .map(|(col, val)| format!("{col} = {}", format_value(val)))
                 .collect();
             format!("USING PRIMARY KEY ({})", conditions.join(", "))
+        }
+
+        ScanPlan::PkInList { keys, .. } => {
+            let pk_col = &table_schema.columns[table_schema.primary_key_columns[0] as usize].name;
+            let listed: Vec<String> = keys.iter().map(format_value).collect();
+            format!(
+                "USING PRIMARY KEY LIST ({pk_col} IN ({}))",
+                listed.join(", ")
+            )
         }
 
         ScanPlan::PkPrefixScan { prefix_values, .. } => {
