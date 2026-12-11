@@ -99,7 +99,7 @@ pub(crate) struct PyVectorIndex {
 #[pymethods]
 impl PyVectorIndex {
     /// Build from `vectors` (shape `(n, dim)`, float32) and `ids` (shape `(n,)`,
-    /// int64). Optional `attrs` (shape `(n, num_attrs)`, uint32) enables filtered
+    /// nonnegative int64). Optional `attrs` (shape `(n, num_attrs)`, uint32) enables filtered
     /// search over those attribute columns.
     #[new]
     #[pyo3(signature = (vectors, ids, metric="l2", *, attrs=None))]
@@ -129,6 +129,9 @@ impl PyVectorIndex {
                 "ids length {} != {n} vector rows",
                 ids_arr.len()
             )));
+        }
+        if ids_arr.iter().any(|&id| id < 0) {
+            return Err(PyValueError::new_err("ids must be nonnegative"));
         }
         if varr.iter().any(|x| !x.is_finite()) {
             return Err(PyValueError::new_err(

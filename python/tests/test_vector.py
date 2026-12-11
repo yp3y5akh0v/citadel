@@ -13,8 +13,16 @@ def test_build_search_l2():
     idx = citadeldb.VectorIndex(vecs, ids, metric="l2")
     assert len(idx) == 4 and idx.dim == 3 and idx.metric == "l2"
     out, dists = idx.search(np.array([1, 0, 0], dtype=np.float32), k=2)
+    assert out.dtype == np.uint64
     assert int(out[0]) == 10
     assert float(dists[0]) == pytest.approx(0.0, abs=1e-5)
+
+
+@pytest.mark.parametrize("attrs", [None, np.array([[0], [1]], dtype=np.uint32)])
+def test_negative_external_id_is_rejected_before_unsigned_conversion(attrs):
+    vectors = np.array([[2.0], [0.0]], dtype=np.float32)
+    with pytest.raises(ValueError, match="ids must be nonnegative"):
+        citadeldb.VectorIndex(vectors, np.array([3, -7], dtype=np.int64), attrs=attrs)
 
 
 def test_metrics():
