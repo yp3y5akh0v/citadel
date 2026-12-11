@@ -8,7 +8,7 @@ use crate::eval::{
 };
 use crate::parser::*;
 use crate::planner::{
-    flatten_and, plan_preserves_pk_order, plan_select, resolve_literal, ScanPlan,
+    flatten_and, lookup_keys, plan_preserves_pk_order, plan_select, resolve_literal, ScanPlan,
 };
 use crate::schema::SchemaManager;
 use crate::types::*;
@@ -1463,14 +1463,17 @@ pub(super) fn exec_select_join_with_read(
 pub(super) trait JoinRead {
     /// Clone the operation token so the join can poll it between its reads.
     fn join_cancel_token(&self) -> Option<citadel::CancelToken>;
+    /// How many rows a table holds.
+    fn join_table_entry_count(&mut self, schema: &TableSchema) -> Result<u64>;
     /// Every row of a table, decoded in full or only in the `needed` columns.
     fn join_table_rows(
         &mut self,
         schema: &TableSchema,
         needed: Option<&[usize]>,
     ) -> Result<Vec<Vec<Value>>>;
-    /// The rows `filter` keeps, read by its `plan` and decoded as `join_table_rows` does.
-    fn join_filtered_rows(
+    /// The rows `plan` reads, decoded as `join_table_rows` does. `filter` is the condition
+    /// the plan was made for, when it was made for one.
+    fn join_planned_rows(
         &mut self,
         schema: &TableSchema,
         needed: Option<&[usize]>,
@@ -1484,6 +1487,11 @@ impl JoinRead for ReadView<'_, '_> {
         self.cancel_token().cloned()
     }
 
+    fn join_table_entry_count(&mut self, schema: &TableSchema) -> Result<u64> {
+        self.table_entry_count(schema.name.as_bytes())
+            .map_err(SqlError::Storage)
+    }
+
     fn join_table_rows(
         &mut self,
         schema: &TableSchema,
@@ -1495,7 +1503,7 @@ impl JoinRead for ReadView<'_, '_> {
         }
     }
 
-    fn join_filtered_rows(
+    fn join_planned_rows(
         &mut self,
         schema: &TableSchema,
         needed: Option<&[usize]>,
@@ -1503,7 +1511,7 @@ impl JoinRead for ReadView<'_, '_> {
         plan: ScanPlan,
     ) -> Result<Vec<Vec<Value>>> {
         let cancel = self.cancel_token().cloned();
-        let decode = filtered_decode_plan(schema, needed, filter, cancel.as_ref())?;
+        let decode = planned_decode_plan(schema, needed, filter, cancel.as_ref())?;
         let decoder = decode
             .as_ref()
             .map(|decode| decode.bind(schema, filter.as_ref()));
@@ -1518,6 +1526,11 @@ impl JoinRead for citadel_txn::write_txn::WriteTxn<'_> {
         self.cancel_token().cloned()
     }
 
+    fn join_table_entry_count(&mut self, schema: &TableSchema) -> Result<u64> {
+        self.table_entry_count(schema.name.as_bytes())
+            .map_err(SqlError::Storage)
+    }
+
     fn join_table_rows(
         &mut self,
         schema: &TableSchema,
@@ -1529,7 +1542,7 @@ impl JoinRead for citadel_txn::write_txn::WriteTxn<'_> {
         }
     }
 
-    fn join_filtered_rows(
+    fn join_planned_rows(
         &mut self,
         schema: &TableSchema,
         needed: Option<&[usize]>,
@@ -1537,7 +1550,7 @@ impl JoinRead for citadel_txn::write_txn::WriteTxn<'_> {
         plan: ScanPlan,
     ) -> Result<Vec<Vec<Value>>> {
         let cancel = self.cancel_token().cloned();
-        let decode = filtered_decode_plan(schema, needed, filter, cancel.as_ref())?;
+        let decode = planned_decode_plan(schema, needed, filter, cancel.as_ref())?;
         let decoder = decode
             .as_ref()
             .map(|decode| decode.bind(schema, filter.as_ref()));
@@ -1547,19 +1560,16 @@ impl JoinRead for citadel_txn::write_txn::WriteTxn<'_> {
     }
 }
 
-/// How a filtered read decodes its rows: the `needed` columns alone, or in full without them.
-fn filtered_decode_plan(
+/// How a planned read decodes its rows: the `needed` columns alone, or in full without them.
+fn planned_decode_plan(
     schema: &TableSchema,
     needed: Option<&[usize]>,
     filter: &Option<Expr>,
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<Option<SelectScanDecodePlan>> {
-    match (needed, filter) {
-        (Some(needed), Some(filter)) => {
-            SelectScanDecodePlan::filtered(schema, needed, filter, cancel).map(Some)
-        }
-        _ => Ok(None),
-    }
+    needed
+        .map(|needed| SelectScanDecodePlan::partial(schema, needed, filter.as_ref(), cancel))
+        .transpose()
 }
 
 /// The FROM table's rows a join starts from, and whether they come in primary-key order.
@@ -1576,7 +1586,7 @@ pub(super) fn from_table_rows(
     }
     let plan = plan_select(schema, &filter);
     let in_key_order = plan_preserves_pk_order(schema, &plan);
-    let rows = txn.join_filtered_rows(schema, needed, &filter, plan)?;
+    let rows = txn.join_planned_rows(schema, needed, &filter, plan)?;
     Ok((rows, in_key_order))
 }
 
@@ -1690,6 +1700,79 @@ fn is_constant(expr: &Expr) -> bool {
     resolve_literal(expr).is_some()
 }
 
+/// One primary-key lookup costs less than reading this many rows of a table. A join step
+/// fetches its inner table by key while its left side is that many times smaller than the
+/// table.
+const KEY_LOOKUP_COST_IN_ROWS: u64 = 4;
+
+/// The key pair a join step can fetch its inner table by: the step keeps no unmatched inner
+/// row, and the pair ends at that table's single-column binary primary key and compares as
+/// the key is stored.
+pub(super) fn key_fetch_pair(
+    join: &JoinClause,
+    equi: &EquiJoin,
+    inner_schema: &TableSchema,
+) -> Option<KeyPair> {
+    let [key_column] = inner_schema.primary_key_columns[..] else {
+        return None;
+    };
+    if !matches!(join.join_type, JoinType::Inner | JoinType::Left)
+        || !inner_schema.primary_key_has_binary_collation()
+    {
+        return None;
+    }
+    equi.pairs
+        .iter()
+        .zip(&equi.key_colls)
+        .find(|(pair, collation)| {
+            pair.inner == key_column as usize && **collation == Collation::Binary
+        })
+        .map(|(pair, _)| *pair)
+}
+
+/// Whether `outer_len` key lookups cost less than reading a table of `inner_entries` rows.
+pub(super) fn key_fetch_is_cheaper(outer_len: usize, inner_entries: u64) -> bool {
+    (outer_len as u64).saturating_mul(KEY_LOOKUP_COST_IN_ROWS) <= inner_entries
+}
+
+/// The key pair by which a join step with `outer_len` rows on its left fetches its inner
+/// table: its `key_fetch_pair`, when the lookups are the cheaper read.
+pub(super) fn fetches_by_key(
+    txn: &mut impl JoinRead,
+    join: &JoinClause,
+    equi: &EquiJoin,
+    inner_schema: &TableSchema,
+    outer_len: usize,
+) -> Result<Option<KeyPair>> {
+    let Some(pair) = key_fetch_pair(join, equi, inner_schema) else {
+        return Ok(None);
+    };
+    let entries = txn.join_table_entry_count(inner_schema)?;
+    Ok(key_fetch_is_cheaper(outer_len, entries).then_some(pair))
+}
+
+/// The key lookups that fetch every inner row a join step can match, when the step
+/// `fetches_by_key` and no left-side key has to be converted to compare.
+fn inner_key_plan(
+    txn: &mut impl JoinRead,
+    join: &JoinClause,
+    equi: &EquiJoin,
+    inner_schema: &TableSchema,
+    outer_rows: &[Vec<Value>],
+) -> Result<Option<ScanPlan>> {
+    let Some(pair) = fetches_by_key(txn, join, equi, inner_schema, outer_rows.len())? else {
+        return Ok(None);
+    };
+    let keys = lookup_keys(
+        inner_schema.columns[pair.inner].data_type,
+        outer_rows.iter().map(|row| row[pair.outer].clone()),
+    );
+    Ok(keys.map(|keys| ScanPlan::PkInList {
+        keys,
+        residual: None,
+    }))
+}
+
 /// The joined rows with the columns that describe them. A plan limits the
 /// decoded columns to the ones the statement reads.
 pub(super) fn join_rows(
@@ -1698,23 +1781,46 @@ pub(super) fn join_rows(
     all_tables: &[(String, &TableSchema)],
     plan: Option<JoinColumnPlan>,
 ) -> Result<(Vec<Vec<Value>>, Vec<ColumnDef>)> {
-    let cancel = txn.join_cancel_token();
-    let cancel = cancel.as_ref();
-    let from_schema = all_tables[0].1;
-    let (needed_per_table, output_combined) = match plan {
-        Some(plan) => (Some(plan.per_table), Some(plan.output_combined)),
+    let (needed_per_table, output_combined) = match &plan {
+        Some(plan) => (
+            Some(plan.per_table.as_slice()),
+            Some(plan.output_combined.as_slice()),
+        ),
         None => (None, None),
     };
+    let from_needed = needed_per_table
+        .and_then(|per_table| per_table.first())
+        .map(Vec::as_slice);
+    let (outer_rows, in_key_order) = from_table_rows(txn, stmt, all_tables, from_needed)?;
+    join_steps(
+        txn,
+        stmt,
+        all_tables,
+        outer_rows,
+        in_key_order,
+        needed_per_table,
+        output_combined,
+    )
+}
+
+/// Joins the statement's other tables, in order, to the FROM table's rows.
+pub(super) fn join_steps(
+    txn: &mut impl JoinRead,
+    stmt: &SelectStmt,
+    all_tables: &[(String, &TableSchema)],
+    mut outer_rows: Vec<Vec<Value>>,
+    in_key_order: bool,
+    needed_per_table: Option<&[Vec<usize>]>,
+    output_combined: Option<&[usize]>,
+) -> Result<(Vec<Vec<Value>>, Vec<ColumnDef>)> {
+    let cancel = txn.join_cancel_token();
+    let cancel = cancel.as_ref();
     let needed = |table: usize| {
         needed_per_table
-            .as_ref()
             .and_then(|per_table| per_table.get(table))
             .map(Vec::as_slice)
     };
-
-    let (mut outer_rows, in_key_order) = from_table_rows(txn, stmt, all_tables, needed(0))?;
-
-    let mut cur_outer_pk_col = sorted_key_column(from_schema, in_key_order);
+    let mut cur_outer_pk_col = sorted_key_column(all_tables[0].1, in_key_order);
 
     let num_joins = stmt.joins.len();
     let mut combined_cols: Vec<ColumnDef> = build_joined_columns(&all_tables[..1]);
@@ -1726,8 +1832,6 @@ pub(super) fn join_rows(
             break;
         }
         let inner_schema = all_tables[ji + 1].1;
-        let mut inner_rows = txn.join_table_rows(inner_schema, needed(ji + 1))?;
-
         extend_joined_columns(&mut combined_cols, &all_tables[ji + 1]);
 
         let outer_col_count = if outer_rows.is_empty() {
@@ -1742,14 +1846,16 @@ pub(super) fn join_rows(
 
         let is_last = ji == num_joins - 1;
         let proj = if is_last {
-            output_combined
-                .as_ref()
-                .map(|oc| build_combine_projection(oc, outer_col_count))
+            output_combined.map(|oc| build_combine_projection(oc, outer_col_count))
         } else {
             None
         };
 
         let equi = compute_equi_join_meta(join, &combined_cols, outer_col_count);
+        let mut inner_rows = match inner_key_plan(txn, join, &equi, inner_schema, &outer_rows)? {
+            Some(plan) => txn.join_planned_rows(inner_schema, needed(ji + 1), &None, plan)?,
+            None => txn.join_table_rows(inner_schema, needed(ji + 1))?,
+        };
         outer_rows = exec_join_step(
             outer_rows,
             &mut inner_rows,
@@ -1766,7 +1872,7 @@ pub(super) fn join_rows(
         cur_outer_pk_col = None;
     }
 
-    if let Some(ref oc) = output_combined {
+    if let Some(oc) = output_combined {
         let actual_width = outer_rows.first().map_or(0, |r| r.len());
         if actual_width == oc.len() {
             return Ok((outer_rows, build_projected_columns(&combined_cols, oc)));

@@ -817,11 +817,23 @@ fn try_pk_in_list(schema: &TableSchema, predicates: &[&Expr]) -> Option<ScanPlan
     None
 }
 
-/// The distinct keys a list names, in key order. NULL equals nothing and is dropped.
+/// The distinct keys a list names, in key order.
 fn in_list_keys(data_type: DataType, list: &[Expr]) -> Option<Vec<Value>> {
-    let mut keys = Vec::with_capacity(list.len());
-    for item in list {
-        let value = resolve_literal(item)?;
+    let values = list
+        .iter()
+        .map(resolve_literal)
+        .collect::<Option<Vec<_>>>()?;
+    lookup_keys(data_type, values)
+}
+
+/// The distinct keys that equal one of `values`, in key order, or `None` when `=` would have
+/// to convert a value. NULL equals nothing and is dropped.
+pub(crate) fn lookup_keys(
+    data_type: DataType,
+    values: impl IntoIterator<Item = Value>,
+) -> Option<Vec<Value>> {
+    let mut keys = Vec::new();
+    for value in values {
         if value.is_null() {
             continue;
         }

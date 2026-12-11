@@ -357,20 +357,21 @@ pub(super) fn explain_select_cte(
             None => lines.push(line),
         }
     } else {
-        // The filter a join of base tables reads its first table through, as the executor
-        // decides it.
+        // What the executor decides for a join of base tables: the filter it reads the first
+        // table through, and the tables a small enough left side fetches by key.
         let joins_a_cte = stmt.joins.iter().any(|join| {
             cte_names
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case(&join.table.name))
         });
-        let from_filter = if joins_a_cte {
+        let tables = if joins_a_cte {
             None
         } else {
-            super::join_tables(schema, stmt)
-                .ok()
-                .and_then(|tables| super::from_table_filter(stmt, &tables))
+            super::join_tables(schema, stmt).ok()
         };
+        let from_filter = tables
+            .as_deref()
+            .and_then(|tables| super::from_table_filter(stmt, tables));
         let from_plan = planner::plan_select(from_schema, &from_filter);
         let n = ctx.row_count(&from_schema.name)?;
         lines.push(format_scan_line(
@@ -381,26 +382,59 @@ pub(super) fn explain_select_cte(
             n,
         ));
 
-        for join in &stmt.joins {
+        // The most rows the left side can hold, for as long as key reads keep that known.
+        let mut left_rows = match &from_plan {
+            ScanPlan::PkLookup { .. } => Some(1),
+            ScanPlan::PkInList { keys, .. } => Some(keys.len()),
+            _ => None,
+        };
+        let mut combined = tables
+            .as_deref()
+            .map(|tables| super::build_joined_columns(&tables[..1]));
+        for (ji, join) in stmt.joins.iter().enumerate() {
             let inner_lower = join.table.name.to_ascii_lowercase();
             if cte_names
                 .iter()
                 .any(|n| n.eq_ignore_ascii_case(&inner_lower))
             {
                 lines.push(format!("SCAN CTE {inner_lower}"));
-            } else {
-                let inner_schema = schema
-                    .get(&inner_lower)
-                    .ok_or_else(|| SqlError::TableNotFound(join.table.name.clone()))?;
-                let inner_plan = planner::plan_select(inner_schema, &None);
-                let n = ctx.row_count(&inner_schema.name)?;
-                lines.push(format_scan_line(
-                    &inner_lower,
-                    &join.table.alias,
-                    &inner_plan,
-                    inner_schema,
-                    n,
-                ));
+                continue;
+            }
+            let inner_schema = schema
+                .get(&inner_lower)
+                .ok_or_else(|| SqlError::TableNotFound(join.table.name.clone()))?;
+            let n = ctx.row_count(&inner_schema.name)?;
+            let key_fetch = match (tables.as_deref(), combined.as_mut(), left_rows, n) {
+                (Some(tables), Some(combined), Some(left), Some(entries)) => {
+                    super::extend_joined_columns(combined, &tables[ji + 1]);
+                    let outer_col_count = combined.len() - inner_schema.columns.len();
+                    let equi = super::compute_equi_join_meta(join, combined, outer_col_count);
+                    super::key_fetch_pair(join, &equi, inner_schema)
+                        .filter(|_| super::key_fetch_is_cheaper(left, entries))
+                        .map(|pair| {
+                            format!(
+                                "USING PRIMARY KEY ({} = {})",
+                                inner_schema.columns[pair.inner].name, combined[pair.outer].name
+                            )
+                        })
+                }
+                _ => None,
+            };
+            match key_fetch {
+                Some(desc) => {
+                    lines.push(format_read_line(&inner_lower, &join.table.alias, &desc, n))
+                }
+                None => {
+                    left_rows = None;
+                    let inner_plan = planner::plan_select(inner_schema, &None);
+                    lines.push(format_scan_line(
+                        &inner_lower,
+                        &join.table.alias,
+                        &inner_plan,
+                        inner_schema,
+                        n,
+                    ));
+                }
             }
         }
 
@@ -536,14 +570,23 @@ pub(super) fn format_scan_line(
     table_schema: &TableSchema,
     rows: Option<u64>,
 ) -> String {
+    let desc = planner::describe_plan(plan, table_schema);
+    format_read_line(table_name, alias, &desc, rows)
+}
+
+/// A table's line under `desc`, the words for how it is read: none for a full scan.
+fn format_read_line(
+    table_name: &str,
+    alias: &Option<String>,
+    desc: &str,
+    rows: Option<u64>,
+) -> String {
     let alias_part = match alias {
         Some(a) if !a.eq_ignore_ascii_case(table_name) => {
             format!(" AS {}", a.to_ascii_lowercase())
         }
         _ => String::new(),
     };
-
-    let desc = planner::describe_plan(plan, table_schema);
 
     // The count is the table's exact size from the catalog, never an estimate
     // of what the line returns. On a full scan those are the same number, so it

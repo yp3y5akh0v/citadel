@@ -191,6 +191,201 @@ fn a_join_that_keeps_unmatched_right_rows_reads_them_past_an_empty_left_side() {
 }
 
 #[test]
+fn a_small_side_fetches_the_joined_table_by_its_primary_key() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    // Order 8 has no customer; customer 8 is of tier 0, which is no customer's id.
+    for (sql, answers) in [
+        (
+            "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id \
+             WHERE o.id IN (5, 6, 7) AND c.id > MODE - 9",
+            3,
+        ),
+        (
+            "SELECT o.id, c.name FROM orders o LEFT JOIN customers c ON c.id = o.customer_id \
+             WHERE o.id IN (5, 6, 8) AND o.id > MODE - 9",
+            3,
+        ),
+        (
+            "SELECT o.id, d.name FROM orders o JOIN customers c ON c.id = o.customer_id \
+             JOIN customers d ON d.id = c.tier WHERE o.id IN (5, 6, 7) AND d.id > MODE - 9",
+            2,
+        ),
+        (
+            "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id \
+             WHERE o.id = 5 AND c.id > MODE - 9",
+            1,
+        ),
+    ] {
+        for (mode, (rows, scanned)) in in_every_mode(&db, &conn, sql).into_iter().enumerate() {
+            assert_eq!(rows.len(), answers, "mode {mode}: {sql}");
+            assert_eq!(scanned, 0, "mode {mode}: {sql}");
+        }
+    }
+}
+
+#[test]
+fn a_side_too_large_for_key_fetches_scans_the_joined_table() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    // Sixty-four customers: sixteen orders fetch them by key, seventeen read them all.
+    let with_a_customer: Vec<String> = (1..20)
+        .filter(|order| order % 8 != 0)
+        .map(|order| order.to_string())
+        .collect();
+    for (orders, scanned_customers) in [(16, 0), (17, 64)] {
+        let sql = format!(
+            "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id \
+             WHERE o.id IN ({}) AND c.id > MODE - 9",
+            with_a_customer[..orders].join(", ")
+        );
+        for (mode, (rows, scanned)) in in_every_mode(&db, &conn, &sql).into_iter().enumerate() {
+            assert_eq!(rows.len(), orders, "mode {mode}: {sql}");
+            assert_eq!(scanned, scanned_customers, "mode {mode}: {sql}");
+        }
+    }
+    // A join that keeps unmatched right rows needs them all; customers 61 to 64 have no order.
+    for (mode, (rows, scanned)) in in_every_mode(
+        &db,
+        &conn,
+        "SELECT o.id, c.id FROM orders o RIGHT JOIN customers c ON c.id = o.customer_id \
+         WHERE c.id > MODE + 60",
+    )
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(rows.len(), 4 - mode, "mode {mode}");
+        assert_eq!(scanned, (ORDERS + CUSTOMERS) as u64, "mode {mode}");
+    }
+}
+
+#[test]
+fn fetching_by_key_answers_as_reading_the_whole_table_does() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    conn.execute("CREATE TABLE marks (id INTEGER PRIMARY KEY, customer REAL, word TEXT)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO marks VALUES (1, 6.0, '6'), (2, 7.5, 'customer 7'), (3, NULL, NULL), \
+         (4, 6.0, 'Customer 9'), (5, 999.0, 'none'), (6, -0.0, ''), (7, NULL, '2026-01-05')",
+    )
+    .unwrap();
+    // A day for every customer, from the second of January on.
+    conn.execute("CREATE TABLE days (day DATE PRIMARY KEY, n INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO days SELECT DATE '2026-01-01' + id, id FROM customers")
+        .unwrap();
+    // Every customer's name, and the empty one.
+    conn.execute("CREATE TABLE names (name TEXT PRIMARY KEY, n INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO names SELECT name, id FROM customers")
+        .unwrap();
+    conn.execute("INSERT INTO names VALUES ('', 0)").unwrap();
+    conn.execute("CREATE TABLE labels (id INTEGER PRIMARY KEY, word TEXT COLLATE NOCASE)")
+        .unwrap();
+    conn.execute("INSERT INTO labels VALUES (1, 'CUSTOMER 7'), (2, 'customer 9'), (3, NULL)")
+        .unwrap();
+    // Each pair joins once on the key and once on an expression of the same value, which
+    // no key lookup can serve.
+    let pairs = [
+        (
+            "orders o {join} customers c ON c.id = o.customer_id WHERE o.id IN (5, 8, 16, 53)",
+            "orders o {join} customers c ON c.id = o.customer_id + 0 WHERE o.id IN (5, 8, 16, 53)",
+            "o.id, c.id",
+        ),
+        (
+            "marks m {join} customers c ON c.id = m.customer",
+            "marks m {join} customers c ON c.id = m.customer + 0",
+            "m.id, c.id",
+        ),
+        (
+            "marks m {join} customers c ON c.id = m.customer WHERE m.id IN (1, 4, 5, 6)",
+            "marks m {join} customers c ON c.id = m.customer + 0 WHERE m.id IN (1, 4, 5, 6)",
+            "m.id, c.id",
+        ),
+        (
+            "marks m {join} customers c ON m.word = c.id",
+            "marks m {join} customers c ON m.word || '' = c.id",
+            "m.id, c.id",
+        ),
+        (
+            "marks m {join} names k ON k.name = m.word",
+            "marks m {join} names k ON k.name = m.word || ''",
+            "m.id, k.n",
+        ),
+        (
+            "labels l {join} names k ON l.word = k.name",
+            "labels l {join} names k ON l.word = k.name || ''",
+            "l.id, k.n",
+        ),
+        (
+            "labels l {join} names k ON k.name = l.word",
+            "labels l {join} names k ON k.name = l.word || ''",
+            "l.id, k.n",
+        ),
+        // A text equals a day only once it is read as one.
+        (
+            "marks m {join} days d ON d.day = m.word",
+            "marks m {join} days d ON d.day = m.word || ''",
+            "m.id, d.n",
+        ),
+    ];
+    for (begin, prefix) in MODES {
+        for join in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN"] {
+            for (keyed, computed, columns) in pairs {
+                if let Some(begin) = begin {
+                    conn.execute(begin).unwrap();
+                }
+                let [keyed, computed] = [keyed, computed].map(|from| {
+                    outcome(
+                        &conn,
+                        &format!(
+                            "{prefix}SELECT {columns} FROM {} ORDER BY 1, 2",
+                            from.replace("{join}", join)
+                        ),
+                    )
+                });
+                if begin.is_some() {
+                    conn.execute("ROLLBACK").unwrap();
+                }
+                assert_eq!(keyed, computed, "{begin:?} {prefix}: {join} of {columns}");
+                assert!(keyed.is_ok(), "{join} of {columns}: {keyed:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_key_fetch_reads_what_its_own_transaction_wrote() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO customers VALUES (100, 'written here', 0)")
+        .unwrap();
+    conn.execute("INSERT INTO orders VALUES (2000, 100, 1, DATE '2026-01-02')")
+        .unwrap();
+    let rows = conn
+        .query(
+            "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id \
+             WHERE o.id = 2000",
+        )
+        .unwrap()
+        .rows;
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::Integer(2000),
+            Value::Text("written here".into())
+        ]]
+    );
+}
+
+#[test]
 fn conditions_on_the_first_table_answer_as_they_do_after_the_join() {
     let db = database();
     let conn = Connection::open(&db).unwrap();
@@ -445,27 +640,74 @@ fn first_table_conditions_read_generated_and_defaulted_columns() {
 }
 
 #[test]
-fn explain_shows_how_a_join_reads_its_first_table() {
+fn explain_shows_how_a_join_reads_its_tables() {
     let db = database();
     let conn = Connection::open(&db).unwrap();
     setup(&conn);
-    let first_line = |condition: &str| {
-        let plan = conn
-            .query(&format!(
-                "EXPLAIN SELECT o.id, c.name FROM orders o \
-                 JOIN customers c ON c.id = o.customer_id WHERE {condition}"
-            ))
-            .unwrap()
-            .rows;
-        match &plan[0][0] {
+    let plan = |join: &str, condition: &str| -> Vec<String> {
+        conn.query(&format!(
+            "EXPLAIN SELECT o.id, c.name FROM orders o {join} WHERE {condition}"
+        ))
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| match &row[0] {
             Value::Text(line) => line.to_string(),
             other => panic!("expected a plan line, got {other:?}"),
-        }
+        })
+        .collect()
     };
+    let customers = "JOIN customers c ON c.id = o.customer_id";
+    let scanned = [
+        "SCAN TABLE orders AS o rows=512",
+        "SCAN TABLE customers AS c rows=64",
+        "NESTED LOOP",
+    ];
     assert_eq!(
-        first_line("o.id IN (6, 5)"),
-        "SEARCH TABLE orders AS o USING PRIMARY KEY LIST (id IN (5, 6)) of 512 rows"
+        plan(customers, "o.id IN (6, 5)"),
+        [
+            "SEARCH TABLE orders AS o USING PRIMARY KEY LIST (id IN (5, 6)) of 512 rows",
+            "SEARCH TABLE customers AS c USING PRIMARY KEY (id = o.customer_id) of 64 rows",
+            "NESTED LOOP",
+        ]
     );
-    assert_eq!(first_line("o.total = 3"), "SCAN TABLE orders AS o rows=512");
-    assert_eq!(first_line("c.id = 6"), "SCAN TABLE orders AS o rows=512");
+    assert_eq!(
+        plan(
+            "JOIN customers c ON c.id = o.customer_id JOIN customers d ON d.id = c.tier",
+            "o.id = 5"
+        ),
+        [
+            "SEARCH TABLE orders AS o USING PRIMARY KEY (id = 5) of 512 rows",
+            "SEARCH TABLE customers AS c USING PRIMARY KEY (id = o.customer_id) of 64 rows",
+            "SEARCH TABLE customers AS d USING PRIMARY KEY (id = c.tier) of 64 rows",
+            "NESTED LOOP",
+        ]
+    );
+    // Seventeen listed orders are too many for sixty-four customers, a tier is no key, and
+    // neither condition below tells how many orders remain.
+    assert_eq!(
+        plan(
+            customers,
+            "o.id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17)"
+        )[1..],
+        scanned[1..]
+    );
+    assert_eq!(
+        plan("JOIN customers c ON c.tier = o.total", "o.id = 5")[1..],
+        scanned[1..]
+    );
+    // After a table read in full the left side's size is not known again.
+    assert_eq!(
+        plan(
+            "JOIN customers c ON c.tier = o.total JOIN customers d ON d.id = c.id",
+            "o.id = 5"
+        )[1..],
+        [
+            "SCAN TABLE customers AS c rows=64",
+            "SCAN TABLE customers AS d rows=64",
+            "NESTED LOOP",
+        ]
+    );
+    assert_eq!(plan(customers, "o.total = 3"), scanned);
+    assert_eq!(plan(customers, "c.id = 6"), scanned);
 }

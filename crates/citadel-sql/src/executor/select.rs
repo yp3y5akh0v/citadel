@@ -5984,26 +5984,55 @@ fn execute_cached_join_with_read(
         return process_select(outer_rows, SelectCtx::new(&columns, sel, cancel));
     }
 
-    let cached: Arc<CachedJoin> = {
-        let mut slot = cache.write();
-        match slot.as_ref() {
-            Some(c) if c.cached_gen == snapshot_gen => Arc::clone(c),
-            _ => {
-                let inner = build_inner_data(rtx, plan)?;
-                let probes = inner
-                    .iter()
-                    .zip(&plan.step_equi)
-                    .map(|(rows, equi)| super::join::build_probe_index(rows, equi, cancel))
-                    .collect::<Result<Vec<_>>>()?;
-                let arc = Arc::new(CachedJoin {
-                    cached_gen: snapshot_gen,
-                    inner_per_table: inner,
-                    probes,
-                });
-                if arc.cell_count() <= JOIN_CACHE_MAX_CELLS {
-                    *slot = Some(Arc::clone(&arc));
+    let warm = cache
+        .read()
+        .as_ref()
+        .filter(|cached| cached.cached_gen == snapshot_gen)
+        .map(Arc::clone);
+    let cached: Arc<CachedJoin> = match warm {
+        Some(cached) => cached,
+        None => {
+            // A few key lookups cost less than the scans that would fill the cache.
+            let by_key = super::join::fetches_by_key(
+                rtx,
+                &sel.joins[0],
+                &plan.step_equi[0],
+                all_refs[1].1,
+                outer_rows.len(),
+            )?
+            .is_some();
+            if by_key {
+                let (rows, columns) = super::join::join_steps(
+                    rtx,
+                    sel,
+                    &all_refs,
+                    outer_rows,
+                    in_key_order,
+                    Some(&plan.needed_per_table),
+                    plan.output_combined.as_deref(),
+                )?;
+                return process_select(rows, SelectCtx::new(&columns, sel, cancel));
+            }
+            let mut slot = cache.write();
+            match slot.as_ref() {
+                Some(c) if c.cached_gen == snapshot_gen => Arc::clone(c),
+                _ => {
+                    let inner = build_inner_data(rtx, plan)?;
+                    let probes = inner
+                        .iter()
+                        .zip(&plan.step_equi)
+                        .map(|(rows, equi)| super::join::build_probe_index(rows, equi, cancel))
+                        .collect::<Result<Vec<_>>>()?;
+                    let arc = Arc::new(CachedJoin {
+                        cached_gen: snapshot_gen,
+                        inner_per_table: inner,
+                        probes,
+                    });
+                    if arc.cell_count() <= JOIN_CACHE_MAX_CELLS {
+                        *slot = Some(Arc::clone(&arc));
+                    }
+                    arc
                 }
-                arc
             }
         }
     };

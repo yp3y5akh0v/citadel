@@ -515,23 +515,21 @@ impl SelectScanDecodePlan {
             .map(|output| Self { output, predicate }))
     }
 
-    /// A plan for rows that pass `filter` and keep only the `needed` columns.
-    pub(super) fn filtered(
+    /// A plan for rows that keep only the `needed` columns, read through `filter` when a
+    /// read has one.
+    pub(super) fn partial(
         schema: &TableSchema,
         needed: &[usize],
-        filter: &Expr,
+        filter: Option<&Expr>,
         cancel: Option<&citadel::CancelToken>,
     ) -> Result<Self> {
-        let input = PartialDecodeCtx::new_with_cancel(
-            schema,
-            &referenced_columns(filter, &schema.columns),
-            cancel,
-        )?;
-        let remaining = PartialDecodeCtx::new(schema, needed).remaining_after(&input);
-        Ok(Self {
-            output: PartialDecodeCtx::new(schema, needed),
-            predicate: Some(PredicateDecode { input, remaining }),
-        })
+        let output = PartialDecodeCtx::new_with_cancel(schema, needed, cancel)?;
+        let predicate = filter.map(|filter| {
+            let input = PartialDecodeCtx::new(schema, &referenced_columns(filter, &schema.columns));
+            let remaining = PartialDecodeCtx::new(schema, needed).remaining_after(&input);
+            PredicateDecode { input, remaining }
+        });
+        Ok(Self { output, predicate })
     }
 
     pub(super) fn bind<'a>(
