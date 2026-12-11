@@ -528,7 +528,7 @@ fn exec_correlated_join_with_read(
         // Load source rows before a lazy ON query borrows the same reader.
         return exec_join_sources_with_read(rtx, schema, &stmt, ctes, ctes).map(Some);
     }
-    let (rows, columns) = super::join_rows_with_read(rtx, &stmt, &tables, None)?;
+    let (rows, columns) = super::join_rows(rtx, &stmt, &tables, None)?;
     let row_width = columns.len();
     finish_captured_select(
         schema,

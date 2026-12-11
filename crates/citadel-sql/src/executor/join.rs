@@ -1452,30 +1452,79 @@ pub(super) fn exec_select_join_with_read(
     let cancel = rtx.cancel_token().cloned();
     let all_tables = join_tables(schema, stmt)?;
     let plan = compute_join_needed_columns(stmt, &all_tables);
-    let (rows, columns) = join_rows_with_read(rtx, stmt, &all_tables, plan)?;
+    let (rows, columns) = join_rows(rtx, stmt, &all_tables, plan)?;
     super::process_select(rows, super::SelectCtx::new(&columns, stmt, cancel.as_ref()))
+}
+
+/// What a join reads its base tables through: a read view or a write transaction.
+pub(super) trait JoinRead {
+    /// Clone the operation token so the join can poll it between its reads.
+    fn join_cancel_token(&self) -> Option<citadel::CancelToken>;
+    /// Every row of a table, decoded in full or only in the `needed` columns.
+    fn join_table_rows(
+        &mut self,
+        schema: &TableSchema,
+        needed: Option<&[usize]>,
+    ) -> Result<Vec<Vec<Value>>>;
+}
+
+impl JoinRead for ReadView<'_, '_> {
+    fn join_cancel_token(&self) -> Option<citadel::CancelToken> {
+        self.cancel_token().cloned()
+    }
+
+    fn join_table_rows(
+        &mut self,
+        schema: &TableSchema,
+        needed: Option<&[usize]>,
+    ) -> Result<Vec<Vec<Value>>> {
+        match needed {
+            Some(needed) => collect_rows_partial(self, schema, needed),
+            None => collect_all_rows_raw(self, schema),
+        }
+    }
+}
+
+impl JoinRead for citadel_txn::write_txn::WriteTxn<'_> {
+    fn join_cancel_token(&self) -> Option<citadel::CancelToken> {
+        self.cancel_token().cloned()
+    }
+
+    fn join_table_rows(
+        &mut self,
+        schema: &TableSchema,
+        needed: Option<&[usize]>,
+    ) -> Result<Vec<Vec<Value>>> {
+        match needed {
+            Some(needed) => collect_rows_partial_write(self, schema, needed),
+            None => collect_all_rows_write(self, schema),
+        }
+    }
 }
 
 /// The joined rows with the columns that describe them. A plan limits the
 /// decoded columns to the ones the statement reads.
-pub(super) fn join_rows_with_read(
-    rtx: &mut ReadView<'_, '_>,
+pub(super) fn join_rows(
+    txn: &mut impl JoinRead,
     stmt: &SelectStmt,
     all_tables: &[(String, &TableSchema)],
     plan: Option<JoinColumnPlan>,
 ) -> Result<(Vec<Vec<Value>>, Vec<ColumnDef>)> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.join_cancel_token();
     let cancel = cancel.as_ref();
     let from_schema = all_tables[0].1;
     let (needed_per_table, output_combined) = match plan {
         Some(plan) => (Some(plan.per_table), Some(plan.output_combined)),
         None => (None, None),
     };
-
-    let mut outer_rows = match &needed_per_table {
-        Some(n) if !n.is_empty() => collect_rows_partial(rtx, from_schema, &n[0])?,
-        _ => collect_all_rows_raw(rtx, from_schema)?,
+    let needed = |table: usize| {
+        needed_per_table
+            .as_ref()
+            .and_then(|per_table| per_table.get(table))
+            .map(Vec::as_slice)
     };
+
+    let mut outer_rows = txn.join_table_rows(from_schema, needed(0))?;
 
     let mut cur_outer_pk_col: Option<usize> = if from_schema.primary_key_columns.len() == 1 {
         Some(from_schema.primary_key_columns[0] as usize)
@@ -1487,10 +1536,7 @@ pub(super) fn join_rows_with_read(
     let mut combined_cols: Vec<ColumnDef> = build_joined_columns(&all_tables[..1]);
     for (ji, join) in stmt.joins.iter().enumerate() {
         let inner_schema = all_tables[ji + 1].1;
-        let mut inner_rows = match &needed_per_table {
-            Some(n) if ji + 1 < n.len() => collect_rows_partial(rtx, inner_schema, &n[ji + 1])?,
-            _ => collect_all_rows_raw(rtx, inner_schema)?,
-        };
+        let mut inner_rows = txn.join_table_rows(inner_schema, needed(ji + 1))?;
 
         extend_joined_columns(&mut combined_cols, &all_tables[ji + 1]);
 
@@ -1547,93 +1593,8 @@ pub(super) fn exec_select_join_in_txn(
     let cancel = wtx.cancel_token().cloned();
     let all_tables = join_tables(schema, stmt)?;
     let plan = compute_join_needed_columns(stmt, &all_tables);
-    let (rows, columns) = join_rows_in_txn(wtx, stmt, &all_tables, plan)?;
+    let (rows, columns) = join_rows(wtx, stmt, &all_tables, plan)?;
     super::process_select(rows, super::SelectCtx::new(&columns, stmt, cancel.as_ref()))
-}
-
-/// The joined rows with the columns that describe them. A plan limits the
-/// decoded columns to the ones the statement reads.
-pub(super) fn join_rows_in_txn(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    stmt: &SelectStmt,
-    all_tables: &[(String, &TableSchema)],
-    plan: Option<JoinColumnPlan>,
-) -> Result<(Vec<Vec<Value>>, Vec<ColumnDef>)> {
-    let cancel = wtx.cancel_token().cloned();
-    let cancel = cancel.as_ref();
-    let from_schema = all_tables[0].1;
-    let (needed_per_table, output_combined) = match plan {
-        Some(plan) => (Some(plan.per_table), Some(plan.output_combined)),
-        None => (None, None),
-    };
-
-    let mut outer_rows = match &needed_per_table {
-        Some(n) if !n.is_empty() => collect_rows_partial_write(wtx, from_schema, &n[0])?,
-        _ => collect_all_rows_write(wtx, from_schema)?,
-    };
-
-    let mut cur_outer_pk_col: Option<usize> = if from_schema.primary_key_columns.len() == 1 {
-        Some(from_schema.primary_key_columns[0] as usize)
-    } else {
-        None
-    };
-
-    let num_joins = stmt.joins.len();
-    let mut combined_cols: Vec<ColumnDef> = build_joined_columns(&all_tables[..1]);
-    for (ji, join) in stmt.joins.iter().enumerate() {
-        let inner_schema = all_tables[ji + 1].1;
-        let mut inner_rows = match &needed_per_table {
-            Some(n) if ji + 1 < n.len() => {
-                collect_rows_partial_write(wtx, inner_schema, &n[ji + 1])?
-            }
-            _ => collect_all_rows_write(wtx, inner_schema)?,
-        };
-
-        extend_joined_columns(&mut combined_cols, &all_tables[ji + 1]);
-
-        let outer_col_count = if outer_rows.is_empty() {
-            all_tables[..ji + 1]
-                .iter()
-                .map(|(_, s)| s.columns.len())
-                .sum()
-        } else {
-            outer_rows[0].len()
-        };
-        let inner_col_count = inner_schema.columns.len();
-
-        let is_last = ji == num_joins - 1;
-        let proj = if is_last {
-            output_combined
-                .as_ref()
-                .map(|oc| build_combine_projection(oc, outer_col_count))
-        } else {
-            None
-        };
-
-        let equi = compute_equi_join_meta(join, &combined_cols, outer_col_count);
-        outer_rows = exec_join_step(
-            outer_rows,
-            &mut inner_rows,
-            join,
-            &combined_cols,
-            outer_col_count,
-            inner_col_count,
-            cur_outer_pk_col,
-            proj.as_ref(),
-            &equi,
-            cancel,
-            None,
-        )?;
-        cur_outer_pk_col = None;
-    }
-
-    if let Some(ref oc) = output_combined {
-        let actual_width = outer_rows.first().map_or(0, |r| r.len());
-        if actual_width == oc.len() {
-            return Ok((outer_rows, build_projected_columns(&combined_cols, oc)));
-        }
-    }
-    Ok((outer_rows, combined_cols))
 }
 
 #[allow(clippy::too_many_arguments)]

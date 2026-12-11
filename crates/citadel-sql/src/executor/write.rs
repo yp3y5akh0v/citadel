@@ -1720,7 +1720,7 @@ fn exec_correlated_join_in_txn(
         // Load source rows before a lazy ON query borrows the same writer.
         return exec_join_sources_in_txn(wtx, schema, &stmt, ctes, ctes).map(Some);
     }
-    let (rows, columns) = super::join_rows_in_txn(wtx, &stmt, &tables, None)?;
+    let (rows, columns) = super::join_rows(wtx, &stmt, &tables, None)?;
     let row_width = columns.len();
     finish_captured_select(
         schema,
