@@ -13,10 +13,10 @@ use citadel_mem::{
 use citadel_membench::benchmarks::locomo::config::{RunConfig, RunMode};
 use citadel_membench::core::retrieval::{baseline_recall, validate_embeddings};
 use citadel_membench::{
-    aggregate, ingest_sample, provenance, run_sample_observed, turn_content, Category,
+    aggregate, ingest_sample, provenance, run_sample_observed, turn_content, Category, QaSample,
     QuestionEvent, QuestionResult, Sample,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Reader generates answers, judge scores them (distinct roles, may differ).
 /// Override via CITADEL_LOCOMO_READER_MODEL / CITADEL_LOCOMO_JUDGE_MODEL; both
@@ -348,10 +348,16 @@ fn run_retrieval_diag(
         importance: 0.0,
     };
 
-    let mut acc: Vec<BTreeMap<&str, Tally>> = mode_names.iter().map(|_| BTreeMap::new()).collect();
+    let mut acc: Vec<BTreeMap<&str, DiagnosticTally>> =
+        mode_names.iter().map(|_| BTreeMap::new()).collect();
+    let mut coverage = AnnotationCoverage::default();
+    let questions: Vec<_> = samples
+        .iter()
+        .map(|s| coverage.scored_questions(s))
+        .collect();
 
     // Pass 1: A/B/C/C-asof, with NO reranker attached (so C is pure fusion).
-    for s in samples {
+    for (s, scored_qa) in samples.iter().zip(&questions) {
         citadel_membench::create_bench_region(eng, &s.sample_id, Arc::clone(&embedder))?;
         ingest_sample(eng, &s.sample_id, s)?;
         let as_of = s.as_of_micros();
@@ -367,13 +373,17 @@ fn run_retrieval_diag(
         // Embed every scored question once in a single batch (GPU-efficient) on
         // the query side (asymmetric models prefix here), then reuse the vector
         // across modes via by_embedding so no recall re-embeds the query.
-        let scored_qa: Vec<_> = s.qa.iter().filter(|qa| qa.has_scored_evidence()).collect();
-        let q_texts: Vec<&str> = scored_qa.iter().map(|qa| qa.question.as_str()).collect();
+        let q_texts: Vec<&str> = scored_qa
+            .iter()
+            .map(|(qa, _)| qa.question.as_str())
+            .collect();
         let q_embs = embedder.embed_queries(&q_texts)?;
         validate_embeddings(&q_embs, q_texts.len(), embedder.dim())?;
 
-        for (qi, &qa) in scored_qa.iter().enumerate() {
-            let label = qa.category.label();
+        for (qi, &(qa, resolved)) in scored_qa.iter().enumerate() {
+            let mut tally = |layer: usize, ranked: &[&str]| {
+                record(&mut acc[layer], qa, ranked, ks, resolved);
+            };
             let q_emb = &q_embs[qi];
 
             // A: exact cosine over the same embeddings the index holds.
@@ -384,7 +394,7 @@ fn run_retrieval_diag(
                 .collect();
             scored.sort_by(|a, b| b.0.total_cmp(&a.0));
             let a_ranked: Vec<&str> = scored.iter().map(|(_, d)| *d).collect();
-            record(&mut acc[0], label, &a_ranked, &qa.evidence, ks);
+            tally(0, &a_ranked);
 
             // B: semantic-only recall (reuse the embedding; keyword inert
             // here).
@@ -394,19 +404,19 @@ fn run_retrieval_diag(
                     .with_text(qa.question.as_str())
                     .with_weights(semantic_only),
             )?;
-            record(&mut acc[1], label, &hit_dia_ids(&b), &qa.evidence, ks);
+            tally(1, &hit_dia_ids(&b));
 
             // C: default fusion (reuse the embedding; text drives the keyword
             // signal).
             let c_query =
                 RecallQuery::by_embedding(q_emb.clone(), top_k).with_text(qa.question.as_str());
             let c = baseline_recall(eng, &s.sample_id, c_query.clone())?;
-            record(&mut acc[2], label, &hit_dia_ids(&c), &qa.evidence, ks);
+            tally(2, &hit_dia_ids(&c));
 
             // C-asof: identical query graded as of the conversation's end.
             if let Some(t) = as_of {
                 let ca = baseline_recall(eng, &s.sample_id, c_query.with_as_of(t))?;
-                record(&mut acc[3], label, &hit_dia_ids(&ca), &qa.evidence, ks);
+                tally(3, &hit_dia_ids(&ca));
             }
         }
     }
@@ -415,32 +425,22 @@ fn run_retrieval_diag(
     // fusion.
     if let Some(ce) = &reranker {
         eng.set_reranker(ce.clone(), strategy);
-        for s in samples {
+        for (s, scored_qa) in samples.iter().zip(&questions) {
             let as_of = s.as_of_micros();
-            let scored_qa: Vec<_> = s.qa.iter().filter(|qa| qa.has_scored_evidence()).collect();
-            let q_texts: Vec<&str> = scored_qa.iter().map(|qa| qa.question.as_str()).collect();
+            let q_texts: Vec<&str> = scored_qa
+                .iter()
+                .map(|(qa, _)| qa.question.as_str())
+                .collect();
             let q_embs = embedder.embed_queries(&q_texts)?;
             validate_embeddings(&q_embs, q_texts.len(), embedder.dim())?;
-            for (qi, &qa) in scored_qa.iter().enumerate() {
+            for (qi, &(qa, resolved)) in scored_qa.iter().enumerate() {
                 let d_query = RecallQuery::by_embedding(q_embs[qi].clone(), top_k)
                     .with_text(qa.question.as_str());
                 let d = baseline_recall(eng, &s.sample_id, d_query.clone())?;
-                record(
-                    &mut acc[4],
-                    qa.category.label(),
-                    &hit_dia_ids(&d),
-                    &qa.evidence,
-                    ks,
-                );
+                record(&mut acc[4], qa, &hit_dia_ids(&d), ks, resolved);
                 if let Some(t) = as_of {
                     let da = baseline_recall(eng, &s.sample_id, d_query.with_as_of(t))?;
-                    record(
-                        &mut acc[5],
-                        qa.category.label(),
-                        &hit_dia_ids(&da),
-                        &qa.evidence,
-                        ks,
-                    );
+                    record(&mut acc[5], qa, &hit_dia_ids(&da), ks, resolved);
                 }
             }
         }
@@ -449,23 +449,24 @@ fn run_retrieval_diag(
         "\n=== layered retrieval diagnostic: evidence recall@{}/{}/{} as any%/all% ===",
         ks[0], ks[1], ks[2]
     );
+    eprintln!(
+        "Annotation coverage for scorable non-adversarial questions: {} fully resolvable, {} with unresolved IDs, {} with no evidence. Raw recall includes every nonempty annotation.",
+        coverage.resolved, coverage.unresolved, coverage.empty
+    );
     for (mi, name) in mode_names.iter().enumerate() {
         if mi >= 4 && reranker.is_none() {
             continue;
         }
         eprintln!("\n[{name}]");
-        let mut tot = Tally::default();
+        let mut tot = DiagnosticTally::default();
         for label in labels {
             if let Some(t) = acc[mi].get(label) {
-                eprintln!("  {label:>12} (n={:>4}): {}", t.n, t.cells(ks));
-                for ki in 0..ks.len() {
-                    tot.any[ki] += t.any[ki];
-                    tot.all[ki] += t.all[ki];
-                }
-                tot.n += t.n;
+                t.print(label, ks);
+                tot.raw.add(&t.raw);
+                tot.resolved.add(&t.resolved);
             }
         }
-        eprintln!("  {:>12} (n={:>4}): {}", "OVERALL", tot.n, tot.cells(ks));
+        tot.print("OVERALL", ks);
     }
     Ok(())
 }
@@ -843,6 +844,14 @@ struct Tally {
 }
 
 impl Tally {
+    fn add(&mut self, other: &Self) {
+        self.n += other.n;
+        for i in 0..self.any.len() {
+            self.any[i] += other.any[i];
+            self.all[i] += other.all[i];
+        }
+    }
+
     /// Count whether any / every gold evidence dia_id lands in the top-{ks}.
     fn record(&mut self, ranked: &[&str], evidence: &[String], ks: [usize; 3]) {
         self.n += 1;
@@ -880,15 +889,77 @@ impl Tally {
     }
 }
 
-/// Record into the per-category tally for `label`.
+#[derive(Default)]
+struct AnnotationCoverage {
+    empty: usize,
+    unresolved: usize,
+    resolved: usize,
+}
+
+impl AnnotationCoverage {
+    /// Use exact IDs from this conversation. An unknown ID cannot be recovered by retrieval.
+    fn scored_questions<'a>(&mut self, sample: &'a Sample) -> Vec<(&'a QaSample, bool)> {
+        let turn_ids: FxHashSet<_> = sample.turns.iter().map(|t| t.dia_id.as_str()).collect();
+        let mut scored = Vec::new();
+        for qa in &sample.qa {
+            if !qa.category.is_scored() || !qa.is_scorable() {
+                continue;
+            }
+            if qa.evidence.is_empty() {
+                self.empty += 1;
+                continue;
+            }
+            let resolved = qa.evidence.iter().all(|id| turn_ids.contains(id.as_str()));
+            if resolved {
+                self.resolved += 1;
+            } else {
+                self.unresolved += 1;
+            }
+            scored.push((qa, resolved));
+        }
+        scored
+    }
+}
+
+#[derive(Default)]
+struct DiagnosticTally {
+    raw: Tally,
+    resolved: Tally,
+}
+
+impl DiagnosticTally {
+    fn print(&self, label: &str, ks: [usize; 3]) {
+        eprintln!(
+            "  {label:>12} (n={:>4}): {}",
+            self.raw.n,
+            self.raw.cells(ks)
+        );
+        if self.resolved.n == 0 {
+            eprintln!("               fully resolvable (n=0): unavailable");
+        } else {
+            eprintln!(
+                "               fully resolvable (n={}): {}",
+                self.resolved.n,
+                self.resolved.cells(ks)
+            );
+        }
+    }
+}
+
 fn record(
-    acc: &mut BTreeMap<&str, Tally>,
-    label: &'static str,
+    acc: &mut BTreeMap<&str, DiagnosticTally>,
+    qa: &QaSample,
     ranked: &[&str],
-    evidence: &[String],
     ks: [usize; 3],
+    resolved: bool,
 ) {
-    acc.entry(label).or_default().record(ranked, evidence, ks);
+    let mut one = Tally::default();
+    one.record(ranked, &qa.evidence, ks);
+    let bucket = acc.entry(qa.category.label()).or_default();
+    bucket.raw.add(&one);
+    if resolved {
+        bucket.resolved.add(&one);
+    }
 }
 
 fn hit_dia_ids(hits: &[AtomHit]) -> Vec<&str> {
@@ -968,6 +1039,46 @@ fn print_summary(report: &citadel_membench::BenchReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retrieval_counts_raw_and_resolvable_annotations_against_the_same_ranking() {
+        let samples = citadel_membench::parse_root(&serde_json::json!([{
+            "sample_id": "left", "conversation": {"session_1": [
+                {"speaker":"A","text":"one","dia_id":"D1:1"},
+                {"speaker":"A","text":"two","dia_id":"D1:2"}
+            ]}, "qa": [
+                {"question":"a","answer":"x","category":1,"evidence":["D1:1","D1:1"]},
+                {"question":"b","answer":"x","category":1,"evidence":["D1:1","foreign"]},
+                {"question":"c","answer":"x","category":1,"evidence":["D1:1; D1:2"]},
+                {"question":"d","answer":"x","category":1},
+                {"question":"e","category":1,"evidence":["D1:1"]},
+                {"question":"f","answer":"x","category":5,"evidence":["D1:1"]}
+            ]
+        }, {
+            "sample_id":"right","conversation":{"session_1":[{"speaker":"B","text":"other","dia_id":"foreign"}]},
+            "qa":[]
+        }])).unwrap();
+        let mut coverage = AnnotationCoverage::default();
+        let mut tally = BTreeMap::new();
+        for sample in &samples {
+            for (qa, resolved) in coverage.scored_questions(sample) {
+                record(&mut tally, qa, &["D1:1", "D1:2"], [1, 2, 3], resolved);
+            }
+        }
+        assert_eq!(
+            (coverage.empty, coverage.unresolved, coverage.resolved),
+            (1, 2, 1)
+        );
+        let data = &tally["multi_hop"];
+        assert_eq!(
+            (data.raw.n, data.raw.any, data.raw.all),
+            (3, [2; 3], [1; 3])
+        );
+        assert_eq!(
+            (data.resolved.n, data.resolved.any, data.resolved.all),
+            (1, [1; 3], [1; 3])
+        );
+    }
 
     #[test]
     fn exact_cosine_stays_finite_for_large_finite_vectors() {
