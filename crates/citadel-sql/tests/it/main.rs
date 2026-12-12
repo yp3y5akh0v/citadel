@@ -27,6 +27,7 @@ mod concurrency_torture;
 mod conditional_join_subqueries;
 mod conditional_subqueries;
 mod conditional_update_refresh;
+mod constant_bounds;
 mod constraint_torture;
 mod constraints;
 mod correlated;

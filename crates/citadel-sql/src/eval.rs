@@ -851,7 +851,9 @@ pub(crate) fn collation_of(expr: &Expr) -> Option<Collation> {
     }
 }
 
-fn bound_column_operand(expr: &Expr) -> bool {
+/// Whether `expr` is a value read from a column, alone or under a cast: such an operand
+/// brings the column's collation to a comparison.
+pub(crate) fn bound_column_operand(expr: &Expr) -> bool {
     match expr {
         Expr::InputRef {
             collation: Some(_), ..

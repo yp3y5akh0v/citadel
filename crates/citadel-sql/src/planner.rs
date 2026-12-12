@@ -1,6 +1,10 @@
 //! Query planner: chooses between seq scan, PK lookup, or index scan.
 
 use crate::encoding::encode_composite_key;
+use crate::eval::{
+    bound_column_operand, collation_of, compile_collation, eval_expr, is_statement_constant,
+    resolve_scoped_param, ColumnMap, EvalCtx,
+};
 use crate::parser::{BinOp, Expr};
 use crate::types::{
     Collation, DataType, IndexDef, IndexKey, IndexKind, InvertedKind, TableSchema, Value,
@@ -244,20 +248,27 @@ fn resolve_column_name(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// The value of an expression that is one value for the whole statement and compares as
+/// that value alone would.
 pub(crate) fn resolve_literal(expr: &Expr) -> Option<Value> {
     match expr {
-        Expr::Literal(v) => Some(v.clone()),
-        // A bound text brings the collation of the column it was read from; any other bound
-        // value compares as the literal it equals.
-        Expr::BoundColumn { value, .. } if !matches!(value, Value::Text(_)) => Some(value.clone()),
-        Expr::Parameter(n) => crate::eval::resolve_scoped_param(*n).ok(),
-        Expr::Function { .. } | Expr::Cast { .. } if crate::eval::is_statement_constant(expr) => {
-            let col_map = crate::eval::ColumnMap::new(&[]);
-            let ctx = crate::eval::EvalCtx::new(&col_map, &[]);
-            crate::eval::eval_expr(expr, &ctx).ok()
-        }
-        _ => None,
+        Expr::Literal(value) => Some(value.clone()),
+        Expr::Parameter(n) => resolve_scoped_param(*n).ok(),
+        computed => constant_value(computed),
     }
+}
+
+/// What a constant expression evaluates to. An expression that names a collation has no
+/// such value, and neither has a text read from a column, which brings the column's
+/// collation: both compare differently from the bare value.
+fn constant_value(expr: &Expr) -> Option<Value> {
+    if !is_statement_constant(expr) || collation_of(expr).is_some() {
+        return None;
+    }
+    let no_columns = ColumnMap::new(&[]);
+    let value = eval_expr(expr, &EvalCtx::new(&no_columns, &[])).ok()?;
+    let collated = matches!(value, Value::Text(_)) && bound_column_operand(expr);
+    (!collated).then_some(value)
 }
 
 fn extract_simple_predicate(expr: &Expr, schema: &TableSchema) -> Option<SimplePredicate> {
@@ -1021,8 +1032,8 @@ fn try_expr_index_scan(
         return None;
     }
     let key_type = expression_key_type(key_expr)?;
-    let structural_match = matches!(key_type, DataType::Integer | DataType::Real)
-        || crate::eval::collation_of(key_expr).is_some();
+    let structural_match =
+        matches!(key_type, DataType::Integer | DataType::Real) || collation_of(key_expr).is_some();
     let canonical_key = canonicalize(key_expr);
 
     let mut matched: Option<Value> = None;
@@ -1038,8 +1049,7 @@ fn try_expr_index_scan(
                 | (other, value @ (Expr::Literal(_) | Expr::Parameter(_))) => (other, value),
                 _ => continue,
             };
-            let matches_key = if structural_match || crate::eval::collation_of(expr_side).is_some()
-            {
+            let matches_key = if structural_match || collation_of(expr_side).is_some() {
                 // Operand order can select the inherited collation.
                 expr_structurally_eq(expr_side, key_expr)
             } else {
@@ -1051,8 +1061,7 @@ fn try_expr_index_scan(
                 let (_, value) = index_key_bound(key_type, collation, BinOp::Eq, &literal)?;
                 if matches!(value, Value::Text(_)) {
                     let comparison =
-                        crate::eval::compile_collation(left, right, schema.column_map())
-                            .unwrap_or_default();
+                        compile_collation(left, right, schema.column_map()).unwrap_or_default();
                     if comparison != collation {
                         continue;
                     }
