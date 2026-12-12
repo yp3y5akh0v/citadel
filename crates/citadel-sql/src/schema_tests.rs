@@ -147,6 +147,41 @@ fn bump_generation_past_is_strictly_greater() {
 }
 
 #[test]
+fn each_trigger_sql_is_parsed_once_in_a_generation() {
+    let s = SchemaManager::empty();
+    let body = s.trigger_body("DELETE FROM audit").unwrap();
+    assert!(Arc::ptr_eq(
+        &body,
+        &s.trigger_body("DELETE FROM audit").unwrap()
+    ));
+    assert!(!Arc::ptr_eq(
+        &body,
+        &s.trigger_body("DELETE FROM other").unwrap()
+    ));
+    let condition = s.trigger_condition("new.id > 1").unwrap();
+    assert!(Arc::ptr_eq(
+        &condition,
+        &s.trigger_condition("new.id > 1").unwrap()
+    ));
+    assert!(!Arc::ptr_eq(
+        &condition,
+        &s.trigger_condition("new.id > 2").unwrap()
+    ));
+}
+
+#[test]
+fn a_new_generation_drops_the_trigger_sql_parsed_before_it() {
+    let mut s = SchemaManager::empty();
+    s.trigger_body("DELETE FROM audit").unwrap();
+    s.trigger_condition("new.id > 1").unwrap();
+    s.register_trigger(sample_trigger("t", "x"));
+    s.trigger_body("DELETE FROM other").unwrap();
+    s.trigger_condition("new.id > 2").unwrap();
+    assert_eq!(s.trigger_bodies.borrow().parsed.len(), 1);
+    assert_eq!(s.trigger_conditions.borrow().parsed.len(), 1);
+}
+
+#[test]
 fn own_commit_binding_keeps_exact_generation_and_external_ddl_is_admitted() {
     use crate::connection::Connection;
     use crate::types::Value;

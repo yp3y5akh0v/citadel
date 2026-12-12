@@ -138,6 +138,7 @@ mod topk_filtered;
 mod topk_limits;
 mod topk_scan;
 mod transactions;
+mod trigger_bodies;
 mod trigger_rows;
 mod trigger_when_validation;
 mod triggers;

@@ -175,7 +175,7 @@ fn validate_trigger_shape(stmt: &CreateTriggerStmt, schema: &SchemaManager) -> R
     }
 
     // Public AST callers can supply the expression and persisted SQL separately.
-    // Validate both: trigger execution reparses the stored SQL when it fires.
+    // Validate both: the trigger fires from the stored SQL.
     let stored_when = stmt
         .when_sql
         .as_deref()
@@ -379,7 +379,7 @@ pub(crate) fn fire_row_triggers(
     for td in &candidates {
         let pre_when_pass = match &td.when_sql {
             None => true,
-            Some(when_sql) => evaluate_when(when_sql, &bindings, cancel)?,
+            Some(when_sql) => evaluate_when(schema, when_sql, &bindings, cancel)?,
         };
         if !pre_when_pass {
             continue;
@@ -393,11 +393,12 @@ pub(crate) fn fire_row_triggers(
 }
 
 fn evaluate_when(
+    schema: &SchemaManager,
     when_sql: &str,
     bindings: &TriggerBindings,
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<bool> {
-    let when_expr = crate::parser::parse_sql_expr(when_sql)?;
+    let when_expr = schema.trigger_condition(when_sql)?;
     let cols_for_eval = if !bindings.new_columns.is_empty() {
         &bindings.new_columns
     } else {
@@ -454,7 +455,7 @@ pub(crate) fn fire_statement_triggers(
     for td in &candidates {
         let _guard = enter_trigger()?;
         if let Some(when_sql) = &td.when_sql {
-            if !evaluate_when(when_sql, &TriggerBindings::default(), cancel)? {
+            if !evaluate_when(schema, when_sql, &TriggerBindings::default(), cancel)? {
                 continue;
             }
         }
@@ -568,11 +569,12 @@ fn execute_trigger_body(
     body_sql: &str,
     rows: Option<&TriggerBindings>,
 ) -> Result<()> {
+    let body = schema.trigger_body(body_sql)?.to_vec();
     let stmts = match rows {
         Some(rows) => {
-            crate::parser::parse_trigger_body(body_sql, &|row, column| rows.value(row, column))?
+            crate::parser::bind_trigger_rows(body, &|row, column| rows.value(row, column))?
         }
-        None => crate::parser::parse_sql_multi(body_sql)?,
+        None => crate::parser::resolve_stored(body)?,
     };
     for stmt in stmts {
         match &stmt {

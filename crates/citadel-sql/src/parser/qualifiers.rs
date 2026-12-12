@@ -13,7 +13,7 @@ use super::*;
 pub(super) enum Unresolved {
     /// SQL a caller submits: the reference is an error.
     Reject,
-    /// Stored views and trigger bodies are parsed again on every use; keeping
+    /// Stored views and trigger bodies are resolved again on every use; keeping
     /// the reference lets a definition saved before the check keep working.
     Keep,
 }

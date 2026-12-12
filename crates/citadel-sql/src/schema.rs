@@ -14,6 +14,43 @@ use crate::types::{ForeignKeySchemaEntry, TableSchema, ViewDef};
 /// Reverse FK index (parent -> [(child table, fk idx)]), tagged with its generation.
 type FkChildrenCache = std::cell::RefCell<Option<(u64, FxHashMap<String, Vec<(String, usize)>>)>>;
 
+/// What stored SQL parses to, by its text. Parsing reads the text alone, so an entry never
+/// goes stale; a new schema generation still drops them all, which keeps none for SQL the
+/// schema no longer holds.
+struct ParseMemo<T> {
+    generation: u64,
+    parsed: FxHashMap<String, Arc<T>>,
+}
+
+impl<T> Default for ParseMemo<T> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            parsed: FxHashMap::default(),
+        }
+    }
+}
+
+impl<T> ParseMemo<T> {
+    fn get(
+        &mut self,
+        generation: u64,
+        sql: &str,
+        parse: impl FnOnce(&str) -> Result<T>,
+    ) -> Result<Arc<T>> {
+        if self.generation != generation {
+            self.parsed.clear();
+            self.generation = generation;
+        }
+        if let Some(parsed) = self.parsed.get(sql) {
+            return Ok(Arc::clone(parsed));
+        }
+        let parsed = Arc::new(parse(sql)?);
+        self.parsed.insert(sql.to_owned(), Arc::clone(&parsed));
+        Ok(parsed)
+    }
+}
+
 const SCHEMA_TABLE: &[u8] = b"_schema";
 const VIEWS_TABLE: &[u8] = b"_views";
 const TRIGGERS_TABLE: &[u8] = b"_triggers";
@@ -170,6 +207,10 @@ pub struct SchemaManager {
     dml_append_tables: std::cell::RefCell<FxHashMap<String, i64>>,
     /// Reverse FK index, rebuilt lazily whenever the schema generation changes.
     fk_children_cache: FkChildrenCache,
+    /// The WHEN conditions of the triggers that fired, as parsed.
+    trigger_conditions: std::cell::RefCell<ParseMemo<crate::parser::Expr>>,
+    /// The bodies of the triggers that fired, as parsed.
+    trigger_bodies: std::cell::RefCell<ParseMemo<Vec<crate::parser::Statement>>>,
 }
 
 #[derive(Clone)]
@@ -226,6 +267,8 @@ impl SchemaManager {
             dml_dirty_tables: std::cell::RefCell::new(FxHashSet::default()),
             dml_append_tables: std::cell::RefCell::new(FxHashMap::default()),
             fk_children_cache: std::cell::RefCell::new(None),
+            trigger_conditions: std::cell::RefCell::default(),
+            trigger_bodies: std::cell::RefCell::default(),
         }
     }
 
@@ -503,6 +546,8 @@ impl SchemaManager {
             dml_dirty_tables: std::cell::RefCell::new(FxHashSet::default()),
             dml_append_tables: std::cell::RefCell::new(FxHashMap::default()),
             fk_children_cache: std::cell::RefCell::new(None),
+            trigger_conditions: std::cell::RefCell::default(),
+            trigger_bodies: std::cell::RefCell::default(),
         };
         mgr.refresh_table_invariants();
         system_tables::register_builtins(&mut mgr);
@@ -926,6 +971,25 @@ impl SchemaManager {
 
     pub fn all_triggers(&self) -> impl Iterator<Item = &crate::types::TriggerDef> + '_ {
         self.triggers.values().flatten()
+    }
+
+    /// A trigger's WHEN condition, parsed from its stored SQL once in a schema generation.
+    pub(crate) fn trigger_condition(&self, sql: &str) -> Result<Arc<crate::parser::Expr>> {
+        self.trigger_conditions.borrow_mut().get(
+            self.generation,
+            sql,
+            crate::parser::parse_sql_expr,
+        )
+    }
+
+    /// A trigger's body, parsed from its stored SQL once in a schema generation. Its
+    /// qualified columns are as written: each firing resolves a copy.
+    pub(crate) fn trigger_body(&self, sql: &str) -> Result<Arc<Vec<crate::parser::Statement>>> {
+        self.trigger_bodies.borrow_mut().get(
+            self.generation,
+            sql,
+            crate::parser::parse_unresolved_multi,
+        )
     }
 
     pub fn register_trigger(&mut self, trig: crate::types::TriggerDef) {

@@ -166,6 +166,25 @@ fn a_source_named_new_is_the_source_in_every_expression() {
 }
 
 #[test]
+fn a_bare_name_in_a_body_is_a_column_of_its_tables_though_new_has_one() {
+    // `other` holds v 100 and 200 and NEW.v is 55: the greatest `v` is that of other's row 2.
+    assert_eq!(
+        after(
+            "INSERT",
+            "INSERT INTO audit SELECT o.id, new.v FROM other o JOIN more m ON m.id = o.id \
+             ORDER BY v DESC LIMIT 1",
+            &[
+                "CREATE TABLE more (id INTEGER PRIMARY KEY)",
+                "INSERT INTO more VALUES (1), (2)",
+                "INSERT INTO items VALUES (7, 55, 'X')",
+            ],
+            "audit",
+        ),
+        ints(&[&[2, 55]])
+    );
+}
+
+#[test]
 fn a_body_statement_returns_its_own_old_and_new() {
     // Only the updated row of `other` has `extra`; the row that fired the trigger does not.
     assert_eq!(

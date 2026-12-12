@@ -757,17 +757,36 @@ pub fn parse_submitted(sql: &str) -> Result<Statement> {
 }
 
 pub fn parse_sql_multi(sql: &str) -> Result<Vec<Statement>> {
-    parse_multi(sql, |stmt| resolve_qualifiers(stmt, Unresolved::Keep))
+    resolve_stored(parse_unresolved_multi(sql)?)
 }
 
 pub fn parse_submitted_multi(sql: &str) -> Result<Vec<Statement>> {
-    parse_multi(sql, |stmt| resolve_qualifiers(stmt, Unresolved::Reject))
+    resolve_each(parse_unresolved_multi(sql)?, |stmt| {
+        resolve_qualifiers(stmt, Unresolved::Reject)
+    })
 }
 
-/// Parses the stored body of a row trigger for one firing: each column it reads from OLD or
-/// NEW becomes the expression `values` gives for that row and column.
-pub(crate) fn parse_trigger_body(sql: &str, values: RowValues<'_>) -> Result<Vec<Statement>> {
-    parse_multi(sql, |stmt| resolve_trigger_body(stmt, values))
+/// Resolves what [`parse_unresolved_multi`] parsed from stored SQL: the second half of
+/// [`parse_sql_multi`], for a caller that keeps the first.
+pub(crate) fn resolve_stored(stmts: Vec<Statement>) -> Result<Vec<Statement>> {
+    resolve_each(stmts, |stmt| resolve_qualifiers(stmt, Unresolved::Keep))
+}
+
+/// Resolves the parsed body of a row trigger for one firing: each column it reads from OLD
+/// or NEW becomes the expression `values` gives for that row and column.
+pub(crate) fn bind_trigger_rows(
+    body: Vec<Statement>,
+    values: RowValues<'_>,
+) -> Result<Vec<Statement>> {
+    resolve_each(body, |stmt| resolve_trigger_body(stmt, values))
+}
+
+fn resolve_each(
+    mut stmts: Vec<Statement>,
+    resolve: impl Fn(&mut Statement) -> Result<()>,
+) -> Result<Vec<Statement>> {
+    stmts.iter_mut().try_for_each(resolve)?;
+    Ok(stmts)
 }
 
 fn parse_resolved(sql: &str, unresolved: Unresolved) -> Result<Statement> {
@@ -791,10 +810,9 @@ fn parse_resolved(sql: &str, unresolved: Unresolved) -> Result<Statement> {
     Ok(converted)
 }
 
-fn parse_multi(
-    sql: &str,
-    resolve: impl Fn(&mut Statement) -> Result<()>,
-) -> Result<Vec<Statement>> {
+/// Parses the statements of `sql` and leaves their qualified columns as written, for the
+/// caller to resolve.
+pub(crate) fn parse_unresolved_multi(sql: &str) -> Result<Vec<Statement>> {
     let (rewritten, no_data_flags) = strip_matview_with_no_data(sql);
     let mut out: Vec<Statement> = Vec::new();
     for (start, end) in split_statement_spans(&rewritten) {
@@ -813,7 +831,6 @@ fn parse_multi(
         return Err(SqlError::Parse("empty SQL".into()));
     }
     apply_no_data_flags(&mut out, &no_data_flags);
-    out.iter_mut().try_for_each(resolve)?;
     Ok(out)
 }
 
