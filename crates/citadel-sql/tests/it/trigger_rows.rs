@@ -205,6 +205,56 @@ fn a_nested_trigger_reads_the_row_that_fired_it() {
 }
 
 #[test]
+fn a_body_reads_the_row_new_names_by_its_key_alone() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    let counters: Vec<String> = (1..=64).map(|id| format!("({id}, 0)")).collect();
+    let counters = format!("INSERT INTO counters VALUES {}", counters.join(", "));
+    for sql in [
+        "CREATE TABLE counters (id INTEGER PRIMARY KEY, n INTEGER)",
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, counter INTEGER)",
+        counters.as_str(),
+        "CREATE TRIGGER bump AFTER INSERT ON events FOR EACH ROW BEGIN \
+         UPDATE counters SET n = n + 1 WHERE id = new.counter; END",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    // The statement after a write transaction reloads the catalog; that scan is not the
+    // trigger's.
+    rows(&conn, "SELECT id FROM counters WHERE id = 0");
+    let measurement = db.measure_scans();
+    conn.execute("INSERT INTO events VALUES (1, 5)").unwrap();
+    let scanned = measurement.rows_scanned();
+    drop(measurement);
+    assert_eq!(scanned, 0);
+    assert_eq!(
+        rows(&conn, "SELECT id, n FROM counters WHERE n > 0"),
+        ints(&[&[5, 1]])
+    );
+}
+
+#[test]
+fn a_text_new_names_every_row_its_collation_calls_equal() {
+    // NEW.label is 'X' of a NOCASE column; `name` is a binary key, so 'x' and 'X' are two rows.
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    for sql in [
+        "CREATE TABLE names (name TEXT PRIMARY KEY, n INTEGER)",
+        "INSERT INTO names VALUES ('x', 0), ('X', 0), ('y', 0)",
+        "CREATE TRIGGER bump AFTER INSERT ON items FOR EACH ROW BEGIN \
+         UPDATE names SET n = n + 1 WHERE new.label = name; END",
+        "INSERT INTO items VALUES (7, 55, 'X')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    assert_eq!(
+        rows(&conn, "SELECT name FROM names WHERE n = 1 ORDER BY name"),
+        vec![vec![Value::Text("X".into())], vec![Value::Text("x".into())]]
+    );
+}
+
+#[test]
 fn new_compares_with_the_collation_of_its_own_column() {
     // NEW.label is 'X' of a NOCASE column; `other` holds 'x' in a binary one.
     assert_eq!(

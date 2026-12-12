@@ -247,6 +247,9 @@ fn resolve_column_name(expr: &Expr) -> Option<&str> {
 pub(crate) fn resolve_literal(expr: &Expr) -> Option<Value> {
     match expr {
         Expr::Literal(v) => Some(v.clone()),
+        // A bound text brings the collation of the column it was read from; any other bound
+        // value compares as the literal it equals.
+        Expr::BoundColumn { value, .. } if !matches!(value, Value::Text(_)) => Some(value.clone()),
         Expr::Parameter(n) => crate::eval::resolve_scoped_param(*n).ok(),
         Expr::Function { .. } | Expr::Cast { .. } if crate::eval::is_statement_constant(expr) => {
             let col_map = crate::eval::ColumnMap::new(&[]);
