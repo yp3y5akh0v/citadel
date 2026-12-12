@@ -129,7 +129,10 @@ impl Resolver<'_> {
             }
             Statement::CreateMaterializedView(view) => self.query(&mut view.select_parsed),
             Statement::CreateTrigger(trigger) => {
-                self.rows = vec!["old", "new"];
+                // Only a row trigger has the row that fired it.
+                if trigger.granularity == TriggerGranularity::ForEachRow {
+                    self.rows = vec!["old", "new"];
+                }
                 if let Some(when) = &mut trigger.when_expr {
                     self.expr(when)?;
                 }

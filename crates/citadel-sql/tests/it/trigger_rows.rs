@@ -1,7 +1,7 @@
 //! A trigger body reads OLD and NEW from the row that fired it.
 
 use citadel::DatabaseBuilder;
-use citadel_sql::{Connection, Value};
+use citadel_sql::{Connection, SqlError, Value};
 
 fn database() -> citadel::Database {
     DatabaseBuilder::new("")
@@ -252,6 +252,35 @@ fn a_text_new_names_every_row_its_collation_calls_equal() {
         rows(&conn, "SELECT name FROM names WHERE n = 1 ORDER BY name"),
         vec![vec![Value::Text("X".into())], vec![Value::Text("x".into())]]
     );
+}
+
+#[test]
+fn a_statement_trigger_has_no_old_or_new_row() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    for (row, trigger) in [
+        (
+            "new",
+            "AFTER INSERT ON items FOR EACH STATEMENT BEGIN \
+             INSERT INTO audit SELECT other.id, new.v FROM other; END",
+        ),
+        (
+            "new",
+            "AFTER INSERT ON items FOR EACH STATEMENT WHEN new.v > 0 BEGIN SELECT 1; END",
+        ),
+        (
+            "old",
+            "AFTER DELETE ON items FOR EACH STATEMENT BEGIN \
+             DELETE FROM audit WHERE id = old.id; END",
+        ),
+    ] {
+        let created = conn.execute(&format!("CREATE TRIGGER fired {trigger}"));
+        assert!(
+            matches!(&created, Err(SqlError::ColumnNotFound(name)) if name.starts_with(row)),
+            "{trigger}: {created:?}"
+        );
+    }
 }
 
 #[test]
