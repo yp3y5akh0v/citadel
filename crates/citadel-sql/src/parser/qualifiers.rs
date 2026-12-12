@@ -193,12 +193,14 @@ impl Resolver<'_> {
             }
             sources.push(Source::new(&join.table.name, join.table.alias.as_deref()));
         }
-        self.in_scope(sources, |r| {
-            for join in &mut select.joins {
-                if let Some(on) = &mut join.on_clause {
-                    r.expr(on)?;
-                }
+        // A join's condition sees its own source and the ones before it, never a later one.
+        let before_joins = sources.len() - select.joins.len();
+        for (join, visible) in select.joins.iter_mut().zip(before_joins + 1..) {
+            if let Some(on) = &mut join.on_clause {
+                self.in_scope(sources[..visible].to_vec(), |r| r.expr(on))?;
             }
+        }
+        self.in_scope(sources, |r| {
             r.projections(&mut select.columns)?;
             if !select.joins.is_empty() {
                 for item in &mut select.order_by {

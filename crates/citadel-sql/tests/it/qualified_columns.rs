@@ -128,6 +128,44 @@ fn qualifiers_of_every_visible_source_resolve() {
 }
 
 #[test]
+fn a_join_condition_names_its_own_join_and_the_ones_before_it() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    // w: (1, 20), (2, 10). t, which is joined before w, has a column `a` too.
+    conn.execute("CREATE TABLE w (id INTEGER NOT NULL PRIMARY KEY, a INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO w VALUES (1, 20), (2, 10)")
+        .unwrap();
+    for sql in [
+        "SELECT t.id FROM t JOIN u ON u.id = t.id AND w.a = 20 JOIN w ON w.id = u.id",
+        "SELECT t.id FROM t LEFT JOIN u ON u.id = w.id JOIN w ON w.id = t.id",
+        "CREATE VIEW v AS SELECT t.id FROM t JOIN u ON u.id = t.id AND w.a = 20 \
+         JOIN w ON w.id = u.id",
+    ] {
+        for (path, result) in [
+            ("execute", conn.execute(sql).map(drop)),
+            ("prepare", conn.prepare(sql).map(drop)),
+            ("batch", conn.execute_batch(sql).map(drop)),
+        ] {
+            assert!(
+                matches!(&result, Err(SqlError::ColumnNotFound(name)) if name.starts_with("w.")),
+                "{path}: {sql}: {result:?}"
+            );
+        }
+    }
+    // A source joined earlier stays visible in every later condition.
+    assert_eq!(
+        conn.query(
+            "SELECT t.id, w.a FROM t JOIN u ON u.id = t.id JOIN w ON w.id = u.id AND t.a = 10"
+        )
+        .unwrap()
+        .rows,
+        ints(&[&[1, 20]])
+    );
+}
+
+#[test]
 fn a_multi_part_name_keeps_its_qualifier() {
     let db = database();
     let conn = Connection::open(&db).unwrap();
@@ -268,4 +306,30 @@ fn a_view_stored_before_the_check_keeps_reading() {
         conn.query("SELECT a FROM legacy ORDER BY a").unwrap().rows,
         ints(&[&[10], &[20]])
     );
+}
+
+#[test]
+fn a_view_stored_with_a_later_table_in_a_join_condition_keeps_reading() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    conn.execute("CREATE TABLE w (id INTEGER NOT NULL PRIMARY KEY, a INTEGER)")
+        .unwrap();
+    let mut schema = SchemaManager::load(&db).unwrap();
+    let mut txn = db.begin_write().unwrap();
+    executor::execute_in_txn(
+        &mut txn,
+        &mut schema,
+        &parser::parse_sql(
+            "CREATE VIEW legacy_join AS SELECT t.id FROM t \
+             JOIN u ON u.id = t.id AND w.a = 20 JOIN w ON w.id = u.id",
+        )
+        .unwrap(),
+        &[],
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    let conn = Connection::open(&db).unwrap();
+    let answer = conn.query("SELECT id FROM legacy_join");
+    assert!(answer.is_ok(), "{answer:?}");
 }
