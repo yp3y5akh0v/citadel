@@ -1731,7 +1731,7 @@ fn exec_insert_in_txn_impl(
                 crate::parser::TriggerTiming::Before,
                 super::triggers::FireEvent::Insert,
                 None,
-                Some(bufs.row.clone()),
+                Some(&bufs.row),
                 &table_schema.columns,
             )?;
         }
@@ -1824,7 +1824,7 @@ fn exec_insert_in_txn_impl(
                         crate::parser::TriggerTiming::After,
                         super::triggers::FireEvent::Insert,
                         None,
-                        Some(bufs.row.clone()),
+                        Some(&bufs.row),
                         &table_schema.columns,
                     )?;
                 }
@@ -1897,7 +1897,7 @@ fn exec_insert_in_txn_impl(
                                 crate::parser::TriggerTiming::After,
                                 super::triggers::FireEvent::Insert,
                                 None,
-                                Some(bufs.row.clone()),
+                                Some(&bufs.row),
                                 &table_schema.columns,
                             )?;
                         }
@@ -3801,7 +3801,7 @@ fn exec_instead_of_view_insert_in_txn(
             crate::parser::TriggerTiming::InsteadOf,
             super::triggers::FireEvent::Insert,
             None,
-            Some(new_row),
+            Some(&new_row),
             &view_cols,
         )?;
         count += 1;

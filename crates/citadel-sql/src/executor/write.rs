@@ -2746,8 +2746,8 @@ fn exec_instead_of_view_update_in_txn(
             super::triggers::FireEvent::Update {
                 changed_columns: &changed_cols,
             },
-            Some(old_row),
-            Some(new_row),
+            Some(&old_row),
+            Some(&new_row),
             &view_cols,
         )?;
         count += 1;
@@ -2790,7 +2790,7 @@ fn exec_instead_of_view_delete_in_txn(
             view_name,
             crate::parser::TriggerTiming::InsteadOf,
             super::triggers::FireEvent::Delete,
-            Some(old_row),
+            Some(&old_row),
             None,
             &view_cols,
         )?;

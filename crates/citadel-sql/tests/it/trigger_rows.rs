@@ -158,6 +158,32 @@ fn old_and_new_are_the_rows_before_and_after_the_change() {
 }
 
 #[test]
+fn a_body_cannot_read_the_row_its_event_does_not_have() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    for sql in [
+        "CREATE TRIGGER inserted AFTER INSERT ON items FOR EACH ROW BEGIN \
+         INSERT INTO audit VALUES (new.id, old.v); END",
+        "CREATE TRIGGER deleted AFTER DELETE ON other FOR EACH ROW BEGIN \
+         INSERT INTO audit VALUES (old.id, new.v); END",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for change in [
+        "INSERT INTO items VALUES (7, 55, 'X')",
+        "DELETE FROM other WHERE id = 1",
+    ] {
+        let changed = conn.execute(change);
+        assert!(
+            matches!(&changed, Err(SqlError::ColumnNotFound(name)) if name == "v"),
+            "{change}: {changed:?}"
+        );
+    }
+    assert_eq!(rows(&conn, "SELECT id, v FROM audit"), ints(&[]));
+}
+
+#[test]
 fn a_source_named_new_is_the_source_in_every_expression() {
     assert_eq!(
         audit_after_insert("INSERT INTO audit SELECT new.id, new.v + 0 FROM other new"),

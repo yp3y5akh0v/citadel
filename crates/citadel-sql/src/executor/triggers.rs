@@ -211,62 +211,35 @@ fn validate_trigger_shape(stmt: &CreateTriggerStmt, schema: &SchemaManager) -> R
     Ok(())
 }
 
+/// The rows of a firing: OLD and NEW as the event has them, and their columns. A statement
+/// trigger has neither row and no columns.
 #[derive(Default)]
-struct TriggerBindings {
-    old_row: Option<Vec<Value>>,
-    new_row: Option<Vec<Value>>,
-    old_columns: Vec<crate::types::ColumnDef>,
-    new_columns: Vec<crate::types::ColumnDef>,
+struct TriggerBindings<'a> {
+    old_row: Option<&'a [Value]>,
+    new_row: Option<&'a [Value]>,
+    columns: &'a [crate::types::ColumnDef],
 }
 
-impl TriggerBindings {
-    fn for_row_insert(new: Vec<Value>, cols: Vec<crate::types::ColumnDef>) -> Self {
-        Self {
-            old_row: None,
-            new_row: Some(new),
-            old_columns: vec![],
-            new_columns: cols,
-        }
-    }
-    fn for_row_update(
-        old: Vec<Value>,
-        new: Vec<Value>,
-        cols: Vec<crate::types::ColumnDef>,
-    ) -> Self {
-        Self {
-            old_row: Some(old),
-            new_row: Some(new),
-            old_columns: cols.clone(),
-            new_columns: cols,
-        }
-    }
-    fn for_row_delete(old: Vec<Value>, cols: Vec<crate::types::ColumnDef>) -> Self {
-        Self {
-            old_row: Some(old),
-            new_row: None,
-            old_columns: cols,
-            new_columns: vec![],
-        }
-    }
-
+impl TriggerBindings<'_> {
     /// What `row.column` reads in this firing, `row` being OLD or NEW: the column's value,
-    /// which keeps the column's collation.
+    /// which keeps the column's collation. A row the event lacks has no column.
     fn value(&self, row: &str, column: &str) -> Result<Expr> {
-        let (columns, values) = if row.eq_ignore_ascii_case("old") {
-            (&self.old_columns, &self.old_row)
+        let values = if row.eq_ignore_ascii_case("old") {
+            self.old_row
         } else {
-            (&self.new_columns, &self.new_row)
+            self.new_row
         };
-        let index = columns
+        let index = self
+            .columns
             .iter()
-            .position(|candidate| candidate.name.eq_ignore_ascii_case(column))
-            .ok_or_else(|| SqlError::ColumnNotFound(column.to_ascii_lowercase()))?;
-        Ok(Expr::BoundColumn {
-            value: values
-                .as_ref()
-                .map_or(Value::Null, |values| values[index].clone()),
-            collation: columns[index].collation,
-        })
+            .position(|candidate| candidate.name.eq_ignore_ascii_case(column));
+        values
+            .zip(index)
+            .map(|(values, index)| Expr::BoundColumn {
+                value: values[index].clone(),
+                collation: self.columns[index].collation,
+            })
+            .ok_or_else(|| SqlError::ColumnNotFound(column.to_ascii_lowercase()))
     }
 }
 
@@ -350,33 +323,25 @@ pub(crate) fn fire_row_triggers(
     target: &str,
     timing: TriggerTiming,
     event: FireEvent<'_>,
-    old_row: Option<Vec<Value>>,
-    new_row: Option<Vec<Value>>,
+    old_row: Option<&[Value]>,
+    new_row: Option<&[Value]>,
     table_cols: &[crate::types::ColumnDef],
 ) -> Result<bool> {
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
     let _guard = enter_trigger()?;
-    let candidates: Vec<TriggerDef> = schema
+    let candidates = schema
         .triggers_for(target)
         .iter()
-        .filter(|t| row_trigger_matches(t, timing, event))
-        .cloned()
-        .collect();
-
-    if candidates.is_empty() {
-        return Ok(false);
-    }
-
-    let bindings = match (old_row.clone(), new_row.clone()) {
-        (None, Some(n)) => TriggerBindings::for_row_insert(n, table_cols.to_vec()),
-        (Some(o), Some(n)) => TriggerBindings::for_row_update(o, n, table_cols.to_vec()),
-        (Some(o), None) => TriggerBindings::for_row_delete(o, table_cols.to_vec()),
-        (None, None) => TriggerBindings::default(),
+        .filter(|t| row_trigger_matches(t, timing, event));
+    let bindings = TriggerBindings {
+        old_row,
+        new_row,
+        columns: table_cols,
     };
 
     let mut handled_instead_of = false;
-    for td in &candidates {
+    for td in candidates {
         let pre_when_pass = match &td.when_sql {
             None => true,
             Some(when_sql) => evaluate_when(schema, when_sql, &bindings, cancel)?,
@@ -395,26 +360,17 @@ pub(crate) fn fire_row_triggers(
 fn evaluate_when(
     schema: &SchemaManager,
     when_sql: &str,
-    bindings: &TriggerBindings,
+    bindings: &TriggerBindings<'_>,
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<bool> {
     let when_expr = schema.trigger_condition(when_sql)?;
-    let cols_for_eval = if !bindings.new_columns.is_empty() {
-        &bindings.new_columns
-    } else {
-        &bindings.old_columns
-    };
-    let col_map = crate::eval::ColumnMap::new(cols_for_eval);
-    let row_for_default: &[Value] = bindings
-        .new_row
-        .as_deref()
-        .or(bindings.old_row.as_deref())
-        .unwrap_or(&[]);
+    let col_map = crate::eval::ColumnMap::new(bindings.columns);
+    let row_for_default = bindings.new_row.or(bindings.old_row).unwrap_or(&[]);
     let ctx = crate::eval::EvalCtx::with_old_new(
         &col_map,
         row_for_default,
-        bindings.old_row.as_deref(),
-        bindings.new_row.as_deref(),
+        bindings.old_row,
+        bindings.new_row,
     )
     .with_cancel(cancel);
     let val = crate::eval::eval_expr(&when_expr, &ctx)?;
@@ -436,23 +392,14 @@ pub(crate) fn fire_statement_triggers(
 ) -> Result<()> {
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
-    let candidates: Vec<TriggerDef> = schema
-        .triggers_for(target)
-        .iter()
-        .filter(|t| {
-            t.enabled
-                && t.timing == timing
-                && t.granularity == TriggerGranularity::ForEachStatement
-                && t.events.iter().any(|e| event_matches(e, event))
-        })
-        .cloned()
-        .collect();
+    let candidates = schema.triggers_for(target).iter().filter(|t| {
+        t.enabled
+            && t.timing == timing
+            && t.granularity == TriggerGranularity::ForEachStatement
+            && t.events.iter().any(|e| event_matches(e, event))
+    });
 
-    if candidates.is_empty() {
-        return Ok(());
-    }
-
-    for td in &candidates {
+    for td in candidates {
         let _guard = enter_trigger()?;
         if let Some(when_sql) = &td.when_sql {
             if !evaluate_when(schema, when_sql, &TriggerBindings::default(), cancel)? {
@@ -567,7 +514,7 @@ fn execute_trigger_body(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     schema: &SchemaManager,
     body_sql: &str,
-    rows: Option<&TriggerBindings>,
+    rows: Option<&TriggerBindings<'_>>,
 ) -> Result<()> {
     let body = schema.trigger_body(body_sql)?.to_vec();
     let stmts = match rows {

@@ -522,8 +522,8 @@ fn apply_row(
             &table.name,
             TriggerTiming::Before,
             operation.event(),
-            Some(row.old.clone()),
-            row.new.clone(),
+            Some(&row.old),
+            row.new.as_deref(),
             &table.columns,
         )?;
         let after = wtx
@@ -861,8 +861,8 @@ fn run<'a>(
                         &operation.table.name,
                         TriggerTiming::After,
                         operation.event(),
-                        Some(row.old.clone()),
-                        row.new.clone(),
+                        Some(&row.old),
+                        row.new.as_deref(),
                         &operation.table.columns,
                     )?;
                 }
