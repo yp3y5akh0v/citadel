@@ -678,6 +678,20 @@ pub enum WindowFrameBound {
     UnboundedFollowing,
 }
 
+impl WindowFrameBound {
+    /// The offset of `n PRECEDING` or `n FOLLOWING`; the other bounds have none.
+    fn offset_mut(&mut self) -> Option<&mut Expr> {
+        match self {
+            WindowFrameBound::Preceding(offset) | WindowFrameBound::Following(offset) => {
+                Some(offset)
+            }
+            WindowFrameBound::UnboundedPreceding
+            | WindowFrameBound::CurrentRow
+            | WindowFrameBound::UnboundedFollowing => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Add,
@@ -1543,6 +1557,105 @@ pub(crate) fn visit_expr(expr: &Expr, visitor: &mut impl FnMut(&Expr)) {
         | Expr::CountStar
         | Expr::Parameter(_)
         | Expr::TypedNullRecord(_) => {}
+    }
+}
+
+/// What an expression holds directly: an expression or a subquery.
+pub(crate) enum Part<'a> {
+    Expr(&'a mut Expr),
+    Subquery(&'a mut SelectStmt),
+}
+
+impl Expr {
+    /// Calls `visit` on each part this expression holds directly, in the order they are
+    /// written, and stops at the first error.
+    pub(crate) fn try_for_each_part_mut<E>(
+        &mut self,
+        visit: &mut impl FnMut(Part<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        match self {
+            Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+                visit(Part::Expr(left))?;
+                visit(Part::Expr(right))
+            }
+            Expr::UnaryOp { expr, .. }
+            | Expr::IsNull(expr)
+            | Expr::IsNotNull(expr)
+            | Expr::Cast { expr, .. }
+            | Expr::Collate { expr, .. }
+            | Expr::InSet { expr, .. } => visit(Part::Expr(expr)),
+            Expr::Function { args, filter, .. } => args
+                .iter_mut()
+                .chain(filter.as_deref_mut())
+                .try_for_each(|expr| visit(Part::Expr(expr))),
+            Expr::Coalesce(exprs) | Expr::ArrayLiteral(exprs) => exprs
+                .iter_mut()
+                .try_for_each(|expr| visit(Part::Expr(expr))),
+            Expr::InList { expr, list, .. } => std::iter::once(&mut **expr)
+                .chain(list)
+                .try_for_each(|expr| visit(Part::Expr(expr))),
+            Expr::InSubquery { expr, subquery, .. } => {
+                visit(Part::Expr(expr))?;
+                visit(Part::Subquery(subquery))
+            }
+            Expr::Exists { subquery, .. } | Expr::ScalarSubquery(subquery) => {
+                visit(Part::Subquery(subquery))
+            }
+            Expr::Quantified { left, right, .. } => {
+                visit(Part::Expr(left))?;
+                match right {
+                    QuantifiedRhs::Subquery(subquery) => visit(Part::Subquery(subquery)),
+                    QuantifiedRhs::Array(array) => visit(Part::Expr(array)),
+                }
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => [expr, low, high]
+                .into_iter()
+                .try_for_each(|expr| visit(Part::Expr(expr))),
+            Expr::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => [expr, pattern]
+                .into_iter()
+                .chain(escape)
+                .try_for_each(|expr| visit(Part::Expr(expr))),
+            Expr::Case {
+                operand,
+                conditions,
+                else_result,
+            } => operand
+                .as_deref_mut()
+                .into_iter()
+                .chain(
+                    conditions
+                        .iter_mut()
+                        .flat_map(|(condition, result)| [condition, result]),
+                )
+                .chain(else_result.as_deref_mut())
+                .try_for_each(|expr| visit(Part::Expr(expr))),
+            Expr::WindowFunction { args, spec, .. } => {
+                let bounds = spec
+                    .frame
+                    .iter_mut()
+                    .flat_map(|frame| [&mut frame.start, &mut frame.end]);
+                args.iter_mut()
+                    .chain(&mut spec.partition_by)
+                    .chain(spec.order_by.iter_mut().map(|item| &mut item.expr))
+                    .chain(bounds.filter_map(WindowFrameBound::offset_mut))
+                    .try_for_each(|expr| visit(Part::Expr(expr)))
+            }
+            Expr::Literal(_)
+            | Expr::BoundColumn { .. }
+            | Expr::InputRef { .. }
+            | Expr::Column(_)
+            | Expr::QualifiedColumn { .. }
+            | Expr::CountStar
+            | Expr::Parameter(_)
+            | Expr::TypedNullRecord(_) => Ok(()),
+        }
     }
 }
 

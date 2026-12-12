@@ -311,131 +311,30 @@ impl Resolver<'_> {
     }
 
     fn expr(&mut self, expr: &mut Expr) -> Result<()> {
-        match expr {
-            Expr::QualifiedColumn { table, column } => match self.resolve(table) {
-                Resolution::Source(canonical) => {
-                    if table != canonical {
-                        *table = canonical.to_owned();
-                    }
-                }
-                Resolution::Row => {
-                    if let Some(values) = self.values {
-                        *expr = values(table, column)?;
-                    }
-                }
-                Resolution::Ambiguous if self.unresolved == Unresolved::Reject => {
-                    return Err(SqlError::AmbiguousColumn(format!("{table}.{column}")));
-                }
-                Resolution::Unknown if self.unresolved == Unresolved::Reject => {
-                    return Err(SqlError::ColumnNotFound(format!("{table}.{column}")));
-                }
-                Resolution::Ambiguous | Resolution::Unknown => {}
-            },
-            Expr::Exists { subquery, .. } | Expr::ScalarSubquery(subquery) => {
-                self.select(subquery)?
-            }
-            Expr::InSubquery { expr, subquery, .. } => {
-                self.expr(expr)?;
-                self.select(subquery)?;
-            }
-            Expr::Quantified { left, right, .. } => {
-                self.expr(left)?;
-                match right {
-                    QuantifiedRhs::Subquery(subquery) => self.select(subquery)?,
-                    QuantifiedRhs::Array(array) => self.expr(array)?,
+        let Expr::QualifiedColumn { table, column } = expr else {
+            return expr.try_for_each_part_mut(&mut |part| match part {
+                Part::Expr(expr) => self.expr(expr),
+                Part::Subquery(subquery) => self.select(subquery),
+            });
+        };
+        match self.resolve(table) {
+            Resolution::Source(canonical) => {
+                if table != canonical {
+                    *table = canonical.to_owned();
                 }
             }
-            Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
-                self.expr(left)?;
-                self.expr(right)?;
-            }
-            Expr::UnaryOp { expr, .. }
-            | Expr::IsNull(expr)
-            | Expr::IsNotNull(expr)
-            | Expr::Cast { expr, .. }
-            | Expr::Collate { expr, .. }
-            | Expr::InSet { expr, .. } => self.expr(expr)?,
-            Expr::Function { args, filter, .. } => {
-                for arg in args {
-                    self.expr(arg)?;
-                }
-                if let Some(filter) = filter {
-                    self.expr(filter)?;
+            Resolution::Row => {
+                if let Some(values) = self.values {
+                    *expr = values(table, column)?;
                 }
             }
-            Expr::Coalesce(args) | Expr::ArrayLiteral(args) => {
-                for arg in args {
-                    self.expr(arg)?;
-                }
+            Resolution::Ambiguous if self.unresolved == Unresolved::Reject => {
+                return Err(SqlError::AmbiguousColumn(format!("{table}.{column}")));
             }
-            Expr::InList { expr, list, .. } => {
-                self.expr(expr)?;
-                for item in list {
-                    self.expr(item)?;
-                }
+            Resolution::Unknown if self.unresolved == Unresolved::Reject => {
+                return Err(SqlError::ColumnNotFound(format!("{table}.{column}")));
             }
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                self.expr(expr)?;
-                self.expr(low)?;
-                self.expr(high)?;
-            }
-            Expr::Like {
-                expr,
-                pattern,
-                escape,
-                ..
-            } => {
-                self.expr(expr)?;
-                self.expr(pattern)?;
-                if let Some(escape) = escape {
-                    self.expr(escape)?;
-                }
-            }
-            Expr::Case {
-                operand,
-                conditions,
-                else_result,
-            } => {
-                if let Some(operand) = operand {
-                    self.expr(operand)?;
-                }
-                for (condition, result) in conditions {
-                    self.expr(condition)?;
-                    self.expr(result)?;
-                }
-                if let Some(else_result) = else_result {
-                    self.expr(else_result)?;
-                }
-            }
-            Expr::WindowFunction { args, spec, .. } => {
-                for arg in args {
-                    self.expr(arg)?;
-                }
-                for expr in &mut spec.partition_by {
-                    self.expr(expr)?;
-                }
-                for item in &mut spec.order_by {
-                    self.expr(&mut item.expr)?;
-                }
-                if let Some(frame) = &mut spec.frame {
-                    for bound in [&mut frame.start, &mut frame.end] {
-                        if let WindowFrameBound::Preceding(expr)
-                        | WindowFrameBound::Following(expr) = bound
-                        {
-                            self.expr(expr)?;
-                        }
-                    }
-                }
-            }
-            Expr::Literal(_)
-            | Expr::InputRef { .. }
-            | Expr::BoundColumn { .. }
-            | Expr::Column(_)
-            | Expr::CountStar
-            | Expr::Parameter(_)
-            | Expr::TypedNullRecord(_) => {}
+            Resolution::Ambiguous | Resolution::Unknown => {}
         }
         Ok(())
     }

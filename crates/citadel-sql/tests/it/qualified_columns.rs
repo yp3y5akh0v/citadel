@@ -67,6 +67,68 @@ fn a_qualifier_that_names_no_source_is_rejected_on_every_path() {
 }
 
 #[test]
+fn a_qualifier_is_checked_in_every_part_of_an_expression() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    let window = |argument: &str, partition: &str, order: &str, start: &str, end: &str| {
+        format!(
+            "SUM({argument}) OVER (PARTITION BY {partition} ORDER BY {order} \
+             ROWS BETWEEN {start} PRECEDING AND {end} FOLLOWING)"
+        )
+    };
+    for expr in [
+        "nope.a + 1",
+        "1 + nope.a",
+        "-nope.a",
+        "nope.a IS NULL",
+        "nope.a IS NOT NULL",
+        "nope.a IS DISTINCT FROM 1",
+        "1 IS DISTINCT FROM nope.a",
+        "CAST(nope.a AS TEXT)",
+        "nope.a COLLATE NOCASE",
+        "ABS(nope.a)",
+        "SUM(a) FILTER (WHERE nope.a > 0)",
+        "COALESCE(nope.a, 1)",
+        "COALESCE(a, nope.a)",
+        "ARRAY[nope.a]",
+        "ARRAY[a, nope.a]",
+        "nope.a IN (1, 2)",
+        "a IN (nope.a, 2)",
+        "a IN (1, nope.a)",
+        "nope.a BETWEEN 1 AND 2",
+        "a BETWEEN nope.a AND 2",
+        "a BETWEEN 1 AND nope.a",
+        "nope.a LIKE 'x'",
+        "'x' LIKE nope.a",
+        "CASE nope.a WHEN 1 THEN 2 ELSE 3 END",
+        "CASE a WHEN nope.a THEN 2 ELSE 3 END",
+        "CASE a WHEN 1 THEN nope.a ELSE 3 END",
+        "CASE a WHEN 1 THEN 2 ELSE nope.a END",
+        window("nope.a", "a", "id", "1", "1").as_str(),
+        window("a", "nope.a", "id", "1", "1").as_str(),
+        window("a", "a", "nope.a", "1", "1").as_str(),
+        window("a", "a", "id", "nope.a", "1").as_str(),
+        window("a", "a", "id", "1", "nope.a").as_str(),
+        "nope.a = ANY (ARRAY[1])",
+        "a = ANY (ARRAY[nope.a])",
+        "nope.a = ANY (SELECT b FROM u)",
+        "a = ANY (SELECT nope.b FROM u)",
+        "nope.a IN (SELECT b FROM u)",
+        "a IN (SELECT nope.b FROM u)",
+        "EXISTS (SELECT 1 FROM u WHERE nope.b = 1)",
+        "(SELECT nope.b FROM u)",
+    ] {
+        let sql = format!("SELECT {expr} FROM t");
+        let result = conn.query(&sql);
+        assert!(
+            matches!(&result, Err(SqlError::ColumnNotFound(name)) if name.starts_with("nope.")),
+            "{sql}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn qualifiers_of_every_visible_source_resolve() {
     let db = database();
     let conn = Connection::open(&db).unwrap();
