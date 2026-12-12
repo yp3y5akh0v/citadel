@@ -1603,3 +1603,328 @@ fn raw_array_predicates_match_operator_for_keys_cells_and_missing_defaults() {
         }
     }
 }
+
+/// A database for the row visitor. `items` holds ids 0..600 with `k = id % 3` indexed;
+/// `pairs` is keyed by `(a, b)` and holds `a` in 0..4 with `b` in 0..5; `docs` holds ids
+/// 0..20 under a GIN index, every other one tagged `even`.
+fn visited_rows_db() -> citadel::Database {
+    let db = citadel::DatabaseBuilder::new("")
+        .passphrase(b"visited-rows")
+        .argon2_profile(citadel::Argon2Profile::Iot)
+        .create_in_memory()
+        .unwrap();
+    let conn = crate::Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, k INTEGER)",
+        "CREATE INDEX items_k ON items (k)",
+        "CREATE TABLE pairs (a INTEGER, b INTEGER, PRIMARY KEY (a, b))",
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, data JSONB)",
+        "CREATE INDEX docs_data ON docs USING gin (data)",
+        "BEGIN",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for id in 0..600 {
+        conn.execute(&format!("INSERT INTO items VALUES ({id}, {})", id % 3))
+            .unwrap();
+    }
+    for pair in 0..20 {
+        conn.execute(&format!(
+            "INSERT INTO pairs VALUES ({}, {})",
+            pair / 5,
+            pair % 5
+        ))
+        .unwrap();
+    }
+    for id in 0..20 {
+        let tag = if id % 2 == 0 { "even" } else { "odd" };
+        conn.execute(&format!(
+            "INSERT INTO docs VALUES ({id}, CAST('{{\"tag\":\"{tag}\"}}' AS JSONB))"
+        ))
+        .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+    drop(conn);
+    db
+}
+
+/// The plan of `condition` on `table`.
+fn plan_of(table: &TableSchema, condition: &str) -> ScanPlan {
+    let condition = crate::parser::parse_sql_expr(condition).unwrap();
+    planner::plan_select_inverted(table, &Some(condition))
+}
+
+/// A row's key as one number: its key columns as decimal digits.
+fn row_id(table: &TableSchema, key: &[u8]) -> i64 {
+    decode_composite_key(key, table.primary_key_columns.len())
+        .unwrap()
+        .iter()
+        .fold(0, |id, part| match part {
+            Value::Integer(part) => id * 10 + part,
+            other => panic!("an integer key holds {other:?}"),
+        })
+}
+
+/// The rows `plan` visits until it has kept `limit` of those `keep` accepts.
+fn visited_ids(
+    txn: &mut impl TableRead,
+    table: &TableSchema,
+    plan: &ScanPlan,
+    limit: Option<usize>,
+    keep: impl Fn(i64) -> bool,
+) -> Vec<i64> {
+    let mut ids = Vec::new();
+    visit_planned_rows(txn, table, plan, limit, |key, _value| {
+        let id = row_id(table, key);
+        ids.push(id);
+        Ok(keep(id))
+    })
+    .unwrap();
+    ids
+}
+
+#[test]
+fn each_plan_visits_the_rows_it_names_in_its_order() {
+    let db = visited_rows_db();
+    let schemas = crate::schema::SchemaManager::load(&db).unwrap();
+    let items = schemas.get("items").unwrap();
+    let pairs = schemas.get("pairs").unwrap();
+    let docs = schemas.get("docs").unwrap();
+    let with_k = |k: i64| (0..600).filter(move |id| id % 3 == k);
+    let cases: Vec<(&str, &TableSchema, ScanPlan, Vec<i64>)> = vec![
+        ("table", items, ScanPlan::SeqScan, (0..600).collect()),
+        ("key", items, plan_of(items, "id = 7"), vec![7]),
+        ("absent key", items, plan_of(items, "id = 9999"), vec![]),
+        (
+            "key list",
+            items,
+            plan_of(items, "id IN (9, 3, 3, 9999)"),
+            vec![3, 9],
+        ),
+        (
+            "key range",
+            items,
+            plan_of(items, "id > 5 AND id <= 9"),
+            vec![6, 7, 8, 9],
+        ),
+        (
+            "key prefix",
+            pairs,
+            plan_of(pairs, "a = 2"),
+            vec![20, 21, 22, 23, 24],
+        ),
+        (
+            "index key",
+            items,
+            plan_of(items, "k = 1"),
+            with_k(1).collect(),
+        ),
+        (
+            "index range",
+            items,
+            plan_of(items, "k >= 1"),
+            with_k(1).chain(with_k(2)).collect(),
+        ),
+        (
+            "inverted index",
+            docs,
+            plan_of(docs, "data @> CAST('{\"tag\":\"even\"}' AS JSONB)"),
+            (0..20).step_by(2).collect(),
+        ),
+    ];
+    let kinds: rustc_hash::FxHashSet<_> = cases
+        .iter()
+        .map(|(_, _, plan, _)| std::mem::discriminant(plan))
+        .collect();
+    assert_eq!(kinds.len(), 7, "a case for every kind of plan");
+
+    let mut read = db.begin_read();
+    let mut write = db.begin_write().unwrap();
+    for (case, table, plan, expected) in &cases {
+        let visited = visited_ids(&mut read.view(), table, plan, None, |_| true);
+        assert_eq!(&visited, expected, "{case} through a read view");
+        let visited = visited_ids(&mut write, table, plan, None, |_| true);
+        assert_eq!(&visited, expected, "{case} through a write transaction");
+    }
+}
+
+/// A read through `plan` that ends once it has kept `limit` of the rows `keep` accepts,
+/// and the rows it visits until then.
+struct LimitedRead<'a> {
+    case: &'static str,
+    table: &'a TableSchema,
+    plan: ScanPlan,
+    limit: usize,
+    keep: fn(i64) -> bool,
+    visited: Vec<i64>,
+}
+
+fn every(_id: i64) -> bool {
+    true
+}
+
+fn even(id: i64) -> bool {
+    id % 2 == 0
+}
+
+fn late(id: i64) -> bool {
+    id >= 300
+}
+
+#[test]
+fn a_read_ends_once_it_has_kept_its_limit() {
+    let db = visited_rows_db();
+    let schemas = crate::schema::SchemaManager::load(&db).unwrap();
+    let items = schemas.get("items").unwrap();
+    let pairs = schemas.get("pairs").unwrap();
+    let with_k = |k: i64| (0..600).filter(move |id| id % 3 == k);
+    let cases = [
+        LimitedRead {
+            case: "table",
+            table: items,
+            plan: ScanPlan::SeqScan,
+            limit: 2,
+            keep: every,
+            visited: vec![0, 1],
+        },
+        LimitedRead {
+            case: "table, none",
+            table: items,
+            plan: ScanPlan::SeqScan,
+            limit: 0,
+            keep: every,
+            visited: vec![],
+        },
+        LimitedRead {
+            case: "key, none",
+            table: items,
+            plan: plan_of(items, "id = 7"),
+            limit: 0,
+            keep: every,
+            visited: vec![],
+        },
+        LimitedRead {
+            case: "key list",
+            table: items,
+            plan: plan_of(items, "id IN (1, 2, 3, 4, 5)"),
+            limit: 2,
+            keep: every,
+            visited: vec![1, 2],
+        },
+        LimitedRead {
+            case: "key range, some kept",
+            table: items,
+            plan: plan_of(items, "id >= 10"),
+            limit: 3,
+            keep: even,
+            visited: vec![10, 11, 12, 13, 14],
+        },
+        LimitedRead {
+            case: "key range, none",
+            table: items,
+            plan: plan_of(items, "id >= 10"),
+            limit: 0,
+            keep: every,
+            visited: vec![],
+        },
+        LimitedRead {
+            case: "key prefix",
+            table: pairs,
+            plan: plan_of(pairs, "a = 2"),
+            limit: 1,
+            keep: every,
+            visited: vec![20],
+        },
+        LimitedRead {
+            case: "index, past one batch",
+            table: items,
+            plan: plan_of(items, "k >= 0"),
+            limit: 300,
+            keep: every,
+            visited: with_k(0).chain(with_k(1).take(100)).collect(),
+        },
+        LimitedRead {
+            case: "index, some kept",
+            table: items,
+            plan: plan_of(items, "k = 0"),
+            limit: 5,
+            keep: late,
+            visited: with_k(0).take_while(|id| *id <= 312).collect(),
+        },
+        LimitedRead {
+            case: "index, none",
+            table: items,
+            plan: plan_of(items, "k = 0"),
+            limit: 0,
+            keep: every,
+            visited: vec![],
+        },
+    ];
+
+    let mut read = db.begin_read();
+    let mut write = db.begin_write().unwrap();
+    for limited in &cases {
+        let LimitedRead {
+            case,
+            table,
+            plan,
+            limit,
+            keep,
+            visited,
+        } = limited;
+        let seen = visited_ids(&mut read.view(), table, plan, Some(*limit), keep);
+        assert_eq!(&seen, visited, "{case} through a read view");
+        let seen = visited_ids(&mut write, table, plan, Some(*limit), keep);
+        assert_eq!(&seen, visited, "{case} through a write transaction");
+    }
+}
+
+#[test]
+fn a_failing_visit_ends_the_read_with_its_failure() {
+    let db = visited_rows_db();
+    let schemas = crate::schema::SchemaManager::load(&db).unwrap();
+    let items = schemas.get("items").unwrap();
+    let pairs = schemas.get("pairs").unwrap();
+    let cases = [
+        ("table", items, ScanPlan::SeqScan),
+        ("key list", items, plan_of(items, "id IN (1, 2, 3, 4, 5)")),
+        ("key range", items, plan_of(items, "id >= 10")),
+        ("key prefix", pairs, plan_of(pairs, "a = 2")),
+        ("index", items, plan_of(items, "k = 1")),
+    ];
+    /// Visits `plan` with a visitor that fails at its third row; the failure and the
+    /// rows visited.
+    fn failing_visit(
+        txn: &mut impl TableRead,
+        table: &TableSchema,
+        plan: &ScanPlan,
+    ) -> (Result<()>, usize) {
+        let mut visited = 0;
+        let outcome = visit_planned_rows(txn, table, plan, None, |_key, _value| {
+            visited += 1;
+            if visited == 3 {
+                return Err(SqlError::InvalidValue("third row".into()));
+            }
+            Ok(true)
+        });
+        (outcome, visited)
+    }
+
+    let mut read = db.begin_read();
+    let mut write = db.begin_write().unwrap();
+    for (case, table, plan) in &cases {
+        for (side, (outcome, visited)) in [
+            ("a read view", failing_visit(&mut read.view(), table, plan)),
+            (
+                "a write transaction",
+                failing_visit(&mut write, table, plan),
+            ),
+        ] {
+            assert!(
+                matches!(&outcome, Err(SqlError::InvalidValue(message)) if message == "third row"),
+                "{case} through {side}: {outcome:?}"
+            );
+            assert_eq!(visited, 3, "{case} through {side}");
+        }
+    }
+}

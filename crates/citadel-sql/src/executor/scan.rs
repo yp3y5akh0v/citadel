@@ -1,4 +1,7 @@
+use citadel::CancelToken;
+use citadel_core::Result as StorageResult;
 use citadel_txn::read_txn::ReadView;
+use citadel_txn::write_txn::WriteTxn;
 
 use crate::encoding::{
     decode_composite_key, decode_key_value, decode_stored_column_raw, encode_composite_key,
@@ -15,6 +18,186 @@ use crate::types::*;
 
 use super::helpers::*;
 
+/// The tables of a database, a row's or an index's, as a read view and a write transaction
+/// both read them. A scan passes each entry's key and value to `visit` in key order and
+/// ends when `visit` answers `false` or fails; its failure is the scan's.
+trait TableRead {
+    /// The value `table` stores under `key`.
+    fn stored_value(&mut self, table: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>>;
+
+    /// Every entry of `table`.
+    fn scan(&mut self, table: &[u8], visit: impl FnMut(&[u8], &[u8]) -> Result<bool>)
+        -> Result<()>;
+
+    /// The entries of `table` from the key `start` on.
+    fn scan_from(
+        &mut self,
+        table: &[u8],
+        start: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()>;
+
+    /// The entries of `table` whose keys begin with `prefix`.
+    fn scan_prefix(
+        &mut self,
+        table: &[u8],
+        prefix: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()>;
+
+    /// The entries of `index` from the key `start` on. An index entry is small, so a read
+    /// view looks for a cancellation between leaves, not between entries.
+    fn scan_index_from(
+        &mut self,
+        index: &[u8],
+        start: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()>;
+
+    /// The token that cancels the operation, cloned so a read can poll it between scans.
+    fn operation_token(&self) -> Option<CancelToken>;
+}
+
+/// A visitor that can fail, for a storage scan, whose visitor cannot: it ends the scan at
+/// its first failure and keeps it.
+struct ScanVisitor<V> {
+    inner: V,
+    failure: Option<SqlError>,
+}
+
+impl<V: FnMut(&[u8], &[u8]) -> Result<bool>> ScanVisitor<V> {
+    fn new(inner: V) -> Self {
+        Self {
+            inner,
+            failure: None,
+        }
+    }
+
+    /// Visits an entry; whether the scan goes on.
+    fn visit(&mut self, key: &[u8], value: &[u8]) -> bool {
+        match (self.inner)(key, value) {
+            Ok(more) => more,
+            Err(failure) => {
+                self.failure = Some(failure);
+                false
+            }
+        }
+    }
+
+    /// The scan's result: the storage's failure, else the visitor's.
+    fn finish(self, scanned: StorageResult<()>) -> Result<()> {
+        scanned.map_err(SqlError::Storage)?;
+        self.failure.map_or(Ok(()), Err)
+    }
+}
+
+impl TableRead for ReadView<'_, '_> {
+    fn stored_value(&mut self, table: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.table_get(table, key).map_err(SqlError::Storage)
+    }
+
+    fn scan(
+        &mut self,
+        table: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut visitor = ScanVisitor::new(visit);
+        let scanned = self.table_scan_raw(table, |key, value| visitor.visit(key, value));
+        visitor.finish(scanned)
+    }
+
+    fn scan_from(
+        &mut self,
+        table: &[u8],
+        start: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut visitor = ScanVisitor::new(visit);
+        let scanned =
+            self.table_scan_from(table, start, |key, value| Ok(visitor.visit(key, value)));
+        visitor.finish(scanned)
+    }
+
+    fn scan_prefix(
+        &mut self,
+        table: &[u8],
+        prefix: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut visitor = ScanVisitor::new(visit);
+        let scanned =
+            self.table_scan_prefix(table, prefix, |key, value| Ok(visitor.visit(key, value)));
+        visitor.finish(scanned)
+    }
+
+    fn scan_index_from(
+        &mut self,
+        index: &[u8],
+        start: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut visitor = ScanVisitor::new(visit);
+        let scanned =
+            self.table_scan_from_fast(index, start, |key, value| Ok(visitor.visit(key, value)));
+        visitor.finish(scanned)
+    }
+
+    fn operation_token(&self) -> Option<CancelToken> {
+        self.cancel_token().cloned()
+    }
+}
+
+impl TableRead for WriteTxn<'_> {
+    fn stored_value(&mut self, table: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.table_get(table, key).map_err(SqlError::Storage)
+    }
+
+    fn scan(
+        &mut self,
+        table: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.scan_from(table, b"", visit)
+    }
+
+    fn scan_from(
+        &mut self,
+        table: &[u8],
+        start: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut visitor = ScanVisitor::new(visit);
+        let scanned =
+            self.table_scan_from(table, start, |key, value| Ok(visitor.visit(key, value)));
+        visitor.finish(scanned)
+    }
+
+    fn scan_prefix(
+        &mut self,
+        table: &[u8],
+        prefix: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut visitor = ScanVisitor::new(visit);
+        let scanned =
+            self.table_scan_prefix(table, prefix, |key, value| Ok(visitor.visit(key, value)));
+        visitor.finish(scanned)
+    }
+
+    fn scan_index_from(
+        &mut self,
+        index: &[u8],
+        start: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.scan_from(index, start, visit)
+    }
+
+    fn operation_token(&self) -> Option<CancelToken> {
+        self.cancel_token().cloned()
+    }
+}
+
 /// Seek key for the tightest lower range bound; BelowLower re-checks keep
 /// correctness when bounds conflict.
 fn index_scan_start(prefix: &[u8], range_conds: &[(BinOp, Value)]) -> Option<Vec<u8>> {
@@ -29,7 +212,6 @@ fn index_scan_start(prefix: &[u8], range_conds: &[(BinOp, Value)]) -> Option<Vec
         .max()
 }
 
-type IndexKeyVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> citadel_core::Result<bool> + 'a;
 // Amortize seeks when a small LIMIT has a selective residual predicate.
 const INDEX_KEY_MIN_BATCH_SIZE: usize = 32;
 const INDEX_KEY_BATCH_SIZE: usize = 256;
@@ -42,12 +224,12 @@ struct IndexKeyBatch {
 /// Collect a bounded group of row keys without borrowing the transaction while
 /// their base rows are filtered. The exact index key resumes the same snapshot;
 /// the inclusive seek skips only that previously visited key.
-fn collect_index_key_batch(
+fn index_key_batch(
+    txn: &mut impl TableRead,
     schema: &TableSchema,
     plan: &ScanPlan,
     resume: Option<&[u8]>,
     limit: Option<usize>,
-    scan: impl FnOnce(&[u8], &[u8], &mut IndexKeyVisitor<'_>) -> citadel_core::Result<()>,
 ) -> Result<IndexKeyBatch> {
     let ScanPlan::IndexScan {
         index_name,
@@ -72,41 +254,32 @@ fn collect_index_key_batch(
         keys: Vec::new(),
         resume: None,
     };
-    let mut error = None;
-    scan(idx_table, start, &mut |key, value| {
+    txn.scan_index_from(idx_table, start, |key, value| {
         if !key.starts_with(prefix) {
             return Ok(false);
         }
         if resume == Some(key) {
             return Ok(true);
         }
-        match check_range_conditions(key, *num_prefix_cols, range_conds, num_index_cols) {
-            Ok(RangeCheck::ExceedsUpper) => return Ok(false),
-            Ok(RangeCheck::BelowLower) => return Ok(true),
-            Ok(RangeCheck::Match) => {}
-            Err(cause) => {
-                error = Some(cause);
-                return Ok(false);
-            }
+        match check_range_conditions(key, *num_prefix_cols, range_conds, num_index_cols)? {
+            RangeCheck::ExceedsUpper => return Ok(false),
+            RangeCheck::BelowLower => return Ok(true),
+            RangeCheck::Match => {}
         }
-        match extract_pk_key(key, value, *is_unique, num_index_cols, num_pk_cols) {
-            Ok(pk) => batch.keys.push(pk),
-            Err(cause) => {
-                error = Some(cause);
-                return Ok(false);
-            }
-        }
+        batch.keys.push(extract_pk_key(
+            key,
+            value,
+            *is_unique,
+            num_index_cols,
+            num_pk_cols,
+        )?);
         if limit.is_some_and(|limit| batch.keys.len() >= limit) {
             batch.resume = Some(key.to_vec());
             Ok(false)
         } else {
             Ok(true)
         }
-    })
-    .map_err(SqlError::Storage)?;
-    if let Some(error) = error {
-        return Err(error);
-    }
+    })?;
     Ok(batch)
 }
 
@@ -486,7 +659,7 @@ impl SelectScanDecodePlan {
     pub(super) fn new(
         schema: &TableSchema,
         stmt: &SelectStmt,
-        cancel: Option<&citadel::CancelToken>,
+        cancel: Option<&CancelToken>,
     ) -> Result<Option<Self>> {
         if !schema.has_virtual_columns()
             && !schema
@@ -521,7 +694,7 @@ impl SelectScanDecodePlan {
         schema: &TableSchema,
         needed: &[usize],
         filter: Option<&Expr>,
-        cancel: Option<&citadel::CancelToken>,
+        cancel: Option<&CancelToken>,
     ) -> Result<Self> {
         let output = PartialDecodeCtx::new_with_cancel(schema, needed, cancel)?;
         let predicate = filter.map(|filter| {
@@ -551,7 +724,7 @@ impl SelectScanDecoder<'_> {
         key: &[u8],
         value: &[u8],
         filter: Option<&Expr>,
-        cancel: Option<&citadel::CancelToken>,
+        cancel: Option<&CancelToken>,
     ) -> Result<Option<Vec<Value>>> {
         if let Some(expr) = filter {
             let predicate = self
@@ -584,7 +757,7 @@ pub(super) fn read_scan_row(
     value: &[u8],
     filter: Option<&Expr>,
     projection: Option<&SelectScanDecoder<'_>>,
-    cancel: Option<&citadel::CancelToken>,
+    cancel: Option<&CancelToken>,
 ) -> Result<Option<Vec<Value>>> {
     if let Some(projection) = projection {
         return projection.read(key, value, filter, cancel);
@@ -613,7 +786,7 @@ fn scan_step(
     col_map: Option<&ColumnMap>,
     partial_ctx: Option<&PartialDecodeCtx>,
     projection: Option<&SelectScanDecoder<'_>>,
-    cancel: Option<&citadel::CancelToken>,
+    cancel: Option<&CancelToken>,
 ) -> Result<Option<Vec<Value>>> {
     let decode_output = || match projection {
         Some(projection) => projection
@@ -674,6 +847,146 @@ fn scan_step(
     }
 }
 
+/// The rows a read keeps of those it is offered, counted against its limit.
+struct Kept<K> {
+    keep: K,
+    left: Option<usize>,
+}
+
+impl<K: FnMut(&[u8], &[u8]) -> Result<bool>> Kept<K> {
+    /// Offers a row; whether the read takes more.
+    fn offer(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
+        if (self.keep)(key, value)? {
+            if let Some(left) = &mut self.left {
+                *left -= 1;
+            }
+        }
+        Ok(self.left != Some(0))
+    }
+
+    /// Offers the rows `table` stores under `keys`, in their order; whether the read takes
+    /// more.
+    fn offer_stored(
+        &mut self,
+        txn: &mut impl TableRead,
+        table: &[u8],
+        keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    ) -> Result<bool> {
+        for key in keys {
+            let key = key.as_ref();
+            if let Some(value) = txn.stored_value(table, key)? {
+                if !self.offer(key, &value)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Visits the stored rows `plan` reads of its table, each as its key and value, in the
+/// plan's order. `keep` answers whether it kept the row, and the read ends once it has kept
+/// `limit` rows.
+fn visit_planned_rows(
+    txn: &mut impl TableRead,
+    schema: &TableSchema,
+    plan: &ScanPlan,
+    limit: Option<usize>,
+    keep: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+) -> Result<()> {
+    if limit == Some(0) {
+        return Ok(());
+    }
+    let table = schema.name.as_bytes();
+    let mut rows = Kept { keep, left: limit };
+    match plan {
+        ScanPlan::SeqScan => txn.scan(table, |key, value| rows.offer(key, value))?,
+        ScanPlan::PkLookup { pk_values, .. } => {
+            rows.offer_stored(txn, table, [encode_composite_key(pk_values)])?;
+        }
+        ScanPlan::PkInList { keys, .. } => {
+            let keys = keys
+                .iter()
+                .map(|key| encode_composite_key(std::slice::from_ref(key)));
+            rows.offer_stored(txn, table, keys)?;
+        }
+        ScanPlan::PkPrefixScan { prefix, .. } => {
+            txn.scan_prefix(table, prefix, |key, value| rows.offer(key, value))?;
+        }
+        ScanPlan::PkRangeScan {
+            start_key,
+            range_conds,
+            num_pk_cols,
+            ..
+        } => txn.scan_from(table, start_key, |key, value| {
+            let pk_values = decode_composite_key(key, *num_pk_cols)?;
+            match check_pk_range(&pk_values[0], range_conds) {
+                2 => Ok(false),
+                1 => Ok(true),
+                _ => rows.offer(key, value),
+            }
+        })?,
+        ScanPlan::IndexScan { .. } => {
+            let mut resume = None;
+            loop {
+                let size = rows
+                    .left
+                    .map(|left| left.clamp(INDEX_KEY_MIN_BATCH_SIZE, INDEX_KEY_BATCH_SIZE));
+                let batch = index_key_batch(txn, schema, plan, resume.as_deref(), size)?;
+                if !rows.offer_stored(txn, table, &batch.keys)? || batch.resume.is_none() {
+                    break;
+                }
+                resume = batch.resume;
+            }
+        }
+        ScanPlan::InvertedScan {
+            idx_table,
+            probe_entries,
+            ..
+        } => {
+            let candidates = inverted_intersect_candidates(txn, idx_table, probe_entries)?;
+            rows.offer_stored(txn, table, &candidates)?;
+        }
+    }
+    Ok(())
+}
+
+/// What a row `plan` reads must still pass to satisfy `where_clause`.
+fn row_filter<'a>(plan: &'a ScanPlan, where_clause: &'a Option<Expr>) -> Option<&'a Expr> {
+    match plan {
+        ScanPlan::PkInList { residual, .. } => residual.as_ref(),
+        ScanPlan::InvertedScan {
+            recheck_expr,
+            recheck_needed,
+            ..
+        } => recheck_needed.then_some(recheck_expr),
+        _ => where_clause.as_ref(),
+    }
+}
+
+/// The rows `plan` reads that pass `where_clause`, decoded.
+fn collect_planned_rows(
+    txn: &mut impl TableRead,
+    schema: &TableSchema,
+    where_clause: &Option<Expr>,
+    limit: Option<usize>,
+    plan: &ScanPlan,
+    projection: Option<&SelectScanDecoder<'_>>,
+) -> Result<Vec<Vec<Value>>> {
+    let cancel = txn.operation_token();
+    let filter = row_filter(plan, where_clause);
+    // Rows read out of key order are all collected before an ORDER BY cuts them.
+    let limit = limit.filter(|_| planner::plan_preserves_pk_order(schema, plan));
+    let mut rows = Vec::new();
+    visit_planned_rows(txn, schema, plan, limit, |key, value| {
+        let row = read_scan_row(schema, key, value, filter, projection, cancel.as_ref())?;
+        let kept = row.is_some();
+        rows.extend(row);
+        Ok(kept)
+    })?;
+    Ok(rows)
+}
+
 pub(super) fn collect_rows_with_read(
     rtx: &mut ReadView<'_, '_>,
     table_schema: &TableSchema,
@@ -728,9 +1041,6 @@ pub(super) fn collect_rows_with_read_decoded(
     let cancel = cancel.as_ref();
     let lower_name = &table_schema.name;
     let columns = &table_schema.columns;
-    let read_row = |key: &[u8], value: &[u8], filter: Option<&Expr>| {
-        read_scan_row(table_schema, key, value, filter, projection, cancel)
-    };
 
     match plan {
         ScanPlan::SeqScan => {
@@ -820,169 +1130,18 @@ pub(super) fn collect_rows_with_read_decoded(
             Ok((rows, where_clause.is_some()))
         }
 
-        ScanPlan::PkLookup { pk_values, .. } => {
-            let key = encode_composite_key(&pk_values);
-            match rtx
-                .table_get(lower_name.as_bytes(), &key)
-                .map_err(SqlError::Storage)?
-            {
-                Some(value) => {
-                    let row = read_row(&key, &value, where_clause.as_ref())?;
-                    Ok((row.into_iter().collect(), where_clause.is_some()))
-                }
-                None => Ok((vec![], true)),
-            }
-        }
-
-        ScanPlan::PkInList { keys, residual } => {
-            let mut rows = Vec::new();
-            for key in &keys {
-                if limit.is_some_and(|limit| rows.len() >= limit) {
-                    break;
-                }
-                let key = encode_composite_key(std::slice::from_ref(key));
-                if let Some(value) = rtx
-                    .table_get(lower_name.as_bytes(), &key)
-                    .map_err(SqlError::Storage)?
-                {
-                    if let Some(row) = read_row(&key, &value, residual.as_ref())? {
-                        rows.push(row);
-                    }
-                }
-            }
-            Ok((rows, true))
-        }
-
-        ScanPlan::PkPrefixScan { prefix, .. } => {
-            let mut rows = Vec::new();
-            let mut scan_err = None;
-            rtx.table_scan_prefix(lower_name.as_bytes(), &prefix, |key, value| {
-                let row = read_row(key, value, where_clause.as_ref());
-                match row {
-                    Ok(Some(row)) => rows.push(row),
-                    Ok(None) => {}
-                    Err(error) => scan_err = Some(error),
-                }
-                Ok(scan_err.is_none() && limit.is_none_or(|limit| rows.len() < limit))
-            })
-            .map_err(SqlError::Storage)?;
-            if let Some(error) = scan_err {
-                return Err(error);
-            }
-            Ok((rows, true))
-        }
-
-        ScanPlan::PkRangeScan {
-            ref start_key,
-            ref range_conds,
-            num_pk_cols,
-            ..
-        } => {
-            let mut rows = Vec::new();
-            let mut scan_err: Option<SqlError> = None;
-            rtx.table_scan_from(lower_name.as_bytes(), start_key, |key, value| {
-                let pk_vals = match decode_composite_key(key, num_pk_cols) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        scan_err = Some(e);
-                        return Ok(false);
-                    }
-                };
-                match check_pk_range(&pk_vals[0], range_conds) {
-                    2 => return Ok(false),
-                    1 => return Ok(true),
-                    _ => {}
-                }
-                match read_row(key, value, where_clause.as_ref()) {
-                    Ok(Some(row)) => rows.push(row),
-                    Ok(None) => {}
-                    Err(e) => {
-                        scan_err = Some(e);
-                        return Ok(false);
-                    }
-                }
-                Ok(scan_err.is_none() && limit.is_none_or(|n| rows.len() < n))
-            })
-            .map_err(SqlError::Storage)?;
-            if let Some(e) = scan_err {
-                return Err(e);
-            }
-            Ok((rows, true))
-        }
-
-        ScanPlan::IndexScan { .. } => {
-            // Other index orders must still collect fully before ORDER BY.
-            let ordered_limit =
-                limit.filter(|_| planner::index_scan_preserves_pk_order(table_schema, &plan));
-            let mut rows = Vec::new();
-            let mut resume = None;
-            loop {
-                let remaining = ordered_limit.map(|limit| limit.saturating_sub(rows.len()));
-                if remaining == Some(0) {
-                    break;
-                }
-                let batch = collect_index_key_batch(
-                    table_schema,
-                    &plan,
-                    resume.as_deref(),
-                    remaining.map(|remaining| {
-                        remaining.clamp(INDEX_KEY_MIN_BATCH_SIZE, INDEX_KEY_BATCH_SIZE)
-                    }),
-                    |table, start, visit| rtx.table_scan_from_fast(table, start, visit),
-                )?;
-                for pk_key in &batch.keys {
-                    if let Some(value) = rtx
-                        .table_get(lower_name.as_bytes(), pk_key)
-                        .map_err(SqlError::Storage)?
-                    {
-                        if let Some(row) = read_row(pk_key, &value, where_clause.as_ref())? {
-                            rows.push(row);
-                            if ordered_limit.is_some_and(|limit| rows.len() >= limit) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                resume = batch.resume;
-                if resume.is_none() {
-                    break;
-                }
-            }
-            Ok((rows, where_clause.is_some()))
-        }
-
-        ScanPlan::InvertedScan {
-            idx_table,
-            probe_entries,
-            recheck_expr,
-            recheck_needed,
-            ..
-        } => {
-            let candidate_pks = inverted_intersect_candidates(rtx, &idx_table, &probe_entries)?;
-            let mut rows = Vec::new();
-            for pk_key in &candidate_pks {
-                if let Some(value) = rtx
-                    .table_get(lower_name.as_bytes(), pk_key)
-                    .map_err(SqlError::Storage)?
-                {
-                    if let Some(row) =
-                        read_row(pk_key, &value, recheck_needed.then_some(&recheck_expr))?
-                    {
-                        rows.push(row);
-                    }
-                }
-            }
-            Ok((rows, true))
-        }
+        // A plan that names its rows by key or index filters them as it reads.
+        keyed => collect_planned_rows(rtx, table_schema, where_clause, limit, &keyed, projection)
+            .map(|rows| (rows, true)),
     }
 }
 
 fn inverted_intersect_candidates(
-    rtx: &mut ReadView<'_, '_>,
+    txn: &mut impl TableRead,
     idx_table: &[u8],
     probe_entries: &[Vec<u8>],
 ) -> Result<Vec<Vec<u8>>> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     check_cancel(cancel)?;
     let mut lists: Vec<Vec<Vec<u8>>> = Vec::with_capacity(probe_entries.len());
@@ -991,14 +1150,13 @@ fn inverted_intersect_candidates(
         let mut prefix = entry.clone();
         prefix.push(0x1F);
         let mut list: Vec<Vec<u8>> = Vec::new();
-        rtx.table_scan_from(idx_table, &prefix, |key, _value| {
+        txn.scan_from(idx_table, &prefix, |key, _value| {
             if !key.starts_with(&prefix) {
                 return Ok(false);
             }
             list.push(key[prefix.len()..].to_vec());
             Ok(true)
-        })
-        .map_err(SqlError::Storage)?;
+        })?;
         if list.is_empty() {
             return Ok(Vec::new());
         }
@@ -1020,7 +1178,7 @@ fn inverted_intersect_candidates(
 fn sorted_intersect(
     a: &[Vec<u8>],
     b: &[Vec<u8>],
-    cancel: Option<&citadel::CancelToken>,
+    cancel: Option<&CancelToken>,
 ) -> Result<Vec<Vec<u8>>> {
     check_cancel(cancel)?;
     if cancel.is_none() {
@@ -1064,7 +1222,7 @@ fn sorted_intersect_unchecked(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<Vec<u8>> {
 }
 
 pub(super) fn collect_rows_write(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
+    wtx: &mut WriteTxn<'_>,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
     limit: Option<usize>,
@@ -1074,7 +1232,7 @@ pub(super) fn collect_rows_write(
 }
 
 pub(super) fn collect_select_rows_write(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
+    wtx: &mut WriteTxn<'_>,
     table_schema: &TableSchema,
     stmt: &SelectStmt,
     limit: Option<usize>,
@@ -1096,7 +1254,7 @@ pub(super) fn collect_select_rows_write(
 }
 
 pub(super) fn collect_rows_write_decoded(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
+    wtx: &mut WriteTxn<'_>,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
     limit: Option<usize>,
@@ -1109,9 +1267,6 @@ pub(super) fn collect_rows_write_decoded(
     let columns = &table_schema.columns;
     let decode =
         |key: &[u8], value: &[u8]| decode_full_row_with_cancel(table_schema, key, value, cancel);
-    let read_row = |key: &[u8], value: &[u8], filter: Option<&Expr>| {
-        read_scan_row(table_schema, key, value, filter, projection, cancel)
-    };
 
     match plan {
         ScanPlan::SeqScan => {
@@ -1234,145 +1389,14 @@ pub(super) fn collect_rows_write_decoded(
             Ok((rows, where_clause.is_some()))
         }
 
-        ScanPlan::PkLookup { pk_values, .. } => {
-            let key = encode_composite_key(&pk_values);
-            match wtx
-                .table_get(lower_name.as_bytes(), &key)
-                .map_err(SqlError::Storage)?
-            {
-                Some(value) => {
-                    let row = read_row(&key, &value, where_clause.as_ref())?;
-                    Ok((row.into_iter().collect(), where_clause.is_some()))
-                }
-                None => Ok((vec![], true)),
-            }
-        }
-
-        ScanPlan::PkInList { keys, residual } => {
-            let mut rows = Vec::new();
-            for key in &keys {
-                if limit.is_some_and(|limit| rows.len() >= limit) {
-                    break;
-                }
-                let key = encode_composite_key(std::slice::from_ref(key));
-                if let Some(value) = wtx
-                    .table_get(lower_name.as_bytes(), &key)
-                    .map_err(SqlError::Storage)?
-                {
-                    if let Some(row) = read_row(&key, &value, residual.as_ref())? {
-                        rows.push(row);
-                    }
-                }
-            }
-            Ok((rows, true))
-        }
-
-        ScanPlan::PkPrefixScan { prefix, .. } => {
-            let mut rows = Vec::new();
-            let mut scan_err = None;
-            wtx.table_scan_prefix(lower_name.as_bytes(), &prefix, |key, value| {
-                let row = read_row(key, value, where_clause.as_ref());
-                match row {
-                    Ok(Some(row)) => rows.push(row),
-                    Ok(None) => {}
-                    Err(error) => scan_err = Some(error),
-                }
-                Ok(scan_err.is_none() && limit.is_none_or(|limit| rows.len() < limit))
-            })
-            .map_err(SqlError::Storage)?;
-            if let Some(error) = scan_err {
-                return Err(error);
-            }
-            Ok((rows, true))
-        }
-
-        ScanPlan::PkRangeScan {
-            ref start_key,
-            ref range_conds,
-            num_pk_cols,
-            ..
-        } => {
-            let mut rows = Vec::new();
-            let mut scan_err: Option<SqlError> = None;
-            wtx.table_scan_from(lower_name.as_bytes(), start_key, |key, value| {
-                let pk_vals = match decode_composite_key(key, num_pk_cols) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        scan_err = Some(e);
-                        return Ok(false);
-                    }
-                };
-                match check_pk_range(&pk_vals[0], range_conds) {
-                    2 => return Ok(false),
-                    1 => return Ok(true),
-                    _ => {}
-                }
-                match read_row(key, value, where_clause.as_ref()) {
-                    Ok(Some(row)) => rows.push(row),
-                    Ok(None) => {}
-                    Err(e) => {
-                        scan_err = Some(e);
-                        return Ok(false);
-                    }
-                }
-                Ok(scan_err.is_none() && limit.is_none_or(|n| rows.len() < n))
-            })
-            .map_err(SqlError::Storage)?;
-            if let Some(e) = scan_err {
-                return Err(e);
-            }
-            Ok((rows, true))
-        }
-
-        ScanPlan::IndexScan { .. } => {
-            // Other index orders must still collect fully before ORDER BY.
-            let ordered_limit =
-                limit.filter(|_| planner::index_scan_preserves_pk_order(table_schema, &plan));
-            let mut rows = Vec::new();
-            let mut resume = None;
-            loop {
-                let remaining = ordered_limit.map(|limit| limit.saturating_sub(rows.len()));
-                if remaining == Some(0) {
-                    break;
-                }
-                let batch = collect_index_key_batch(
-                    table_schema,
-                    &plan,
-                    resume.as_deref(),
-                    remaining.map(|remaining| {
-                        remaining.clamp(INDEX_KEY_MIN_BATCH_SIZE, INDEX_KEY_BATCH_SIZE)
-                    }),
-                    |table, start, visit| wtx.table_scan_from(table, start, visit),
-                )?;
-                for pk_key in &batch.keys {
-                    if let Some(value) = wtx
-                        .table_get(lower_name.as_bytes(), pk_key)
-                        .map_err(SqlError::Storage)?
-                    {
-                        if let Some(row) = read_row(pk_key, &value, where_clause.as_ref())? {
-                            rows.push(row);
-                            if ordered_limit.is_some_and(|limit| rows.len() >= limit) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                resume = batch.resume;
-                if resume.is_none() {
-                    break;
-                }
-            }
-            Ok((rows, where_clause.is_some()))
-        }
-
-        ScanPlan::InvertedScan { .. } => {
-            unreachable!("InvertedScan only from plan_select_inverted")
-        }
+        // A plan that names its rows by key or index filters them as it reads.
+        keyed => collect_planned_rows(wtx, table_schema, where_clause, limit, &keyed, projection)
+            .map(|rows| (rows, true)),
     }
 }
 
 pub(super) fn collect_keyed_rows_write(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
+    wtx: &mut WriteTxn<'_>,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
 ) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
@@ -1401,152 +1425,13 @@ pub(super) fn collect_keyed_rows_write(
             Ok(rows)
         }
 
-        ScanPlan::PkLookup { pk_values, .. } => {
-            let key = encode_composite_key(&pk_values);
-            match wtx
-                .table_get(lower_name.as_bytes(), &key)
-                .map_err(SqlError::Storage)?
-            {
-                Some(value) => {
-                    let row = decode(&key, &value)?;
-                    Ok(vec![(key, row)])
-                }
-                None => Ok(vec![]),
-            }
-        }
-
-        ScanPlan::PkInList { keys, .. } => {
-            let mut rows = Vec::with_capacity(keys.len());
-            for key in &keys {
-                let key = encode_composite_key(std::slice::from_ref(key));
-                if let Some(value) = wtx
-                    .table_get(lower_name.as_bytes(), &key)
-                    .map_err(SqlError::Storage)?
-                {
-                    let row = decode(&key, &value)?;
-                    rows.push((key, row));
-                }
-            }
-            Ok(rows)
-        }
-
-        ScanPlan::PkPrefixScan { prefix, .. } => {
+        keyed => {
             let mut rows = Vec::new();
-            let mut scan_err = None;
-            wtx.table_scan_prefix(lower_name.as_bytes(), &prefix, |key, value| {
-                match decode(key, value) {
-                    Ok(row) => rows.push((key.to_vec(), row)),
-                    Err(error) => scan_err = Some(error),
-                }
-                Ok(scan_err.is_none())
-            })
-            .map_err(SqlError::Storage)?;
-            if let Some(error) = scan_err {
-                return Err(error);
-            }
+            visit_planned_rows(wtx, table_schema, &keyed, None, |key, value| {
+                rows.push((key.to_vec(), decode(key, value)?));
+                Ok(true)
+            })?;
             Ok(rows)
-        }
-
-        ScanPlan::PkRangeScan {
-            ref start_key,
-            ref range_conds,
-            num_pk_cols,
-            ..
-        } => {
-            let mut rows = Vec::new();
-            let mut scan_err: Option<SqlError> = None;
-            wtx.table_scan_from(lower_name.as_bytes(), start_key, |key, value| {
-                let pk_vals = match decode_composite_key(key, num_pk_cols) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        scan_err = Some(e);
-                        return Ok(false);
-                    }
-                };
-                match check_pk_range(&pk_vals[0], range_conds) {
-                    2 => return Ok(false),
-                    1 => return Ok(true),
-                    _ => {}
-                }
-                match decode(key, value) {
-                    Ok(row) => rows.push((key.to_vec(), row)),
-                    Err(e) => {
-                        scan_err = Some(e);
-                        return Ok(false);
-                    }
-                }
-                Ok(scan_err.is_none())
-            })
-            .map_err(SqlError::Storage)?;
-            if let Some(e) = scan_err {
-                return Err(e);
-            }
-            Ok(rows)
-        }
-
-        ScanPlan::IndexScan {
-            index_name,
-            idx_table,
-            prefix,
-            num_prefix_cols,
-            range_conds,
-            is_unique,
-            index_columns,
-            ..
-        } => {
-            let num_pk_cols = table_schema.primary_key_columns.len();
-            let num_index_cols = table_schema
-                .index_by_name(&index_name)
-                .map_or(index_columns.len(), |idx| idx.keys.len());
-            let mut pk_keys: Vec<Vec<u8>> = Vec::new();
-
-            {
-                let start = index_scan_start(&prefix, &range_conds);
-                let start: &[u8] = start.as_deref().unwrap_or(&prefix);
-                let mut scan_err: Option<SqlError> = None;
-                wtx.table_scan_from(&idx_table, start, |key, value| {
-                    if !key.starts_with(&prefix) {
-                        return Ok(false);
-                    }
-                    match check_range_conditions(key, num_prefix_cols, &range_conds, num_index_cols)
-                    {
-                        Ok(RangeCheck::ExceedsUpper) => return Ok(false),
-                        Ok(RangeCheck::BelowLower) => return Ok(true),
-                        Ok(RangeCheck::Match) => {}
-                        Err(e) => {
-                            scan_err = Some(e);
-                            return Ok(false);
-                        }
-                    }
-                    match extract_pk_key(key, value, is_unique, num_index_cols, num_pk_cols) {
-                        Ok(pk) => pk_keys.push(pk),
-                        Err(e) => {
-                            scan_err = Some(e);
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
-                })
-                .map_err(SqlError::Storage)?;
-                if let Some(e) = scan_err {
-                    return Err(e);
-                }
-            }
-
-            let mut rows = Vec::new();
-            for pk_key in &pk_keys {
-                if let Some(value) = wtx
-                    .table_get(lower_name.as_bytes(), pk_key)
-                    .map_err(SqlError::Storage)?
-                {
-                    rows.push((pk_key.clone(), decode(pk_key, &value)?));
-                }
-            }
-            Ok(rows)
-        }
-
-        ScanPlan::InvertedScan { .. } => {
-            unreachable!("InvertedScan only from plan_select_inverted")
         }
     }
 }
@@ -1904,7 +1789,7 @@ impl JsonbContainsPredicate<'_> {
     pub(super) fn matches_raw(
         &self,
         value: &[u8],
-        cancel: Option<&citadel::CancelToken>,
+        cancel: Option<&CancelToken>,
     ) -> Result<Option<bool>> {
         match decode_stored_column_raw(value, self.nonpk_idx)? {
             Some(RawColumn::Jsonb(bytes)) => {
