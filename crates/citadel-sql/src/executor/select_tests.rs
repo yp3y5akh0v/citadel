@@ -2068,3 +2068,36 @@ fn compiled_select_defaults_reuse_selective_plans_for_point_and_fallback() {
         }
     }
 }
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_key_lookup_on_a_merged_view_compiles_to_the_point_lane_of_its_table() {
+    let db = citadel::DatabaseBuilder::new("")
+        .passphrase(b"merged-view-lane")
+        .argon2_profile(citadel::Argon2Profile::Iot)
+        .create_in_memory()
+        .unwrap();
+    let conn = crate::Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, hidden TEXT)",
+        "INSERT INTO t VALUES (1, 'one', 'h1'), (2, 'two', 'h2')",
+        "CREATE VIEW shown AS SELECT id AS code, name FROM t",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let schema = SchemaManager::load(&db).unwrap();
+    let lane = build_select_lane(
+        &schema,
+        &agg_select_stmt("SELECT name, code FROM shown WHERE code = $1"),
+    )
+    .expect("a merged view keeps the compiled lane");
+    assert!(matches!(lane, CompiledSelectLane::Point(_)));
+    crate::eval::with_scoped_params(&[i(2)], || {
+        let found = lane.run(&mut db.begin_read().view()).unwrap();
+        assert_eq!(found.columns, ["name", "code"]);
+        assert_eq!(found.rows, vec![vec![Value::Text("two".into()), i(2)]]);
+    });
+    // A column the view does not show leaves the query to the interpreter, which refuses it.
+    let hidden = agg_select_stmt("SELECT hidden FROM shown WHERE code = $1");
+    assert!(build_select_lane(&schema, &hidden).is_none());
+}

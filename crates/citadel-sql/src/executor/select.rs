@@ -4902,6 +4902,15 @@ fn where_has_inverted_op(expr: &Expr) -> bool {
 }
 
 fn build_select_lane(schema: &SchemaManager, sel: &SelectStmt) -> Option<CompiledSelectLane> {
+    // A view that merges into the query is read as the query on its table.
+    let merged;
+    let sel = match schema.get_view(&sel.from.to_ascii_lowercase()) {
+        Some(view) => {
+            merged = try_fuse_view(sel, schema, view, []).ok()??;
+            &merged
+        }
+        None => sel,
+    };
     if !sel.joins.is_empty()
         || !sel.group_by.is_empty()
         || sel.having.is_some()

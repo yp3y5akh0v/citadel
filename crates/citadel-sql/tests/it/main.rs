@@ -151,6 +151,7 @@ mod unsupported_clauses;
 mod upsert;
 mod upsert_mutation_semantics;
 mod vector_type;
+mod view_merge;
 mod view_torture;
 mod views;
 mod virtual_query_paths;
