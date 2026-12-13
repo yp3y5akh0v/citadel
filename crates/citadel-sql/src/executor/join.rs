@@ -1377,11 +1377,7 @@ pub(super) fn exec_select_join_with_read(
 }
 
 /// What a join reads its base tables through: a read view or a write transaction.
-pub(super) trait JoinRead {
-    /// Clone the operation token so the join can poll it between its reads.
-    fn join_cancel_token(&self) -> Option<citadel::CancelToken>;
-    /// How many rows a table holds.
-    fn join_table_entry_count(&mut self, schema: &TableSchema) -> Result<u64>;
+pub(super) trait JoinRead: TableRead {
     /// Every row of a table, decoded in full or only in the `needed` columns.
     fn join_table_rows(
         &mut self,
@@ -1400,15 +1396,6 @@ pub(super) trait JoinRead {
 }
 
 impl JoinRead for ReadView<'_, '_> {
-    fn join_cancel_token(&self) -> Option<citadel::CancelToken> {
-        self.cancel_token().cloned()
-    }
-
-    fn join_table_entry_count(&mut self, schema: &TableSchema) -> Result<u64> {
-        self.table_entry_count(schema.name.as_bytes())
-            .map_err(SqlError::Storage)
-    }
-
     fn join_table_rows(
         &mut self,
         schema: &TableSchema,
@@ -1439,15 +1426,6 @@ impl JoinRead for ReadView<'_, '_> {
 }
 
 impl JoinRead for citadel_txn::write_txn::WriteTxn<'_> {
-    fn join_cancel_token(&self) -> Option<citadel::CancelToken> {
-        self.cancel_token().cloned()
-    }
-
-    fn join_table_entry_count(&mut self, schema: &TableSchema) -> Result<u64> {
-        self.table_entry_count(schema.name.as_bytes())
-            .map_err(SqlError::Storage)
-    }
-
     fn join_table_rows(
         &mut self,
         schema: &TableSchema,
@@ -1664,7 +1642,7 @@ pub(super) fn fetches_by_key(
     let Some(pair) = key_fetch_pair(join, equi, inner_schema) else {
         return Ok(None);
     };
-    let entries = txn.join_table_entry_count(inner_schema)?;
+    let entries = txn.row_count(inner_schema.name.as_bytes())?;
     Ok(key_fetch_is_cheaper(outer_len, entries).then_some(pair))
 }
 
@@ -1730,7 +1708,7 @@ pub(super) fn join_steps(
     needed_per_table: Option<&[Vec<usize>]>,
     output_combined: Option<&[usize]>,
 ) -> Result<(Vec<Vec<Value>>, Vec<ColumnDef>)> {
-    let cancel = txn.join_cancel_token();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     let needed = |table: usize| {
         needed_per_table
