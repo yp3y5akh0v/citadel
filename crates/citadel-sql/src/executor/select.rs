@@ -14,6 +14,10 @@ use crate::eval::{
     InputResolver,
 };
 use crate::parser::*;
+use crate::planner::{
+    fts_ast_is_pure_phrase, index_scan_full_cover, key_predicate, plan_select,
+    plan_select_inverted, ScanPlan,
+};
 use crate::schema::SchemaManager;
 use crate::types::*;
 
@@ -277,10 +281,7 @@ pub(super) fn exec_select_with_read(
             return exec_stream_agg(rtx, stmt, table_schema, &lower_name, *plan)
         }
         Strategy::StreamGroupBy(plan) => {
-            let lower = lower_name.clone();
-            return plan.execute_scan(cancel, |cb| {
-                rtx.table_scan_raw(lower.as_bytes(), |key, value| cb(key, value))
-            });
+            return plan.execute(rtx, table_schema, &stmt.where_clause, cancel)
         }
         Strategy::AnnTopK(plan) if rtx.cache_generation().is_some() => {
             return plan.execute_with_read(rtx, schema, stmt, table_schema);
@@ -583,43 +584,8 @@ fn exec_stream_agg(
                 .map_err(SqlError::Storage)?;
             }
         }
-    } else if let Some(w) = &stmt.where_clause {
-        let all_count_star = plan
-            .ops
-            .iter()
-            .all(|(op, _)| matches!(op, StreamAgg::CountStar));
-        let mut counted_from_index = false;
-        if all_count_star {
-            let scan_plan = crate::planner::plan_select(table_schema, &stmt.where_clause);
-            if crate::planner::index_scan_full_cover(table_schema, w, &scan_plan) {
-                if let Some(n) =
-                    super::scan::covered_index_count_read(rtx, table_schema, &scan_plan)?
-                {
-                    states = plan
-                        .ops
-                        .iter()
-                        .map(|_| AggState::CountStar(n as i64))
-                        .collect();
-                    counted_from_index = true;
-                }
-            }
-        }
-        if !counted_from_index {
-            let col_map = table_schema.column_map();
-            rtx.table_scan_raw(lower_name.as_bytes(), |key, value| {
-                plan.feed_row(
-                    key,
-                    value,
-                    table_schema,
-                    col_map,
-                    &stmt.where_clause,
-                    &mut states,
-                    &mut scan_err,
-                    cancel,
-                )
-            })
-            .map_err(SqlError::Storage)?;
-        }
+    } else {
+        states = plan.fold_filtered(rtx, table_schema, &stmt.where_clause, cancel)?;
     }
 
     if let Some(e) = scan_err {
@@ -840,9 +806,9 @@ fn try_inverted_ts_rank_topk_with_read(
     if stmt.where_clause.is_none() {
         return Ok(None);
     }
-    let plan = crate::planner::plan_select_inverted(table_schema, &stmt.where_clause);
+    let plan = plan_select_inverted(table_schema, &stmt.where_clause);
     let (idx_table, probe_entries, fts_col_idx, _kind) = match plan {
-        crate::planner::ScanPlan::InvertedScan {
+        ScanPlan::InvertedScan {
             kind: crate::types::InvertedKind::Fts { .. },
             idx_table,
             probe_entries,
@@ -1126,9 +1092,9 @@ fn try_inverted_index_only_with_read(
         Some(e) => e,
         None => return Ok(None),
     };
-    let plan = crate::planner::plan_select_inverted(table_schema, &stmt.where_clause);
+    let plan = plan_select_inverted(table_schema, &stmt.where_clause);
     let (idx_table, probe_entries, phrase_ast) = match plan {
-        crate::planner::ScanPlan::InvertedScan {
+        ScanPlan::InvertedScan {
             kind: crate::types::InvertedKind::Fts { .. },
             idx_table,
             probe_entries,
@@ -1140,7 +1106,7 @@ fn try_inverted_index_only_with_read(
             if !recheck_needed {
                 (idx_table, probe_entries, None)
             } else if let Some(ast) = ast {
-                if crate::planner::fts_ast_is_pure_phrase(&ast) {
+                if fts_ast_is_pure_phrase(&ast) {
                     (idx_table, probe_entries, Some(ast))
                 } else {
                     return Ok(None);
@@ -1149,7 +1115,7 @@ fn try_inverted_index_only_with_read(
                 return Ok(None);
             }
         }
-        crate::planner::ScanPlan::InvertedScan {
+        ScanPlan::InvertedScan {
             idx_table,
             probe_entries,
             recheck_needed,
@@ -2342,6 +2308,13 @@ impl RawFeed<'_> {
         }
         true
     }
+
+    /// `feed` for a reader whose visitor can fail.
+    pub(super) fn try_feed(&self, key: &[u8], value: &[u8], states: &mut [AggState]) -> Result<()> {
+        let mut failure = None;
+        self.feed(key, value, states, &mut failure);
+        failure.map_or(Ok(()), Err)
+    }
 }
 
 /// Leaves per rayon shard: large enough to amortize task overhead, small
@@ -2422,6 +2395,17 @@ pub(super) fn parallel_stream_agg_sharded(
         }
     }
     Ok(merged.expect("at least one shard"))
+}
+
+/// Whether a decoded row passes `condition`.
+fn row_passes(
+    condition: &Expr,
+    col_map: &ColumnMap,
+    row: &[Value],
+    cancel: Option<&CancelToken>,
+) -> Result<bool> {
+    let row_ctx = EvalCtx::new(col_map, row).with_cancel(cancel);
+    Ok(is_truthy(&eval_expr(condition, &row_ctx)?))
 }
 
 impl StreamAggPlan {
@@ -2639,65 +2623,98 @@ impl StreamAggPlan {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn feed_row(
+    /// The states of the aggregates over the rows `where_clause` accepts, read as
+    /// `visit_candidate_rows` reads them.
+    pub(super) fn fold_filtered(
         &self,
+        txn: &mut impl TableRead,
+        table_schema: &TableSchema,
+        where_clause: &Option<Expr>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<AggState>> {
+        let scan_plan = plan_select(table_schema, where_clause);
+        // A key plan that holds the whole condition names only rows that pass it.
+        let condition = where_clause.as_ref().filter(|_| !scan_plan.covers_where());
+        let counts_rows = self
+            .ops
+            .iter()
+            .all(|(op, _)| matches!(op, StreamAgg::CountStar));
+        if counts_rows {
+            let count = self.count_passing(txn, table_schema, &scan_plan, condition, cancel)?;
+            return Ok(self
+                .ops
+                .iter()
+                .map(|_| AggState::CountStar(count))
+                .collect());
+        }
+
+        let mut states: Vec<AggState> = self.ops.iter().map(|(op, _)| AggState::new(op)).collect();
+        let col_map = table_schema.column_map();
+        visit_candidate_rows(txn, table_schema, &scan_plan, |key, value| {
+            let row = self.decoded(table_schema, key, value, cancel)?;
+            if let Some(condition) = condition {
+                if !row_passes(condition, col_map, &row, cancel)? {
+                    return Ok(());
+                }
+            }
+            self.feed_decoded(&row, &mut states)
+        })?;
+        Ok(states)
+    }
+
+    /// How many of the rows `scan_plan` names pass `condition`. An index that holds the
+    /// whole condition answers from its entries, and a row is decoded only for a condition
+    /// its stored bytes cannot answer.
+    fn count_passing(
+        &self,
+        txn: &mut impl TableRead,
+        table_schema: &TableSchema,
+        scan_plan: &ScanPlan,
+        condition: Option<&Expr>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<i64> {
+        let index_holds_condition = condition
+            .is_some_and(|condition| index_scan_full_cover(table_schema, condition, scan_plan));
+        if index_holds_condition {
+            if let Some(count) = covered_index_count(txn, table_schema, scan_plan)? {
+                return Ok(count);
+            }
+        }
+
+        let mut count = 0;
+        let col_map = table_schema.column_map();
+        visit_candidate_rows(txn, table_schema, scan_plan, |key, value| {
+            let passes = match (condition, &self.fast_pred) {
+                (None, _) => true,
+                (Some(_), Some(predicate)) => predicate.matches_raw(key, value)?,
+                (Some(condition), None) => {
+                    let row = self.decoded(table_schema, key, value, cancel)?;
+                    row_passes(condition, col_map, &row, cancel)?
+                }
+            };
+            count += i64::from(passes);
+            Ok(())
+        })?;
+        Ok(count)
+    }
+
+    /// A stored row decoded in the columns the aggregates and the condition read.
+    fn decoded(
+        &self,
+        table_schema: &TableSchema,
         key: &[u8],
         value: &[u8],
-        table_schema: &TableSchema,
-        col_map: &ColumnMap,
-        where_clause: &Option<Expr>,
-        states: &mut [AggState],
-        scan_err: &mut Option<SqlError>,
         cancel: Option<&CancelToken>,
-    ) -> bool {
-        if let Some(ref pred) = self.fast_pred {
-            match pred.matches_raw(key, value) {
-                Ok(true) => {
-                    for state in states.iter_mut() {
-                        if let AggState::CountStar(ref mut c) = state {
-                            *c += 1;
-                        }
-                    }
-                    return true;
-                }
-                Ok(false) => return true,
-                Err(e) => {
-                    *scan_err = Some(e);
-                    return false;
-                }
-            }
+    ) -> Result<Vec<Value>> {
+        match &self.partial_ctx {
+            Some(ctx) => ctx.decode_with_cancel(key, value, cancel),
+            None => decode_full_row_with_cancel(table_schema, key, value, cancel),
         }
+    }
 
-        let row = match &self.partial_ctx {
-            Some(ctx) => match ctx.decode_with_cancel(key, value, cancel) {
-                Ok(r) => r,
-                Err(e) => {
-                    *scan_err = Some(e);
-                    return false;
-                }
-            },
-            None => match decode_full_row_with_cancel(table_schema, key, value, cancel) {
-                Ok(r) => r,
-                Err(e) => {
-                    *scan_err = Some(e);
-                    return false;
-                }
-            },
-        };
-
-        if let Some(expr) = where_clause {
-            match eval_expr(expr, &EvalCtx::new(col_map, &row).with_cancel(cancel)) {
-                Ok(val) if !is_truthy(&val) => return true,
-                Err(e) => {
-                    *scan_err = Some(e);
-                    return false;
-                }
-                _ => {}
-            }
-        }
-
-        for (i, (op, _)) in self.ops.iter().enumerate() {
+    /// Folds a decoded row into `states`.
+    fn feed_decoded(&self, row: &[Value], states: &mut [AggState]) -> Result<()> {
+        for (state, (op, _)) in states.iter_mut().zip(&self.ops) {
             let val = match op {
                 StreamAgg::CountStar => &Value::Null,
                 StreamAgg::Count(idx)
@@ -2706,12 +2723,9 @@ impl StreamAggPlan {
                 | StreamAgg::Min(idx, _)
                 | StreamAgg::Max(idx, _) => &row[*idx],
             };
-            if let Err(e) = states[i].feed_val(val) {
-                *scan_err = Some(e);
-                return false;
-            }
+            state.feed_val(val)?;
         }
-        true
+        Ok(())
     }
 
     pub(super) fn raw_feed(&self) -> RawFeed<'_> {
@@ -2985,95 +2999,68 @@ impl StreamGroupByPlan {
         }))
     }
 
-    pub(super) fn execute_scan(
+    /// The group a stored row belongs to: its grouping column's value, `None` for NULL.
+    fn group_key(&self, key: &[u8], value: &[u8]) -> Result<Option<i64>> {
+        match &self.group_target {
+            RawAggTarget::Pk(pk_pos) => {
+                if self.num_pk_cols == 1 && *pk_pos == 0 {
+                    Ok(Some(decode_pk_integer(key)?))
+                } else {
+                    match &decode_composite_key(key, self.num_pk_cols)?[*pk_pos] {
+                        Value::Integer(i) => Ok(Some(*i)),
+                        Value::Null => Ok(None),
+                        _ => Err(SqlError::InvalidValue("GROUP BY key not integer".into())),
+                    }
+                }
+            }
+            RawAggTarget::NonPk(idx) => match decode_stored_column_raw(value, *idx)? {
+                Some(RawColumn::Integer(i)) => Ok(Some(i)),
+                Some(RawColumn::Null) => Ok(None),
+                None => Ok(self.group_default),
+                Some(_) => Err(SqlError::InvalidValue("GROUP BY key not integer".into())),
+            },
+            RawAggTarget::CountStar => unreachable!(),
+        }
+    }
+
+    /// Groups the rows `where_clause` accepts, read as `visit_candidate_rows` reads them.
+    pub(super) fn execute(
         &self,
+        txn: &mut impl TableRead,
+        table_schema: &TableSchema,
+        where_clause: &Option<Expr>,
         cancel: Option<&CancelToken>,
-        scan: impl FnOnce(
-            &mut dyn FnMut(&[u8], &[u8]) -> bool,
-        ) -> std::result::Result<(), citadel::Error>,
     ) -> Result<ExecutionResult> {
         check_cancel(cancel)?;
         let mut groups: FxHashMap<i64, Vec<AggState>> = FxHashMap::default();
         let mut null_group: Option<Vec<AggState>> = None;
-        let mut scan_err: Option<SqlError> = None;
         let raw_feed = RawFeed {
             raw_targets: &self.raw_targets,
             num_pk_cols: self.num_pk_cols,
             nonpk_agg_defaults: &self.nonpk_agg_defaults,
         };
 
-        scan(&mut |key, value| {
-            if let Some(ref pred) = self.where_pred {
-                match pred.matches_raw(key, value) {
-                    Ok(true) => {}
-                    Ok(false) => return true,
-                    Err(e) => {
-                        scan_err = Some(e);
-                        return false;
-                    }
+        let scan_plan = plan_select(table_schema, where_clause);
+        // A key plan that holds the whole condition names only rows that pass it.
+        let condition = self
+            .where_pred
+            .as_ref()
+            .filter(|_| !scan_plan.covers_where());
+        visit_candidate_rows(txn, table_schema, &scan_plan, |key, value| {
+            if let Some(condition) = condition {
+                if !condition.matches_raw(key, value)? {
+                    return Ok(());
                 }
             }
-
-            let group_key: Option<i64> = match &self.group_target {
-                RawAggTarget::Pk(pk_pos) => {
-                    if self.num_pk_cols == 1 && *pk_pos == 0 {
-                        match decode_pk_integer(key) {
-                            Ok(v) => Some(v),
-                            Err(e) => {
-                                scan_err = Some(e);
-                                return false;
-                            }
-                        }
-                    } else {
-                        match decode_composite_key(key, self.num_pk_cols) {
-                            Ok(pk) => match &pk[*pk_pos] {
-                                Value::Integer(i) => Some(*i),
-                                Value::Null => None,
-                                _ => {
-                                    scan_err = Some(SqlError::InvalidValue(
-                                        "GROUP BY key not integer".into(),
-                                    ));
-                                    return false;
-                                }
-                            },
-                            Err(e) => {
-                                scan_err = Some(e);
-                                return false;
-                            }
-                        }
-                    }
-                }
-                RawAggTarget::NonPk(idx) => match decode_stored_column_raw(value, *idx) {
-                    Ok(Some(RawColumn::Integer(i))) => Some(i),
-                    Ok(Some(RawColumn::Null)) => None,
-                    Ok(None) => self.group_default,
-                    Ok(_) => {
-                        scan_err = Some(SqlError::InvalidValue("GROUP BY key not integer".into()));
-                        return false;
-                    }
-                    Err(e) => {
-                        scan_err = Some(e);
-                        return false;
-                    }
-                },
-                RawAggTarget::CountStar => unreachable!(),
-            };
-
-            let states = match group_key {
-                Some(k) => groups
-                    .entry(k)
+            let states = match self.group_key(key, value)? {
+                Some(group) => groups
+                    .entry(group)
                     .or_insert_with(|| self.agg_ops.iter().map(AggState::new).collect()),
                 None => null_group
                     .get_or_insert_with(|| self.agg_ops.iter().map(AggState::new).collect()),
             };
-
-            raw_feed.feed(key, value, states, &mut scan_err)
-        })
-        .map_err(SqlError::Storage)?;
-
-        if let Some(e) = scan_err {
-            return Err(e);
-        }
+            raw_feed.try_feed(key, value, states)
+        })?;
         check_cancel(cancel)?;
 
         let col_names: Vec<String> = self.output.iter().map(|(_, name)| name.clone()).collect();
@@ -4807,11 +4794,9 @@ fn resolve_point_key(sources: &[PointSource], schema: &TableSchema) -> Result<Op
         })
         .collect::<Result<Vec<_>>>()?;
     for (value, &column) in values.iter_mut().zip(&schema.primary_key_columns) {
-        let Some((_, normalized)) = crate::planner::key_predicate(
-            schema.columns[column as usize].data_type,
-            BinOp::Eq,
-            value,
-        ) else {
+        let Some((_, normalized)) =
+            key_predicate(schema.columns[column as usize].data_type, BinOp::Eq, value)
+        else {
             return Ok(None);
         };
         *value = normalized;
@@ -4989,7 +4974,7 @@ impl CompiledSelectLane {
 pub(super) fn select_would_cover(schema: &SchemaManager, sel: &SelectStmt) -> bool {
     match build_select_lane(schema, sel) {
         Some(CompiledSelectLane::Scan(s)) => {
-            let plan = crate::planner::plan_select_inverted(&s.table_schema, &s.where_expr);
+            let plan = plan_select_inverted(&s.table_schema, &s.where_expr);
             super::scan::covered_index_components(&s.table_schema, &plan, &s.needed).is_some()
         }
         _ => false,
@@ -5000,11 +4985,11 @@ impl SimpleScanPlan {
     fn run(&self, rtx: &mut ReadView<'_, '_>) -> Result<QueryResult> {
         let cancel = rtx.cancel_token().cloned();
         let cancel = cancel.as_ref();
-        let plan = crate::planner::plan_select_inverted(&self.table_schema, &self.where_expr);
+        let plan = plan_select_inverted(&self.table_schema, &self.where_expr);
         let col_map = self.table_schema.column_map();
         // A fully consumed WHERE needs no per-row re-eval on covered rows.
         let where_for_scan = match &self.where_expr {
-            Some(w) if crate::planner::index_scan_full_cover(&self.table_schema, w, &plan) => &None,
+            Some(w) if index_scan_full_cover(&self.table_schema, w, &plan) => &None,
             other => other,
         };
         let emit_direct = match &self.proj {
@@ -5083,7 +5068,7 @@ impl PkPointPlan {
                 &self.table_schema,
                 &Some(self.where_expr.clone()),
                 None,
-                crate::planner::ScanPlan::SeqScan,
+                ScanPlan::SeqScan,
                 decoder.as_ref(),
             )?;
             let rows = candidates

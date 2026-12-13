@@ -53,6 +53,7 @@ mod edge_cases;
 mod explain;
 mod explain_torture;
 mod expression_numeric_indexes;
+mod filtered_aggregates;
 mod fk_actions;
 mod fk_cascade;
 mod fk_index;

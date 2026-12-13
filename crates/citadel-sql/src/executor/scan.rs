@@ -21,7 +21,10 @@ use super::helpers::*;
 /// The tables of a database, a row's or an index's, as a read view and a write transaction
 /// both read them. A scan passes each entry's key and value to `visit` in key order and
 /// ends when `visit` answers `false` or fails; its failure is the scan's.
-trait TableRead {
+pub(super) trait TableRead {
+    /// How many rows `table` holds.
+    fn row_count(&mut self, table: &[u8]) -> Result<u64>;
+
     /// The value `table` stores under `key`.
     fn stored_value(&mut self, table: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>>;
 
@@ -92,6 +95,10 @@ impl<V: FnMut(&[u8], &[u8]) -> Result<bool>> ScanVisitor<V> {
 }
 
 impl TableRead for ReadView<'_, '_> {
+    fn row_count(&mut self, table: &[u8]) -> Result<u64> {
+        self.table_entry_count(table).map_err(SqlError::Storage)
+    }
+
     fn stored_value(&mut self, table: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.table_get(table, key).map_err(SqlError::Storage)
     }
@@ -148,6 +155,10 @@ impl TableRead for ReadView<'_, '_> {
 }
 
 impl TableRead for WriteTxn<'_> {
+    fn row_count(&mut self, table: &[u8]) -> Result<u64> {
+        self.table_entry_count(table).map_err(SqlError::Storage)
+    }
+
     fn stored_value(&mut self, table: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.table_get(table, key).map_err(SqlError::Storage)
     }
@@ -471,11 +482,11 @@ pub(super) fn try_covered_index_collect_read(
 }
 
 /// Entry count in bounds; caller proves full cover, NULL components skip.
-pub(super) fn covered_index_count_read(
-    rtx: &mut ReadView<'_, '_>,
+pub(super) fn covered_index_count(
+    txn: &mut impl TableRead,
     table_schema: &TableSchema,
     plan: &ScanPlan,
-) -> Result<Option<u64>> {
+) -> Result<Option<i64>> {
     let ScanPlan::IndexScan {
         index_name,
         idx_table,
@@ -518,8 +529,8 @@ pub(super) fn covered_index_count_read(
         })
         .collect();
     let check_bounds = !range_conds.is_empty() && has_range_col;
-    let mut count = 0u64;
-    rtx.table_scan_from_fast(idx_table, start, |key, _value| {
+    let mut count = 0;
+    txn.scan_index_from(idx_table, start, |key, _value| {
         if !key.starts_with(prefix) {
             return Ok(false);
         }
@@ -546,8 +557,7 @@ pub(super) fn covered_index_count_read(
         }
         count += 1;
         Ok(true)
-    })
-    .map_err(SqlError::Storage)?;
+    })?;
     Ok(Some(count))
 }
 
@@ -958,6 +968,54 @@ fn visit_planned_rows(
         } => {
             let candidates = inverted_intersect_candidates(txn, idx_table, probe_entries)?;
             rows.offer_stored(txn, table, &candidates)?;
+        }
+    }
+    Ok(())
+}
+
+/// A row fetched by its key costs an aggregate less than reading this many rows in a scan.
+/// An aggregate fetches the rows an index names while the table holds at least that many
+/// times more rows.
+const KEYED_ROW_COST_IN_SCANNED_ROWS: u64 = 20;
+
+/// The keys of the rows an index scan names, in key order, when they are few enough to
+/// fetch one by one.
+fn few_row_keys(
+    txn: &mut impl TableRead,
+    schema: &TableSchema,
+    plan: &ScanPlan,
+) -> Result<Option<Vec<Vec<u8>>>> {
+    let most = txn.row_count(schema.name.as_bytes())? / KEYED_ROW_COST_IN_SCANNED_ROWS;
+    let most = usize::try_from(most).unwrap_or(usize::MAX);
+    let named = index_key_batch(txn, schema, plan, None, Some(most.saturating_add(1)))?;
+    if named.keys.len() > most {
+        return Ok(None);
+    }
+    let mut keys = named.keys;
+    keys.sort_unstable();
+    Ok(Some(keys))
+}
+
+/// Passes `visit` the stored rows that can satisfy the condition `plan` was made for, in
+/// primary-key order: the rows a key plan reads, the few rows an index names, or else
+/// every row of the table. `visit` applies the condition itself.
+pub(super) fn visit_candidate_rows(
+    txn: &mut impl TableRead,
+    schema: &TableSchema,
+    plan: &ScanPlan,
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+) -> Result<()> {
+    let keep = |key: &[u8], value: &[u8]| visit(key, value).map(|()| true);
+    let ScanPlan::IndexScan { .. } = plan else {
+        return visit_planned_rows(txn, schema, plan, None, keep);
+    };
+    let Some(keys) = few_row_keys(txn, schema, plan)? else {
+        return visit_planned_rows(txn, schema, &ScanPlan::SeqScan, None, keep);
+    };
+    let table = schema.name.as_bytes();
+    for key in &keys {
+        if let Some(value) = txn.stored_value(table, key)? {
+            visit(key, &value)?;
         }
     }
     Ok(())

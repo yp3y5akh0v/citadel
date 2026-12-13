@@ -1614,20 +1614,7 @@ pub(super) fn exec_select_in_txn(
             })
             .map_err(SqlError::Storage)?;
         } else {
-            let col_map = table_schema.column_map();
-            wtx.table_scan_from(lower_name.as_bytes(), b"", |key, value| {
-                Ok(plan.feed_row(
-                    key,
-                    value,
-                    table_schema,
-                    col_map,
-                    &stmt.where_clause,
-                    &mut states,
-                    &mut scan_err,
-                    cancel,
-                ))
-            })
-            .map_err(SqlError::Storage)?;
+            states = plan.fold_filtered(wtx, table_schema, &stmt.where_clause, cancel)?;
         }
         if let Some(e) = scan_err {
             return Err(e);
@@ -1636,10 +1623,7 @@ pub(super) fn exec_select_in_txn(
     }
 
     if let Some(plan) = StreamGroupByPlan::try_new(stmt, table_schema)? {
-        let lower = lower_name.clone();
-        return plan.execute_scan(cancel, |cb| {
-            wtx.table_scan_from(lower.as_bytes(), b"", |key, value| Ok(cb(key, value)))
-        });
+        return plan.execute(wtx, table_schema, &stmt.where_clause, cancel);
     }
 
     if let Some(plan) = super::ann_topk::VectorTopKPlan::try_new(stmt, table_schema)? {
