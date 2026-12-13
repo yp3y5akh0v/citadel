@@ -66,7 +66,7 @@ fn select_page(
 fn primary_key_pages_seek_the_strongest_lower_bound_in_either_conjunct_order() {
     let db = database(0);
     for predicate in ["id >= 0 AND id > 900", "id > 900 AND id >= 0"] {
-        select_page(&db, predicate, &[], &(901..909).collect::<Vec<_>>(), 9);
+        select_page(&db, predicate, &[], &(901..909).collect::<Vec<_>>(), 8);
     }
     for predicate in ["id > 0 AND id >= 900", "id >= 900 AND id > 0"] {
         select_page(&db, predicate, &[], &(900..908).collect::<Vec<_>>(), 8);
@@ -76,7 +76,7 @@ fn primary_key_pages_seek_the_strongest_lower_bound_in_either_conjunct_order() {
         "id >= 900 AND id > 900",
         &[],
         &(901..909).collect::<Vec<_>>(),
-        9,
+        8,
     );
 }
 
@@ -88,14 +88,14 @@ fn ordered_primary_key_pages_preserve_ascending_and_descending_results() {
         "id >= 0 AND id > 900 ORDER BY id",
         &[],
         &(901..909).collect::<Vec<_>>(),
-        9,
+        8,
     );
     select_page(
         &db,
         "id >= 0 AND id > 900 ORDER BY id DESC",
         &[],
         &(1_016..1_024).rev().collect::<Vec<_>>(),
-        124,
+        123,
     );
 }
 
@@ -103,8 +103,8 @@ fn ordered_primary_key_pages_preserve_ascending_and_descending_results() {
 fn contradictory_primary_key_bounds_stop_at_the_range_boundary() {
     let db = database(0);
     for (predicate, scanned) in [
-        ("id >= 0 AND id > 900 AND id <= 900", 2),
-        ("id <= 900 AND id > 900 AND id >= 0", 2),
+        ("id >= 0 AND id > 900 AND id <= 900", 1),
+        ("id <= 900 AND id > 900 AND id >= 0", 1),
         ("id >= 0 AND id >= 900 AND id < 900", 1),
     ] {
         select_page(&db, predicate, &[], &[], scanned);
@@ -122,7 +122,7 @@ fn parameterized_primary_key_pages_seek_negative_and_large_integer_bounds() {
                 predicate,
                 &params,
                 &(first + 901..first + 909).collect::<Vec<_>>(),
-                9,
+                8,
             );
         }
     }
@@ -167,7 +167,7 @@ fn binary_text_primary_key_pages_seek_the_strongest_lower_bound() {
                 .map(|id| vec![Value::Integer(id)])
                 .collect::<Vec<_>>()
         );
-        assert_eq!(measurement.rows_scanned(), 9);
+        assert_eq!(measurement.rows_scanned(), 8);
     }
 }
 

@@ -556,20 +556,6 @@ pub(super) fn covered_index_count_read(
     Ok(Some(count))
 }
 
-/// Check PK range conditions. Returns: 0 = match, 1 = below lower (skip), 2 = above upper (stop).
-pub(super) fn check_pk_range(pk_val: &Value, range_conds: &[(BinOp, Value)]) -> u8 {
-    for (op, bound) in range_conds {
-        match op {
-            BinOp::Lt if pk_val >= bound => return 2,
-            BinOp::LtEq if pk_val > bound => return 2,
-            BinOp::Gt if pk_val <= bound => return 1,
-            BinOp::GtEq if pk_val < bound => return 1,
-            _ => {}
-        }
-    }
-    0
-}
-
 pub(super) fn extract_pk_key(
     idx_key: &[u8],
     idx_value: &[u8],
@@ -884,6 +870,43 @@ impl<K: FnMut(&[u8], &[u8]) -> Result<bool>> Kept<K> {
     }
 }
 
+/// The least key that sorts after `key`.
+fn key_after(mut key: Vec<u8>) -> Vec<u8> {
+    key.push(0);
+    key
+}
+
+/// The stored keys a primary-key range reads: those from `first` on that sort before `end`.
+struct KeyRange {
+    first: Vec<u8>,
+    end: Option<Vec<u8>>,
+}
+
+impl KeyRange {
+    /// The keys that pass every bound of `range_conds`. Keys sort as their values do, so
+    /// `>` starts at the key after its bound and `<=` ends there.
+    fn new(range_conds: &[(BinOp, Value)]) -> Self {
+        let mut first = Vec::new();
+        let mut end = None;
+        for (op, bound) in range_conds {
+            let key = encode_composite_key(std::slice::from_ref(bound));
+            match op {
+                BinOp::GtEq => first = first.max(key),
+                BinOp::Gt => first = first.max(key_after(key)),
+                BinOp::Lt => end = end.into_iter().chain([key]).min(),
+                BinOp::LtEq => end = end.into_iter().chain([key_after(key)]).min(),
+                _ => {}
+            }
+        }
+        Self { first, end }
+    }
+
+    /// Whether the range goes on to `key`, a key at or after `first`.
+    fn reaches(&self, key: &[u8]) -> bool {
+        self.end.as_deref().is_none_or(|end| key < end)
+    }
+}
+
 /// Visits the stored rows `plan` reads of its table, each as its key and value, in the
 /// plan's order. `keep` answers whether it kept the row, and the read ends once it has kept
 /// `limit` rows.
@@ -913,19 +936,12 @@ fn visit_planned_rows(
         ScanPlan::PkPrefixScan { prefix, .. } => {
             txn.scan_prefix(table, prefix, |key, value| rows.offer(key, value))?;
         }
-        ScanPlan::PkRangeScan {
-            start_key,
-            range_conds,
-            num_pk_cols,
-            ..
-        } => txn.scan_from(table, start_key, |key, value| {
-            let pk_values = decode_composite_key(key, *num_pk_cols)?;
-            match check_pk_range(&pk_values[0], range_conds) {
-                2 => Ok(false),
-                1 => Ok(true),
-                _ => rows.offer(key, value),
-            }
-        })?,
+        ScanPlan::PkRangeScan { range_conds, .. } => {
+            let range = KeyRange::new(range_conds);
+            txn.scan_from(table, &range.first, |key, value| {
+                Ok(range.reaches(key) && rows.offer(key, value)?)
+            })?;
+        }
         ScanPlan::IndexScan { .. } => {
             let mut resume = None;
             loop {

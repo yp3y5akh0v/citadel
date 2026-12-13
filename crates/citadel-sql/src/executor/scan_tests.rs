@@ -34,58 +34,69 @@ fn i(n: i64) -> Value {
     Value::Integer(n)
 }
 
-#[test]
-fn check_pk_range_empty_matches() {
-    assert_eq!(check_pk_range(&i(5), &[]), 0);
+/// Those of `values` whose keys the range `conds` bound reads.
+fn in_key_range(conds: &[(BinOp, Value)], values: &[Value]) -> Vec<Value> {
+    let range = KeyRange::new(conds);
+    values
+        .iter()
+        .filter(|value| {
+            let key = encode_composite_key(std::slice::from_ref(*value));
+            key >= range.first && range.reaches(&key)
+        })
+        .cloned()
+        .collect()
 }
 
 #[test]
-fn check_pk_range_lt_below_matches() {
-    assert_eq!(check_pk_range(&i(5), &[(BinOp::Lt, i(10))]), 0);
+fn a_key_range_reads_the_keys_that_pass_every_bound() {
+    let ints = |range: std::ops::Range<i64>| range.map(i).collect::<Vec<_>>();
+    let cases = [
+        (vec![], ints(-300..300)),
+        (vec![(BinOp::Lt, i(5))], ints(-300..5)),
+        (vec![(BinOp::LtEq, i(5))], ints(-300..6)),
+        (vec![(BinOp::Gt, i(5))], ints(6..300)),
+        (vec![(BinOp::GtEq, i(5))], ints(5..300)),
+        (
+            vec![(BinOp::GtEq, i(-260)), (BinOp::Lt, i(260))],
+            ints(-260..260),
+        ),
+        (vec![(BinOp::Gt, i(-1)), (BinOp::LtEq, i(0))], ints(0..1)),
+        (vec![(BinOp::Gt, i(5)), (BinOp::GtEq, i(5))], ints(6..300)),
+        (vec![(BinOp::GtEq, i(5)), (BinOp::Gt, i(5))], ints(6..300)),
+        (vec![(BinOp::Gt, i(3)), (BinOp::GtEq, i(5))], ints(5..300)),
+        (vec![(BinOp::GtEq, i(5)), (BinOp::Gt, i(3))], ints(5..300)),
+        (vec![(BinOp::LtEq, i(5)), (BinOp::Lt, i(5))], ints(-300..5)),
+        (vec![(BinOp::Lt, i(5)), (BinOp::LtEq, i(5))], ints(-300..5)),
+        (vec![(BinOp::Lt, i(7)), (BinOp::LtEq, i(5))], ints(-300..6)),
+        (vec![(BinOp::LtEq, i(5)), (BinOp::Lt, i(7))], ints(-300..6)),
+        (vec![(BinOp::Gt, i(7)), (BinOp::Lt, i(3))], vec![]),
+        (vec![(BinOp::Gt, i(5)), (BinOp::LtEq, i(5))], vec![]),
+    ];
+    let stored = ints(-300..300);
+    for (conds, expected) in cases {
+        assert_eq!(in_key_range(&conds, &stored), expected, "{conds:?}");
+    }
 }
 
 #[test]
-fn check_pk_range_lt_at_bound_stops() {
-    assert_eq!(check_pk_range(&i(10), &[(BinOp::Lt, i(10))]), 2);
-}
-
-#[test]
-fn check_pk_range_lteq_equal_matches() {
-    assert_eq!(check_pk_range(&i(10), &[(BinOp::LtEq, i(10))]), 0);
-}
-
-#[test]
-fn check_pk_range_lteq_above_stops() {
-    assert_eq!(check_pk_range(&i(11), &[(BinOp::LtEq, i(10))]), 2);
-}
-
-#[test]
-fn check_pk_range_gt_at_bound_skips() {
-    assert_eq!(check_pk_range(&i(5), &[(BinOp::Gt, i(5))]), 1);
-}
-
-#[test]
-fn check_pk_range_gt_above_matches() {
-    assert_eq!(check_pk_range(&i(6), &[(BinOp::Gt, i(5))]), 0);
-}
-
-#[test]
-fn check_pk_range_gteq_equal_matches() {
-    assert_eq!(check_pk_range(&i(5), &[(BinOp::GtEq, i(5))]), 0);
-}
-
-#[test]
-fn check_pk_range_gteq_below_skips() {
-    assert_eq!(check_pk_range(&i(4), &[(BinOp::GtEq, i(5))]), 1);
-}
-
-#[test]
-fn check_pk_range_combined_lower_upper() {
-    let conds = vec![(BinOp::GtEq, i(5)), (BinOp::Lt, i(10))];
-    assert_eq!(check_pk_range(&i(4), &conds), 1);
-    assert_eq!(check_pk_range(&i(5), &conds), 0);
-    assert_eq!(check_pk_range(&i(9), &conds), 0);
-    assert_eq!(check_pk_range(&i(10), &conds), 2);
+fn a_key_range_tells_its_bound_from_the_key_right_after_it() {
+    // The key of "ab\0" begins with the whole key of "ab" and is the next one after it.
+    let texts = |spellings: &[&str]| -> Vec<Value> {
+        spellings
+            .iter()
+            .map(|spelling| Value::Text((*spelling).into()))
+            .collect()
+    };
+    let stored = texts(&["a", "ab", "ab\0", "abc", "b"]);
+    let bound = Value::Text("ab".into());
+    assert_eq!(
+        in_key_range(&[(BinOp::Gt, bound.clone())], &stored),
+        texts(&["ab\0", "abc", "b"])
+    );
+    assert_eq!(
+        in_key_range(&[(BinOp::LtEq, bound)], &stored),
+        texts(&["a", "ab"])
+    );
 }
 
 #[test]
