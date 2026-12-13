@@ -349,3 +349,123 @@ fn explain_marks_covering_scans() {
     let text = format!("{:?}", qr.rows);
     assert!(!text.contains("COVERING"), "unexpected marker in {text}");
 }
+
+/// The key of a text or a blob that goes on past a zero byte begins with the whole key of
+/// the shorter one. An index answers for each of them alone, in a count, in rows read from
+/// its entries and in rows fetched from the table.
+#[test]
+fn an_index_tells_a_value_from_the_one_that_continues_it_past_a_zero_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY, name TEXT, raw BLOB, n INTEGER)",
+    )
+    .unwrap();
+    conn.execute("CREATE INDEX t_name ON t (name)").unwrap();
+    conn.execute("CREATE INDEX t_raw ON t (raw)").unwrap();
+    let insert = conn
+        .prepare("INSERT INTO t VALUES ($1, $2, $3, 0)")
+        .unwrap();
+    let stored: [(i64, &str, &[u8]); 4] = [
+        (1, "a", &[0x0A]),
+        (2, "ab", &[0xAB]),
+        (3, "ab\0c", &[0xAB, 0x00, 0xCD]),
+        (4, "abc", &[0xAB, 0xCD]),
+    ];
+    for (id, name, raw) in stored {
+        insert
+            .execute(&[
+                Value::Integer(id),
+                Value::Text(name.into()),
+                Value::Blob(raw.to_vec()),
+            ])
+            .unwrap();
+    }
+
+    // The ids each comparison with the second row's value accepts, in the values' order.
+    let accepted: [(&str, &[i64]); 5] = [
+        ("=", &[2]),
+        ("<=", &[1, 2]),
+        ("<", &[1]),
+        (">", &[3, 4]),
+        (">=", &[2, 3, 4]),
+    ];
+    let bounds = [
+        ("name", Value::Text("ab".into())),
+        ("raw", Value::Blob(vec![0xAB])),
+    ];
+    for (column, bound) in &bounds {
+        for (comparison, ids) in accepted {
+            let condition = format!("{column} {comparison} $1");
+            let found = |select: &str| {
+                let statement = conn
+                    .prepare(&format!("SELECT {select} FROM t WHERE {condition}"))
+                    .unwrap();
+                let mut found: Vec<Value> = statement
+                    .query_collect(std::slice::from_ref(bound))
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(|mut row| row.swap_remove(0))
+                    .collect();
+                found.sort();
+                found
+            };
+            let expected: Vec<Value> = ids.iter().map(|&id| Value::Integer(id)).collect();
+            assert_eq!(
+                found("COUNT(*)"),
+                [Value::Integer(ids.len() as i64)],
+                "counted, {condition}"
+            );
+            assert_eq!(found("id"), expected, "from the index, {condition}");
+            assert_eq!(found("id + n"), expected, "from the table, {condition}");
+        }
+    }
+}
+
+/// A read for one value, through an index or along the first column of a key, ends where
+/// the entries of that value end: it does not go on into a longer value that begins alike.
+#[test]
+fn a_read_for_a_value_ends_before_the_one_that_continues_it_past_a_zero_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY, name TEXT, n INTEGER)",
+        "CREATE INDEX t_name ON t (name)",
+        "CREATE TABLE parts (name TEXT NOT NULL, part INTEGER NOT NULL, n INTEGER, \
+         PRIMARY KEY (name, part))",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let named = conn.prepare("INSERT INTO t VALUES ($1, $2, 0)").unwrap();
+    let part = conn
+        .prepare("INSERT INTO parts VALUES ($1, $2, 0)")
+        .unwrap();
+    for (id, name) in [(1, "a"), (2, "ab"), (3, "ab\0c"), (4, "ab\0d"), (5, "abc")] {
+        named
+            .execute(&[Value::Integer(id), Value::Text(name.into())])
+            .unwrap();
+    }
+    for (name, number) in [("ab", 1), ("ab", 2), ("ab\0c", 1), ("ab\0c", 2), ("abc", 1)] {
+        part.execute(&[Value::Text(name.into()), Value::Integer(number)])
+            .unwrap();
+    }
+    // The statement after a write reloads the catalog; that scan is no query's.
+    conn.query("SELECT id FROM t WHERE id = 1").unwrap();
+
+    // Each read visits the entries of 'ab' and the first entry after them, where it ends.
+    for (sql, rows, visited) in [
+        ("SELECT id + n FROM t WHERE name = $1", 1, 2),
+        ("SELECT part + n FROM parts WHERE name = $1", 2, 3),
+    ] {
+        let statement = conn.prepare(sql).unwrap();
+        let scans = db.measure_scans();
+        let found = statement
+            .query_collect(&[Value::Text("ab".into())])
+            .unwrap();
+        assert_eq!(found.rows.len(), rows, "{sql}");
+        assert_eq!(scans.rows_scanned(), visited, "{sql}");
+    }
+}

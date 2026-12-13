@@ -5,7 +5,7 @@ use citadel_txn::write_txn::WriteTxn;
 
 use crate::encoding::{
     decode_composite_key, decode_key_value, decode_stored_column_raw, encode_composite_key,
-    skip_key_value, RawColumn,
+    key_holds_components, skip_key_value, RawColumn,
 };
 use crate::error::{Result, SqlError};
 use crate::eval::{
@@ -265,7 +265,7 @@ fn index_key_batch(
         resume: None,
     };
     txn.scan_index_from(idx_table, start, |key, value| {
-        if !key.starts_with(prefix) {
+        if !key_holds_components(key, prefix) {
             return Ok(false);
         }
         if resume == Some(key) {
@@ -379,7 +379,7 @@ pub(super) fn try_covered_index_collect_read(
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut scan_err: Option<SqlError> = None;
     rtx.table_scan_from_fast(idx_table, start, |key, value| {
-        if !key.starts_with(prefix) {
+        if !key_holds_components(key, prefix) {
             return Ok(false);
         }
         match check_range_conditions(key, *num_prefix_cols, range_conds, num_index_cols) {
@@ -508,8 +508,8 @@ pub(super) fn covered_index_count(
     let has_range_col = *num_prefix_cols < index_columns.len();
     let start = index_scan_start(prefix, range_conds);
     let start: &[u8] = start.as_deref().unwrap_or(prefix);
-    // Key encoding is order-preserving and prefix-free: bounds compare as
-    // raw component bytes, so the loop never decodes.
+    // Key encoding is order-preserving: bounds compare as raw component bytes, so the
+    // loop never decodes.
     let enc = |v: &Value| {
         let mut b = Vec::new();
         crate::encoding::encode_key_value_into(v, &mut b);
@@ -531,7 +531,7 @@ pub(super) fn covered_index_count(
     let check_bounds = !range_conds.is_empty() && has_range_col;
     let mut count = 0;
     txn.scan_index_from(idx_table, start, |key, _value| {
-        if !key.starts_with(prefix) {
+        if !key_holds_components(key, prefix) {
             return Ok(false);
         }
         if check_bounds {
@@ -541,12 +541,12 @@ pub(super) fn covered_index_count(
                 return Ok(true);
             }
             if let Some(lb) = &strict_lower {
-                if rest.starts_with(lb) {
+                if key_holds_components(rest, lb) {
                     return Ok(true);
                 }
             }
             for (ub, inclusive) in &uppers {
-                if rest.starts_with(ub.as_slice()) {
+                if key_holds_components(rest, ub) {
                     if !*inclusive {
                         return Ok(false);
                     }
@@ -940,7 +940,9 @@ fn visit_planned_rows(
             rows.offer_stored(txn, table, keys)?;
         }
         ScanPlan::PkPrefixScan { prefix, .. } => {
-            txn.scan_prefix(table, prefix, |key, value| rows.offer(key, value))?;
+            txn.scan_prefix(table, prefix, |key, value| {
+                Ok(key_holds_components(key, prefix) && rows.offer(key, value)?)
+            })?;
         }
         ScanPlan::PkRangeScan { range_conds, .. } => {
             let range = KeyRange::new(range_conds);

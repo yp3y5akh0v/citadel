@@ -113,6 +113,14 @@ pub(crate) fn keys_sort_in_sql_order(data_type: DataType, collation: Collation) 
         )
 }
 
+/// Whether `key` begins with exactly the components `prefix` holds. The key of a byte
+/// string that goes on past a zero byte begins with the whole key of the shorter string
+/// and continues with 0xFF, which begins no component; such a key sorts after every key
+/// that holds the shorter string.
+pub(crate) fn key_holds_components(key: &[u8], prefix: &[u8]) -> bool {
+    key.starts_with(prefix) && key.get(prefix.len()) != Some(&0xFF)
+}
+
 fn encode_vector_into(v: &[f32], buf: &mut Vec<u8>) {
     buf.push(TAG_VECTOR);
     let mut inner = Vec::with_capacity(2 + v.len() * 4);

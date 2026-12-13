@@ -1,7 +1,7 @@
 use crate::encoding::{
     decode_column_raw, decode_columns, decode_columns_into, decode_composite_key, decode_key_value,
     decode_pk_integer, decode_pk_into, decode_row_into, decode_row_push, encode_composite_key,
-    row_non_pk_count, ProjectedOffsetPlan,
+    key_holds_components, row_non_pk_count, ProjectedOffsetPlan,
 };
 pub(crate) use crate::parser::expr_display_name;
 #[cfg(test)]
@@ -3182,6 +3182,9 @@ pub(super) fn scan_fk_index_keys(
     let mut candidates = FkChildHits::default();
     let target = if residual { &mut candidates } else { &mut *out };
     wtx.table_scan_prefix(&idx_table, prefix, |key, value| {
+        if !key_holds_components(key, prefix) {
+            return Ok(false);
+        }
         let owned_pk = (cascading_idx.unique && !value.is_empty()).then_some(value);
         target.push(key, owned_pk, prefix.len() as u32);
         Ok(true)

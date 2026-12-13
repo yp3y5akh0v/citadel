@@ -1762,6 +1762,38 @@ fn signed_key_decoder_zero_marker_preserves_following_component() {
 }
 
 #[test]
+fn a_key_holds_components_only_when_none_of_them_goes_on() {
+    let text = |text: &str| Value::Text(text.into());
+    let holds = |key: &[Value], prefix: &[Value]| {
+        key_holds_components(&encode_composite_key(key), &encode_composite_key(prefix))
+    };
+    for shorter in [text("ab"), Value::Blob(vec![0xAB])] {
+        let longer = match &shorter {
+            Value::Blob(_) => Value::Blob(vec![0xAB, 0x00, 0xCD]),
+            _ => text("ab\0c"),
+        };
+        let prefix = std::slice::from_ref(&shorter);
+        assert!(holds(prefix, prefix), "{shorter:?} alone");
+        for next in [Value::Null, Value::Integer(7), text("")] {
+            assert!(
+                holds(&[shorter.clone(), next.clone()], prefix),
+                "{shorter:?} before {next:?}"
+            );
+            assert!(
+                !holds(&[longer.clone(), next.clone()], prefix),
+                "{longer:?} before {next:?}"
+            );
+        }
+        assert!(
+            !holds(std::slice::from_ref(&longer), prefix),
+            "{longer:?} alone"
+        );
+    }
+    assert!(holds(&[Value::Integer(7)], &[]));
+    assert!(!holds(&[text("ac")], &[text("ab")]));
+}
+
+#[test]
 fn raw_composite_operations_propagate_malformed_payload_errors() {
     let array_count = [2, 0, 0, 0, 0xff];
     let array_marker = [1, 0, 0, 0, 0x7f];

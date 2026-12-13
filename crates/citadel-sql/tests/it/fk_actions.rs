@@ -676,3 +676,58 @@ fn same_row_before_trigger_mutation_fails_atomically_without_stale_indexes() {
         }
     }
 }
+
+/// The key of a text or a blob that goes on past a zero byte begins with the whole key of
+/// the shorter one. Deleting the shorter parent leaves the longer parent's child alone.
+#[test]
+fn a_parent_is_not_taken_for_the_one_whose_key_continues_it_past_a_zero_byte() {
+    let keys = [
+        (
+            "TEXT",
+            Value::Text("ab".into()),
+            Value::Text("ab\0c".into()),
+        ),
+        (
+            "BLOB",
+            Value::Blob(vec![0xAB]),
+            Value::Blob(vec![0xAB, 0x00, 0xCD]),
+        ),
+    ];
+    for (key_type, shorter, longer) in &keys {
+        for action in ["CASCADE", "RESTRICT", "SET NULL"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = create_db(dir.path());
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(&format!("CREATE TABLE parent (id {key_type} PRIMARY KEY)"))
+                .unwrap();
+            conn.execute(&format!(
+                "CREATE TABLE child (id INTEGER PRIMARY KEY, \
+                 p {key_type} REFERENCES parent(id) ON DELETE {action})"
+            ))
+            .unwrap();
+            let parent_insert = conn.prepare("INSERT INTO parent VALUES ($1)").unwrap();
+            for key in [shorter, longer] {
+                parent_insert.execute(std::slice::from_ref(key)).unwrap();
+            }
+            conn.prepare("INSERT INTO child VALUES (1, $1)")
+                .unwrap()
+                .execute(std::slice::from_ref(longer))
+                .unwrap();
+
+            let deleted = conn
+                .prepare("DELETE FROM parent WHERE id = $1")
+                .unwrap()
+                .execute(std::slice::from_ref(shorter));
+            assert_eq!(
+                deleted.map_err(|error| error.to_string()),
+                Ok(1),
+                "{key_type}, ON DELETE {action}"
+            );
+            assert_eq!(
+                conn.query("SELECT id, p FROM child").unwrap().rows,
+                vec![vec![Value::Integer(1), longer.clone()]],
+                "{key_type}, ON DELETE {action}"
+            );
+        }
+    }
+}
