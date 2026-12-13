@@ -5,7 +5,7 @@ use citadel_txn::write_txn::WriteTxn;
 
 use crate::encoding::{
     decode_composite_key, decode_key_value, decode_stored_column_raw, encode_composite_key,
-    RawColumn,
+    skip_key_value, RawColumn,
 };
 use crate::error::{Result, SqlError};
 use crate::eval::{
@@ -244,7 +244,6 @@ fn index_key_batch(
     else {
         unreachable!("index-key collection requires an index scan")
     };
-    let num_pk_cols = schema.primary_key_columns.len();
     let num_index_cols = schema
         .index_by_name(index_name)
         .map_or(index_columns.len(), |index| index.keys.len());
@@ -266,13 +265,9 @@ fn index_key_batch(
             RangeCheck::BelowLower => return Ok(true),
             RangeCheck::Match => {}
         }
-        batch.keys.push(extract_pk_key(
-            key,
-            value,
-            *is_unique,
-            num_index_cols,
-            num_pk_cols,
-        )?);
+        batch
+            .keys
+            .push(row_key(key, value, *is_unique, num_index_cols)?);
         if limit.is_some_and(|limit| batch.keys.len() >= limit) {
             batch.resume = Some(key.to_vec());
             Ok(false)
@@ -392,7 +387,7 @@ pub(super) fn try_covered_index_collect_read(
                 let mut pos = 0;
                 for slot in &slots[..num_index_cols] {
                     if slot.is_empty() {
-                        pos += crate::encoding::skip_key_value(&key[pos..])?;
+                        pos += skip_key_value(&key[pos..])?;
                     } else {
                         let (v, n) = decode_key_value(&key[pos..])?;
                         pos += n;
@@ -413,7 +408,7 @@ pub(super) fn try_covered_index_collect_read(
                 };
                 for slot in &slots[num_index_cols..] {
                     if slot.is_empty() {
-                        ppos += crate::encoding::skip_key_value(&pk_stream[ppos..])?;
+                        ppos += skip_key_value(&pk_stream[ppos..])?;
                     } else {
                         let (v, n) = decode_key_value(&pk_stream[ppos..])?;
                         ppos += n;
@@ -556,21 +551,22 @@ pub(super) fn covered_index_count_read(
     Ok(Some(count))
 }
 
-pub(super) fn extract_pk_key(
+/// The key of the row an index entry names: the entry's value where a unique index keeps
+/// it, else what follows the index columns in the entry's key.
+fn row_key(
     idx_key: &[u8],
     idx_value: &[u8],
     is_unique: bool,
     num_index_cols: usize,
-    num_pk_cols: usize,
 ) -> Result<Vec<u8>> {
     if is_unique && !idx_value.is_empty() {
-        Ok(idx_value.to_vec())
-    } else {
-        let total_cols = num_index_cols + num_pk_cols;
-        let all_values = decode_composite_key(idx_key, total_cols)?;
-        let pk_values = &all_values[num_index_cols..];
-        Ok(encode_composite_key(pk_values))
+        return Ok(idx_value.to_vec());
     }
+    let mut rest = idx_key;
+    for _ in 0..num_index_cols {
+        rest = &rest[skip_key_value(rest)?..];
+    }
+    Ok(rest.to_vec())
 }
 
 pub(super) fn check_range_conditions(

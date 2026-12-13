@@ -100,6 +100,20 @@ fn a_key_range_tells_its_bound_from_the_key_right_after_it() {
 }
 
 #[test]
+fn an_index_entry_names_its_row_by_the_rest_of_its_key() {
+    // Two index columns, one a text that holds a zero byte, before a two-column row key.
+    let indexed = encode_composite_key(&[Value::Text("a\0b".into()), i(-3)]);
+    let row = encode_composite_key(&[Value::Text("k\0".into()), i(7)]);
+    let entry = [indexed.as_slice(), row.as_slice()].concat();
+    assert_eq!(row_key(&entry, &[], false, 2).unwrap(), row);
+
+    // A unique index keeps the row key as the entry's value, unless a NULL among its
+    // columns moved the row key into the entry's key.
+    assert_eq!(row_key(&indexed, &row, true, 2).unwrap(), row);
+    assert_eq!(row_key(&entry, &[], true, 2).unwrap(), row);
+}
+
+#[test]
 fn flip_cmp_op_symmetric() {
     assert_eq!(flip_cmp_op(BinOp::Eq), Some(BinOp::Eq));
     assert_eq!(flip_cmp_op(BinOp::NotEq), Some(BinOp::NotEq));
