@@ -148,6 +148,7 @@ mod trigger_when_validation;
 mod triggers;
 mod truncate;
 mod truncate_torture;
+mod truth_tests;
 mod txn_torture;
 mod union;
 mod union_torture;

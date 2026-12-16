@@ -4030,6 +4030,12 @@ fn convert_expr(expr: &sp::Expr) -> Result<Expr> {
         }
         sp::Expr::IsNull(e) => Ok(Expr::IsNull(Box::new(convert_expr(e)?))),
         sp::Expr::IsNotNull(e) => Ok(Expr::IsNotNull(Box::new(convert_expr(e)?))),
+        sp::Expr::IsTrue(e) => Ok(truth_test(convert_expr(e)?, true, false)),
+        sp::Expr::IsNotTrue(e) => Ok(truth_test(convert_expr(e)?, false, true)),
+        sp::Expr::IsFalse(e) => Ok(truth_test(convert_expr(e)?, false, false)),
+        sp::Expr::IsNotFalse(e) => Ok(truth_test(convert_expr(e)?, true, true)),
+        sp::Expr::IsUnknown(e) => Ok(Expr::IsNull(Box::new(negation(convert_expr(e)?)))),
+        sp::Expr::IsNotUnknown(e) => Ok(Expr::IsNotNull(Box::new(negation(convert_expr(e)?)))),
         sp::Expr::Nested(e) => convert_expr(e),
         sp::Expr::Function(func) => convert_function(func),
         sp::Expr::InSubquery {
@@ -4359,6 +4365,23 @@ fn convert_value(val: &sp::Value) -> Result<Expr> {
         }
         _ => Err(SqlError::Unsupported(format!("value type: {val}"))),
     }
+}
+
+/// `NOT operand`, which is NULL for a NULL and refuses what is no truth value.
+fn negation(operand: Expr) -> Expr {
+    Expr::UnaryOp {
+        op: UnaryOp::Not,
+        expr: Box::new(operand),
+    }
+}
+
+/// Whether `operand` holds the truth value `passing`, with `when_unknown` for a NULL:
+/// `IS TRUE` and `IS NOT FALSE` pass a true operand, `IS FALSE` and `IS NOT TRUE` a false
+/// one, and the two `NOT` forms also pass a NULL.
+fn truth_test(operand: Expr, passing: bool, when_unknown: bool) -> Expr {
+    let fails = negation(operand);
+    let passes = if passing { negation(fails) } else { fails };
+    Expr::Coalesce(vec![passes, Expr::Literal(Value::Boolean(when_unknown))])
 }
 
 /// The blob `X'digits'` spells: two hexadecimal digits a byte.
