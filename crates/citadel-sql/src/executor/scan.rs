@@ -1599,6 +1599,117 @@ pub(super) fn collect_rows_write_decoded(
     }
 }
 
+/// A condition as a reader tests it on stored rows: on a row's bytes when the condition
+/// has that form, and otherwise on the columns it reads, decoded.
+pub(super) struct StoredCondition {
+    bytes: Option<FastPredicate>,
+    /// Decodes the columns the condition reads. `None` when the bytes answer it or it
+    /// reads every column.
+    columns: Option<PartialDecodeCtx>,
+}
+
+impl StoredCondition {
+    pub(super) fn new(
+        condition: Option<&Expr>,
+        schema: &TableSchema,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Self> {
+        let bytes = condition.and_then(|condition| FastPredicate::try_new(condition, schema));
+        let columns = match condition {
+            Some(condition) if bytes.is_none() => {
+                let needed = referenced_columns(condition, &schema.columns);
+                (needed.len() < schema.columns.len())
+                    .then(|| PartialDecodeCtx::new_with_cancel(schema, &needed, cancel))
+                    .transpose()?
+            }
+            _ => None,
+        };
+        Ok(Self { bytes, columns })
+    }
+
+    /// The test of `condition` on the stored rows of `schema`: the condition this was made
+    /// for, or none for rows that need no test.
+    pub(super) fn on<'a>(
+        &'a self,
+        schema: &'a TableSchema,
+        condition: Option<&'a Expr>,
+        cancel: Option<&'a CancelToken>,
+    ) -> RowTest<'a> {
+        RowTest {
+            stored: self,
+            schema,
+            col_map: schema.column_map(),
+            condition,
+            cancel,
+        }
+    }
+}
+
+/// A stored condition bound to the rows of one read.
+pub(super) struct RowTest<'a> {
+    stored: &'a StoredCondition,
+    schema: &'a TableSchema,
+    col_map: &'a ColumnMap,
+    condition: Option<&'a Expr>,
+    cancel: Option<&'a CancelToken>,
+}
+
+impl RowTest<'_> {
+    pub(super) fn passes(&self, key: &[u8], value: &[u8]) -> Result<bool> {
+        match (self.condition, &self.stored.bytes) {
+            (None, _) => Ok(true),
+            (Some(_), Some(predicate)) => predicate.matches_raw(key, value),
+            (Some(condition), None) => {
+                let row = match &self.stored.columns {
+                    Some(columns) => columns.decode_with_cancel(key, value, self.cancel)?,
+                    None => decode_full_row_with_cancel(self.schema, key, value, self.cancel)?,
+                };
+                let ctx = EvalCtx::new(self.col_map, &row).with_cancel(self.cancel);
+                Ok(is_truthy(&eval_expr(condition, &ctx)?))
+            }
+        }
+    }
+}
+
+/// Visits the stored rows `plan` names that pass `where_clause`, the condition the plan was
+/// made for. A row is tested as it is read, so one that fails costs no copy and no more
+/// decoding than its test.
+fn visit_passing_rows(
+    txn: &mut impl TableRead,
+    schema: &TableSchema,
+    plan: &ScanPlan,
+    where_clause: &Option<Expr>,
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+) -> Result<()> {
+    let cancel = txn.operation_token();
+    let cancel = cancel.as_ref();
+    let condition = row_filter(plan, where_clause);
+    let stored = StoredCondition::new(condition, schema, cancel)?;
+    let test = stored.on(schema, condition, cancel);
+    visit_planned_rows(txn, schema, plan, ReadOrder::Forward, None, |key, value| {
+        if test.passes(key, value)? {
+            visit(key, value)?;
+        }
+        Ok(true)
+    })
+}
+
+/// Copies into `rows` the stored rows `plan` names that pass `where_clause`, each as its
+/// key and value.
+pub(super) fn copy_passing_rows(
+    txn: &mut impl TableRead,
+    schema: &TableSchema,
+    plan: &ScanPlan,
+    where_clause: &Option<Expr>,
+    rows: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<()> {
+    visit_passing_rows(txn, schema, plan, where_clause, |key, value| {
+        rows.push((key.to_vec(), value.to_vec()));
+        Ok(())
+    })
+}
+
+/// The rows of the table that pass `where_clause`, each as its key and its decoded row.
 pub(super) fn collect_keyed_rows_write(
     wtx: &mut WriteTxn<'_>,
     table_schema: &TableSchema,
@@ -1606,45 +1717,14 @@ pub(super) fn collect_keyed_rows_write(
 ) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
-    let decode =
-        |key: &[u8], value: &[u8]| decode_full_row_with_cancel(table_schema, key, value, cancel);
     let plan = planner::plan_select(table_schema, where_clause);
-    let lower_name = &table_schema.name;
-
-    match plan {
-        ScanPlan::SeqScan => {
-            let mut rows = Vec::new();
-            let mut scan_err: Option<SqlError> = None;
-            wtx.table_for_each(lower_name.as_bytes(), |key, value| {
-                match decode(key, value) {
-                    Ok(row) => rows.push((key.to_vec(), row)),
-                    Err(e) => scan_err = Some(e),
-                }
-                Ok(())
-            })
-            .map_err(SqlError::Storage)?;
-            if let Some(e) = scan_err {
-                return Err(e);
-            }
-            Ok(rows)
-        }
-
-        keyed => {
-            let mut rows = Vec::new();
-            visit_planned_rows(
-                wtx,
-                table_schema,
-                &keyed,
-                ReadOrder::Forward,
-                None,
-                |key, value| {
-                    rows.push((key.to_vec(), decode(key, value)?));
-                    Ok(true)
-                },
-            )?;
-            Ok(rows)
-        }
-    }
+    let mut rows = Vec::new();
+    visit_passing_rows(wtx, table_schema, &plan, where_clause, |key, value| {
+        let row = decode_full_row_with_cancel(table_schema, key, value, cancel)?;
+        rows.push((key.to_vec(), row));
+        Ok(())
+    })?;
+    Ok(rows)
 }
 
 pub(super) enum FastPredicate {

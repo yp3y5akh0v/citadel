@@ -7,6 +7,7 @@ use crate::encoding::{
 use crate::error::{Result, SqlError};
 use crate::eval::{eval_expr, is_truthy, ColumnMap, EvalCtx};
 use crate::parser::*;
+use crate::planner::{key_predicate, plan_select, ScanPlan};
 use crate::schema::SchemaManager;
 use crate::types::*;
 
@@ -949,9 +950,7 @@ impl CompiledDelete {
                     PkLookupSource::Literal(v) => v.clone(),
                     PkLookupSource::Parameter(n) => crate::eval::resolve_scoped_param(*n)?,
                 };
-                let Some((_, pk_value)) =
-                    crate::planner::key_predicate(fast.pk_type, BinOp::Eq, &pk_value)
-                else {
+                let Some((_, pk_value)) = key_predicate(fast.pk_type, BinOp::Eq, &pk_value) else {
                     return Ok(None);
                 };
                 exec_pk_lookup_delete(wtx, &self.table_name_lower, &pk_value, fast, bufs)
@@ -963,8 +962,7 @@ impl CompiledDelete {
                         PkLookupSource::Literal(value) => value.clone(),
                         PkLookupSource::Parameter(n) => crate::eval::resolve_scoped_param(*n)?,
                     };
-                    let Some(cond) = crate::planner::key_predicate(fast.pk_type, *op, &value)
-                    else {
+                    let Some(cond) = key_predicate(fast.pk_type, *op, &value) else {
                         return Ok(None);
                     };
                     range_conds.push(cond);
@@ -1031,7 +1029,7 @@ fn exec_pk_lookup_delete(
     fast: &CompiledDeleteFast,
     bufs: &mut UpdateBufs,
 ) -> Result<ExecutionResult> {
-    let key = crate::encoding::encode_composite_key(std::slice::from_ref(pk_value));
+    let key = encode_composite_key(std::slice::from_ref(pk_value));
     let Some(rf) = fast.returning_fast.as_ref() else {
         let deleted = wtx
             .table_delete(table_name_lower.as_bytes(), &key)
@@ -1682,7 +1680,6 @@ fn exec_update_in_txn_compiled(
     let single_int_pk = fast.single_int_pk;
     let num_pk_cols = fast.num_pk_cols;
     let pk_idx_cache = &fast.pk_idx_cache;
-    let col_map = &fast.col_map;
     let targets = &fast.targets;
 
     bufs.partial_row.clear();
@@ -1693,7 +1690,7 @@ fn exec_update_in_txn_compiled(
             PkLookupSource::Literal(v) => v.clone(),
             PkLookupSource::Parameter(n) => crate::eval::resolve_scoped_param(*n)?,
         };
-        if let Some((_, pk_value)) = crate::planner::key_predicate(
+        if let Some((_, pk_value)) = key_predicate(
             table_schema.columns[pk_idx_cache[0]].data_type,
             BinOp::Eq,
             &pk_value,
@@ -1715,7 +1712,7 @@ fn exec_update_in_txn_compiled(
         return exec_update_in_txn(wtx, schema, stmt);
     }
 
-    let plan = crate::planner::plan_select(table_schema, &stmt.where_clause);
+    let plan = plan_select(table_schema, &stmt.where_clause);
 
     let set_cols_safe = targets.iter().all(compiled_target_patch_safe);
     let gen_cols_safe = fast
@@ -1726,7 +1723,7 @@ fn exec_update_in_txn_compiled(
 
     if let (
         true,
-        crate::planner::ScanPlan::PkRangeScan {
+        ScanPlan::PkRangeScan {
             range_conds,
             full_cover: true,
             ..
@@ -1736,7 +1733,7 @@ fn exec_update_in_txn_compiled(
         return exec_compiled_range_update(wtx, table_schema, fast, range_conds, bufs);
     }
 
-    if let crate::planner::ScanPlan::PkLookup {
+    if let ScanPlan::PkLookup {
         pk_values,
         full_cover: true,
     } = &plan
@@ -1782,33 +1779,11 @@ fn exec_update_in_txn_compiled(
 
     bufs.kv_pairs.clear();
     bufs.patched.clear();
-    match &plan {
-        crate::planner::ScanPlan::PkRangeScan { range_conds, .. } => {
-            let range = KeyRange::new(range_conds);
-            let kv_pairs = &mut bufs.kv_pairs;
-            wtx.table_scan_from(
-                compiled.table_name_lower.as_bytes(),
-                &range.first,
-                |key, value| {
-                    let reached = range.reaches(key);
-                    if reached {
-                        kv_pairs.push((key.to_vec(), value.to_vec()));
-                    }
-                    Ok(reached)
-                },
-            )
-            .map_err(SqlError::Storage)?;
-        }
-        crate::planner::ScanPlan::SeqScan => {
-            let kv_pairs = &mut bufs.kv_pairs;
-            wtx.table_for_each(compiled.table_name_lower.as_bytes(), |key, value| {
-                kv_pairs.push((key.to_vec(), value.to_vec()));
-                Ok(())
-            })
-            .map_err(SqlError::Storage)?;
-        }
-        _ => return exec_update_in_txn(wtx, schema, stmt),
+    if !matches!(plan, ScanPlan::PkRangeScan { .. } | ScanPlan::SeqScan) {
+        return exec_update_in_txn(wtx, schema, stmt);
     }
+    let kv_pairs = &mut bufs.kv_pairs;
+    copy_passing_rows(wtx, table_schema, &plan, &stmt.where_clause, kv_pairs)?;
 
     let partial_row = &mut bufs.partial_row;
     let patch_buf = &mut bufs.patch_buf;
@@ -1820,15 +1795,6 @@ fn exec_update_in_txn_compiled(
             .expand(table_schema, key, raw_value, cancel)?
         {
             *raw_value = expanded;
-        }
-        if !plan.covers_where() {
-            if let Some(ref w) = stmt.where_clause {
-                let row = decode_full_row_with_cancel(table_schema, key, raw_value, cancel)?;
-                let value = eval_expr(w, &EvalCtx::new(col_map, &row).with_cancel(cancel))?;
-                if !is_truthy(&value) {
-                    continue;
-                }
-            }
         }
         if single_int_pk {
             partial_row[pk_idx_cache[0]] = Value::Integer(decode_pk_integer(key)?);
@@ -2054,7 +2020,7 @@ fn try_fast_update_in_txn(
         });
     }
 
-    let plan = crate::planner::plan_select(table_schema, &stmt.where_clause);
+    let plan = plan_select(table_schema, &stmt.where_clause);
     let single_int_pk = num_pk_cols == 1
         && table_schema.columns[table_schema.primary_key_columns[0] as usize].data_type
             == DataType::Integer;
@@ -2080,7 +2046,7 @@ fn try_fast_update_in_txn(
 
     if let (
         true,
-        crate::planner::ScanPlan::PkRangeScan {
+        ScanPlan::PkRangeScan {
             range_conds,
             full_cover: true,
             ..
@@ -2159,37 +2125,15 @@ fn try_fast_update_in_txn(
         return Ok(Some(ExecutionResult::RowsAffected(count + expanded_count)));
     }
 
-    let mut kv_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    match &plan {
-        crate::planner::ScanPlan::PkLookup { pk_values, .. } => {
-            let key = encode_composite_key(pk_values);
-            if let Some(value) = wtx
-                .table_get(lower_name.as_bytes(), &key)
-                .map_err(SqlError::Storage)?
-            {
-                kv_pairs.push((key, value));
-            }
-        }
-        crate::planner::ScanPlan::PkRangeScan { range_conds, .. } => {
-            let range = KeyRange::new(range_conds);
-            wtx.table_scan_from(lower_name.as_bytes(), &range.first, |key, value| {
-                let reached = range.reaches(key);
-                if reached {
-                    kv_pairs.push((key.to_vec(), value.to_vec()));
-                }
-                Ok(reached)
-            })
-            .map_err(SqlError::Storage)?;
-        }
-        crate::planner::ScanPlan::SeqScan => {
-            wtx.table_for_each(lower_name.as_bytes(), |key, value| {
-                kv_pairs.push((key.to_vec(), value.to_vec()));
-                Ok(())
-            })
-            .map_err(SqlError::Storage)?;
-        }
-        _ => return Ok(None),
+    let table_plan = matches!(
+        plan,
+        ScanPlan::PkLookup { .. } | ScanPlan::PkRangeScan { .. } | ScanPlan::SeqScan
+    );
+    if !table_plan {
+        return Ok(None);
     }
+    let mut kv_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    copy_passing_rows(wtx, table_schema, &plan, &stmt.where_clause, &mut kv_pairs)?;
 
     let mut patch_buf: Vec<u8> = Vec::with_capacity(256);
     let mut row_layout = RowLayout::default();
@@ -2200,15 +2144,6 @@ fn try_fast_update_in_txn(
     for (key, raw_value) in &mut kv_pairs {
         if let Some(expanded) = materializer.expand(table_schema, key, raw_value, cancel)? {
             *raw_value = expanded;
-        }
-        if !plan.covers_where() {
-            if let Some(ref w) = stmt.where_clause {
-                let row = decode_full_row_with_cancel(table_schema, key, raw_value, cancel)?;
-                let value = eval_expr(w, &EvalCtx::new(col_map, &row).with_cancel(cancel))?;
-                if !is_truthy(&value) {
-                    continue;
-                }
-            }
         }
         if single_int_pk {
             partial_row[pk_idx_cache[0]] = Value::Integer(decode_pk_integer(key)?);
@@ -2356,11 +2291,10 @@ pub(super) fn exec_update_in_txn(
         }
     }
 
-    let all_candidates = match correlated_rows {
-        Some(rows) => rows,
+    let matching_rows = match correlated_rows {
+        Some(rows) => filter_keyed_rows(rows, &stmt.where_clause, col_map, cancel)?,
         None => collect_keyed_rows_write(wtx, table_schema, &stmt.where_clause)?,
     };
-    let matching_rows = filter_keyed_rows(all_candidates, &stmt.where_clause, col_map, cancel)?;
 
     match &mut set_binder {
         Some(binder) => {
@@ -2522,11 +2456,10 @@ pub(super) fn exec_delete_in_txn(
     }
 
     let col_map = table_schema.column_map();
-    let all_candidates = match correlated_rows {
-        Some(rows) => rows,
+    let rows_to_delete = match correlated_rows {
+        Some(rows) => filter_keyed_rows(rows, &stmt.where_clause, col_map, cancel)?,
         None => collect_keyed_rows_write(wtx, table_schema, &stmt.where_clause)?,
     };
-    let rows_to_delete = filter_keyed_rows(all_candidates, &stmt.where_clause, col_map, cancel)?;
 
     super::row_mutation::delete_rows(
         wtx,

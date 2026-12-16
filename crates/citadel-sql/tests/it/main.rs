@@ -169,3 +169,4 @@ mod window;
 mod window_materialization;
 mod window_partition;
 mod window_torture;
+mod write_scans;

@@ -2247,45 +2247,17 @@ impl AggState {
 
 pub(super) struct StreamAggPlan {
     pub(super) ops: Vec<(StreamAgg, String)>,
-    /// Decodes the columns a WHERE reads that `fast_pred` cannot evaluate; `None` when
-    /// those are all the columns.
-    partial_ctx: Option<PartialDecodeCtx>,
+    /// The WHERE as it is tested on a stored row.
+    condition: StoredCondition,
     raw_targets: Vec<RawAggTarget>,
     num_pk_cols: usize,
     nonpk_agg_defaults: Vec<Option<Value>>,
-    /// When `Some`, evaluates WHERE on raw column bytes without decoding the row.
-    fast_pred: Option<FastPredicate>,
     /// Every aggregate is order-insensitive (see `AggState::merge`), so the
     /// no-WHERE scan may fan leaves across shards.
     #[cfg(not(target_arch = "wasm32"))]
     parallel_ok: bool,
     /// How the ends of rows read in key order answer the aggregates, when they can.
     key_ends: Option<KeyEnds>,
-}
-
-/// A condition as an aggregate tests it on a stored row, which is decoded only for a
-/// condition its stored bytes cannot answer.
-struct RowTest<'a> {
-    plan: &'a StreamAggPlan,
-    table_schema: &'a TableSchema,
-    col_map: &'a ColumnMap,
-    condition: Option<&'a Expr>,
-    cancel: Option<&'a CancelToken>,
-}
-
-impl RowTest<'_> {
-    fn passes(&self, key: &[u8], value: &[u8]) -> Result<bool> {
-        match (self.condition, &self.plan.fast_pred) {
-            (None, _) => Ok(true),
-            (Some(_), Some(predicate)) => predicate.matches_raw(key, value),
-            (Some(condition), None) => {
-                let row = self
-                    .plan
-                    .decoded(self.table_schema, key, value, self.cancel)?;
-                row_passes(condition, self.col_map, &row, self.cancel)
-            }
-        }
-    }
 }
 
 /// Whether the least and the greatest of a column's values come out the same however its
@@ -2541,17 +2513,6 @@ pub(super) fn parallel_stream_agg_sharded(
     Ok(merged.expect("at least one shard"))
 }
 
-/// Whether a decoded row passes `condition`.
-fn row_passes(
-    condition: &Expr,
-    col_map: &ColumnMap,
-    row: &[Value],
-    cancel: Option<&CancelToken>,
-) -> Result<bool> {
-    let row_ctx = EvalCtx::new(col_map, row).with_cancel(cancel);
-    Ok(is_truthy(&eval_expr(condition, &row_ctx)?))
-}
-
 impl StreamAggPlan {
     pub(super) fn try_new(stmt: &SelectStmt, table_schema: &TableSchema) -> Result<Option<Self>> {
         Self::try_new_with_cancel(stmt, table_schema, None)
@@ -2625,19 +2586,7 @@ impl StreamAggPlan {
             return Ok(None);
         }
 
-        let fast_pred = stmt
-            .where_clause
-            .as_ref()
-            .and_then(|condition| FastPredicate::try_new(condition, table_schema));
-        let partial_ctx = match &stmt.where_clause {
-            Some(condition) if fast_pred.is_none() => {
-                let needed = referenced_columns(condition, &table_schema.columns);
-                (needed.len() < table_schema.columns.len())
-                    .then(|| PartialDecodeCtx::new_with_cancel(table_schema, &needed, cancel))
-                    .transpose()?
-            }
-            _ => None,
-        };
+        let condition = StoredCondition::new(stmt.where_clause.as_ref(), table_schema, cancel)?;
 
         let non_pk = table_schema.non_pk_indices();
         let enc_pos = table_schema.encoding_positions();
@@ -2731,11 +2680,10 @@ impl StreamAggPlan {
 
         Ok(Some(Self {
             ops,
-            partial_ctx,
+            condition,
             raw_targets,
             num_pk_cols,
             nonpk_agg_defaults,
-            fast_pred,
             #[cfg(not(target_arch = "wasm32"))]
             parallel_ok,
             key_ends,
@@ -2763,7 +2711,7 @@ impl StreamAggPlan {
             return Ok(None);
         }
         let condition = where_clause.as_ref().filter(|_| !scan_plan.covers_where());
-        let test = self.row_test(table_schema, condition, cancel);
+        let test = self.condition.on(table_schema, condition, cancel);
         let feed = self.raw_feed();
         let mut states: Vec<AggState> = self.ops.iter().map(|(op, _)| AggState::new(op)).collect();
         for &order in &ends.orders {
@@ -2848,7 +2796,7 @@ impl StreamAggPlan {
 
         // Each answer is added as a number: a branch on it would mispredict under a
         // condition that about half the rows pass.
-        let test = self.row_test(table_schema, condition, cancel);
+        let test = self.condition.on(table_schema, condition, cancel);
         let mut count = 0;
         visit_candidate_rows(txn, table_schema, scan_plan, |key, value| {
             count += i64::from(test.passes(key, value)?);
@@ -2867,43 +2815,13 @@ impl StreamAggPlan {
         cancel: Option<&CancelToken>,
         mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let test = self.row_test(table_schema, condition, cancel);
+        let test = self.condition.on(table_schema, condition, cancel);
         visit_candidate_rows(txn, table_schema, scan_plan, |key, value| {
             if test.passes(key, value)? {
                 visit(key, value)?;
             }
             Ok(())
         })
-    }
-
-    /// The test of `condition` on the stored rows of the table.
-    fn row_test<'a>(
-        &'a self,
-        table_schema: &'a TableSchema,
-        condition: Option<&'a Expr>,
-        cancel: Option<&'a CancelToken>,
-    ) -> RowTest<'a> {
-        RowTest {
-            plan: self,
-            table_schema,
-            col_map: table_schema.column_map(),
-            condition,
-            cancel,
-        }
-    }
-
-    /// A stored row decoded in the columns the condition reads.
-    fn decoded(
-        &self,
-        table_schema: &TableSchema,
-        key: &[u8],
-        value: &[u8],
-        cancel: Option<&CancelToken>,
-    ) -> Result<Vec<Value>> {
-        match &self.partial_ctx {
-            Some(ctx) => ctx.decode_with_cancel(key, value, cancel),
-            None => decode_full_row_with_cancel(table_schema, key, value, cancel),
-        }
     }
 
     pub(super) fn raw_feed(&self) -> RawFeed<'_> {
