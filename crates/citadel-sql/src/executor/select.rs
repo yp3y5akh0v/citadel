@@ -1673,9 +1673,9 @@ pub(super) fn compute_scan_limit(
     if !stmt.group_by.is_empty() || stmt.distinct || stmt.having.is_some() {
         return None;
     }
-    // A read in tree order, from either end, gives the rows an ORDER BY of the key's
-    // first column wants first; a read that keeps no key order ignores the limit.
-    let order = key_read_order(stmt, table_schema)?;
+    // A read that comes in the order of the ORDER BY column, from either end, meets the
+    // rows the statement wants first; a read in any other order ignores the limit.
+    let (column, order) = read_order(stmt, table_schema)?;
     if has_any_window_function(stmt) {
         return None;
     }
@@ -1696,30 +1696,39 @@ pub(super) fn compute_scan_limit(
     Some(ScanLimit {
         rows: limit_val.saturating_add(offset_val),
         order,
+        column,
     })
 }
 
-/// The order to read the table's key in for the rows to come as `stmt` orders them: the
-/// tree's own for the key's first column ascending and for no order at all, backward for
-/// that column descending. No key order gives the rows of any other ORDER BY.
-fn key_read_order(stmt: &SelectStmt, table_schema: &TableSchema) -> Option<ReadOrder> {
+/// The column whose order gives `stmt` its rows as it orders them, and the end to read
+/// that order from: none and the table's own for no ORDER BY, the one plain column of an
+/// ORDER BY whose keys sort as SQL compares its values, forward ascending and backward
+/// descending. Keys put NULLs first, so an order that wants them at its other end (by a
+/// NULLS clause against the default) is given by no read, nor is any other ORDER BY.
+fn read_order(stmt: &SelectStmt, table_schema: &TableSchema) -> Option<(Option<usize>, ReadOrder)> {
     let [ob] = &stmt.order_by[..] else {
-        return stmt.order_by.is_empty().then_some(ReadOrder::Forward);
+        return stmt
+            .order_by
+            .is_empty()
+            .then_some((None, ReadOrder::Forward));
     };
     let Expr::Column(name) = &ob.expr else {
         return None;
     };
-    let &pk0 = table_schema.primary_key_columns.first()?;
     let idx = table_schema.column_index(name)?;
     let column = &table_schema.columns[idx];
-    if idx as u16 != pk0 || !keys_sort_in_sql_order(column.data_type, column.collation) {
+    let nulls_first = ob.nulls_first.unwrap_or(!ob.descending);
+    if !keys_sort_in_sql_order(column.data_type, column.collation)
+        || (column.nullable && nulls_first == ob.descending)
+    {
         return None;
     }
-    Some(if ob.descending {
+    let order = if ob.descending {
         ReadOrder::Backward
     } else {
         ReadOrder::Forward
-    })
+    };
+    Some((Some(idx), order))
 }
 
 /// The `SELECT COUNT(*)` shortcut's eligibility, with no counting done.

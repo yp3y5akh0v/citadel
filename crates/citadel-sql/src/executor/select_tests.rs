@@ -39,14 +39,10 @@ fn i(n: i64) -> Value {
 }
 
 fn scan_limit_schema() -> crate::types::TableSchema {
-    crate::types::TableSchema::new(
-        "t".into(),
-        cols(&[("id", DataType::Integer), ("x", DataType::Integer)]),
-        vec![0],
-        vec![],
-        vec![],
-        vec![],
-    )
+    let mut columns = cols(&[("id", DataType::Integer), ("x", DataType::Integer)]);
+    // A key column holds no NULL.
+    columns[0].nullable = false;
+    crate::types::TableSchema::new("t".into(), columns, vec![0], vec![], vec![], vec![])
 }
 
 fn empty_select(from: &str) -> SelectStmt {
@@ -333,7 +329,8 @@ mod strategy {
             Strategy::Scan {
                 limit: Some(ScanLimit {
                     rows: 10,
-                    order: ReadOrder::Forward
+                    order: ReadOrder::Forward,
+                    column: None,
                 })
             }
         ));
@@ -1035,6 +1032,7 @@ fn forward(rows: usize) -> Option<ScanLimit> {
     Some(ScanLimit {
         rows,
         order: ReadOrder::Forward,
+        column: None,
     })
 }
 
@@ -1116,18 +1114,55 @@ fn scan_limit_prediction_leaves_expression_errors_to_execution() {
 }
 
 #[test]
-fn compute_scan_limit_none_with_order_by() {
+fn compute_scan_limit_names_the_one_plain_column_a_select_orders_by() {
     use crate::parser::OrderByItem;
-    let mut s = empty_select("t");
-    s.limit = Some(Expr::Literal(i(10)));
-    s.order_by = vec![OrderByItem {
-        expr: Expr::Column("x".into()),
+    let by = |expr: Expr, descending: bool, nulls_first: Option<bool>| OrderByItem {
+        expr,
         output_name: None,
         output_ordinal: None,
-        descending: false,
-        nulls_first: None,
-    }];
-    assert_eq!(compute_scan_limit(&s, &scan_limit_schema()), None);
+        descending,
+        nulls_first,
+    };
+    let x = || Expr::Column("x".into());
+    let limit_of = |order_by: Vec<OrderByItem>| {
+        let mut s = empty_select("t");
+        s.limit = Some(Expr::Literal(i(10)));
+        s.order_by = order_by;
+        compute_scan_limit(&s, &scan_limit_schema())
+    };
+    let counted = |order: ReadOrder| {
+        Some(ScanLimit {
+            rows: 10,
+            order,
+            column: Some(1),
+        })
+    };
+    // Keys put NULLs first: where an ascending order wants them and a descending one does
+    // not, unless a NULLS clause says otherwise.
+    let orders = [
+        (false, None, counted(ReadOrder::Forward)),
+        (false, Some(true), counted(ReadOrder::Forward)),
+        (true, None, counted(ReadOrder::Backward)),
+        (true, Some(false), counted(ReadOrder::Backward)),
+        (false, Some(false), None),
+        (true, Some(true), None),
+    ];
+    for (descending, nulls_first, expected) in orders {
+        assert_eq!(
+            limit_of(vec![by(x(), descending, nulls_first)]),
+            expected,
+            "descending: {descending}, NULLs first: {nulls_first:?}"
+        );
+    }
+
+    let sum = Expr::BinaryOp {
+        left: Box::new(x()),
+        op: BinOp::Add,
+        right: Box::new(Expr::Literal(i(1))),
+    };
+    assert_eq!(limit_of(vec![by(sum, false, None)]), None);
+    let twice = vec![by(x(), false, None), by(x(), false, None)];
+    assert_eq!(limit_of(twice), None);
 }
 
 #[test]
@@ -1478,15 +1513,28 @@ fn compute_scan_limit_follows_the_pk_order_from_either_end() {
         descending: false,
         nulls_first: None,
     }];
-    assert_eq!(compute_scan_limit(&s, &scan_limit_schema()), forward(15));
+    let counted = |order: ReadOrder| {
+        Some(ScanLimit {
+            rows: 15,
+            order,
+            column: Some(0),
+        })
+    };
+    assert_eq!(
+        compute_scan_limit(&s, &scan_limit_schema()),
+        counted(ReadOrder::Forward)
+    );
 
     s.order_by[0].descending = true;
     assert_eq!(
         compute_scan_limit(&s, &scan_limit_schema()),
-        Some(ScanLimit {
-            rows: 15,
-            order: ReadOrder::Backward
-        })
+        counted(ReadOrder::Backward)
+    );
+    // A key column holds no NULL, so a NULLS clause moves nothing.
+    s.order_by[0].nulls_first = Some(true);
+    assert_eq!(
+        compute_scan_limit(&s, &scan_limit_schema()),
+        counted(ReadOrder::Backward)
     );
 }
 

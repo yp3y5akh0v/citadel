@@ -736,3 +736,68 @@ fn partial_index_skipped_when_unrelated_predicate() {
         "expected non-index plan, got IndexScan"
     );
 }
+
+/// Asserts the plan of each condition gives its rows in the order of the columns listed
+/// with it and of no other column of `schema`.
+fn assert_sorted_columns(schema: &TableSchema, cases: &[(&str, &[usize])]) {
+    for (condition, sorted) in cases {
+        let where_clause =
+            (!condition.is_empty()).then(|| crate::parser::parse_sql_expr(condition).unwrap());
+        let plan = plan_select(schema, &where_clause);
+        for column in 0..schema.columns.len() {
+            assert_eq!(
+                plan_sorts_by(schema, &plan, column),
+                sorted.contains(&column),
+                "{condition:?} by {}: {plan:?}",
+                schema.columns[column].name
+            );
+        }
+    }
+}
+
+#[test]
+fn a_plan_gives_its_rows_in_the_order_of_the_column_it_reads_along() {
+    let (id, name, age) = (0, 1, 2);
+    assert_sorted_columns(
+        &test_schema(),
+        &[
+            // The table comes in the order of its key.
+            ("", &[id]),
+            ("id > 5", &[id]),
+            ("id IN (3, 1, 2)", &[id]),
+            // An index range comes in the order of its column.
+            ("name > 'M'", &[name]),
+            // Held to one value, an index's first column leaves its second in order.
+            ("name = 'Alice' AND age > 25", &[age]),
+            // Held to one value each, every column of an index leaves the key's order.
+            ("name = 'Alice' AND age = 30", &[id]),
+            // A unique index names one row.
+            ("email = 'a@x'", &[]),
+        ],
+    );
+
+    let pairs = TableSchema::new(
+        "pairs".into(),
+        vec![
+            col("a", DataType::Integer, false, 0),
+            col("b", DataType::Integer, false, 1),
+            col("n", DataType::Integer, true, 2),
+        ],
+        vec![0, 1],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (a, b) = (0, 1);
+    // A key of two columns comes in the order of the first, and of the second once the
+    // first holds one value.
+    assert_sorted_columns(
+        &pairs,
+        &[
+            ("", &[a]),
+            ("n = 1", &[a]),
+            ("a = 3", &[a, b]),
+            ("a = 3 AND b = 4", &[a, b]),
+        ],
+    );
+}

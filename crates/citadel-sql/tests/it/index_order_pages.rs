@@ -1,0 +1,253 @@
+//! A page ordered by the column an index scan reads in order takes its rows from the index
+//! in that order and stops at its limit.
+
+use citadel::{Argon2Profile, DatabaseBuilder};
+use citadel_sql::{Connection, Value};
+
+/// How many rows `items` holds.
+const ROWS: i64 = 600;
+
+/// The id of the row whose rank is `rank`: ranks are `id * 7 % 600`, and 343 undoes the 7.
+fn id_of(rank: i64) -> i64 {
+    rank * 343 % ROWS
+}
+
+/// `items` with ids 0 to 599, each in the group `rank % 3` with the rank `id * 7 % 600`,
+/// under the index `index` makes. A `sparse` table has no rank where the rank divides by 50.
+fn database(index: &str, sparse: bool) -> citadel::Database {
+    let db = DatabaseBuilder::new("")
+        .passphrase(b"index-order-test")
+        .argon2_profile(Argon2Profile::Iot)
+        .create_in_memory()
+        .unwrap();
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, rank INTEGER)",
+        index,
+        "BEGIN",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for id in 0..ROWS {
+        let rank = id * 7 % ROWS;
+        let stored = if sparse && rank % 50 == 0 {
+            Value::Null
+        } else {
+            Value::Integer(rank)
+        };
+        conn.execute_params(
+            "INSERT INTO items VALUES ($1, $2, $3)",
+            &[Value::Integer(id), Value::Integer(rank % 3), stored],
+        )
+        .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+    drop(conn);
+    db
+}
+
+/// Asserts `SELECT id FROM items WHERE <page>` answers the ids of `ranks` in their order
+/// and reads `scanned` rows, plain and prepared, outside a transaction, in a read-only one
+/// and in a writing one.
+fn assert_page(
+    db: &citadel::Database,
+    page: &str,
+    ranks: impl IntoIterator<Item = i64>,
+    scanned: u64,
+) {
+    let expected: Vec<Vec<Value>> = ranks
+        .into_iter()
+        .map(|rank| vec![Value::Integer(id_of(rank))])
+        .collect();
+    let sql = format!("SELECT id FROM items WHERE {page}");
+    for begin in [None, Some("BEGIN READ ONLY"), Some("BEGIN")] {
+        for prepared in [false, true] {
+            let conn = Connection::open(db).unwrap();
+            if let Some(begin) = begin {
+                conn.execute(begin).unwrap();
+            }
+            let statement = prepared.then(|| conn.prepare(&sql).unwrap());
+            let measurement = db.measure_scans();
+            let rows = match &statement {
+                Some(statement) => statement.query_collect(&[]).unwrap().rows,
+                None => conn.query(&sql).unwrap().rows,
+            };
+            assert_eq!(rows, expected, "{page}, {begin:?}, prepared={prepared}");
+            assert_eq!(
+                measurement.rows_scanned(),
+                scanned,
+                "{page}, {begin:?}, prepared={prepared}"
+            );
+            drop(measurement);
+            if begin.is_some() {
+                conn.execute("ROLLBACK").unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_page_in_the_order_of_an_index_range_reads_one_batch_of_its_entries() {
+    let db = database("CREATE INDEX items_rank ON items (rank)", false);
+    assert_page(&db, "rank >= 100 ORDER BY rank LIMIT 8", 100..108, 32);
+    assert_page(
+        &db,
+        "rank < 500 ORDER BY rank DESC LIMIT 8",
+        (492..500).rev(),
+        32,
+    );
+    // A range of ten entries is read whole, and the entry under its lower bound ends it.
+    assert_page(
+        &db,
+        "rank > 100 AND rank <= 110 ORDER BY rank DESC LIMIT 3 OFFSET 2",
+        (106..=108).rev(),
+        11,
+    );
+    // The rest of a condition is tested on the rows the entries name, in their order.
+    assert_page(
+        &db,
+        "rank >= 100 AND grp = 1 ORDER BY rank LIMIT 8",
+        (100..122).step_by(3),
+        32,
+    );
+}
+
+#[test]
+fn a_page_in_the_order_of_the_column_after_an_index_equality_reads_one_batch() {
+    let db = database("CREATE INDEX items_grp_rank ON items (grp, rank)", false);
+    assert_page(&db, "grp = 1 ORDER BY rank LIMIT 8", (1..23).step_by(3), 32);
+    assert_page(
+        &db,
+        "grp = 1 AND rank > 100 ORDER BY rank DESC LIMIT 8",
+        (577..=598).rev().step_by(3),
+        32,
+    );
+}
+
+#[test]
+fn an_index_gives_no_order_to_a_page_sorted_by_another_column() {
+    let db = database("CREATE INDEX items_rank ON items (rank)", false);
+    // The 100 rows of the range are read whole and sorted by their ids.
+    let mut ids: Vec<i64> = (500..ROWS).map(id_of).collect();
+    ids.sort_unstable();
+    let first: Vec<i64> = ids[..8].iter().map(|&id| id * 7 % ROWS).collect();
+    assert_page(&db, "rank >= 500 ORDER BY id LIMIT 8", first, 100);
+    // Nor does the table to a page sorted by a column outside its key: every row is read.
+    assert_page(
+        &db,
+        "grp + 0 = 1 ORDER BY rank LIMIT 8",
+        (1..23).step_by(3),
+        600,
+    );
+    // Nor do the entries of one group, which come in the order of their ids: its 200 are
+    // read, and the first entry of the next group ends them.
+    let grouped = database("CREATE INDEX items_grp ON items (grp)", false);
+    assert_page(
+        &grouped,
+        "grp = 1 ORDER BY rank LIMIT 8",
+        (1..23).step_by(3),
+        201,
+    );
+}
+
+/// The rows `sql` answers and the rows it reads.
+fn read(db: &citadel::Database, sql: &str) -> (Vec<Vec<Value>>, u64) {
+    let conn = Connection::open(db).unwrap();
+    let measurement = db.measure_scans();
+    let rows = conn.query(sql).unwrap().rows;
+    (rows, measurement.rows_scanned())
+}
+
+#[test]
+fn a_key_of_two_columns_orders_a_page_by_its_second_under_one_value_of_its_first() {
+    let db = DatabaseBuilder::new("")
+        .passphrase(b"index-order-test")
+        .argon2_profile(Argon2Profile::Iot)
+        .create_in_memory()
+        .unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE pairs (a INTEGER, b INTEGER, PRIMARY KEY (a, b))")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    for n in 0..100 {
+        let (a, b) = (n / 10, n % 10);
+        conn.execute(&format!("INSERT INTO pairs VALUES ({a}, {b})"))
+            .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+    drop(conn);
+    let pair = |a: i64, b: i64| vec![Value::Integer(a), Value::Integer(b)];
+
+    let last_of_three = "SELECT a, b FROM pairs WHERE a = 3 ORDER BY b DESC LIMIT 2";
+    assert_eq!(read(&db, last_of_three), (vec![pair(3, 9), pair(3, 8)], 2));
+    // Across the values of the first column the second comes in no order.
+    let least_seconds = "SELECT a, b FROM pairs WHERE a + b = 9 ORDER BY b LIMIT 3";
+    assert_eq!(
+        read(&db, least_seconds),
+        (vec![pair(9, 0), pair(8, 1), pair(7, 2)], 100)
+    );
+}
+
+#[test]
+fn an_index_in_another_collation_gives_no_order_to_a_binary_column() {
+    let db = DatabaseBuilder::new("")
+        .passphrase(b"index-order-test")
+        .argon2_profile(Argon2Profile::Iot)
+        .create_in_memory()
+        .unwrap();
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE words (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, word TEXT NOT NULL)",
+        "CREATE INDEX words_folded ON words (grp, word COLLATE NOCASE)",
+        "INSERT INTO words VALUES (1, 1, 'a'), (2, 1, 'B'), (3, 1, 'c')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    drop(conn);
+    // The index puts `a` first, the column's own order `B`.
+    let first_word = "SELECT word FROM words WHERE grp = 1 ORDER BY word LIMIT 1";
+    let (rows, _) = read(&db, first_word);
+    assert_eq!(rows, [[Value::Text("B".into())]]);
+}
+
+#[test]
+fn a_page_takes_index_order_only_where_the_index_puts_its_nulls() {
+    let db = database("CREATE INDEX items_grp_rank ON items (grp, rank)", true);
+    // Group 0 holds the ranks 3, 6, ..., 597 and four rows without one (where the rank
+    // would divide by 50), which sort first in the index.
+    let conn = Connection::open(&db).unwrap();
+    fn ranked(ranks: &[i64]) -> Vec<Value> {
+        ranks.iter().map(|&rank| Value::Integer(rank)).collect()
+    }
+    /// The four rows without a rank, then `ranks`.
+    fn nulls_then(ranks: &[i64]) -> Vec<Value> {
+        let mut rows = vec![Value::Null; 4];
+        rows.extend(ranked(ranks));
+        rows
+    }
+    // An order, the ranks its page answers and the rows it reads: one batch of entries
+    // where the index puts the NULLs as the order does (first ascending, last descending,
+    // which is also where an order puts them unless it says otherwise), and the group's 200
+    // entries with the one that ends them where it does not.
+    let pages = [
+        ("rank LIMIT 6", nulls_then(&[3, 6]), 32),
+        ("rank NULLS FIRST LIMIT 5", nulls_then(&[3]), 32),
+        ("rank DESC LIMIT 3", ranked(&[597, 594, 591]), 32),
+        ("rank DESC NULLS LAST LIMIT 3", ranked(&[597, 594, 591]), 32),
+        ("rank NULLS LAST LIMIT 3", ranked(&[3, 6, 9]), 201),
+        ("rank DESC NULLS FIRST LIMIT 5", nulls_then(&[597]), 201),
+    ];
+    for (order, expected, scanned) in pages {
+        let sql = format!("SELECT rank FROM items WHERE grp = 0 ORDER BY {order}");
+        let measurement = db.measure_scans();
+        let found: Vec<Value> = conn
+            .query(&sql)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|mut row| row.remove(0))
+            .collect();
+        assert_eq!(found, expected, "{order}");
+        assert_eq!(measurement.rows_scanned(), scanned, "{order}");
+    }
+}

@@ -959,8 +959,13 @@ fn try_narrower_pk_index(
     best.map(|(_, plan)| plan)
 }
 
-/// Prove the index emits matching rows in physical primary-key order.
-pub(crate) fn index_scan_preserves_pk_order(schema: &TableSchema, plan: &ScanPlan) -> bool {
+/// The index an index scan reads, how many of its leading columns the scan holds to one
+/// value each, and the scan's index columns, when the index is a B-tree over plain columns.
+/// The entries of any other index come in the order of no column.
+fn column_index_scan<'a>(
+    schema: &'a TableSchema,
+    plan: &'a ScanPlan,
+) -> Option<(&'a IndexDef, usize, &'a [u16])> {
     let ScanPlan::IndexScan {
         index_name,
         num_prefix_cols,
@@ -968,25 +973,32 @@ pub(crate) fn index_scan_preserves_pk_order(schema: &TableSchema, plan: &ScanPla
         ..
     } = plan
     else {
+        return None;
+    };
+    let index = schema.index_by_name(index_name)?;
+    (index.kind == IndexKind::BTree && index.is_pure_column_index()).then_some((
+        index,
+        *num_prefix_cols,
+        index_columns.as_slice(),
+    ))
+}
+
+/// Prove the index emits matching rows in physical primary-key order.
+pub(crate) fn index_scan_preserves_pk_order(schema: &TableSchema, plan: &ScanPlan) -> bool {
+    let Some((index, held, columns)) = column_index_scan(schema, plan) else {
         return false;
     };
-    let Some(index) = schema.index_by_name(index_name) else {
-        return false;
-    };
-    if index.kind != IndexKind::BTree || !index.is_pure_column_index() {
-        return false;
-    }
     // A nonunique index appends the physical PK to every key. Equality on all
     // indexed columns leaves only that suffix to order the matching rows.
-    if !index.unique && *num_prefix_cols == index.keys.len() {
+    if !index.unique && held == index.keys.len() {
         return true;
     }
     let [primary] = schema.primary_key_columns.as_slice() else {
         return false;
     };
-    index_columns.get(*num_prefix_cols) == Some(primary)
+    columns.get(held) == Some(primary)
         && schema.columns[*primary as usize].collation == Collation::Binary
-        && index.collation_at(*num_prefix_cols) == Collation::Binary
+        && index.collation_at(held) == Collation::Binary
 }
 
 /// Whether the plan emits rows in physical primary-key order: a read of the table itself
@@ -1006,6 +1018,33 @@ pub(crate) fn key_columns_held(plan: &ScanPlan) -> usize {
         ScanPlan::PkLookup { pk_values, .. } => pk_values.len(),
         ScanPlan::PkPrefixScan { prefix_values, .. } => prefix_values.len(),
         _ => 0,
+    }
+}
+
+/// Whether the plan's rows, read in its order, come in the order of `column`. A read of
+/// the table gives its key's order: that of every key column up to the first one the plan
+/// leaves free. An index scan gives the order of the index column after those it holds to
+/// one value each, and the key's order once it holds them all.
+pub(crate) fn plan_sorts_by(schema: &TableSchema, plan: &ScanPlan, column: usize) -> bool {
+    let is_column = |&key: &u16| usize::from(key) == column;
+    match plan {
+        ScanPlan::InvertedScan { .. } => false,
+        ScanPlan::IndexScan { .. } => {
+            let Some((index, held, columns)) = column_index_scan(schema, plan) else {
+                return false;
+            };
+            if !index.unique && held == index.keys.len() {
+                return schema.primary_key_columns.first().is_some_and(is_column);
+            }
+            columns.get(held).is_some_and(is_column)
+                && schema.columns[column].collation == Collation::Binary
+                && index.collation_at(held) == Collation::Binary
+        }
+        table => schema
+            .primary_key_columns
+            .iter()
+            .take(key_columns_held(table) + 1)
+            .any(is_column),
     }
 }
 

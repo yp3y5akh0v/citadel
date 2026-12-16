@@ -1131,20 +1131,34 @@ fn row_filter<'a>(plan: &'a ScanPlan, where_clause: &'a Option<Expr>) -> Option<
     }
 }
 
-/// The rows a select may stop reading after: how many, counted in the key order it returns
-/// them in.
+/// The rows a select may stop reading after: how many, counted in the order it returns them
+/// in, which is that of `column` or, with none, of the table's key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ScanLimit {
     pub(super) rows: usize,
     pub(super) order: ReadOrder,
+    pub(super) column: Option<usize>,
 }
 
-/// Whether a read under `limit` takes its rows in key order, as one under no limit does.
+impl ScanLimit {
+    /// Whether `plan` reads its rows in the order the limit counts them in. Rows read in
+    /// any other order are all collected before an ORDER BY cuts them.
+    fn fits(&self, schema: &TableSchema, plan: &ScanPlan) -> bool {
+        match self.column {
+            Some(column) => planner::plan_sorts_by(schema, plan, column),
+            None => planner::plan_preserves_pk_order(schema, plan),
+        }
+    }
+}
+
+/// Whether a read under `limit` takes its rows in the plan's own order, as one under no
+/// limit does.
 fn reads_forward(limit: Option<ScanLimit>) -> bool {
     limit.is_none_or(|limit| limit.order == ReadOrder::Forward)
 }
 
-/// The rows `plan` reads that pass `where_clause`, decoded.
+/// The rows `plan` reads that pass `where_clause`, decoded. A `limit` is one that fits the
+/// plan.
 fn collect_planned_rows(
     txn: &mut impl TableRead,
     schema: &TableSchema,
@@ -1155,8 +1169,6 @@ fn collect_planned_rows(
 ) -> Result<Vec<Vec<Value>>> {
     let cancel = txn.operation_token();
     let filter = row_filter(plan, where_clause);
-    // Rows read out of key order are all collected before an ORDER BY cuts them.
-    let limit = limit.filter(|_| planner::plan_preserves_pk_order(schema, plan));
     let order = limit.map_or(ReadOrder::Forward, |limit| limit.order);
     let limit = limit.map(|limit| limit.rows);
     let mut rows = Vec::new();
@@ -1223,6 +1235,7 @@ pub(super) fn collect_rows_with_read_decoded(
     let cancel = cancel.as_ref();
     let lower_name = &table_schema.name;
     let columns = &table_schema.columns;
+    let limit = limit.filter(|limit| limit.fits(table_schema, &plan));
 
     match plan {
         ScanPlan::SeqScan if reads_forward(limit) => {
@@ -1453,6 +1466,7 @@ pub(super) fn collect_rows_write_decoded(
     let columns = &table_schema.columns;
     let decode =
         |key: &[u8], value: &[u8]| decode_full_row_with_cancel(table_schema, key, value, cancel);
+    let limit = limit.filter(|limit| limit.fits(table_schema, &plan));
 
     match plan {
         ScanPlan::SeqScan if reads_forward(limit) => {
