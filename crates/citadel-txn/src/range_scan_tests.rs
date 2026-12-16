@@ -50,14 +50,56 @@ impl LeafLoader for TestPages {
 
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// How many entries the fixture holds under `a`, tombstones included.
+const FIXTURE_ENTRIES: u16 = 300;
+
+/// The key of the fixture's entry `index`.
+fn fixture_key(index: u16) -> [u8; 3] {
+    let [high, low] = index.to_be_bytes();
+    [b'a', high, low]
+}
+
+/// Every place a bound can take among the fixture's keys: before them all, at each one, just
+/// after each one, and at the entry that follows them all.
+fn fixture_bounds() -> Vec<Vec<u8>> {
+    let around = (0..FIXTURE_ENTRIES).flat_map(|index| {
+        let key = fixture_key(index);
+        [key.to_vec(), [&key[..], &[0]].concat()]
+    });
+    [b"a".to_vec()]
+        .into_iter()
+        .chain(around)
+        .chain([b"b".to_vec()])
+        .collect()
+}
+
+/// The leaves of `view`'s tree in key order, each as its first key, its id and how many
+/// cells it holds.
+fn leaves_in_key_order(view: &TestPages) -> Vec<(Vec<u8>, PageId, u16)> {
+    let mut leaves: Vec<_> = view
+        .source
+        .values()
+        .filter(|page| page.page_type() == Some(PageType::Leaf))
+        .map(|page| {
+            (
+                leaf_node::read_cell(page, 0).key.to_vec(),
+                page.page_id(),
+                page.num_cells(),
+            )
+        })
+        .collect();
+    leaves.sort_by(|left, right| left.0.cmp(&right.0));
+    leaves
+}
+
 fn fixture() -> (TestPages, PageId, Rows) {
     let mut pages = FxHashMap::default();
     let mut alloc = PageAllocator::new(1);
     let txn = TxnId(1);
     let mut tree = BTree::new(&mut pages, &mut alloc, txn).unwrap();
     let mut expected = Vec::new();
-    for index in 0..300u16 {
-        let key = [b'a', index.to_be_bytes()[0], index.to_be_bytes()[1]];
+    for index in 0..FIXTURE_ENTRIES {
+        let key = fixture_key(index);
         if index % 13 == 0 {
             tree.insert(&mut pages, &mut alloc, txn, &key, ValueType::Tombstone, &[])
                 .unwrap();
@@ -93,8 +135,8 @@ fn fixture() -> (TestPages, PageId, Rows) {
         }
         expected.push((key.to_vec(), value));
     }
-    // This out-of-prefix value would fail if materialized. Its reference must
-    // not consume budget, increment telemetry, or enter the overflow loader.
+    // This value past every range of the tests would fail if materialized. Its reference
+    // must not consume budget, increment telemetry, or enter the overflow loader.
     let outside = OverflowRef {
         first_page: PageId(999_999),
         total_len: 20_000,
@@ -125,7 +167,7 @@ fn fixture() -> (TestPages, PageId, Rows) {
 }
 
 #[test]
-fn range_leaf_handles_cover_seek_overflow_tombstones_prefix_and_exact_budget() {
+fn range_leaf_handles_cover_seek_overflow_tombstones_end_and_exact_budget() {
     let (mut view, root, expected) = fixture();
     let start = [b'a', 0, 5];
     let expected: Rows = expected
@@ -140,7 +182,7 @@ fn range_leaf_handles_cover_seek_overflow_tombstones_prefix_and_exact_budget() {
         &mut view,
         root,
         &start,
-        Some(b"a"),
+        Some(b"b"),
         None,
         Some(&budget),
         &mut scanned,
@@ -153,7 +195,7 @@ fn range_leaf_handles_cover_seek_overflow_tombstones_prefix_and_exact_budget() {
     assert_eq!(rows, expected);
     assert_eq!(
         scanned, 295,
-        "tombstones count; the prefix boundary does not"
+        "tombstones count; the entry at the end does not"
     );
     assert_eq!(budget.remaining(), 0);
     assert!(!view.loaded.contains_key(&PageId(999_999)));
@@ -184,7 +226,7 @@ fn range_stop_error_and_budget_failure_keep_reached_row_counts() {
             &mut view,
             root,
             b"a",
-            Some(b"a"),
+            Some(b"b"),
             None,
             Some(&budget),
             &mut scanned,
@@ -229,19 +271,7 @@ fn range_stop_error_and_budget_failure_keep_reached_row_counts() {
 #[test]
 fn range_next_leaf_load_error_preserves_the_completed_prefix() {
     let (mut view, root, _) = fixture();
-    let mut leaves: Vec<_> = view
-        .source
-        .values()
-        .filter(|page| page.page_type() == Some(PageType::Leaf))
-        .map(|page| {
-            (
-                leaf_node::read_cell(page, 0).key.to_vec(),
-                page.page_id(),
-                page.num_cells(),
-            )
-        })
-        .collect();
-    leaves.sort_by(|left, right| left.0.cmp(&right.0));
+    let leaves = leaves_in_key_order(&view);
     let failed = leaves[1].1;
     view.fail_on = Some(failed);
     let mut scanned = 0;
@@ -249,7 +279,7 @@ fn range_next_leaf_load_error_preserves_the_completed_prefix() {
         &mut view,
         root,
         b"a",
-        Some(b"a"),
+        Some(b"b"),
         None,
         None,
         &mut scanned,
@@ -360,19 +390,7 @@ fn backward_stop_error_and_budget_failure_keep_reached_row_counts() {
 #[test]
 fn backward_previous_leaf_load_error_preserves_the_completed_part() {
     let (mut view, root, _) = fixture();
-    let mut leaves: Vec<_> = view
-        .source
-        .values()
-        .filter(|page| page.page_type() == Some(PageType::Leaf))
-        .map(|page| {
-            (
-                leaf_node::read_cell(page, 0).key.to_vec(),
-                page.page_id(),
-                page.num_cells(),
-            )
-        })
-        .collect();
-    leaves.sort_by(|left, right| left.0.cmp(&right.0));
+    let leaves = leaves_in_key_order(&view);
     let (_, last, cells) = leaves[leaves.len() - 1].clone();
     let failed = leaves[leaves.len() - 2].1;
     view.fail_on = Some(failed);
@@ -451,7 +469,15 @@ fn range_entry_points_preserve_row_and_leaf_cancellation_cadence() {
         writer.table_insert(b"range", key, b"v").unwrap();
     }
     writer.commit().unwrap();
-    for mode in ["read", "read fast", "write", "read prefix", "write prefix"] {
+    for mode in [
+        "read",
+        "read fast",
+        "write",
+        "read prefix",
+        "write prefix",
+        "read range",
+        "write range",
+    ] {
         for keep_scanning in [false, true] {
             let token = CancelToken::new();
             let mut called = 0;
@@ -464,10 +490,10 @@ fn range_entry_points_preserve_row_and_leaf_cancellation_cadence() {
             let result = if mode.starts_with("write") {
                 let mut writer = manager.begin_write().unwrap();
                 writer.set_cancel(Some(token.clone()));
-                let result = if mode == "write prefix" {
-                    writer.table_scan_prefix(b"range", b"a", &mut visit)
-                } else {
-                    writer.table_scan_from(b"range", b"", &mut visit)
+                let result = match mode {
+                    "write prefix" => writer.table_scan_prefix(b"range", b"a", &mut visit),
+                    "write range" => writer.table_scan_range(b"range", b"", Some(b"b"), &mut visit),
+                    _ => writer.table_scan_from(b"range", b"", &mut visit),
                 };
                 assert!(
                     !writer.is_poisoned(),
@@ -480,6 +506,7 @@ fn range_entry_points_preserve_row_and_leaf_cancellation_cadence() {
                 match mode {
                     "read fast" => reader.table_scan_from_fast(b"range", b"", &mut visit),
                     "read prefix" => reader.table_scan_prefix(b"range", b"a", &mut visit),
+                    "read range" => reader.table_scan_range(b"range", b"", Some(b"b"), &mut visit),
                     _ => reader.table_scan_from(b"range", b"", &mut visit),
                 }
             };
@@ -500,6 +527,168 @@ fn range_entry_points_preserve_row_and_leaf_cancellation_cadence() {
                     "callback stop ends the scan before a next-row check"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn a_range_read_either_way_takes_its_start_and_stops_short_of_its_end() {
+    let (mut view, root, live) = fixture();
+    let keys: Vec<_> = (0..FIXTURE_ENTRIES).map(fixture_key).collect();
+    let bounds = fixture_bounds();
+    // Seven bounds spread over the tree, at keys and between them: each as a start against
+    // every end, and as an end against every start.
+    let spread = || bounds.iter().step_by(97);
+    let ranges = spread()
+        .flat_map(|start| bounds.iter().map(move |end| (start, end)))
+        .chain(spread().flat_map(|end| bounds.iter().map(move |start| (start, end))));
+    for (start, end) in ranges {
+        let range = start.as_slice()..end.as_slice();
+        let held: Rows = live
+            .iter()
+            .filter(|(key, _)| range.contains(&key.as_slice()))
+            .cloned()
+            .collect();
+        let entries = keys
+            .iter()
+            .filter(|key| range.contains(&key.as_slice()))
+            .count();
+        let total = held.iter().map(|(_, value)| value.len()).sum();
+        for order in ["forward", "backward"] {
+            let budget = ReadBudget::new(9_000, total);
+            let mut scanned = 0;
+            let mut rows = Vec::new();
+            let visit = |key: &[u8], value: &[u8]| {
+                rows.push((key.to_vec(), value.to_vec()));
+                Ok(true)
+            };
+            if order == "forward" {
+                scan_from::<true, _, _>(
+                    &mut view,
+                    root,
+                    range.start,
+                    Some(range.end),
+                    None,
+                    Some(&budget),
+                    &mut scanned,
+                    visit,
+                )
+                .unwrap();
+            } else {
+                scan_back_from(
+                    &mut view,
+                    root,
+                    range.start,
+                    Some(range.end),
+                    None,
+                    Some(&budget),
+                    &mut scanned,
+                    visit,
+                )
+                .unwrap();
+                rows.reverse();
+            }
+            assert!(rows == held, "{order}, {range:?}");
+            assert_eq!(scanned, entries as u64, "{order}, {range:?}");
+            assert_eq!(budget.remaining(), 0, "{order}, {range:?}");
+        }
+    }
+    assert!(!view.loaded.contains_key(&PageId(999_999)));
+}
+
+#[test]
+fn a_range_bounded_inside_a_leaf_loads_no_leaf_beyond_its_bound() {
+    for order in ["forward", "backward"] {
+        let (mut view, root, _) = fixture();
+        let leaves = leaves_in_key_order(&view);
+        let mut scanned = 0;
+        let visit = |_: &[u8], _: &[u8]| Ok(true);
+        // The bound lies just after the first key of the leaf the scan starts in: the first
+        // leaf forward, and backward the second, from its last entry.
+        let leaf = if order == "forward" {
+            let (first_key, first, _) = &leaves[0];
+            let end = [first_key.as_slice(), &[0]].concat();
+            scan_from::<true, _, _>(
+                &mut view,
+                root,
+                b"a",
+                Some(&end),
+                None,
+                None,
+                &mut scanned,
+                visit,
+            )
+            .unwrap();
+            *first
+        } else {
+            let (first_key, second, _) = &leaves[1];
+            let floor = [first_key.as_slice(), &[0]].concat();
+            scan_back_from(
+                &mut view,
+                root,
+                &floor,
+                Some(leaves[2].0.as_slice()),
+                None,
+                None,
+                &mut scanned,
+                visit,
+            )
+            .unwrap();
+            *second
+        };
+        assert_eq!(view.leaf_loads, [leaf], "{order}");
+    }
+}
+
+#[test]
+fn range_entry_points_read_a_table_from_a_key_to_just_before_an_end() {
+    let manager = crate::manager::tests::create_test_manager();
+    let mut writer = manager.begin_write().unwrap();
+    writer.create_table(b"range").unwrap();
+    for key in [b"aa", b"ab", b"ac"] {
+        writer.table_insert(b"range", key, b"v").unwrap();
+    }
+    writer.commit().unwrap();
+    /// A start and an end, and the keys between them, joined.
+    type Range = (&'static [u8], Option<&'static [u8]>, &'static [u8]);
+    let ranges: [Range; 6] = [
+        (b"", None, b"aaabac"),
+        (b"", Some(b"ac"), b"aaab"),
+        (b"ab", None, b"abac"),
+        (b"ab", Some(b"ac"), b"ab"),
+        (b"ab", Some(b"ab"), b""),
+        (b"ac", Some(b"ab"), b""),
+    ];
+    for (start, end, expected) in ranges {
+        for mode in ["read", "view", "write"] {
+            let mut keys = Vec::new();
+            let visit = |key: &[u8], _: &[u8]| {
+                keys.extend_from_slice(key);
+                Ok(true)
+            };
+            let before = manager.rows_scanned();
+            match mode {
+                "read" => {
+                    let mut reader = manager.begin_read();
+                    reader.table_scan_range(b"range", start, end, visit)
+                }
+                "view" => {
+                    let mut reader = manager.begin_read();
+                    let mut view = reader.view();
+                    view.table_scan_range(b"range", start, end, visit)
+                }
+                _ => {
+                    let mut writer = manager.begin_write().unwrap();
+                    writer.table_scan_range(b"range", start, end, visit)
+                }
+            }
+            .unwrap();
+            assert_eq!(keys, expected, "{mode}, {start:?}..{end:?}");
+            assert_eq!(
+                manager.rows_scanned() - before,
+                expected.len() as u64 / 2,
+                "{mode}, {start:?}..{end:?}: the entry at the end is not counted"
+            );
         }
     }
 }

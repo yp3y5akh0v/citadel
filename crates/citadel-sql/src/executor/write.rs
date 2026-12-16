@@ -1070,13 +1070,15 @@ fn exec_pk_range_delete(
 ) -> Result<ExecutionResult> {
     let range = KeyRange::new(range_conds);
     bufs.kv_pairs.clear();
-    wtx.table_scan_from(table_name_lower.as_bytes(), &range.first, |key, _value| {
-        let reached = range.reaches(key);
-        if reached {
+    wtx.table_scan_range(
+        table_name_lower.as_bytes(),
+        &range.first,
+        range.end.as_deref(),
+        |key, _value| {
             bufs.kv_pairs.push((key.to_vec(), Vec::new()));
-        }
-        Ok(reached)
-    })
+            Ok(true)
+        },
+    )
     .map_err(SqlError::Storage)?;
 
     let mut count = 0u64;

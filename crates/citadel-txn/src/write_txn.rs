@@ -1,5 +1,6 @@
 //! Write transaction: CoW mutations with shadow-paging commit.
 
+use citadel_core::key::prefix_end;
 use citadel_core::types::{PageId, PageType, TxnId, ValueType};
 use citadel_core::{
     CancelToken, Error, Result, MAX_INLINE_VALUE_SIZE, MAX_KEY_SIZE, MAX_VALUE_SIZE,
@@ -912,7 +913,7 @@ impl<'db> WriteTxn<'db> {
     where
         F: FnMut(&[u8], &[u8]) -> Result<bool>,
     {
-        self.table_scan_from_impl(table, start_key, None, f)
+        self.table_scan_range(table, start_key, None, f)
     }
 
     /// Lazy prefix scan. Out-of-prefix values are not materialized or charged.
@@ -920,14 +921,17 @@ impl<'db> WriteTxn<'db> {
     where
         F: FnMut(&[u8], &[u8]) -> Result<bool>,
     {
-        self.table_scan_from_impl(table, prefix, Some(prefix), f)
+        self.table_scan_range(table, prefix, prefix_end(prefix).as_deref(), f)
     }
 
-    fn table_scan_from_impl<F>(
+    /// Lazy scan of the keys in `start_key..end`; with no `end`, to the table's last entry.
+    /// Values at or past the end are not materialized or charged. Callback returns `false`
+    /// to stop.
+    pub fn table_scan_range<F>(
         &mut self,
         table: &[u8],
         start_key: &[u8],
-        prefix: Option<&[u8]>,
+        end: Option<&[u8]>,
         f: F,
     ) -> Result<()>
     where
@@ -950,7 +954,7 @@ impl<'db> WriteTxn<'db> {
             &mut view,
             root,
             start_key,
-            prefix,
+            end,
             cancel.as_ref(),
             budget.as_ref(),
             &mut count.rows,

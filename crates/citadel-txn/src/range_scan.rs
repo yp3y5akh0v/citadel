@@ -16,12 +16,15 @@ pub(crate) trait LeafLoader: PageLoader {
     fn load_leaf(&mut self, id: PageId) -> Result<Self::Leaf>;
 }
 
+/// The entries whose keys lie in `start_key..end`, in key order; with no `end`, to the last
+/// entry of the tree. An entry at or past `end` ends the scan before it is counted or its
+/// value is read.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_from<const CHECK_EACH_ROW: bool, P, F>(
     view: &mut P,
     root: PageId,
     start_key: &[u8],
-    prefix: Option<&[u8]>,
+    end: Option<&[u8]>,
     cancel: Option<&CancelToken>,
     budget: Option<&ReadBudget>,
     rows_scanned: &mut u64,
@@ -48,7 +51,7 @@ where
                     token.check()?;
                 }
             }
-            if prefix.is_some_and(|prefix| !cell.key.starts_with(prefix)) {
+            if end.is_some_and(|end| cell.key >= end) {
                 return Ok(());
             }
             *rows_scanned += 1;

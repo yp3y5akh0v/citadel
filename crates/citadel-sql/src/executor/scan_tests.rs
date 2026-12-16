@@ -2233,14 +2233,6 @@ fn an_index_range_is_read_backward_past_the_entries_that_only_begin_with_its_bou
 }
 
 #[test]
-fn the_end_of_a_prefix_is_the_least_key_after_every_key_that_begins_with_it() {
-    assert_eq!(prefix_end(b"ab"), Some(b"ac".to_vec()));
-    assert_eq!(prefix_end(&[1, u8::MAX]), Some(vec![2]));
-    assert_eq!(prefix_end(&[u8::MAX, u8::MAX]), None);
-    assert_eq!(prefix_end(b""), None);
-}
-
-#[test]
 fn an_index_range_ends_at_its_least_upper_bound_or_with_its_prefix() {
     let prefix = encode_key_value(&Value::Integer(7));
     let key = |bound: i64| {

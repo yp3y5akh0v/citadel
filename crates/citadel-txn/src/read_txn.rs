@@ -4,6 +4,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
 
+use citadel_core::key::prefix_end;
 use citadel_core::types::{PageId, PageType, TxnId, ValueType};
 use citadel_core::{CancelToken, Error, Result};
 use citadel_io::file_manager::CommitSlot;
@@ -829,7 +830,7 @@ impl<'db> ReadTxn<'db> {
     where
         F: FnMut(&[u8], &[u8]) -> Result<bool>,
     {
-        self.table_scan_from_impl::<true, F>(table, start_key, None, f)
+        self.table_scan_range(table, start_key, None, f)
     }
 
     /// Lazy prefix scan. Out-of-prefix values are not materialized or charged.
@@ -837,14 +838,30 @@ impl<'db> ReadTxn<'db> {
     where
         F: FnMut(&[u8], &[u8]) -> Result<bool>,
     {
-        self.table_scan_from_impl::<true, F>(table, prefix, Some(prefix), f)
+        self.table_scan_range(table, prefix, prefix_end(prefix).as_deref(), f)
+    }
+
+    /// Lazy scan of the keys in `start_key..end`; with no `end`, to the table's last entry.
+    /// Values at or past the end are not materialized or charged. Callback returns `false`
+    /// to stop.
+    pub fn table_scan_range<F>(
+        &mut self,
+        table: &[u8],
+        start_key: &[u8],
+        end: Option<&[u8]>,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], &[u8]) -> Result<bool>,
+    {
+        self.table_scan_from_impl::<true, F>(table, start_key, end, f)
     }
 
     fn table_scan_from_impl<const CHECK_EACH_ROW: bool, F>(
         &mut self,
         table: &[u8],
         start_key: &[u8],
-        prefix: Option<&[u8]>,
+        end: Option<&[u8]>,
         f: F,
     ) -> Result<()>
     where
@@ -867,7 +884,7 @@ impl<'db> ReadTxn<'db> {
             &mut view,
             root,
             start_key,
-            prefix,
+            end,
             cancel.as_ref(),
             budget.as_ref(),
             &mut count.rows,

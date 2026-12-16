@@ -125,6 +125,19 @@ impl<'db> ReadView<'_, 'db> {
         self.reader.table_scan_prefix(table, prefix, f)
     }
 
+    pub fn table_scan_range<F>(
+        &mut self,
+        table: &[u8],
+        start_key: &[u8],
+        end: Option<&[u8]>,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], &[u8]) -> Result<bool>,
+    {
+        self.reader.table_scan_range(table, start_key, end, f)
+    }
+
     pub fn table_scan_from_fast<F>(&mut self, table: &[u8], start_key: &[u8], f: F) -> Result<()>
     where
         F: FnMut(&[u8], &[u8]) -> Result<bool>,

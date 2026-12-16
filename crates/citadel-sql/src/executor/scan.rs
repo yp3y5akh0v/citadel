@@ -1,4 +1,5 @@
 use citadel::CancelToken;
+use citadel_core::key::prefix_end;
 use citadel_core::Result as StorageResult;
 use citadel_txn::read_txn::ReadView;
 use citadel_txn::write_txn::WriteTxn;
@@ -33,11 +34,13 @@ pub(super) trait TableRead {
     fn scan(&mut self, table: &[u8], visit: impl FnMut(&[u8], &[u8]) -> Result<bool>)
         -> Result<()>;
 
-    /// The entries of `table` from the key `start` on.
-    fn scan_from(
+    /// The entries of `table` whose keys lie in `start..end`; with no `end`, to the table's
+    /// last entry.
+    fn scan_range(
         &mut self,
         table: &[u8],
         start: &[u8],
+        end: Option<&[u8]>,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()>;
 
@@ -124,15 +127,21 @@ impl TableRead for ReadView<'_, '_> {
         visitor.finish(scanned)
     }
 
-    fn scan_from(
+    fn scan_range(
         &mut self,
         table: &[u8],
         start: &[u8],
+        end: Option<&[u8]>,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
         let mut visitor = ScanVisitor::new(visit);
         let scanned =
-            self.table_scan_from(table, start, |key, value| Ok(visitor.visit(key, value)));
+            self.table_scan_range(
+                table,
+                start,
+                end,
+                |key, value| Ok(visitor.visit(key, value)),
+            );
         visitor.finish(scanned)
     }
 
@@ -197,18 +206,24 @@ impl TableRead for WriteTxn<'_> {
         table: &[u8],
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        self.scan_from(table, b"", visit)
+        self.scan_range(table, b"", None, visit)
     }
 
-    fn scan_from(
+    fn scan_range(
         &mut self,
         table: &[u8],
         start: &[u8],
+        end: Option<&[u8]>,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
         let mut visitor = ScanVisitor::new(visit);
         let scanned =
-            self.table_scan_from(table, start, |key, value| Ok(visitor.visit(key, value)));
+            self.table_scan_range(
+                table,
+                start,
+                end,
+                |key, value| Ok(visitor.visit(key, value)),
+            );
         visitor.finish(scanned)
     }
 
@@ -248,7 +263,7 @@ impl TableRead for WriteTxn<'_> {
         start: &[u8],
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        self.scan_from(index, start, visit)
+        self.scan_range(index, start, None, visit)
     }
 
     fn operation_token(&self) -> Option<CancelToken> {
@@ -344,14 +359,6 @@ impl<'p> IndexRange<'p> {
             .min()
             .or_else(|| prefix_end(self.prefix))
     }
-}
-
-/// The least key that sorts after every key beginning with `prefix`, if there is one.
-fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
-    let last = prefix.iter().rposition(|&byte| byte != u8::MAX)?;
-    let mut end = prefix[..=last].to_vec();
-    end[last] += 1;
-    Some(end)
 }
 
 /// The order a read takes a plan's rows in: the plan's own, or from its last row down.
@@ -940,7 +947,7 @@ fn key_after(mut key: Vec<u8>) -> Vec<u8> {
 /// The stored keys a primary-key range reads: those from `first` on that sort before `end`.
 pub(super) struct KeyRange {
     pub(super) first: Vec<u8>,
-    end: Option<Vec<u8>>,
+    pub(super) end: Option<Vec<u8>>,
 }
 
 impl KeyRange {
@@ -1018,8 +1025,8 @@ pub(super) fn visit_planned_rows(
         }
         (ScanPlan::PkRangeScan { range_conds, .. }, ReadOrder::Forward) => {
             let range = KeyRange::new(range_conds);
-            txn.scan_from(table, &range.first, |key, value| {
-                Ok(range.reaches(key) && rows.offer(key, value)?)
+            txn.scan_range(table, &range.first, range.end.as_deref(), |key, value| {
+                rows.offer(key, value)
             })?;
         }
         (ScanPlan::PkRangeScan { range_conds, .. }, ReadOrder::Backward) => {
@@ -1349,7 +1356,7 @@ fn inverted_intersect_candidates(
         let mut prefix = entry.clone();
         prefix.push(0x1F);
         let mut list: Vec<Vec<u8>> = Vec::new();
-        txn.scan_from(idx_table, &prefix, |key, _value| {
+        txn.scan_range(idx_table, &prefix, None, |key, _value| {
             if !key.starts_with(&prefix) {
                 return Ok(false);
             }

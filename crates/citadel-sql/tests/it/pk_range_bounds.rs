@@ -1,5 +1,5 @@
 use citadel::{Argon2Profile, DatabaseBuilder};
-use citadel_sql::{Connection, ExecutionResult, Value};
+use citadel_sql::{Connection, ExecutionResult, ReadBudget, Value};
 
 fn database(first: i64) -> citadel::Database {
     let db = DatabaseBuilder::new("")
@@ -187,14 +187,73 @@ fn the_last_rows_of_a_table_are_read_from_its_end() {
 }
 
 #[test]
-fn contradictory_primary_key_bounds_stop_at_the_range_boundary() {
+fn contradictory_primary_key_bounds_read_no_row() {
     let db = database(0);
-    for (predicate, scanned) in [
-        ("id >= 0 AND id > 900 AND id <= 900", 1),
-        ("id <= 900 AND id > 900 AND id >= 0", 1),
-        ("id >= 0 AND id >= 900 AND id < 900", 1),
+    for predicate in [
+        "id >= 0 AND id > 900 AND id <= 900",
+        "id <= 900 AND id > 900 AND id >= 0",
+        "id >= 0 AND id >= 900 AND id < 900",
     ] {
-        select_page(&db, predicate, &[], &[], scanned);
+        select_page(&db, predicate, &[], &[], 0);
+    }
+}
+
+#[test]
+fn an_ascending_key_range_reads_its_own_rows_and_not_the_row_at_its_end() {
+    let db = database(0);
+    for (predicate, ids) in [
+        ("id < 5", 0..5),
+        ("id <= 4", 0..5),
+        ("id >= 10 AND id < 14", 10..14),
+        ("id BETWEEN 10 AND 13", 10..14),
+        ("id > 10 AND id <= 13", 11..14),
+        ("id < 5 AND marker = 0", 0..5),
+        ("id >= 1020", 1_020..1_024),
+    ] {
+        let ids: Vec<i64> = ids.collect();
+        select_page(&db, predicate, &[], &ids, ids.len() as u64);
+    }
+}
+
+#[test]
+fn a_key_range_does_not_materialize_the_row_at_its_end() {
+    let db = DatabaseBuilder::new("")
+        .passphrase(b"range-bound-test")
+        .argon2_profile(Argon2Profile::Iot)
+        .create_in_memory()
+        .unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO notes VALUES (1, 'small'), (2, 'small'), (3, 'small')")
+        .unwrap();
+    // Reading this row's value would exceed the budget below.
+    conn.execute_params(
+        "INSERT INTO notes VALUES (4, $1)",
+        &[Value::Text("x".repeat(32_768).into())],
+    )
+    .unwrap();
+    for begin in [None, Some("BEGIN READ ONLY"), Some("BEGIN")] {
+        if let Some(begin) = begin {
+            conn.execute(begin).unwrap();
+        }
+        for predicate in ["id < 4", "id <= 3", "id BETWEEN 1 AND 3"] {
+            let rows = conn
+                .query_params_bounded(
+                    &format!("SELECT body FROM notes WHERE {predicate}"),
+                    &[],
+                    &ReadBudget::new(128, 128),
+                )
+                .unwrap();
+            assert_eq!(
+                rows.rows,
+                vec![vec![Value::Text("small".into())]; 3],
+                "{predicate}, {begin:?}"
+            );
+        }
+        if begin.is_some() {
+            conn.execute("ROLLBACK").unwrap();
+        }
     }
 }
 
@@ -429,7 +488,11 @@ fn a_key_range_write_reaches_the_numbers_under_its_bound_past_a_nan_key() {
 #[test]
 fn primary_key_update_and_delete_seek_tightly_and_preserve_rollback() {
     for prepared in [false, true] {
-        for operation in ["UPDATE items SET marker = 1", "DELETE FROM items"] {
+        // A delete reads the four rows of its range. An update patches rows as it scans
+        // them, and that scan also reads the row that ends the range.
+        for (operation, expected_scans) in
+            [("UPDATE items SET marker = 1", 5), ("DELETE FROM items", 4)]
+        {
             for predicate in [
                 "id >= 0 AND id > 900 AND id <= 904",
                 "id <= 904 AND id > 900 AND id >= 0",
@@ -447,8 +510,6 @@ fn primary_key_update_and_delete_seek_tightly_and_preserve_rollback() {
                     .query("SELECT id, marker FROM items ORDER BY id")
                     .unwrap();
                 let sql = format!("{operation} WHERE {predicate}");
-                // The four rows of the range and the row that ends it.
-                let expected_scans = 5;
                 let measurement = db.measure_scans();
                 assert_eq!(execute(&conn, &sql, prepared), 4);
                 assert_eq!(measurement.rows_scanned(), expected_scans, "{sql}");
