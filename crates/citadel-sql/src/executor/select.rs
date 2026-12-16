@@ -15,8 +15,8 @@ use crate::eval::{
 };
 use crate::parser::*;
 use crate::planner::{
-    fts_ast_is_pure_phrase, index_scan_full_cover, key_predicate, plan_select,
-    plan_select_inverted, ScanPlan,
+    fts_ast_is_pure_phrase, index_scan_full_cover, key_columns_held, key_predicate,
+    plan_preserves_pk_order, plan_select, plan_select_inverted, ScanPlan,
 };
 use crate::schema::SchemaManager;
 use crate::types::*;
@@ -575,6 +575,9 @@ fn exec_stream_agg(
 ) -> Result<ExecutionResult> {
     let cancel = rtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
+    if let Some(states) = plan.fold_key_ends(rtx, table_schema, &stmt.where_clause, cancel)? {
+        return plan.finish(states, stmt);
+    }
     let mut states: Vec<AggState> = plan.ops.iter().map(|(op, _)| AggState::new(op)).collect();
     let mut scan_err: Option<SqlError> = None;
 
@@ -2247,6 +2250,94 @@ pub(super) struct StreamAggPlan {
     /// no-WHERE scan may fan leaves across shards.
     #[cfg(not(target_arch = "wasm32"))]
     parallel_ok: bool,
+    /// How the ends of rows read in key order answer the aggregates, when they can.
+    key_ends: Option<KeyEnds>,
+}
+
+/// A condition as an aggregate tests it on a stored row, which is decoded only for a
+/// condition its stored bytes cannot answer.
+struct RowTest<'a> {
+    plan: &'a StreamAggPlan,
+    table_schema: &'a TableSchema,
+    col_map: &'a ColumnMap,
+    condition: Option<&'a Expr>,
+    cancel: Option<&'a CancelToken>,
+}
+
+impl RowTest<'_> {
+    fn passes(&self, key: &[u8], value: &[u8]) -> Result<bool> {
+        match (self.condition, &self.plan.fast_pred) {
+            (None, _) => Ok(true),
+            (Some(_), Some(predicate)) => predicate.matches_raw(key, value),
+            (Some(condition), None) => {
+                let row = self
+                    .plan
+                    .decoded(self.table_schema, key, value, self.cancel)?;
+                row_passes(condition, self.col_map, &row, self.cancel)
+            }
+        }
+    }
+}
+
+/// Whether the least and the greatest of a column's values come out the same however its
+/// rows are split and met, as they do for a type whose values compare in one order. A REAL
+/// column's do not: a NaN compares equal to every number and the two zeros to each other,
+/// so a fold keeps the one it meets first.
+fn extremes_ignore_row_order(data_type: DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Integer
+            | DataType::Text
+            | DataType::Blob
+            | DataType::Boolean
+            | DataType::Time
+            | DataType::Date
+            | DataType::Timestamp
+    )
+}
+
+/// How aggregates that are each the least or the greatest value of a key column are
+/// answered from the ends of rows read in key order.
+struct KeyEnds {
+    /// The reads that each meet, in the first row they take, the answer of some of the
+    /// aggregates: one from the start for a least value, one from the end for a greatest.
+    orders: Vec<ReadOrder>,
+    /// The place in the key of the last key column an aggregate reads. Rows come in the
+    /// order of that column once every key column before it holds one value.
+    deepest: usize,
+}
+
+impl KeyEnds {
+    /// `None` unless every one of `ops` is the least or the greatest value of a key column
+    /// whose keys sort as its values compare.
+    fn of(ops: &[(StreamAgg, String)], table_schema: &TableSchema) -> Option<Self> {
+        let mut ends = Self {
+            orders: Vec::new(),
+            deepest: 0,
+        };
+        for (op, _) in ops {
+            let (column, order) = match op {
+                StreamAgg::Min(column, _) => (*column, ReadOrder::Forward),
+                StreamAgg::Max(column, _) => (*column, ReadOrder::Backward),
+                _ => return None,
+            };
+            let place = table_schema
+                .primary_key_columns
+                .iter()
+                .position(|&key| usize::from(key) == column)?;
+            let definition = &table_schema.columns[column];
+            if !keys_sort_in_sql_order(definition.data_type, definition.collation)
+                || !extremes_ignore_row_order(definition.data_type)
+            {
+                return None;
+            }
+            ends.deepest = ends.deepest.max(place);
+            if !ends.orders.contains(&order) {
+                ends.orders.push(order);
+            }
+        }
+        Some(ends)
+    }
 }
 
 /// The borrowed pieces of a [`StreamAggPlan`] that raw-row feeding needs;
@@ -2620,20 +2711,14 @@ impl StreamAggPlan {
                             && matches!(default, None | Some(Value::Null | Value::Integer(_)))
                     }
                     StreamAgg::Min(idx, _) | StreamAgg::Max(idx, _) => {
-                        matches!(
-                            table_schema.columns[*idx].data_type,
-                            DataType::Integer
-                                | DataType::Text
-                                | DataType::Blob
-                                | DataType::Boolean
-                                | DataType::Time
-                                | DataType::Date
-                                | DataType::Timestamp
-                        ) && default_ok
+                        extremes_ignore_row_order(table_schema.columns[*idx].data_type)
+                            && default_ok
                     }
                     StreamAgg::Avg(_) => false,
                 }
             });
+
+        let key_ends = KeyEnds::of(&ops, table_schema);
 
         Ok(Some(Self {
             ops,
@@ -2644,7 +2729,56 @@ impl StreamAggPlan {
             fast_pred,
             #[cfg(not(target_arch = "wasm32"))]
             parallel_ok,
+            key_ends,
         }))
+    }
+
+    /// The states of the aggregates when each is the least or the greatest value of a key
+    /// column and the rows `where_clause` names come in the order of those columns: the
+    /// first passing row from an end holds the answers of that end, so those rows are all
+    /// the aggregates need. `None` for any other statement.
+    pub(super) fn fold_key_ends(
+        &self,
+        txn: &mut impl TableRead,
+        table_schema: &TableSchema,
+        where_clause: &Option<Expr>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<Vec<AggState>>> {
+        let Some(ends) = &self.key_ends else {
+            return Ok(None);
+        };
+        let scan_plan = plan_select(table_schema, where_clause);
+        if !plan_preserves_pk_order(table_schema, &scan_plan)
+            || ends.deepest > key_columns_held(&scan_plan)
+        {
+            return Ok(None);
+        }
+        let condition = where_clause.as_ref().filter(|_| !scan_plan.covers_where());
+        let test = self.row_test(table_schema, condition, cancel);
+        let feed = self.raw_feed();
+        let mut states: Vec<AggState> = self.ops.iter().map(|(op, _)| AggState::new(op)).collect();
+        for &order in &ends.orders {
+            let mut found = false;
+            visit_planned_rows(
+                txn,
+                table_schema,
+                &scan_plan,
+                order,
+                Some(1),
+                |key, value| {
+                    found = test.passes(key, value)?;
+                    if found {
+                        feed.try_feed(key, value, &mut states)?;
+                    }
+                    Ok(found)
+                },
+            )?;
+            // No row passes on the way from one end, so none does from the other.
+            if !found {
+                break;
+            }
+        }
+        Ok(Some(states))
     }
 
     /// The states of the aggregates over the rows `where_clause` accepts, read as
@@ -2703,16 +2837,18 @@ impl StreamAggPlan {
             }
         }
 
+        // Each answer is added as a number: a branch on it would mispredict under a
+        // condition that about half the rows pass.
+        let test = self.row_test(table_schema, condition, cancel);
         let mut count = 0;
-        self.visit_passing(txn, table_schema, scan_plan, condition, cancel, |_, _| {
-            count += 1;
+        visit_candidate_rows(txn, table_schema, scan_plan, |key, value| {
+            count += i64::from(test.passes(key, value)?);
             Ok(())
         })?;
         Ok(count)
     }
 
-    /// Visits the stored rows `scan_plan` names that pass `condition`. A row is decoded
-    /// only for a condition its stored bytes cannot answer.
+    /// Visits the stored rows `scan_plan` names that pass `condition`.
     fn visit_passing(
         &self,
         txn: &mut impl TableRead,
@@ -2722,21 +2858,29 @@ impl StreamAggPlan {
         cancel: Option<&CancelToken>,
         mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let col_map = table_schema.column_map();
+        let test = self.row_test(table_schema, condition, cancel);
         visit_candidate_rows(txn, table_schema, scan_plan, |key, value| {
-            let passes = match (condition, &self.fast_pred) {
-                (None, _) => true,
-                (Some(_), Some(predicate)) => predicate.matches_raw(key, value)?,
-                (Some(condition), None) => {
-                    let row = self.decoded(table_schema, key, value, cancel)?;
-                    row_passes(condition, col_map, &row, cancel)?
-                }
-            };
-            if passes {
+            if test.passes(key, value)? {
                 visit(key, value)?;
             }
             Ok(())
         })
+    }
+
+    /// The test of `condition` on the stored rows of the table.
+    fn row_test<'a>(
+        &'a self,
+        table_schema: &'a TableSchema,
+        condition: Option<&'a Expr>,
+        cancel: Option<&'a CancelToken>,
+    ) -> RowTest<'a> {
+        RowTest {
+            plan: self,
+            table_schema,
+            col_map: table_schema.column_map(),
+            condition,
+            cancel,
+        }
     }
 
     /// A stored row decoded in the columns the condition reads.

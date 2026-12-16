@@ -1522,6 +1522,9 @@ pub(super) fn exec_select_in_txn(
     }
 
     if let Some(plan) = StreamAggPlan::try_new(stmt, table_schema)? {
+        if let Some(states) = plan.fold_key_ends(wtx, table_schema, &stmt.where_clause, cancel)? {
+            return plan.finish(states, stmt);
+        }
         let mut states: Vec<AggState> = plan.ops.iter().map(|(op, _)| AggState::new(op)).collect();
         let mut scan_err: Option<SqlError> = None;
         if stmt.where_clause.is_none() {

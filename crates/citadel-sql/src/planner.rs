@@ -999,6 +999,16 @@ pub(crate) fn plan_preserves_pk_order(schema: &TableSchema, plan: &ScanPlan) -> 
     }
 }
 
+/// How many leading key columns the plan holds to one value each. Its rows, read in key
+/// order, come in the order of the key column after those.
+pub(crate) fn key_columns_held(plan: &ScanPlan) -> usize {
+    match plan {
+        ScanPlan::PkLookup { pk_values, .. } => pk_values.len(),
+        ScanPlan::PkPrefixScan { prefix_values, .. } => prefix_values.len(),
+        _ => 0,
+    }
+}
+
 /// Proven non-NULL result types whose equality probes use typed key encoding.
 /// SUBSTR of a BLOB is a BLOB: its key never equals a TEXT probe, just as the
 /// row's value never equals the TEXT operand, so the index and a scan agree.
