@@ -5,8 +5,8 @@ use citadel_txn::read_txn::{ReadTxn, ReadView};
 use rustc_hash::FxHashMap;
 
 use crate::encoding::{
-    decode_composite_key, decode_pk_integer, decode_stored_column_raw, keys_sort_in_sql_order,
-    RawColumn,
+    decode_composite_key, decode_key_component, decode_pk_integer, decode_stored_column_raw,
+    keys_sort_in_sql_order, RawColumn,
 };
 use crate::error::{Result, SqlError};
 use crate::eval::{
@@ -1767,7 +1767,10 @@ pub(super) enum StreamAgg {
 
 pub(super) enum RawAggTarget {
     CountStar,
+    /// An INTEGER primary-key column, by its place in the key.
     Pk(usize),
+    /// A primary-key column of another type, by its place in the key.
+    NonIntegerPk(usize),
     NonPk(usize),
 }
 
@@ -2069,10 +2072,10 @@ impl AggState {
                         *is_interval = true;
                     }
                     RawColumn::Null => {}
-                    _ => {
+                    other => {
                         return Err(numeric_aggregate_type_error(
                             *is_interval,
-                            "non-numeric".into(),
+                            other.to_value()?.data_type().to_string(),
                         ));
                     }
                 }
@@ -2107,10 +2110,10 @@ impl AggState {
                         *is_interval = true;
                     }
                     RawColumn::Null => {}
-                    _ => {
+                    other => {
                         return Err(numeric_aggregate_type_error(
                             *is_interval,
-                            "non-numeric".into(),
+                            other.to_value()?.data_type().to_string(),
                         ));
                     }
                 }
@@ -2280,6 +2283,15 @@ impl RawFeed<'_> {
                             }
                         }
                     }
+                }
+                RawAggTarget::NonIntegerPk(pk_pos) => {
+                    let fed = decode_key_component(key, *pk_pos)
+                        .and_then(|component| states[i].feed_val(&component));
+                    if let Err(e) = fed {
+                        *scan_err = Some(e);
+                        return false;
+                    }
+                    continue;
                 }
                 RawAggTarget::NonPk(idx) => match decode_stored_column_raw(value, *idx) {
                     Ok(Some(raw)) => raw,
@@ -2519,15 +2531,18 @@ impl StreamAggPlan {
                 | StreamAgg::Avg(idx)
                 | StreamAgg::Min(idx, _)
                 | StreamAgg::Max(idx, _) => {
-                    if let Some(pk_pos) = table_schema
+                    let key_position = table_schema
                         .primary_key_columns
                         .iter()
-                        .position(|&i| i as usize == *idx)
-                    {
-                        RawAggTarget::Pk(pk_pos)
-                    } else {
-                        let nonpk_order = non_pk.iter().position(|&i| i == *idx).unwrap();
-                        RawAggTarget::NonPk(enc_pos[nonpk_order] as usize)
+                        .position(|&i| i as usize == *idx);
+                    let is_integer = table_schema.columns[*idx].data_type == DataType::Integer;
+                    match key_position {
+                        Some(pk_pos) if is_integer => RawAggTarget::Pk(pk_pos),
+                        Some(pk_pos) => RawAggTarget::NonIntegerPk(pk_pos),
+                        None => {
+                            let nonpk_order = non_pk.iter().position(|&i| i == *idx).unwrap();
+                            RawAggTarget::NonPk(enc_pos[nonpk_order] as usize)
+                        }
                     }
                 }
             })
@@ -3019,7 +3034,9 @@ impl StreamGroupByPlan {
                 None => Ok(self.group_default),
                 Some(_) => Err(SqlError::InvalidValue("GROUP BY key not integer".into())),
             },
-            RawAggTarget::CountStar => unreachable!(),
+            RawAggTarget::CountStar | RawAggTarget::NonIntegerPk(_) => {
+                unreachable!("the grouping column is an INTEGER column")
+            }
         }
     }
 

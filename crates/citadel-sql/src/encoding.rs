@@ -327,6 +327,15 @@ pub fn decode_composite_key(data: &[u8], count: usize) -> Result<Vec<Value>> {
     Ok(values)
 }
 
+/// Decode the value a composite key holds at `position`.
+pub(crate) fn decode_key_component(data: &[u8], position: usize) -> Result<Value> {
+    let mut rest = data;
+    for _ in 0..position {
+        rest = &rest[skip_key_value(rest)?..];
+    }
+    Ok(decode_key_value(rest)?.0)
+}
+
 fn decode_integer(data: &[u8]) -> Result<(Value, usize)> {
     let (v, n) = decode_signed_varint(data)?;
     Ok((Value::Integer(v), n))

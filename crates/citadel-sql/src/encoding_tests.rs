@@ -1794,6 +1794,26 @@ fn a_key_holds_components_only_when_none_of_them_goes_on() {
 }
 
 #[test]
+fn a_key_component_decodes_from_its_place_in_the_key() {
+    let components = [
+        Value::Text("a\0b".into()),
+        Value::Integer(-7),
+        Value::Real(2.5),
+        Value::Null,
+        Value::Boolean(true),
+    ];
+    let key = encode_composite_key(&components);
+    for (position, component) in components.iter().enumerate() {
+        assert_eq!(
+            &decode_key_component(&key, position).unwrap(),
+            component,
+            "component {position}"
+        );
+    }
+    assert!(decode_key_component(&key, components.len()).is_err());
+}
+
+#[test]
 fn raw_composite_operations_propagate_malformed_payload_errors() {
     let array_count = [2, 0, 0, 0, 0xff];
     let array_marker = [1, 0, 0, 0, 0x7f];

@@ -3,6 +3,7 @@
 //! because it replaces the process-wide panic hook.
 
 mod aggregate_filter;
+mod aggregate_folds;
 mod alter_table;
 mod ann_filtered;
 mod ann_index_ddl;
