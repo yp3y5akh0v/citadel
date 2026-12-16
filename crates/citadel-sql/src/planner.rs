@@ -75,6 +75,16 @@ pub(crate) fn key_predicate(
                 Some((op, value.clone()))
             }
         }
+        // A comparison converts a text or an integer to the date or time it meets, and a
+        // date to a timestamp; one it cannot convert it compares by type instead.
+        (
+            DataType::Date | DataType::Time | DataType::Timestamp,
+            Value::Text(_) | Value::Integer(_),
+        )
+        | (DataType::Timestamp, Value::Date(_)) => value
+            .clone()
+            .coerce_into(data_type)
+            .map(|bound| (op, bound)),
         (_, Value::Null | Value::Real(_)) => None,
         _ if data_type == value.data_type() => Some((op, value.clone())),
         _ => None,
@@ -793,8 +803,8 @@ fn try_pk_lookup(schema: &TableSchema, predicates: &[Option<SimplePredicate>]) -
     }
 }
 
-/// `pk IN (constants)` on a single-column primary key. An item that `=` would have to
-/// convert leaves the list to the scan, so no comparison rule is restated here.
+/// `pk IN (constants)` on a single-column primary key. An item no key stands for leaves
+/// the list to the scan, so no comparison rule is restated here.
 fn try_pk_in_list(schema: &TableSchema, predicates: &[&Expr]) -> Option<ScanPlan> {
     let [pk_col] = schema.primary_key_columns[..] else {
         return None;
@@ -844,8 +854,8 @@ fn in_list_keys(data_type: DataType, list: &[Expr]) -> Option<Vec<Value>> {
     lookup_keys(data_type, values)
 }
 
-/// The distinct keys that equal one of `values`, in key order, or `None` when `=` would have
-/// to convert a value. NULL equals nothing and is dropped.
+/// The distinct keys that equal one of `values`, in key order, or `None` when no key
+/// stands for one of them. NULL equals nothing and is dropped.
 pub(crate) fn lookup_keys(
     data_type: DataType,
     values: impl IntoIterator<Item = Value>,

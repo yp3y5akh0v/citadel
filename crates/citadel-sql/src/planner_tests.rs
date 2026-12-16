@@ -35,21 +35,21 @@ fn literal_resolution_does_not_evaluate_volatile_or_contextual_expressions() {
     assert!(!crate::eval::is_statement_constant(&quantified_path));
 }
 
+/// Whether `actual` stands in the comparison `op` to `bound` by the order of values.
+fn matches(actual: &Value, op: BinOp, bound: &Value) -> bool {
+    let order = actual.cmp(bound);
+    match op {
+        BinOp::Eq => order.is_eq(),
+        BinOp::Lt => order.is_lt(),
+        BinOp::LtEq => order.is_le(),
+        BinOp::Gt => order.is_gt(),
+        BinOp::GtEq => order.is_ge(),
+        _ => unreachable!(),
+    }
+}
+
 #[test]
 fn typed_key_bounds_preserve_numeric_comparison_sets() {
-    use std::cmp::Ordering;
-
-    let matches = |actual: &Value, op: BinOp, bound: &Value| {
-        let order = actual.cmp(bound);
-        match op {
-            BinOp::Eq => order == Ordering::Equal,
-            BinOp::Lt => order == Ordering::Less,
-            BinOp::LtEq => order != Ordering::Greater,
-            BinOp::Gt => order == Ordering::Greater,
-            BinOp::GtEq => order != Ordering::Less,
-            _ => unreachable!(),
-        }
-    };
     let mut integers = vec![i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX, 0];
     for exponent in [0, 1, 31, 52, 53, 54, 62] {
         for sign in [-1, 1] {
@@ -109,6 +109,115 @@ fn an_inequality_bounds_no_keys_that_sort_in_another_order_than_their_values() {
         key_predicate(DataType::Vector { dim: 1 }, BinOp::Eq, &vector),
         Some((BinOp::Eq, vector))
     );
+}
+
+#[test]
+fn a_date_or_time_key_is_bounded_by_what_a_comparison_converts() {
+    use crate::eval::{eval_binary_op_public, is_truthy};
+
+    let text = |text: &str| Value::Text(text.into());
+    let stored = |data_type: DataType, spelled: &[&str]| -> Vec<Value> {
+        spelled
+            .iter()
+            .map(|value| text(value).coerce_into(data_type).unwrap())
+            .collect()
+    };
+    // A key type, values it holds, bounds a comparison converts to the type and bounds it
+    // compares by type instead.
+    let cases = [
+        (
+            DataType::Date,
+            stored(
+                DataType::Date,
+                &[
+                    "-infinity",
+                    "1969-12-31",
+                    "1970-01-01",
+                    "2024-02-29",
+                    "2024-03-01",
+                    "infinity",
+                ],
+            ),
+            vec![
+                text("1970-01-01"),
+                text("2024-02-29"),
+                text("infinity"),
+                Value::Integer(0),
+                Value::Integer(19_782),
+            ],
+            vec![
+                text("someday"),
+                text("2024-02-29 12:00:00"),
+                Value::Integer(i64::from(i32::MAX)),
+                Value::Timestamp(0),
+                Value::Boolean(true),
+            ],
+        ),
+        (
+            DataType::Time,
+            stored(
+                DataType::Time,
+                &["00:00:00", "12:00:00", "23:59:59.999999", "24:00:00"],
+            ),
+            vec![
+                text("12:00:00"),
+                text("12:00"),
+                Value::Integer(0),
+                Value::Integer(43_200_000_000),
+            ],
+            vec![text("noon"), Value::Integer(-1), Value::Date(0)],
+        ),
+        (
+            DataType::Timestamp,
+            stored(
+                DataType::Timestamp,
+                &[
+                    "-infinity",
+                    "1969-12-31 23:59:59",
+                    "1970-01-01 00:00:00",
+                    "2024-03-01 10:50:00",
+                    "2024-03-01 10:50:00.000001",
+                    "infinity",
+                ],
+            ),
+            vec![
+                text("2024-03-01 10:50:00"),
+                text("2024-03-01T10:50:00Z"),
+                Value::Integer(0),
+                Value::Integer(1_709_290_200),
+                Value::Date(19_783),
+            ],
+            vec![
+                text("soon"),
+                Value::Integer(i64::MAX),
+                Value::Time(0),
+                Value::Boolean(true),
+            ],
+        ),
+    ];
+    for (data_type, values, converted, compared_by_type) in &cases {
+        for op in [BinOp::Eq, BinOp::Lt, BinOp::LtEq, BinOp::Gt, BinOp::GtEq] {
+            for bound in converted {
+                let (key_op, key_bound) = key_predicate(*data_type, op, bound)
+                    .unwrap_or_else(|| panic!("{data_type:?} {op:?} {bound:?} gives no key"));
+                assert_eq!(key_bound.data_type(), *data_type);
+                for actual in values {
+                    let compared = eval_binary_op_public(actual, op, bound).unwrap();
+                    assert_eq!(
+                        is_truthy(&compared),
+                        matches(actual, key_op, &key_bound),
+                        "{actual:?} {op:?} {bound:?} -> {key_op:?} {key_bound:?}"
+                    );
+                }
+            }
+            for bound in compared_by_type {
+                assert!(
+                    key_predicate(*data_type, op, bound).is_none(),
+                    "{data_type:?} {op:?} {bound:?}"
+                );
+            }
+        }
+    }
 }
 
 fn col(name: &str, dt: DataType, nullable: bool, pos: u16) -> ColumnDef {

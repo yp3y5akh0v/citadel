@@ -140,6 +140,7 @@ mod temp_tables_survive_schema_reload;
 mod temp_update_routing;
 mod temporal_groupby;
 mod temporal_joins;
+mod temporal_key_predicates;
 mod topk_filtered;
 mod topk_limits;
 mod topk_scan;
