@@ -16,14 +16,14 @@ fn database() -> citadel::Database {
 /// conjunction.
 const EVERY_ROW: [&str; 3] = ["", " WHERE n >= 0", " WHERE n >= 0 AND n < 1000"];
 
-/// Asserts `select` answers the one row `expected` under each condition of `EVERY_ROW`,
-/// outside a transaction and inside one.
-fn assert_answers(conn: &Connection<'_>, select: &str, expected: &[Value]) {
+/// Asserts `select` answers the one row `expected` under each of `conditions`, outside a
+/// transaction and inside one.
+fn assert_answers(conn: &Connection<'_>, select: &str, conditions: &[&str], expected: &[Value]) {
     for in_transaction in [false, true] {
         if in_transaction {
             conn.execute("BEGIN").unwrap();
         }
-        for condition in EVERY_ROW {
+        for condition in conditions {
             let sql = format!("{select}{condition}");
             let found = conn
                 .query(&sql)
@@ -98,7 +98,7 @@ fn an_aggregate_over_a_key_column_answers_whatever_type_the_key_holds() {
         ),
     ];
     for (select, expected) in aggregates {
-        assert_answers(&conn, select, &expected);
+        assert_answers(&conn, select, &EVERY_ROW, &expected);
     }
 }
 
@@ -162,8 +162,72 @@ fn aggregates_answer_whatever_order_they_name_their_columns_in() {
         ),
     ];
     for (select, expected) in aggregates {
-        assert_answers(&conn, select, &expected);
+        assert_answers(&conn, select, &EVERY_ROW, &expected);
     }
+}
+
+#[test]
+fn a_filtered_aggregate_folds_the_rows_its_condition_keeps() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    // Rows 1 and 2 are older than `w` and `s` and read their defaults.
+    for sql in [
+        "CREATE TABLE grown (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO grown VALUES (1, 1), (2, 2)",
+        "ALTER TABLE grown ADD COLUMN w INTEGER DEFAULT 7",
+        "ALTER TABLE grown ADD COLUMN s TEXT DEFAULT 'dflt'",
+        "INSERT INTO grown VALUES (3, 3, 30, 'zz'), (4, 4, NULL, NULL)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let select = "SELECT COUNT(*), SUM(id), COUNT(w), SUM(w), AVG(w), MIN(w), MAX(w), \
+                  COUNT(s), MIN(s), MAX(s) FROM grown";
+    let text = |text: &str| Value::Text(text.into());
+
+    // Rows 2 to 4, kept by a comparison of stored bytes, by decoded columns and by key.
+    assert_answers(
+        &conn,
+        select,
+        &[
+            " WHERE n >= 2",
+            " WHERE n + 0 >= 2",
+            " WHERE n BETWEEN 2 AND 4",
+            " WHERE n >= 2 AND n < 1000",
+            " WHERE id >= 2",
+            " WHERE id IN (2, 3, 4)",
+            " WHERE id >= 2 AND n < 1000",
+        ],
+        &[
+            Value::Integer(3),
+            Value::Integer(9),
+            Value::Integer(2),
+            Value::Integer(37),
+            Value::Real(18.5),
+            Value::Integer(7),
+            Value::Integer(30),
+            Value::Integer(2),
+            text("dflt"),
+            text("zz"),
+        ],
+    );
+    // Rows 1 and 2, kept by the default of the column the condition reads.
+    assert_answers(
+        &conn,
+        select,
+        &[" WHERE w = 7", " WHERE w = 7 AND n < 1000"],
+        &[
+            Value::Integer(2),
+            Value::Integer(3),
+            Value::Integer(2),
+            Value::Integer(14),
+            Value::Real(7.0),
+            Value::Integer(7),
+            Value::Integer(7),
+            Value::Integer(2),
+            text("dflt"),
+            text("dflt"),
+        ],
+    );
 }
 
 #[test]

@@ -2220,6 +2220,8 @@ impl AggState {
 
 pub(super) struct StreamAggPlan {
     pub(super) ops: Vec<(StreamAgg, String)>,
+    /// Decodes the columns a WHERE reads that `fast_pred` cannot evaluate; `None` when
+    /// those are all the columns.
     partial_ctx: Option<PartialDecodeCtx>,
     raw_targets: Vec<RawAggTarget>,
     num_pk_cols: usize,
@@ -2508,31 +2510,18 @@ impl StreamAggPlan {
             return Ok(None);
         }
 
-        let mut needed: Vec<usize> = ops
-            .iter()
-            .filter_map(|(op, _)| match op {
-                StreamAgg::CountStar => None,
-                StreamAgg::Count(i)
-                | StreamAgg::Sum(i)
-                | StreamAgg::Avg(i)
-                | StreamAgg::Min(i, _)
-                | StreamAgg::Max(i, _) => Some(*i),
-            })
-            .collect();
-        if let Some(ref where_expr) = stmt.where_clause {
-            needed.extend(referenced_columns(where_expr, &table_schema.columns));
-        }
-        needed.sort_unstable();
-        needed.dedup();
-
-        let partial_ctx = if needed.len() < table_schema.columns.len() {
-            Some(PartialDecodeCtx::new_with_cancel(
-                table_schema,
-                &needed,
-                cancel,
-            )?)
-        } else {
-            None
+        let fast_pred = stmt
+            .where_clause
+            .as_ref()
+            .and_then(|condition| FastPredicate::try_new(condition, table_schema));
+        let partial_ctx = match &stmt.where_clause {
+            Some(condition) if fast_pred.is_none() => {
+                let needed = referenced_columns(condition, &table_schema.columns);
+                (needed.len() < table_schema.columns.len())
+                    .then(|| PartialDecodeCtx::new_with_cancel(table_schema, &needed, cancel))
+                    .transpose()?
+            }
+            _ => None,
         };
 
         let non_pk = table_schema.non_pk_indices();
@@ -2586,16 +2575,6 @@ impl StreamAggPlan {
             .collect::<Option<Vec<Option<Value>>>>()
         else {
             return Ok(None);
-        };
-
-        // Raw-bytes predicate is only safe when every agg is CountStar.
-        let all_count_star = ops.iter().all(|(op, _)| matches!(op, StreamAgg::CountStar));
-        let fast_pred = if all_count_star {
-            stmt.where_clause
-                .as_ref()
-                .and_then(|expr| FastPredicate::try_new(expr, table_schema))
-        } else {
-            None
         };
 
         // Shard-mergeable ops only (see AggState::merge): AVG and REAL fold
@@ -2679,22 +2658,20 @@ impl StreamAggPlan {
         }
 
         let mut states: Vec<AggState> = self.ops.iter().map(|(op, _)| AggState::new(op)).collect();
-        let col_map = table_schema.column_map();
-        visit_candidate_rows(txn, table_schema, &scan_plan, |key, value| {
-            let row = self.decoded(table_schema, key, value, cancel)?;
-            if let Some(condition) = condition {
-                if !row_passes(condition, col_map, &row, cancel)? {
-                    return Ok(());
-                }
-            }
-            self.feed_decoded(&row, &mut states)
-        })?;
+        let feed = self.raw_feed();
+        self.visit_passing(
+            txn,
+            table_schema,
+            &scan_plan,
+            condition,
+            cancel,
+            |key, value| feed.try_feed(key, value, &mut states),
+        )?;
         Ok(states)
     }
 
     /// How many of the rows `scan_plan` names pass `condition`. An index that holds the
-    /// whole condition answers from its entries, and a row is decoded only for a condition
-    /// its stored bytes cannot answer.
+    /// whole condition answers from its entries.
     fn count_passing(
         &self,
         txn: &mut impl TableRead,
@@ -2712,6 +2689,24 @@ impl StreamAggPlan {
         }
 
         let mut count = 0;
+        self.visit_passing(txn, table_schema, scan_plan, condition, cancel, |_, _| {
+            count += 1;
+            Ok(())
+        })?;
+        Ok(count)
+    }
+
+    /// Visits the stored rows `scan_plan` names that pass `condition`. A row is decoded
+    /// only for a condition its stored bytes cannot answer.
+    fn visit_passing(
+        &self,
+        txn: &mut impl TableRead,
+        table_schema: &TableSchema,
+        scan_plan: &ScanPlan,
+        condition: Option<&Expr>,
+        cancel: Option<&CancelToken>,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
         let col_map = table_schema.column_map();
         visit_candidate_rows(txn, table_schema, scan_plan, |key, value| {
             let passes = match (condition, &self.fast_pred) {
@@ -2722,13 +2717,14 @@ impl StreamAggPlan {
                     row_passes(condition, col_map, &row, cancel)?
                 }
             };
-            count += i64::from(passes);
+            if passes {
+                visit(key, value)?;
+            }
             Ok(())
-        })?;
-        Ok(count)
+        })
     }
 
-    /// A stored row decoded in the columns the aggregates and the condition read.
+    /// A stored row decoded in the columns the condition reads.
     fn decoded(
         &self,
         table_schema: &TableSchema,
@@ -2740,22 +2736,6 @@ impl StreamAggPlan {
             Some(ctx) => ctx.decode_with_cancel(key, value, cancel),
             None => decode_full_row_with_cancel(table_schema, key, value, cancel),
         }
-    }
-
-    /// Folds a decoded row into `states`.
-    fn feed_decoded(&self, row: &[Value], states: &mut [AggState]) -> Result<()> {
-        for (state, (op, _)) in states.iter_mut().zip(&self.ops) {
-            let val = match op {
-                StreamAgg::CountStar => &Value::Null,
-                StreamAgg::Count(idx)
-                | StreamAgg::Sum(idx)
-                | StreamAgg::Avg(idx)
-                | StreamAgg::Min(idx, _)
-                | StreamAgg::Max(idx, _) => &row[*idx],
-            };
-            state.feed_val(val)?;
-        }
-        Ok(())
     }
 
     pub(super) fn raw_feed(&self) -> RawFeed<'_> {
