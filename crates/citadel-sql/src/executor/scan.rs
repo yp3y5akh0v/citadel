@@ -833,15 +833,15 @@ fn key_after(mut key: Vec<u8>) -> Vec<u8> {
 }
 
 /// The stored keys a primary-key range reads: those from `first` on that sort before `end`.
-struct KeyRange {
-    first: Vec<u8>,
+pub(super) struct KeyRange {
+    pub(super) first: Vec<u8>,
     end: Option<Vec<u8>>,
 }
 
 impl KeyRange {
     /// The keys that pass every bound of `range_conds`. Keys sort as their values do, so
     /// `>` starts at the key after its bound and `<=` ends there.
-    fn new(range_conds: &[(BinOp, Value)]) -> Self {
+    pub(super) fn new(range_conds: &[(BinOp, Value)]) -> Self {
         let mut first = Vec::new();
         let mut end = None;
         for (op, bound) in range_conds {
@@ -858,7 +858,7 @@ impl KeyRange {
     }
 
     /// Whether the range goes on to `key`, a key at or after `first`.
-    fn reaches(&self, key: &[u8]) -> bool {
+    pub(super) fn reaches(&self, key: &[u8]) -> bool {
         self.end.as_deref().is_none_or(|end| key < end)
     }
 }

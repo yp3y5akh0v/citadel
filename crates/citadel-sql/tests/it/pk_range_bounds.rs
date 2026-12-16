@@ -182,6 +182,85 @@ fn execute(conn: &Connection<'_>, sql: &str, prepared: bool) -> u64 {
     }
 }
 
+/// The level, marker and note of the rows of `levels` that hold a number, in key order.
+fn numbered_levels(conn: &Connection<'_>) -> Vec<(f64, i64, Value)> {
+    let rows = conn
+        .query("SELECT level, marker, note FROM levels")
+        .unwrap()
+        .rows;
+    let mut levels: Vec<(f64, i64, Value)> = rows
+        .into_iter()
+        .filter_map(|row| match (&row[0], &row[1]) {
+            (Value::Real(level), Value::Integer(marker)) if !level.is_nan() => {
+                Some((*level, *marker, row[2].clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    levels.sort_by(|left, right| left.0.total_cmp(&right.0));
+    levels
+}
+
+#[test]
+fn a_key_range_write_reaches_the_numbers_under_its_bound_past_a_nan_key() {
+    let unmarked = |level: f64| (level, 0, Value::Null);
+    // A write and what it leaves of the rows that hold a number. Whether the NaN row
+    // itself passes a bound is another question than this one.
+    let writes = [
+        (
+            "UPDATE levels SET marker = 1 WHERE level < 1.0",
+            vec![(-1.5, 1, Value::Null), (0.5, 1, Value::Null), unmarked(2.5)],
+        ),
+        (
+            "UPDATE levels SET note = 'low' WHERE level <= 0.5",
+            vec![
+                (-1.5, 0, Value::Text("low".into())),
+                (0.5, 0, Value::Text("low".into())),
+                unmarked(2.5),
+            ],
+        ),
+        ("DELETE FROM levels WHERE level < 1.0", vec![unmarked(2.5)]),
+        (
+            "DELETE FROM levels WHERE level > -1.5 AND level <= 2.5",
+            vec![unmarked(-1.5)],
+        ),
+    ];
+    for prepared in [false, true] {
+        for in_transaction in [false, true] {
+            for (write, left) in &writes {
+                let db = DatabaseBuilder::new("")
+                    .passphrase(b"range-bound-test")
+                    .argon2_profile(Argon2Profile::Iot)
+                    .create_in_memory()
+                    .unwrap();
+                let conn = Connection::open(&db).unwrap();
+                conn.execute(
+                    "CREATE TABLE levels (level REAL PRIMARY KEY, marker INTEGER NOT NULL, \
+                     note TEXT)",
+                )
+                .unwrap();
+                // Arithmetic gives the NaN with the sign bit set, whose key sorts first.
+                for level in [-1.5, 0.5, 2.5, -f64::NAN] {
+                    conn.execute_params(
+                        "INSERT INTO levels VALUES ($1, 0, NULL)",
+                        &[Value::Real(level)],
+                    )
+                    .unwrap();
+                }
+                if in_transaction {
+                    conn.execute("BEGIN").unwrap();
+                }
+                execute(&conn, write, prepared);
+                assert_eq!(
+                    &numbered_levels(&conn),
+                    left,
+                    "{write}, prepared={prepared}, in_transaction={in_transaction}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn primary_key_update_and_delete_seek_tightly_and_preserve_rollback() {
     for prepared in [false, true] {
@@ -203,13 +282,10 @@ fn primary_key_update_and_delete_seek_tightly_and_preserve_rollback() {
                     .query("SELECT id, marker FROM items ORDER BY id")
                     .unwrap();
                 let sql = format!("{operation} WHERE {predicate}");
+                // The four rows of the range and the row that ends it.
+                let expected_scans = 5;
                 let measurement = db.measure_scans();
                 assert_eq!(execute(&conn, &sql, prepared), 4);
-                let expected_scans = if predicate.contains("id >= 901") {
-                    5
-                } else {
-                    6
-                };
                 assert_eq!(measurement.rows_scanned(), expected_scans, "{sql}");
                 drop(measurement);
 

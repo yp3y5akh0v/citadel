@@ -1219,6 +1219,53 @@ fn general_admitted_update_materializes_added_defaults_in_both_fast_paths() {
 }
 
 #[test]
+fn an_interpreted_key_range_update_reaches_the_numbers_under_its_bound_past_a_nan_key() {
+    // A fixed-width column is patched in the stored rows and a text rewrites them: each
+    // of the two reads the key range on its own.
+    for (update, changed) in [
+        (
+            "UPDATE levels SET marker = 1 WHERE level < 1.0",
+            "marker = 1",
+        ),
+        (
+            "UPDATE levels SET note = 'low' WHERE level < 1.0",
+            "note = 'low'",
+        ),
+    ] {
+        let db = update_database();
+        let conn = crate::Connection::open(&db).unwrap();
+        conn.execute(
+            "CREATE TABLE levels (level REAL PRIMARY KEY, marker INTEGER NOT NULL, note TEXT)",
+        )
+        .unwrap();
+        // Arithmetic gives the NaN with the sign bit set, whose key sorts first.
+        for level in [-1.5, 0.5, 2.5, -f64::NAN] {
+            conn.execute_params(
+                "INSERT INTO levels VALUES ($1, 0, NULL)",
+                &[Value::Real(level)],
+            )
+            .unwrap();
+        }
+        let mut schema = SchemaManager::load(&db).unwrap();
+        let statement = crate::parser::parse_sql(update).unwrap();
+        super::super::execute(&db, &mut schema, &statement, &[]).unwrap();
+        // Whether the NaN row itself passes the bound is another question than this one.
+        let mut numbers: Vec<f64> = conn
+            .query(&format!("SELECT level FROM levels WHERE {changed}"))
+            .unwrap()
+            .rows
+            .iter()
+            .filter_map(|row| match row[0] {
+                Value::Real(level) if !level.is_nan() => Some(level),
+                _ => None,
+            })
+            .collect();
+        numbers.sort_by(f64::total_cmp);
+        assert_eq!(numbers, [-1.5, 0.5], "{update}");
+    }
+}
+
+#[test]
 fn compiled_update_repeated_target_keeps_final_null_assignment() {
     for explicit in [false, true] {
         for condition in ["id = $1", "id BETWEEN $1 AND $1"] {

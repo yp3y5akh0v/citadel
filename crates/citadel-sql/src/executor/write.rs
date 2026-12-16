@@ -560,49 +560,6 @@ fn compute_gen_col_targets(
     Some((gen_targets, gen_eval_decode_cols))
 }
 
-enum RangeStatus {
-    Hit,
-    Skip,
-    Stop,
-    Err,
-}
-
-fn range_in_bounds(
-    key: &[u8],
-    single_int_pk: bool,
-    num_pk_cols: usize,
-    range_conds: &[(BinOp, Value)],
-    out_err: &mut Option<SqlError>,
-) -> RangeStatus {
-    let pk_val = if single_int_pk {
-        match decode_pk_integer(key) {
-            Ok(v) => Value::Integer(v),
-            Err(e) => {
-                *out_err = Some(e);
-                return RangeStatus::Err;
-            }
-        }
-    } else {
-        match decode_composite_key(key, num_pk_cols) {
-            Ok(mut vs) => vs.remove(0),
-            Err(e) => {
-                *out_err = Some(e);
-                return RangeStatus::Err;
-            }
-        }
-    };
-    for (op, bound) in range_conds {
-        match op {
-            BinOp::Lt if &pk_val >= bound => return RangeStatus::Stop,
-            BinOp::LtEq if &pk_val > bound => return RangeStatus::Stop,
-            BinOp::Gt if &pk_val <= bound => return RangeStatus::Skip,
-            BinOp::GtEq if &pk_val < bound => return RangeStatus::Skip,
-            _ => {}
-        }
-    }
-    RangeStatus::Hit
-}
-
 fn is_fixed_width_type(dt: DataType) -> bool {
     matches!(
         dt,
@@ -837,7 +794,6 @@ pub struct CompiledDelete {
 }
 
 struct CompiledDeleteFast {
-    single_int_pk: bool,
     pk_type: DataType,
     num_columns: usize,
     pk_idx: usize,
@@ -948,9 +904,6 @@ impl CompiledDelete {
 
         let fast = if fast_eligible {
             let pk_indices = table_schema.pk_indices();
-            let single_int_pk = table_schema.primary_key_columns.len() == 1
-                && table_schema.columns[table_schema.primary_key_columns[0] as usize].data_type
-                    == DataType::Integer;
             let shape = if let Some(pk) = detect_pk_lookup_fast(&stmt.where_clause, table_schema) {
                 Some(DeleteShape::PkLookup(pk))
             } else {
@@ -964,7 +917,6 @@ impl CompiledDelete {
                     _ => None,
                 };
                 CompiledDeleteFast {
-                    single_int_pk,
                     pk_type: table_schema.columns[pk_indices[0]].data_type,
                     num_columns: table_schema.columns.len(),
                     pk_idx: pk_indices[0],
@@ -1017,13 +969,7 @@ impl CompiledDelete {
                     };
                     range_conds.push(cond);
                 }
-                exec_pk_range_delete(
-                    wtx,
-                    &self.table_name_lower,
-                    &range_conds,
-                    fast.single_int_pk,
-                    bufs,
-                )
+                exec_pk_range_delete(wtx, &self.table_name_lower, &range_conds, bufs)
             }
         }?;
         Ok(Some(result))
@@ -1122,34 +1068,18 @@ fn exec_pk_range_delete(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     table_name_lower: &str,
     range_conds: &[(BinOp, Value)],
-    single_int_pk: bool,
     bufs: &mut UpdateBufs,
 ) -> Result<ExecutionResult> {
-    let start_key = range_conds
-        .iter()
-        .filter(|(op, _)| matches!(op, BinOp::GtEq | BinOp::Gt))
-        .map(|(_, v)| crate::encoding::encode_composite_key(std::slice::from_ref(v)))
-        .max()
-        .unwrap_or_default();
-
+    let range = KeyRange::new(range_conds);
     bufs.kv_pairs.clear();
-    let mut scan_err: Option<SqlError> = None;
-    wtx.table_scan_from(
-        table_name_lower.as_bytes(),
-        &start_key,
-        |key, _value| match range_in_bounds(key, single_int_pk, 1, range_conds, &mut scan_err) {
-            RangeStatus::Stop | RangeStatus::Err => Ok(false),
-            RangeStatus::Skip => Ok(true),
-            RangeStatus::Hit => {
-                bufs.kv_pairs.push((key.to_vec(), Vec::new()));
-                Ok(true)
-            }
-        },
-    )
+    wtx.table_scan_from(table_name_lower.as_bytes(), &range.first, |key, _value| {
+        let reached = range.reaches(key);
+        if reached {
+            bufs.kv_pairs.push((key.to_vec(), Vec::new()));
+        }
+        Ok(reached)
+    })
     .map_err(SqlError::Storage)?;
-    if let Some(e) = scan_err {
-        return Err(e);
-    }
 
     let mut count = 0u64;
     for (key, _) in &bufs.kv_pairs {
@@ -1317,7 +1247,6 @@ fn exec_compiled_range_update(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     schema: &TableSchema,
     fast: &CompiledFastPath,
-    start_key: &[u8],
     range_conds: &[(BinOp, Value)],
     bufs: &mut UpdateBufs,
 ) -> Result<ExecutionResult> {
@@ -1334,10 +1263,15 @@ fn exec_compiled_range_update(
     } else {
         None
     };
+    let range = KeyRange::new(range_conds);
     bufs.patched.clear();
 
-    let count =
-        wtx.table_update_range::<_, SqlError>(schema.name.as_bytes(), start_key, |key, value| {
+    let count = wtx.table_update_range::<_, SqlError>(
+        schema.name.as_bytes(),
+        &range.first,
+        |key, value| {
+            // An INTEGER key is decoded for the patch, so its bounds are compared as numbers
+            // and the row costs no comparison of key bytes.
             if let Some(ref bounds) = range_bounds_i64 {
                 let pk = decode_pk_integer(key)?;
                 for &(op, bound) in bounds {
@@ -1350,30 +1284,11 @@ fn exec_compiled_range_update(
                     }
                 }
                 bufs.partial_row[fast.pk_idx_cache[0]] = Value::Integer(pk);
-            } else if fast.single_int_pk {
-                let pk = decode_pk_integer(key)?;
-                let pk_val = Value::Integer(pk);
-                for (op, bound) in range_conds {
-                    match op {
-                        BinOp::Lt if &pk_val >= bound => return Ok(None),
-                        BinOp::LtEq if &pk_val > bound => return Ok(None),
-                        BinOp::Gt if &pk_val <= bound => return Ok(Some(false)),
-                        BinOp::GtEq if &pk_val < bound => return Ok(Some(false)),
-                        _ => {}
-                    }
-                }
-                bufs.partial_row[fast.pk_idx_cache[0]] = pk_val;
             } else {
-                let pk_vals = decode_composite_key(key, fast.num_pk_cols)?;
-                for (op, bound) in range_conds {
-                    match op {
-                        BinOp::Lt if &pk_vals[0] >= bound => return Ok(None),
-                        BinOp::LtEq if &pk_vals[0] > bound => return Ok(None),
-                        BinOp::Gt if &pk_vals[0] <= bound => return Ok(Some(false)),
-                        BinOp::GtEq if &pk_vals[0] < bound => return Ok(Some(false)),
-                        _ => {}
-                    }
+                if !range.reaches(key) {
+                    return Ok(None);
                 }
+                let pk_vals = decode_composite_key(key, fast.num_pk_cols)?;
                 for (i, &pi) in fast.pk_idx_cache.iter().enumerate() {
                     bufs.partial_row[pi] = pk_vals[i].clone();
                 }
@@ -1405,7 +1320,8 @@ fn exec_compiled_range_update(
             } else {
                 Ok(Some(true))
             }
-        })?;
+        },
+    )?;
 
     let expanded_count = apply_updated_rows(wtx, &schema.name, &bufs.patched)?;
     Ok(ExecutionResult::RowsAffected(count + expanded_count))
@@ -1801,14 +1717,13 @@ fn exec_update_in_txn_compiled(
     if let (
         true,
         crate::planner::ScanPlan::PkRangeScan {
-            start_key,
             range_conds,
             full_cover: true,
             ..
         },
     ) = (patch_safe, &plan)
     {
-        return exec_compiled_range_update(wtx, table_schema, fast, start_key, range_conds, bufs);
+        return exec_compiled_range_update(wtx, table_schema, fast, range_conds, bufs);
     }
 
     if let crate::planner::ScanPlan::PkLookup {
@@ -1858,40 +1773,21 @@ fn exec_update_in_txn_compiled(
     bufs.kv_pairs.clear();
     bufs.patched.clear();
     match &plan {
-        crate::planner::ScanPlan::PkRangeScan {
-            start_key,
-            range_conds,
-            ..
-        } => {
-            let range_conds = range_conds.clone();
-            let mut scan_err: Option<SqlError> = None;
+        crate::planner::ScanPlan::PkRangeScan { range_conds, .. } => {
+            let range = KeyRange::new(range_conds);
             let kv_pairs = &mut bufs.kv_pairs;
             wtx.table_scan_from(
                 compiled.table_name_lower.as_bytes(),
-                start_key,
+                &range.first,
                 |key, value| {
-                    let in_range = range_in_bounds(
-                        key,
-                        single_int_pk,
-                        num_pk_cols,
-                        &range_conds,
-                        &mut scan_err,
-                    );
-                    match in_range {
-                        RangeStatus::Stop => Ok(false),
-                        RangeStatus::Skip => Ok(true),
-                        RangeStatus::Hit => {
-                            kv_pairs.push((key.to_vec(), value.to_vec()));
-                            Ok(true)
-                        }
-                        RangeStatus::Err => Ok(false),
+                    let reached = range.reaches(key);
+                    if reached {
+                        kv_pairs.push((key.to_vec(), value.to_vec()));
                     }
+                    Ok(reached)
                 },
             )
             .map_err(SqlError::Storage)?;
-            if let Some(e) = scan_err {
-                return Err(e);
-            }
         }
         crate::planner::ScanPlan::SeqScan => {
             let kv_pairs = &mut bufs.kv_pairs;
@@ -2175,14 +2071,13 @@ fn try_fast_update_in_txn(
     if let (
         true,
         crate::planner::ScanPlan::PkRangeScan {
-            start_key,
             range_conds,
             full_cover: true,
             ..
         },
     ) = (patch_safe, &plan)
     {
-        let range_conds = range_conds.clone();
+        let range = KeyRange::new(range_conds);
         let mut partial_row = vec![Value::Null; table_schema.columns.len()];
         let mut patch_buf: Vec<u8> = Vec::with_capacity(256);
         let mut row_layout = RowLayout::default();
@@ -2191,32 +2086,11 @@ fn try_fast_update_in_txn(
 
         let count = wtx.table_update_range::<_, SqlError>(
             lower_name.as_bytes(),
-            start_key,
+            &range.first,
             |key, value| {
-                if single_int_pk {
-                    let pk_int = Value::Integer(decode_pk_integer(key)?);
-                    for (op, bound) in &range_conds {
-                        match op {
-                            BinOp::Lt if &pk_int >= bound => return Ok(None),
-                            BinOp::LtEq if &pk_int > bound => return Ok(None),
-                            BinOp::Gt if &pk_int <= bound => return Ok(Some(false)),
-                            BinOp::GtEq if &pk_int < bound => return Ok(Some(false)),
-                            _ => {}
-                        }
-                    }
-                } else {
-                    let pk_vals = decode_composite_key(key, num_pk_cols)?;
-                    for (op, bound) in &range_conds {
-                        match op {
-                            BinOp::Lt if &pk_vals[0] >= bound => return Ok(None),
-                            BinOp::LtEq if &pk_vals[0] > bound => return Ok(None),
-                            BinOp::Gt if &pk_vals[0] <= bound => return Ok(Some(false)),
-                            BinOp::GtEq if &pk_vals[0] < bound => return Ok(Some(false)),
-                            _ => {}
-                        }
-                    }
+                if !range.reaches(key) {
+                    return Ok(None);
                 }
-
                 if single_int_pk {
                     partial_row[pk_idx_cache[0]] = Value::Integer(decode_pk_integer(key)?);
                 } else {
@@ -2286,30 +2160,16 @@ fn try_fast_update_in_txn(
                 kv_pairs.push((key, value));
             }
         }
-        crate::planner::ScanPlan::PkRangeScan {
-            start_key,
-            range_conds,
-            ..
-        } => {
-            let range_conds = range_conds.clone();
-            let mut scan_err: Option<SqlError> = None;
-            wtx.table_scan_from(lower_name.as_bytes(), start_key, |key, value| {
-                let in_range =
-                    range_in_bounds(key, single_int_pk, num_pk_cols, &range_conds, &mut scan_err);
-                match in_range {
-                    RangeStatus::Stop => Ok(false),
-                    RangeStatus::Skip => Ok(true),
-                    RangeStatus::Hit => {
-                        kv_pairs.push((key.to_vec(), value.to_vec()));
-                        Ok(true)
-                    }
-                    RangeStatus::Err => Ok(false),
+        crate::planner::ScanPlan::PkRangeScan { range_conds, .. } => {
+            let range = KeyRange::new(range_conds);
+            wtx.table_scan_from(lower_name.as_bytes(), &range.first, |key, value| {
+                let reached = range.reaches(key);
+                if reached {
+                    kv_pairs.push((key.to_vec(), value.to_vec()));
                 }
+                Ok(reached)
             })
             .map_err(SqlError::Storage)?;
-            if let Some(e) = scan_err {
-                return Err(e);
-            }
         }
         crate::planner::ScanPlan::SeqScan => {
             wtx.table_for_each(lower_name.as_bytes(), |key, value| {
