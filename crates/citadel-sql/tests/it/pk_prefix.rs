@@ -30,6 +30,369 @@ fn setup(conn: &Connection<'_>) {
     conn.execute("COMMIT").unwrap();
 }
 
+/// Checks that `statement` answers `expected` and reads `scanned` rows, alone and inside a
+/// read or a write transaction, plain and prepared.
+fn assert_reads(db: &citadel::Database, statement: &str, expected: &[Vec<i64>], scanned: u64) {
+    let expected: Vec<Vec<Value>> = expected
+        .iter()
+        .map(|row| row.iter().copied().map(Value::Integer).collect())
+        .collect();
+    for begin in [None, Some("BEGIN READ ONLY"), Some("BEGIN")] {
+        for prepared in [false, true] {
+            let conn = Connection::open(db).unwrap();
+            if let Some(begin) = begin {
+                conn.execute(begin).unwrap();
+            }
+            let prepared_statement = prepared.then(|| conn.prepare(statement).unwrap());
+            let measurement = db.measure_scans();
+            let rows = match &prepared_statement {
+                Some(prepared_statement) => prepared_statement.query_collect(&[]).unwrap().rows,
+                None => conn.query(statement).unwrap().rows,
+            };
+            assert_eq!(
+                rows, expected,
+                "{statement}, {begin:?}, prepared={prepared}"
+            );
+            assert_eq!(
+                measurement.rows_scanned(),
+                scanned,
+                "{statement}, {begin:?}, prepared={prepared}"
+            );
+            drop(measurement);
+            if begin.is_some() {
+                conn.execute("ROLLBACK").unwrap();
+            }
+        }
+    }
+}
+
+/// The `(src, dst)` rows of `edges` whose `src` lies in `srcs` and `dst` in `dsts`.
+fn edges_in(srcs: std::ops::Range<i64>, dsts: std::ops::Range<i64>) -> Vec<Vec<i64>> {
+    srcs.flat_map(|src| dsts.clone().map(move |dst| vec![src, dst]))
+        .collect()
+}
+
+#[test]
+fn a_range_after_a_key_prefix_reads_its_own_rows() {
+    let db = database();
+    setup(&Connection::open(&db).unwrap());
+    // A condition, the `dst` values of its rows, and the rows read.
+    for (condition, dsts, scanned) in [
+        ("src = 42 AND dst >= 4 AND dst < 8", 4..8, 4),
+        ("src = 42 AND dst > 11", 12..16, 4),
+        ("src = 42 AND dst <= 2", 0..3, 3),
+        ("src = 42 AND dst BETWEEN 5 AND 6", 5..7, 2),
+        ("dst < 8 AND 42 = src AND 4 <= dst", 4..8, 4),
+        ("src = 42 AND dst > 20", 0..0, 0),
+        ("src = 42 AND dst >= 4 AND dst < 4", 0..0, 0),
+        // A bound the key column's type converts.
+        ("src = 42 AND dst > 3.5 AND dst < 6", 4..6, 2),
+        // The rest of the condition is tested on the range's rows.
+        (
+            "src = 42 AND dst >= 4 AND dst < 8 AND payload = 'small'",
+            4..8,
+            4,
+        ),
+        (
+            "src = 42 AND dst >= 4 AND dst < 8 AND payload = 'none'",
+            0..0,
+            4,
+        ),
+    ] {
+        let statement = format!("SELECT src, dst FROM edges WHERE {condition}");
+        assert_reads(&db, &statement, &edges_in(42..43, dsts), scanned);
+    }
+    // A prefix of two columns and a bound on the third.
+    let statement = "SELECT src, dst FROM edges WHERE src = 42 AND dst = 3 AND kind >= 'a'";
+    assert_reads(&db, statement, &edges_in(42..43, 3..4), 1);
+    let statement = "SELECT src, dst FROM edges WHERE src = 42 AND dst = 3 AND kind > 'edge'";
+    assert_reads(&db, statement, &[], 0);
+}
+
+#[test]
+fn a_range_of_the_first_column_of_a_composite_key_reads_its_own_rows() {
+    let db = database();
+    setup(&Connection::open(&db).unwrap());
+    for (condition, srcs) in [
+        ("src >= 62", 62..64),
+        ("src > 10 AND src < 12", 11..12),
+        ("src < 1", 0..1),
+        ("src BETWEEN 3 AND 4", 3..5),
+        ("src > 63", 0..0),
+    ] {
+        let rows = edges_in(srcs, 0..16);
+        let statement = format!("SELECT src, dst FROM edges WHERE {condition}");
+        assert_reads(&db, &statement, &rows, rows.len() as u64);
+    }
+}
+
+#[test]
+fn a_ranged_prefix_is_read_from_either_end_and_no_further_than_asked() {
+    let db = database();
+    setup(&Connection::open(&db).unwrap());
+    let statements: [(&str, Vec<Vec<i64>>, u64); 7] = [
+        (
+            "SELECT dst FROM edges WHERE src = 42 AND dst >= 4 ORDER BY dst LIMIT 2",
+            vec![vec![4], vec![5]],
+            2,
+        ),
+        (
+            "SELECT dst FROM edges WHERE src = 42 AND dst < 8 ORDER BY dst DESC LIMIT 2",
+            vec![vec![7], vec![6]],
+            2,
+        ),
+        // A row of each `src` passes the rest of the condition: its last, read first.
+        (
+            "SELECT src FROM edges WHERE src < 3 AND dst = 15 ORDER BY src DESC LIMIT 2",
+            vec![vec![2], vec![1]],
+            17,
+        ),
+        (
+            "SELECT MAX(dst) FROM edges WHERE src = 42 AND dst < 8",
+            vec![vec![7]],
+            1,
+        ),
+        (
+            "SELECT MIN(dst) FROM edges WHERE src = 42 AND dst > 11",
+            vec![vec![12]],
+            1,
+        ),
+        (
+            "SELECT MIN(src), MAX(src) FROM edges WHERE src >= 10 AND src < 20",
+            vec![vec![10, 19]],
+            2,
+        ),
+        (
+            "SELECT COUNT(*) FROM edges WHERE src = 42 AND dst >= 4 AND dst < 8",
+            vec![vec![4]],
+            4,
+        ),
+    ];
+    for (statement, rows, scanned) in statements {
+        assert_reads(&db, statement, &rows, scanned);
+    }
+}
+
+#[test]
+fn a_write_under_a_ranged_prefix_reads_and_changes_its_own_rows() {
+    // A write, the `dst` values of the four rows it changes, and the rows it leaves.
+    for (write, changed, left) in [
+        (
+            "UPDATE edges SET payload = 'changed' WHERE src = 42 AND dst >= 4 AND dst < 8",
+            4..8,
+            1_024,
+        ),
+        (
+            "DELETE FROM edges WHERE src = 42 AND dst > 11",
+            12..16,
+            1_020,
+        ),
+    ] {
+        for (prepared, in_transaction) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let db = database();
+            let conn = Connection::open(&db).unwrap();
+            setup(&conn);
+            if in_transaction {
+                conn.execute("BEGIN").unwrap();
+            }
+            let measurement = db.measure_scans();
+            let affected = if prepared {
+                conn.prepare(write).unwrap().execute(&[]).unwrap()
+            } else {
+                match conn.execute(write).unwrap() {
+                    citadel_sql::ExecutionResult::RowsAffected(count) => count,
+                    other => panic!("expected an affected row count: {other:?}"),
+                }
+            };
+            assert_eq!(affected, 4, "{write}, prepared={prepared}");
+            assert_eq!(
+                measurement.rows_scanned(),
+                4,
+                "{write}, prepared={prepared}, in_transaction={in_transaction}"
+            );
+            drop(measurement);
+            // These conditions name the columns in expressions, which no key plan reads.
+            let integers = |sql: &str| conn.query(sql).unwrap().rows;
+            let unchanged: Vec<Vec<Value>> = (0..16)
+                .filter(|dst| !changed.contains(dst))
+                .map(|dst| vec![Value::Integer(dst)])
+                .collect();
+            assert_eq!(
+                integers(
+                    "SELECT dst FROM edges WHERE payload = 'small' AND src + 0 = 42 ORDER BY dst"
+                ),
+                unchanged,
+                "{write}"
+            );
+            assert_eq!(
+                integers("SELECT COUNT(*) FROM edges WHERE payload = 'small' AND src + 0 <> 42"),
+                vec![vec![Value::Integer(63 * 16)]],
+                "{write}"
+            );
+            assert_eq!(
+                integers("SELECT COUNT(*) FROM edges"),
+                vec![vec![Value::Integer(left)]],
+                "{write}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_prefix_plan_takes_the_bounds_of_the_key_column_after_its_prefix() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    let schema = conn.table_schema("edges").unwrap();
+    for (condition, described) in [
+        (
+            "src = 42 AND dst >= 4 AND dst < 8",
+            "USING PRIMARY KEY PREFIX (src = 42, dst >= 4, dst < 8)",
+        ),
+        (
+            "src = 42 AND dst BETWEEN 5 AND 6",
+            "USING PRIMARY KEY PREFIX (src = 42, dst >= 5, dst <= 6)",
+        ),
+        (
+            "src = 42 AND dst = 3 AND kind > 'a'",
+            "USING PRIMARY KEY PREFIX (src = 42, dst = 3, kind > 'a')",
+        ),
+        ("src >= 62", "USING PRIMARY KEY RANGE (src >= 62)"),
+        (
+            "src > 10 AND dst = 3 AND src < 12",
+            "USING PRIMARY KEY RANGE (src > 10, src < 12)",
+        ),
+        // A bound no key stands for stays with the rest of the condition, and so do all the
+        // bounds of its column.
+        (
+            "src = 42 AND dst > NULL",
+            "USING PRIMARY KEY PREFIX (src = 42)",
+        ),
+        (
+            "src = 42 AND dst > 'x' AND dst < 8",
+            "USING PRIMARY KEY PREFIX (src = 42)",
+        ),
+        // A bound on a later key column bounds nothing under this prefix.
+        (
+            "src = 42 AND kind > 'a'",
+            "USING PRIMARY KEY PREFIX (src = 42)",
+        ),
+    ] {
+        let predicate = Some(citadel_sql::parser::parse_sql_expr(condition).unwrap());
+        let plan = plan_select(&schema, &predicate);
+        assert!(
+            matches!(plan, ScanPlan::PkPrefixScan { .. }),
+            "{condition}: {plan:?}"
+        );
+        assert!(!plan.covers_where(), "{condition}");
+        assert_eq!(
+            citadel_sql::planner::describe_plan(&plan, &schema),
+            described,
+            "{condition}"
+        );
+    }
+    for condition in ["dst > 3", "kind > 'a'", "src + 0 > 3", "src > NULL"] {
+        let predicate = Some(citadel_sql::parser::parse_sql_expr(condition).unwrap());
+        assert!(
+            matches!(plan_select(&schema, &predicate), ScanPlan::SeqScan),
+            "{condition}"
+        );
+    }
+}
+
+#[test]
+fn a_prefix_plan_leaves_the_bounds_of_a_column_whose_collation_is_not_binary() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE tags (id INTEGER, tag TEXT COLLATE NOCASE, PRIMARY KEY (id, tag))")
+        .unwrap();
+    conn.execute("INSERT INTO tags VALUES (1, 'A'), (1, 'b'), (1, 'C'), (1, 'd'), (2, 'B')")
+        .unwrap();
+    // The bytes of 'C' sort before those of 'a', which it follows in this collation.
+    for (condition, tags) in [
+        ("id = 1 AND tag > 'a'", vec!["b", "C", "d"]),
+        ("id = 1 AND tag <= 'B'", vec!["A", "b"]),
+        ("id = 1 AND tag BETWEEN 'b' AND 'c'", vec!["b", "C"]),
+    ] {
+        let schema = conn.table_schema("tags").unwrap();
+        let predicate = Some(citadel_sql::parser::parse_sql_expr(condition).unwrap());
+        let described =
+            citadel_sql::planner::describe_plan(&plan_select(&schema, &predicate), &schema);
+        assert!(
+            !(described.contains("PRIMARY KEY") && described.contains("tag")),
+            "{condition}: {described}"
+        );
+        let rows = conn
+            .query(&format!(
+                "SELECT tag FROM tags WHERE {condition} ORDER BY tag"
+            ))
+            .unwrap()
+            .rows;
+        let expected: Vec<Vec<Value>> = tags
+            .into_iter()
+            .map(|tag| vec![Value::Text(tag.into())])
+            .collect();
+        assert_eq!(rows, expected, "{condition}");
+    }
+}
+
+#[test]
+fn a_range_under_a_text_prefix_keeps_to_the_keys_that_hold_the_prefix() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE items (a TEXT, b INTEGER, PRIMARY KEY (a, b))")
+        .unwrap();
+    // The key of a text that goes on past a zero byte begins with the whole key of the
+    // shorter text. The texts stand here in the order of their keys.
+    let texts = ["", "a", "a\0", "a\0x", "aa", "b"];
+    for text in texts {
+        for b in 0..3 {
+            conn.execute_params(
+                "INSERT INTO items VALUES ($1, $2)",
+                &[Value::Text(text.into()), Value::Integer(b)],
+            )
+            .unwrap();
+        }
+    }
+    /// Whether a row's `a` and `b` pass a condition on them and the bound `$1`.
+    type Passes = fn(&str, i64, &str) -> bool;
+    let conditions: [(&str, Passes); 7] = [
+        ("a = $1 AND b >= 1", |a, b, bound| a == bound && b >= 1),
+        ("a = $1 AND b < 2", |a, b, bound| a == bound && b < 2),
+        ("a >= $1", |a, _, bound| a >= bound),
+        ("a > $1", |a, _, bound| a > bound),
+        ("a <= $1", |a, _, bound| a <= bound),
+        ("a < $1", |a, _, bound| a < bound),
+        ("a > $1 AND a <= 'aa'", |a, _, bound| a > bound && a <= "aa"),
+    ];
+    for bound in texts {
+        for (condition, passes) in conditions {
+            let expected: Vec<Vec<Value>> = texts
+                .iter()
+                .flat_map(|&a| (0..3).map(move |b| (a, b)))
+                .filter(|&(a, b)| passes(a, b, bound))
+                .map(|(a, b)| vec![Value::Text(a.into()), Value::Integer(b)])
+                .collect();
+            let measurement = db.measure_scans();
+            let rows = conn
+                .query_params(
+                    &format!("SELECT a, b FROM items WHERE {condition}"),
+                    &[Value::Text(bound.into())],
+                )
+                .unwrap()
+                .rows;
+            assert_eq!(rows, expected, "{condition}, {bound:?}");
+            assert_eq!(
+                measurement.rows_scanned(),
+                expected.len() as u64,
+                "{condition}, {bound:?}: every row read is a row of the range"
+            );
+        }
+    }
+}
+
 #[test]
 fn composite_prefix_seeks_and_stops_at_limit_in_read_and_write_transactions() {
     let db = database();
@@ -431,7 +794,8 @@ fn residual_or_duplicate_conjuncts_do_not_promote_primary_key_prefixes() {
         "tenant = 1 AND tenant = 2",
         "tenant = 1 AND id = 7 AND id = 7",
         "tenant = 1 AND body = 'selected'",
-        "tenant = 1 AND id = 7 AND seq > 2",
+        "tenant = 1 AND id > 3 AND body = 'selected'",
+        "tenant = 1 AND seq > 2",
         "tenant = 1 AND TRUE",
         "tenant = 1 AND id = ABS(7)",
         "tenant = CAST(1 AS INTEGER)",
@@ -439,6 +803,26 @@ fn residual_or_duplicate_conjuncts_do_not_promote_primary_key_prefixes() {
         let predicate = Some(citadel_sql::parser::parse_sql_expr(condition).unwrap());
         assert!(
             matches!(plan_select(&schema, &predicate), ScanPlan::IndexScan { .. }),
+            "{condition}"
+        );
+    }
+    // A bound on the key column after the prefix is no residual: the prefix holds it, and
+    // with it the whole condition.
+    for (condition, described) in [
+        (
+            "tenant = 1 AND id = 7 AND seq > 2",
+            "USING PRIMARY KEY PREFIX (tenant = 1, id = 7, seq > 2)",
+        ),
+        (
+            "tenant = 1 AND id > 3",
+            "USING PRIMARY KEY PREFIX (tenant = 1, id > 3)",
+        ),
+    ] {
+        let predicate = Some(citadel_sql::parser::parse_sql_expr(condition).unwrap());
+        let plan = plan_select(&schema, &predicate);
+        assert_eq!(
+            citadel_sql::planner::describe_plan(&plan, &schema),
+            described,
             "{condition}"
         );
     }

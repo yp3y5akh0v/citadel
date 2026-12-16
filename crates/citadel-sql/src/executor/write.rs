@@ -1068,7 +1068,7 @@ fn exec_pk_range_delete(
     range_conds: &[(BinOp, Value)],
     bufs: &mut UpdateBufs,
 ) -> Result<ExecutionResult> {
-    let range = KeyRange::new(range_conds);
+    let range = KeyRange::new(&[], range_conds);
     bufs.kv_pairs.clear();
     wtx.table_scan_range(
         table_name_lower.as_bytes(),
@@ -1263,7 +1263,7 @@ fn exec_compiled_range_update(
     } else {
         None
     };
-    let range = KeyRange::new(range_conds);
+    let range = KeyRange::new(&[], range_conds);
     bufs.patched.clear();
 
     let count = wtx.table_update_range::<_, SqlError>(
@@ -1781,7 +1781,11 @@ fn exec_update_in_txn_compiled(
 
     bufs.kv_pairs.clear();
     bufs.patched.clear();
-    if !matches!(plan, ScanPlan::PkRangeScan { .. } | ScanPlan::SeqScan) {
+    let table_plan = matches!(
+        plan,
+        ScanPlan::PkPrefixScan { .. } | ScanPlan::PkRangeScan { .. } | ScanPlan::SeqScan
+    );
+    if !table_plan {
         return exec_update_in_txn(wtx, schema, stmt);
     }
     let kv_pairs = &mut bufs.kv_pairs;
@@ -2055,7 +2059,7 @@ fn try_fast_update_in_txn(
         },
     ) = (patch_safe, &plan)
     {
-        let range = KeyRange::new(range_conds);
+        let range = KeyRange::new(&[], range_conds);
         let mut partial_row = vec![Value::Null; table_schema.columns.len()];
         let mut patch_buf: Vec<u8> = Vec::with_capacity(256);
         let mut row_layout = RowLayout::default();
@@ -2129,7 +2133,10 @@ fn try_fast_update_in_txn(
 
     let table_plan = matches!(
         plan,
-        ScanPlan::PkLookup { .. } | ScanPlan::PkRangeScan { .. } | ScanPlan::SeqScan
+        ScanPlan::PkLookup { .. }
+            | ScanPlan::PkPrefixScan { .. }
+            | ScanPlan::PkRangeScan { .. }
+            | ScanPlan::SeqScan
     );
     if !table_plan {
         return Ok(None);

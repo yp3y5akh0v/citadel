@@ -34,13 +34,20 @@ fn i(n: i64) -> Value {
     Value::Integer(n)
 }
 
-/// Those of `values` whose keys the range `conds` bound reads.
-fn in_key_range(conds: &[(BinOp, Value)], values: &[Value]) -> Vec<Value> {
-    let range = KeyRange::new(conds);
+/// Those of `values` whose keys a range reads: the range under `prefix` that `conds`
+/// bound. A key holds the prefix, its value and the key columns `later`.
+fn in_key_range(
+    prefix: &[Value],
+    later: &[Value],
+    conds: &[(BinOp, Value)],
+    values: &[Value],
+) -> Vec<Value> {
+    let range = KeyRange::new(&encode_composite_key(prefix), conds);
     values
         .iter()
         .filter(|value| {
-            let key = encode_composite_key(std::slice::from_ref(*value));
+            let components = [prefix, std::slice::from_ref(*value), later].concat();
+            let key = encode_composite_key(&components);
             key >= range.first && range.reaches(&key)
         })
         .cloned()
@@ -107,9 +114,55 @@ fn integer_ranges() -> Vec<(RangeConds, Vec<Value>)> {
 #[test]
 fn a_key_range_reads_the_keys_that_pass_every_bound() {
     let stored: Vec<Value> = (-300..300).map(i).collect();
-    for (conds, expected) in integer_ranges() {
-        assert_eq!(in_key_range(&conds, &stored), expected, "{conds:?}");
+    let held = vec![Value::Text("a\0".into()), i(7)];
+    // A key of one column, and keys with columns before the bounded one, after it, or both.
+    let shapes = [
+        (vec![], vec![]),
+        (vec![], vec![i(9)]),
+        (held.clone(), vec![]),
+        (held, vec![i(9)]),
+    ];
+    for (prefix, later) in shapes {
+        for (conds, expected) in integer_ranges() {
+            assert_eq!(
+                in_key_range(&prefix, &later, &conds, &stored),
+                expected,
+                "{prefix:?} {later:?} {conds:?}"
+            );
+        }
     }
+}
+
+#[test]
+fn a_key_range_under_a_prefix_reads_only_the_keys_that_hold_the_prefix() {
+    let text = |text: &str| Value::Text(text.into());
+    // The key of "ab\0" begins with the whole key of "ab".
+    let keys = [("ab", 0), ("ab", 1), ("ab\0", 1), ("abc", 1), ("b", 1)];
+    let under = |prefix: &str, conds: &[(BinOp, Value)]| -> Vec<(&str, i64)> {
+        let range = KeyRange::new(&encode_composite_key(&[text(prefix)]), conds);
+        keys.into_iter()
+            .filter(|(first, second)| {
+                let key = encode_composite_key(&[text(first), i(*second)]);
+                key >= range.first && range.reaches(&key)
+            })
+            .collect()
+    };
+    assert_eq!(under("ab", &[]), [("ab", 0), ("ab", 1)]);
+    assert_eq!(under("ab", &[(BinOp::GtEq, i(1))]), [("ab", 1)]);
+    assert_eq!(under("ab\0", &[]), [("ab\0", 1)]);
+    assert!(under("a", &[]).is_empty());
+}
+
+/// A scan tests every key it visits against the end of its range, so a range that nothing
+/// ends has none.
+#[test]
+fn a_key_range_has_an_end_only_where_a_bound_or_a_prefix_ends_it() {
+    let prefix = encode_composite_key(&[i(1)]);
+    let lower = [(BinOp::GtEq, i(5)), (BinOp::Gt, i(7))];
+    assert_eq!(KeyRange::new(&[], &[]).end, None);
+    assert_eq!(KeyRange::new(&[], &lower).end, None);
+    assert!(KeyRange::new(&[], &[(BinOp::Lt, i(5))]).end.is_some());
+    assert!(KeyRange::new(&prefix, &lower).end.is_some());
 }
 
 #[test]
@@ -194,14 +247,19 @@ fn a_key_range_tells_its_bound_from_the_key_right_after_it() {
     };
     let stored = texts(&["a", "ab", "ab\0", "abc", "b"]);
     let bound = Value::Text("ab".into());
-    assert_eq!(
-        in_key_range(&[(BinOp::Gt, bound.clone())], &stored),
-        texts(&["ab\0", "abc", "b"])
-    );
-    assert_eq!(
-        in_key_range(&[(BinOp::LtEq, bound)], &stored),
-        texts(&["a", "ab"])
-    );
+    // The bounded column is the last of its key, or another follows it.
+    for later in [vec![], vec![i(9)]] {
+        assert_eq!(
+            in_key_range(&[], &later, &[(BinOp::Gt, bound.clone())], &stored),
+            texts(&["ab\0", "abc", "b"]),
+            "{later:?}"
+        );
+        assert_eq!(
+            in_key_range(&[], &later, &[(BinOp::LtEq, bound.clone())], &stored),
+            texts(&["a", "ab"]),
+            "{later:?}"
+        );
+    }
 }
 
 #[test]

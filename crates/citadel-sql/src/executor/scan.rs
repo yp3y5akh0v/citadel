@@ -5,8 +5,9 @@ use citadel_txn::read_txn::ReadView;
 use citadel_txn::write_txn::WriteTxn;
 
 use crate::encoding::{
-    decode_composite_key, decode_key_value, decode_stored_column_raw, encode_composite_key,
-    encode_key_value, key_holds_components, skip_key_value, RawColumn, TAG_NULL,
+    components_end, decode_composite_key, decode_key_value, decode_stored_column_raw,
+    encode_composite_key, encode_key_value, key_holds_components, skip_key_value, RawColumn,
+    TAG_NULL,
 };
 use crate::error::{Result, SqlError};
 use crate::eval::{
@@ -41,14 +42,6 @@ pub(super) trait TableRead {
         table: &[u8],
         start: &[u8],
         end: Option<&[u8]>,
-        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
-    ) -> Result<()>;
-
-    /// The entries of `table` whose keys begin with `prefix`.
-    fn scan_prefix(
-        &mut self,
-        table: &[u8],
-        prefix: &[u8],
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()>;
 
@@ -145,18 +138,6 @@ impl TableRead for ReadView<'_, '_> {
         visitor.finish(scanned)
     }
 
-    fn scan_prefix(
-        &mut self,
-        table: &[u8],
-        prefix: &[u8],
-        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
-    ) -> Result<()> {
-        let mut visitor = ScanVisitor::new(visit);
-        let scanned =
-            self.table_scan_prefix(table, prefix, |key, value| Ok(visitor.visit(key, value)));
-        visitor.finish(scanned)
-    }
-
     fn scan_back(
         &mut self,
         table: &[u8],
@@ -224,18 +205,6 @@ impl TableRead for WriteTxn<'_> {
                 end,
                 |key, value| Ok(visitor.visit(key, value)),
             );
-        visitor.finish(scanned)
-    }
-
-    fn scan_prefix(
-        &mut self,
-        table: &[u8],
-        prefix: &[u8],
-        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
-    ) -> Result<()> {
-        let mut visitor = ScanVisitor::new(visit);
-        let scanned =
-            self.table_scan_prefix(table, prefix, |key, value| Ok(visitor.visit(key, value)));
         visitor.finish(scanned)
     }
 
@@ -918,6 +887,25 @@ impl<K: FnMut(&[u8], &[u8]) -> Result<bool>> Kept<K> {
         Ok(self.left != Some(0))
     }
 
+    /// Offers the rows of `table` whose keys lie in `range`, in `order`.
+    fn offer_range(
+        &mut self,
+        txn: &mut impl TableRead,
+        table: &[u8],
+        range: &KeyRange,
+        order: ReadOrder,
+    ) -> Result<()> {
+        let (first, end) = (range.first.as_slice(), range.end.as_deref());
+        match order {
+            ReadOrder::Forward => {
+                txn.scan_range(table, first, end, |key, value| self.offer(key, value))
+            }
+            ReadOrder::Backward => {
+                txn.scan_back(table, first, end, |key, value| self.offer(key, value))
+            }
+        }
+    }
+
     /// Offers the rows `table` stores under `keys`, in their order; whether the read takes
     /// more.
     fn offer_stored(
@@ -938,31 +926,29 @@ impl<K: FnMut(&[u8], &[u8]) -> Result<bool>> Kept<K> {
     }
 }
 
-/// The least key that sorts after `key`.
-fn key_after(mut key: Vec<u8>) -> Vec<u8> {
-    key.push(0);
-    key
-}
-
-/// The stored keys a primary-key range reads: those from `first` on that sort before `end`.
+/// The stored keys of a table that begin with the components of a key prefix and go on
+/// with one that passes every bound of a range: those from `first` on that sort before
+/// `end`, or on to the table's last key where the range has no end. Keys sort as their
+/// values compare, so the range is one of key bytes and no key is decoded.
 pub(super) struct KeyRange {
     pub(super) first: Vec<u8>,
     pub(super) end: Option<Vec<u8>>,
 }
 
 impl KeyRange {
-    /// The keys that pass every bound of `range_conds`. Keys sort as their values do, so
-    /// `>` starts at the key after its bound and `<=` ends there.
-    pub(super) fn new(range_conds: &[(BinOp, Value)]) -> Self {
-        let mut first = Vec::new();
-        let mut end = None;
+    /// The keys under `prefix` whose next component passes every bound of `range_conds`.
+    /// The keys that hold a bound's own value end at `components_end`, so `>` starts there
+    /// and `<=` ends there. Under no prefix only an upper bound ends the range.
+    pub(super) fn new(prefix: &[u8], range_conds: &[(BinOp, Value)]) -> Self {
+        let mut first = prefix.to_vec();
+        let mut end = (!prefix.is_empty()).then(|| components_end(prefix));
         for (op, bound) in range_conds {
-            let key = encode_composite_key(std::slice::from_ref(bound));
+            let key = [prefix, encode_key_value(bound).as_slice()].concat();
             match op {
                 BinOp::GtEq => first = first.max(key),
-                BinOp::Gt => first = first.max(key_after(key)),
+                BinOp::Gt => first = first.max(components_end(&key)),
                 BinOp::Lt => end = end.into_iter().chain([key]).min(),
-                BinOp::LtEq => end = end.into_iter().chain([key_after(key)]).min(),
+                BinOp::LtEq => end = end.into_iter().chain([components_end(&key)]).min(),
                 _ => {}
             }
         }
@@ -1010,30 +996,18 @@ pub(super) fn visit_planned_rows(
                 ReadOrder::Backward => rows.offer_stored(txn, table, keys.rev())?,
             };
         }
-        (ScanPlan::PkPrefixScan { prefix, .. }, ReadOrder::Forward) => {
-            txn.scan_prefix(table, prefix, |key, value| {
-                Ok(key_holds_components(key, prefix) && rows.offer(key, value)?)
-            })?;
+        (
+            ScanPlan::PkPrefixScan {
+                prefix,
+                range_conds,
+                ..
+            },
+            order,
+        ) => {
+            rows.offer_range(txn, table, &KeyRange::new(prefix, range_conds), order)?;
         }
-        // The keys that begin with the prefix without holding its components sort after
-        // those that hold them, so a backward read passes them first.
-        (ScanPlan::PkPrefixScan { prefix, .. }, ReadOrder::Backward) => {
-            let end = prefix_end(prefix);
-            txn.scan_back(table, prefix, end.as_deref(), |key, value| {
-                Ok(!key_holds_components(key, prefix) || rows.offer(key, value)?)
-            })?;
-        }
-        (ScanPlan::PkRangeScan { range_conds, .. }, ReadOrder::Forward) => {
-            let range = KeyRange::new(range_conds);
-            txn.scan_range(table, &range.first, range.end.as_deref(), |key, value| {
-                rows.offer(key, value)
-            })?;
-        }
-        (ScanPlan::PkRangeScan { range_conds, .. }, ReadOrder::Backward) => {
-            let range = KeyRange::new(range_conds);
-            txn.scan_back(table, &range.first, range.end.as_deref(), |key, value| {
-                rows.offer(key, value)
-            })?;
+        (ScanPlan::PkRangeScan { range_conds, .. }, order) => {
+            rows.offer_range(txn, table, &KeyRange::new(&[], range_conds), order)?;
         }
         (ScanPlan::IndexScan { .. }, order) => {
             let mut resume = None;

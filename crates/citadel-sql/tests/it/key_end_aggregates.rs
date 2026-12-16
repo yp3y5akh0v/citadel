@@ -145,8 +145,15 @@ fn the_ends_of_the_rows_a_condition_names_are_read_in_key_order() {
                 vec![int(0), int(9), int(4)],
                 2,
             ),
+            // A bound on the second column starts the read at the first row it lets in; any
+            // other condition is tested on each row until one passes.
             (
                 "SELECT MIN(b) FROM pairs WHERE a = 4 AND b > 6",
+                vec![int(7)],
+                1,
+            ),
+            (
+                "SELECT MIN(b) FROM pairs WHERE a = 4 AND b * 1 > 6",
                 vec![int(7)],
                 8,
             ),

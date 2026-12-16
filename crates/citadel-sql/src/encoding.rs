@@ -121,6 +121,12 @@ pub(crate) fn key_holds_components(key: &[u8], prefix: &[u8]) -> bool {
     key.starts_with(prefix) && key.get(prefix.len()) != Some(&0xFF)
 }
 
+/// The least key that sorts after every key that holds the components of `prefix`: such a
+/// key ends there or goes on with a component, whose first byte is a tag below 0xFF.
+pub(crate) fn components_end(prefix: &[u8]) -> Vec<u8> {
+    [prefix, &[0xFF]].concat()
+}
+
 fn encode_vector_into(v: &[f32], buf: &mut Vec<u8>) {
     buf.push(TAG_VECTOR);
     let mut inner = Vec::with_capacity(2 + v.len() * 4);
