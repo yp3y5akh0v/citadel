@@ -4342,6 +4342,7 @@ fn convert_value(val: &sp::Value) -> Result<Expr> {
             }
         }
         sp::Value::SingleQuotedString(s) => Ok(Expr::Literal(Value::Text(s.as_str().into()))),
+        sp::Value::HexStringLiteral(digits) => blob_literal(digits).map(Expr::Literal),
         sp::Value::Boolean(b) => Ok(Expr::Literal(Value::Boolean(*b))),
         sp::Value::Null => Ok(Expr::Literal(Value::Null)),
         sp::Value::Placeholder(s) => {
@@ -4357,6 +4358,22 @@ fn convert_value(val: &sp::Value) -> Result<Expr> {
             Ok(Expr::Parameter(idx))
         }
         _ => Err(SqlError::Unsupported(format!("value type: {val}"))),
+    }
+}
+
+/// The blob `X'digits'` spells: two hexadecimal digits a byte.
+fn blob_literal(digits: &str) -> Result<Value> {
+    let nibbles: Option<Vec<u8>> = digits
+        .chars()
+        .map(|digit| digit.to_digit(16).map(|nibble| nibble as u8))
+        .collect();
+    match nibbles.as_deref().map(|nibbles| nibbles.as_chunks::<2>()) {
+        Some((pairs, [])) => Ok(Value::Blob(
+            pairs.iter().map(|&[high, low]| (high << 4) | low).collect(),
+        )),
+        _ => Err(SqlError::InvalidValue(format!(
+            "cannot parse blob literal: X'{digits}'"
+        ))),
     }
 }
 

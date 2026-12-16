@@ -10,6 +10,7 @@ mod ann_index_ddl;
 mod ann_persist;
 mod ann_query;
 mod arithmetic_predicates;
+mod blob_literals;
 mod cancellation;
 mod catalog_snapshot;
 mod collate;
