@@ -2510,8 +2510,13 @@ fn resolve_conflict_target(target: &ConflictTarget, ts: &TableSchema) -> Result<
             if set_equal(&col_idx_set, &pk_set) {
                 return Ok(ConflictKind::PrimaryKey);
             }
+            // An index that also keys an expression tells rows apart by more than its
+            // columns, so a column list does not name it.
             for (index_idx, idx) in ts.indices.iter().enumerate() {
-                if idx.unique && set_equal(&col_idx_set, &idx.columns_vec()) {
+                if idx.unique
+                    && idx.is_pure_column_index()
+                    && set_equal(&col_idx_set, &idx.columns_vec())
+                {
                     return Ok(ConflictKind::UniqueIndex { index_idx });
                 }
             }

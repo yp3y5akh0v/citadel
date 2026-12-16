@@ -1954,6 +1954,56 @@ fn rejects_conflict_target_not_matching_any_unique() {
 }
 
 #[test]
+fn a_column_list_names_no_unique_index_that_also_keys_an_expression() {
+    for_checked_upsert_modes(
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, tenant INTEGER, email TEXT)",
+            "CREATE UNIQUE INDEX t_mail ON t (LOWER(email), tenant)",
+            "INSERT INTO t VALUES (1, 7, 'A@x')",
+        ],
+        |conn, prepared| {
+            let attempt = |sql: &str| -> Result<u64, SqlError> {
+                if prepared {
+                    conn.prepare(sql)?.execute(&[])
+                } else {
+                    conn.execute(sql).map(rows_affected)
+                }
+            };
+            // The index tells two rows of one tenant apart by their emails, so it makes no
+            // tenant unique.
+            for action in ["DO NOTHING", "DO UPDATE SET email = excluded.email"] {
+                let refused = attempt(&format!(
+                    "INSERT INTO t VALUES (2, 7, 'b@x') ON CONFLICT (tenant) {action}"
+                ));
+                assert!(
+                    matches!(
+                        &refused,
+                        Err(SqlError::Plan(message))
+                            if message.contains("does not match any unique constraint")
+                    ),
+                    "{action}: {refused:?}"
+                );
+            }
+            assert_eq!(
+                query(conn, "SELECT id FROM t").rows,
+                vec![vec![Value::Integer(1)]]
+            );
+            // Named, the index arbitrates on the lowered email and the tenant together.
+            for (row, inserted) in [
+                ("(3, 7, 'a@X')", 0),
+                ("(4, 7, 'b@x')", 1),
+                ("(5, 8, 'a@x')", 1),
+            ] {
+                let sql = format!(
+                    "INSERT INTO t VALUES {row} ON CONFLICT ON CONSTRAINT t_mail DO NOTHING"
+                );
+                assert_eq!(attempt(&sql).unwrap(), inserted, "{row}");
+            }
+        },
+    );
+}
+
+#[test]
 fn prepared_upsert_reused_across_calls() {
     let dir = tempfile::tempdir().unwrap();
     let db = create_db(dir.path());
