@@ -257,6 +257,85 @@ fn cursor_large_tree_forward() {
     assert_eq!(count, 2000);
 }
 
+/// A tree of the first two thousand numbers as six-digit keys, behind a loader, and those
+/// keys in order.
+fn numbered_tree() -> (TrackingLoader, PageId, Vec<Vec<u8>>) {
+    let keys: Vec<Vec<u8>> = (0..2000u32)
+        .map(|i| format!("{i:06}").into_bytes())
+        .collect();
+    let key_refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+    let (pages, tree) = build_tree(&key_refs);
+    (TrackingLoader::new(pages), tree.root, keys)
+}
+
+/// The keys a lazy cursor visits from the last entry before `end` back to the first.
+fn keys_back_from(loader: &mut TrackingLoader, root: PageId, end: Option<&[u8]>) -> Vec<Vec<u8>> {
+    let mut cursor = Cursor::seek_before_lazy(loader, root, end).unwrap();
+    let mut keys = Vec::new();
+    while let Some(cell) = cursor.current_ref_lazy(loader).unwrap() {
+        keys.push(cell.key.to_vec());
+        cursor.prev_lazy(loader).unwrap();
+    }
+    keys
+}
+
+#[test]
+fn a_lazy_cursor_walks_back_from_the_last_entry_before_an_end() {
+    let (mut loader, root, keys) = numbered_tree();
+    // An end, and how many entries sort before it.
+    let ends: [(Option<&[u8]>, usize); 6] = [
+        (None, 2000),
+        (Some(b"9"), 2000),
+        (Some(b"001000"), 1000),
+        (Some(b"0010005"), 1001),
+        (Some(b"000000"), 0),
+        (Some(b""), 0),
+    ];
+    for (end, before) in ends {
+        let expected: Vec<Vec<u8>> = keys[..before].iter().rev().cloned().collect();
+        assert_eq!(keys_back_from(&mut loader, root, end), expected, "{end:?}");
+    }
+}
+
+#[test]
+fn a_cursor_placed_before_a_key_stands_on_the_entry_before_it() {
+    let (mut loader, root, keys) = numbered_tree();
+    // Every key in turn, so every first cell of a leaf is an end once.
+    for (at, key) in keys.iter().enumerate() {
+        let cursor = Cursor::seek_before_lazy(&mut loader, root, Some(key.as_slice())).unwrap();
+        let found = cursor
+            .current_ref_lazy(&mut loader)
+            .unwrap()
+            .map(|cell| cell.key.to_vec());
+        let before = at.checked_sub(1).map(|before| keys[before].clone());
+        assert_eq!(found, before, "{at}");
+    }
+}
+
+#[test]
+fn a_backward_walk_loads_only_the_pages_on_its_way() {
+    let (mut loader, root, keys) = numbered_tree();
+    let pages = loader.pages.len();
+    let mut cursor = Cursor::seek_before_lazy(&mut loader, root, Some(b"001010")).unwrap();
+    for at in (1000..1010).rev() {
+        let cell = cursor.current_ref_lazy(&mut loader).unwrap().unwrap();
+        assert_eq!(cell.key, keys[at]);
+        cursor.prev_lazy(&mut loader).unwrap();
+    }
+    let touched = loader.unique_pages_touched();
+    assert!(touched < pages, "touched {touched} of {pages} pages");
+}
+
+#[test]
+fn an_empty_tree_has_no_entry_before_an_end() {
+    let (pages, tree) = build_tree(&[]);
+    let mut loader = TrackingLoader::new(pages);
+    for end in [None, Some(b"a".as_slice())] {
+        let cursor = Cursor::seek_before_lazy(&mut loader, tree.root, end).unwrap();
+        assert!(!cursor.is_valid(), "{end:?}");
+    }
+}
+
 #[test]
 fn descent_guard_accepts_finite_unique_chains() {
     let mut guard = DescentGuard::new(PageId(4096));

@@ -883,6 +883,43 @@ impl<'db> ReadTxn<'db> {
         self.table_scan_from_impl::<false, F>(table, start_key, None, f)
     }
 
+    /// Lazy backward scan of the keys in `floor..end`, from the last one down; with no
+    /// `end`, from the table's last entry. Callback returns `false` to stop.
+    pub fn table_scan_back_from<F>(
+        &mut self,
+        table: &[u8],
+        floor: &[u8],
+        end: Option<&[u8]>,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], &[u8]) -> Result<bool>,
+    {
+        self.check_cancel()?;
+        let desc = self.lookup_table(table)?;
+        let root = desc.root_page;
+        let cancel = self.cancel.clone();
+        let budget = self.read_budget.clone();
+        let measurements = self.captured_scan_measurements();
+        let mut count = ScanCount::with_measurements(self.manager, measurements);
+        let mut view = ReadPages {
+            cache: &mut self.page_cache,
+            manager: self.manager,
+            high_water_mark: self.snapshot.high_water_mark,
+            snapshot_txn_id: self.snapshot.txn_id,
+        };
+        range_scan::scan_back_from(
+            &mut view,
+            root,
+            floor,
+            end,
+            cancel.as_ref(),
+            budget.as_ref(),
+            &mut count.rows,
+            f,
+        )
+    }
+
     /// Pull-based scan from `start_key`. Returns a lending iterator.
     pub fn table_scan_iter<'a>(
         &'a mut self,

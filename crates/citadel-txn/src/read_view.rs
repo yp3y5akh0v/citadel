@@ -132,6 +132,19 @@ impl<'db> ReadView<'_, 'db> {
         self.reader.table_scan_from_fast(table, start_key, f)
     }
 
+    pub fn table_scan_back_from<F>(
+        &mut self,
+        table: &[u8],
+        floor: &[u8],
+        end: Option<&[u8]>,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], &[u8]) -> Result<bool>,
+    {
+        self.reader.table_scan_back_from(table, floor, end, f)
+    }
+
     pub fn table_scan_raw<F>(&mut self, table: &[u8], f: F) -> Result<()>
     where
         F: FnMut(&[u8], &[u8]) -> bool,

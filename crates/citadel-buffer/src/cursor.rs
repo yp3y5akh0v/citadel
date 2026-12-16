@@ -95,6 +95,24 @@ impl<S: BuildHasher> PageMap for HashMap<PageId, Arc<Page>, S> {
     }
 }
 
+/// Pages that are all in memory already, as a loader: one that is absent cannot be loaded.
+struct Loaded<'a, P>(&'a P);
+
+impl<P: PageMap> PageMap for Loaded<'_, P> {
+    fn get_page(&self, id: &PageId) -> Option<&Page> {
+        self.0.get_page(id)
+    }
+}
+
+impl<P: PageMap> PageLoader for Loaded<'_, P> {
+    fn ensure_loaded(&mut self, id: PageId) -> Result<()> {
+        match self.0.get_page(&id) {
+            Some(_) => Ok(()),
+            None => Err(Error::PageOutOfBounds(id)),
+        }
+    }
+}
+
 pub struct CursorEntry {
     pub key: Vec<u8>,
     pub val_type: ValueType,
@@ -303,16 +321,7 @@ impl Cursor {
 
     /// Move the cursor to the previous entry (backward).
     pub fn prev(&mut self, pages: &impl PageMap) -> Result<bool> {
-        if !self.valid {
-            return Ok(false);
-        }
-
-        if self.cell_idx > 0 {
-            self.cell_idx -= 1;
-            return Ok(true);
-        }
-
-        self.retreat_leaf(pages)
+        self.prev_lazy(&mut Loaded(pages))
     }
 
     /// Advance to the first cell of the next leaf.
@@ -409,6 +418,66 @@ impl Cursor {
         Ok(cursor)
     }
 
+    /// Seek to the last key < `end`, or to the last entry when there is no `end`, with
+    /// lazy page loading.
+    pub fn seek_before_lazy(
+        pages: &mut impl PageLoader,
+        root: PageId,
+        end: Option<&[u8]>,
+    ) -> Result<Self> {
+        let mut path = Vec::new();
+        let mut current = root;
+
+        loop {
+            if path.iter().any(|&(ancestor, _)| ancestor == current) {
+                return Err(Error::DatabaseCorrupted);
+            }
+            pages.ensure_loaded(current)?;
+            let page = pages
+                .get_page(&current)
+                .ok_or(Error::PageOutOfBounds(current))?;
+            match page.page_type() {
+                Some(PageType::Leaf) => break,
+                Some(PageType::Branch) => {
+                    let child_idx = match end {
+                        Some(end) => branch_node::search_child_index(page, end),
+                        None => page.num_cells() as usize,
+                    };
+                    let child = branch_node::get_child(page, child_idx);
+                    path.push((current, child_idx));
+                    current = child;
+                }
+                _ => return Err(Error::InvalidPageType(page.page_type_raw(), current)),
+            }
+        }
+
+        let page = pages.get_page(&current).unwrap();
+        // How many cells of this leaf sort before `end`.
+        let before = match end {
+            Some(end) => match leaf_node::search(page, end) {
+                Ok(idx) | Err(idx) => idx,
+            },
+            None => page.num_cells(),
+        };
+        let Some(cell_idx) = before.checked_sub(1) else {
+            let mut cursor = Self {
+                path,
+                leaf: current,
+                cell_idx: 0,
+                valid: false,
+            };
+            cursor.retreat_leaf_lazy(pages)?;
+            return Ok(cursor);
+        };
+
+        Ok(Self {
+            path,
+            leaf: current,
+            cell_idx,
+            valid: true,
+        })
+    }
+
     /// Read the current entry, loading the leaf page if needed.
     /// Only an invalid cursor returns `None`; loading failures leave its
     /// position unchanged and propagate to the caller.
@@ -489,8 +558,29 @@ impl Cursor {
         Ok(false)
     }
 
-    /// Retreat to the last cell of the previous leaf.
-    fn retreat_leaf(&mut self, pages: &impl PageMap) -> Result<bool> {
+    /// Move the cursor to the previous entry, loading pages on demand.
+    pub fn prev_lazy<P: PageLoader + ?Sized>(&mut self, pages: &mut P) -> Result<bool> {
+        if !self.valid {
+            return Ok(false);
+        }
+
+        if self.cell_idx > 0 {
+            self.cell_idx -= 1;
+            return Ok(true);
+        }
+
+        self.retreat_leaf_lazy(pages)
+    }
+
+    pub fn retreat_to_previous_leaf<P: PageLoader + ?Sized>(
+        &mut self,
+        pages: &mut P,
+    ) -> Result<bool> {
+        self.retreat_leaf_lazy(pages)
+    }
+
+    /// Retreat to the last cell of the previous leaf, loading child pages on demand.
+    fn retreat_leaf_lazy<P: PageLoader + ?Sized>(&mut self, pages: &mut P) -> Result<bool> {
         while let Some((parent_id, child_idx)) = self.path.pop() {
             if child_idx > 0 {
                 let prev_child_idx = child_idx - 1;
@@ -505,6 +595,7 @@ impl Cursor {
                     if self.path.iter().any(|&(ancestor, _)| ancestor == current) {
                         return Err(Error::DatabaseCorrupted);
                     }
+                    pages.ensure_loaded(current)?;
                     let page = pages
                         .get_page(&current)
                         .ok_or(Error::PageOutOfBounds(current))?;

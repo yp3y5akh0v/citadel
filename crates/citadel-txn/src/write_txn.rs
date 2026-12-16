@@ -958,6 +958,43 @@ impl<'db> WriteTxn<'db> {
         )
     }
 
+    /// Lazy backward scan of the keys in `floor..end`, from the last one down; with no
+    /// `end`, from the table's last entry. Callback returns `false` to stop.
+    pub fn table_scan_back_from<F>(
+        &mut self,
+        table: &[u8],
+        floor: &[u8],
+        end: Option<&[u8]>,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], &[u8]) -> Result<bool>,
+    {
+        self.check_cancel()?;
+        self.ensure_table(table)?;
+        let root = self.named_trees[table].root;
+        let cancel = self.cancel.clone();
+        let budget = self.read_budget.clone();
+        let mut count = ScanCount::new(self.manager);
+        let mut view = WriteScanPages {
+            owned: &self.pages,
+            loaded: FxHashMap::default(),
+            manager: self.manager,
+            high_water_mark: self.old_slot.high_water_mark,
+            snapshot_txn_id: self.old_slot.txn_id,
+        };
+        range_scan::scan_back_from(
+            &mut view,
+            root,
+            floor,
+            end,
+            cancel.as_ref(),
+            budget.as_ref(),
+            &mut count.rows,
+            f,
+        )
+    }
+
     /// Pull-based scan from `start_key`. Returns a lending iterator.
     pub fn table_scan_iter<'a>(
         &'a mut self,

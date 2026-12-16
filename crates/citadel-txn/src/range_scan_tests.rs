@@ -261,6 +261,188 @@ fn range_next_leaf_load_error_preserves_the_completed_prefix() {
 }
 
 #[test]
+fn backward_range_covers_seek_overflow_tombstones_floor_and_exact_budget() {
+    let (mut view, root, expected) = fixture();
+    // The entry just under the floor holds an overflow value, which must not be read.
+    let floor = [b'a', 0, 18];
+    let end = [b'a', 0, 200];
+    let expected: Rows = expected
+        .into_iter()
+        .rev()
+        .filter(|(key, _)| (floor.as_slice()..end.as_slice()).contains(&key.as_slice()))
+        .collect();
+    let total = expected.iter().map(|(_, value)| value.len()).sum();
+    let budget = ReadBudget::new(9_000, total);
+    let mut scanned = 0;
+    let mut rows = Vec::new();
+    scan_back_from(
+        &mut view,
+        root,
+        &floor,
+        Some(&end),
+        None,
+        Some(&budget),
+        &mut scanned,
+        |key, value| {
+            rows.push((key.to_vec(), value.to_vec()));
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert_eq!(rows, expected);
+    assert_eq!(
+        scanned, 182,
+        "tombstones count; the entry under the floor does not"
+    );
+    assert_eq!(budget.remaining(), 0);
+    assert!(!view.loaded.contains_key(&PageId(999_999)));
+    assert!(view.leaf_loads.len() > 1);
+    assert_eq!(
+        view.leaf_loads
+            .iter()
+            .copied()
+            .collect::<FxHashSet<_>>()
+            .len(),
+        view.leaf_loads.len()
+    );
+    assert!(
+        view.lookups.get() < 100,
+        "page-map work must not repeat per row: {}",
+        view.lookups.get()
+    );
+}
+
+#[test]
+fn backward_stop_error_and_budget_failure_keep_reached_row_counts() {
+    for outcome in ["stop", "callback error", "budget"] {
+        let (mut view, root, _) = fixture();
+        let budget = ReadBudget::new(128, if outcome == "budget" { 127 } else { 128 });
+        let mut scanned = 0;
+        let mut called = 0;
+        let result = scan_back_from(
+            &mut view,
+            root,
+            b"a",
+            Some(&[b'a', 1, 5]),
+            None,
+            Some(&budget),
+            &mut scanned,
+            |_, _| {
+                called += 1;
+                if outcome == "callback error" {
+                    Err(Error::TransactionFailed)
+                } else {
+                    Ok(false)
+                }
+            },
+        );
+        match outcome {
+            "stop" => assert!(result.is_ok()),
+            "callback error" => assert!(matches!(result, Err(Error::TransactionFailed))),
+            "budget" => assert!(matches!(
+                result,
+                Err(Error::ReadBudgetExceeded {
+                    size: 128,
+                    remaining: 127,
+                    ..
+                })
+            )),
+            _ => unreachable!(),
+        }
+        assert_eq!(called, usize::from(outcome != "budget"));
+        assert_eq!(
+            scanned, 2,
+            "the tombstone before the end and the live row before it were reached"
+        );
+    }
+}
+
+#[test]
+fn backward_previous_leaf_load_error_preserves_the_completed_part() {
+    let (mut view, root, _) = fixture();
+    let mut leaves: Vec<_> = view
+        .source
+        .values()
+        .filter(|page| page.page_type() == Some(PageType::Leaf))
+        .map(|page| {
+            (
+                leaf_node::read_cell(page, 0).key.to_vec(),
+                page.page_id(),
+                page.num_cells(),
+            )
+        })
+        .collect();
+    leaves.sort_by(|left, right| left.0.cmp(&right.0));
+    let (_, last, cells) = leaves[leaves.len() - 1].clone();
+    let failed = leaves[leaves.len() - 2].1;
+    view.fail_on = Some(failed);
+    let mut scanned = 0;
+    let result = scan_back_from(
+        &mut view,
+        root,
+        b"a",
+        Some(b"b"),
+        None,
+        None,
+        &mut scanned,
+        |_, _| Ok(true),
+    );
+    assert!(matches!(result, Err(Error::PageOutOfBounds(id)) if id == failed));
+    assert_eq!(
+        scanned,
+        u64::from(cells) - 1,
+        "every cell of the last leaf but the one at the end"
+    );
+    assert_eq!(view.leaf_loads, [last]);
+}
+
+#[test]
+fn backward_entry_points_read_a_table_down_from_its_end_or_from_a_key() {
+    let manager = crate::manager::tests::create_test_manager();
+    let mut writer = manager.begin_write().unwrap();
+    writer.create_table(b"range").unwrap();
+    for key in [b"aa", b"ab", b"ac"] {
+        writer.table_insert(b"range", key, b"v").unwrap();
+    }
+    writer.commit().unwrap();
+    /// A floor and an end, and the keys between them from the last one down, joined.
+    type Range = (&'static [u8], Option<&'static [u8]>, &'static [u8]);
+    let ranges: [Range; 5] = [
+        (b"", None, b"acabaa"),
+        (b"", Some(b"ac"), b"abaa"),
+        (b"ab", None, b"acab"),
+        (b"ab", Some(b"ab"), b""),
+        (b"", Some(b"a"), b""),
+    ];
+    for (floor, end, expected) in ranges {
+        for mode in ["read", "view", "write"] {
+            let mut keys = Vec::new();
+            let visit = |key: &[u8], _: &[u8]| {
+                keys.extend_from_slice(key);
+                Ok(true)
+            };
+            match mode {
+                "read" => {
+                    let mut reader = manager.begin_read();
+                    reader.table_scan_back_from(b"range", floor, end, visit)
+                }
+                "view" => {
+                    let mut reader = manager.begin_read();
+                    let mut view = reader.view();
+                    view.table_scan_back_from(b"range", floor, end, visit)
+                }
+                _ => {
+                    let mut writer = manager.begin_write().unwrap();
+                    writer.table_scan_back_from(b"range", floor, end, visit)
+                }
+            }
+            .unwrap();
+            assert_eq!(keys, expected, "{mode}, {floor:?}..{end:?}");
+        }
+    }
+}
+
+#[test]
 fn range_entry_points_preserve_row_and_leaf_cancellation_cadence() {
     let manager = crate::manager::tests::create_test_manager();
     let mut writer = manager.begin_write().unwrap();
