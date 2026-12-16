@@ -47,10 +47,40 @@ fn in_key_range(conds: &[(BinOp, Value)], values: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-#[test]
-fn a_key_range_reads_the_keys_that_pass_every_bound() {
+/// Those of `values` an index range under `prefix` and over `conds` reads. An entry holds
+/// the prefix, its value and its row; the entries are offered in key order from the start
+/// of the range, as a scan offers them.
+fn in_index_range(prefix: &[Value], conds: &[(BinOp, Value)], values: &[Value]) -> Vec<Value> {
+    let prefix_key = encode_composite_key(prefix);
+    let range = IndexRange::new(&prefix_key, conds);
+    let mut entries: Vec<(Vec<u8>, &Value)> = values
+        .iter()
+        .enumerate()
+        .map(|(row, value)| {
+            let mut components = prefix.to_vec();
+            components.extend([value.clone(), i(row as i64)]);
+            (encode_composite_key(&components), value)
+        })
+        .collect();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut read = Vec::new();
+    for (key, value) in entries.iter().filter(|(key, _)| *key >= range.start) {
+        match range.place(key) {
+            Placed::After => break,
+            Placed::Before => {}
+            Placed::Inside => read.push((*value).clone()),
+        }
+    }
+    read
+}
+
+/// The bounds a plan puts on one key column.
+type RangeConds = Vec<(BinOp, Value)>;
+
+/// Range conditions over an integer and the integers of -300..300 that pass them.
+fn integer_ranges() -> Vec<(RangeConds, Vec<Value>)> {
     let ints = |range: std::ops::Range<i64>| range.map(i).collect::<Vec<_>>();
-    let cases = [
+    vec![
         (vec![], ints(-300..300)),
         (vec![(BinOp::Lt, i(5))], ints(-300..5)),
         (vec![(BinOp::LtEq, i(5))], ints(-300..6)),
@@ -71,11 +101,86 @@ fn a_key_range_reads_the_keys_that_pass_every_bound() {
         (vec![(BinOp::LtEq, i(5)), (BinOp::Lt, i(7))], ints(-300..6)),
         (vec![(BinOp::Gt, i(7)), (BinOp::Lt, i(3))], vec![]),
         (vec![(BinOp::Gt, i(5)), (BinOp::LtEq, i(5))], vec![]),
-    ];
-    let stored = ints(-300..300);
-    for (conds, expected) in cases {
+    ]
+}
+
+#[test]
+fn a_key_range_reads_the_keys_that_pass_every_bound() {
+    let stored: Vec<Value> = (-300..300).map(i).collect();
+    for (conds, expected) in integer_ranges() {
         assert_eq!(in_key_range(&conds, &stored), expected, "{conds:?}");
     }
+}
+
+#[test]
+fn an_index_range_reads_the_entries_that_pass_every_bound() {
+    let stored: Vec<Value> = (-300..300).map(i).collect();
+    for prefix in [vec![], vec![Value::Text("a\0".into()), i(7)]] {
+        for (conds, expected) in integer_ranges() {
+            assert_eq!(
+                in_index_range(&prefix, &conds, &stored),
+                expected,
+                "{prefix:?} {conds:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_index_range_leaves_out_a_null_once_it_has_a_bound() {
+    let stored = [i(2), Value::Null, i(3), Value::Null, i(1)];
+    let cases = [
+        (vec![], vec![Value::Null, Value::Null, i(1), i(2), i(3)]),
+        (vec![(BinOp::Lt, i(3))], vec![i(1), i(2)]),
+        (vec![(BinOp::LtEq, i(3))], vec![i(1), i(2), i(3)]),
+        (vec![(BinOp::GtEq, i(2))], vec![i(2), i(3)]),
+        (vec![(BinOp::Gt, i(0)), (BinOp::Lt, i(3))], vec![i(1), i(2)]),
+    ];
+    for (conds, expected) in cases {
+        assert_eq!(in_index_range(&[], &conds, &stored), expected, "{conds:?}");
+    }
+}
+
+#[test]
+fn an_index_range_reads_only_the_entries_that_hold_its_prefix() {
+    let text = |text: &str| Value::Text(text.into());
+    // The key of "ab\0" begins with the whole key of "ab".
+    let entries = [("ab", 0), ("ab", 1), ("ab\0", 1), ("abc", 1), ("b", 1)];
+    let under = |prefix: &str| -> Vec<(&str, i64)> {
+        let prefix = encode_composite_key(&[text(prefix)]);
+        let range = IndexRange::new(&prefix, &[(BinOp::GtEq, i(1))]);
+        entries
+            .into_iter()
+            .filter(|(first, second)| {
+                let key = encode_composite_key(&[text(first), i(*second)]);
+                key >= range.start && matches!(range.place(&key), Placed::Inside)
+            })
+            .collect()
+    };
+    assert_eq!(under("ab"), [("ab", 1)]);
+    assert_eq!(under("ab\0"), [("ab\0", 1)]);
+    assert!(under("a").is_empty());
+}
+
+#[test]
+fn an_index_range_reads_the_numbers_under_its_bound_past_a_nan_that_sorts_first() {
+    // Arithmetic gives the NaN with the sign bit set, whose key sorts before every number.
+    let stored: Vec<Value> = [-f64::NAN, -1.5, 0.5, 2.5, f64::NAN]
+        .map(Value::Real)
+        .into();
+    let numbers = |conds: &[(BinOp, Value)]| -> Vec<f64> {
+        in_index_range(&[], conds, &stored)
+            .iter()
+            .filter_map(|value| match value {
+                Value::Real(real) if !real.is_nan() => Some(*real),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(numbers(&[(BinOp::Lt, Value::Real(1.0))]), [-1.5, 0.5]);
+    assert_eq!(numbers(&[(BinOp::LtEq, Value::Real(0.5))]), [-1.5, 0.5]);
+    assert_eq!(numbers(&[(BinOp::Gt, Value::Real(-1.5))]), [0.5, 2.5]);
+    assert_eq!(numbers(&[(BinOp::GtEq, Value::Real(0.5))]), [0.5, 2.5]);
 }
 
 #[test]

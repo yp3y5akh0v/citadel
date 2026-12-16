@@ -5,7 +5,7 @@ use citadel_txn::write_txn::WriteTxn;
 
 use crate::encoding::{
     decode_composite_key, decode_key_value, decode_stored_column_raw, encode_composite_key,
-    key_holds_components, skip_key_value, RawColumn,
+    encode_key_value, key_holds_components, skip_key_value, RawColumn, TAG_NULL,
 };
 use crate::error::{Result, SqlError};
 use crate::eval::{
@@ -209,18 +209,77 @@ impl TableRead for WriteTxn<'_> {
     }
 }
 
-/// Seek key for the tightest lower range bound; BelowLower re-checks keep
-/// correctness when bounds conflict.
-fn index_scan_start(prefix: &[u8], range_conds: &[(BinOp, Value)]) -> Option<Vec<u8>> {
-    range_conds
-        .iter()
-        .filter(|(op, _)| matches!(op, BinOp::Gt | BinOp::GtEq))
-        .map(|(_, v)| {
-            let mut k = prefix.to_vec();
-            crate::encoding::encode_key_value_into(v, &mut k);
-            k
-        })
-        .max()
+/// The entries an index scan reads: those under `prefix` whose next key component lies
+/// within the scan's range conditions. Keys sort as their values compare, so an entry is
+/// placed by the bytes of its key and is never decoded.
+struct IndexRange<'p> {
+    prefix: &'p [u8],
+    /// The key the scan starts at: the prefix, then the greatest lower bound.
+    start: Vec<u8>,
+    /// Whether that bound leaves its own key out.
+    start_excluded: bool,
+    /// The key of each upper bound, and whether the bound takes in that key.
+    uppers: Vec<(Vec<u8>, bool)>,
+}
+
+/// Where an index entry lies in an `IndexRange`.
+enum Placed {
+    Inside,
+    /// Not in the range, which goes on after it.
+    Before,
+    /// Past the last entry of the range.
+    After,
+}
+
+impl<'p> IndexRange<'p> {
+    fn new(prefix: &'p [u8], range_conds: &[(BinOp, Value)]) -> Self {
+        let mut lower = None;
+        let mut uppers = Vec::new();
+        for (op, bound) in range_conds {
+            let key = encode_key_value(bound);
+            match op {
+                BinOp::Gt => lower = lower.max(Some((key, true))),
+                BinOp::GtEq => lower = lower.max(Some((key, false))),
+                BinOp::Lt => uppers.push((key, false)),
+                BinOp::LtEq => uppers.push((key, true)),
+                _ => {}
+            }
+        }
+        let (lower, start_excluded) = lower.unwrap_or_default();
+        Self {
+            prefix,
+            start: [prefix, lower.as_slice()].concat(),
+            start_excluded,
+            uppers,
+        }
+    }
+
+    /// Where the entry under `key` lies.
+    fn place(&self, key: &[u8]) -> Placed {
+        if !key_holds_components(key, self.prefix) {
+            return Placed::After;
+        }
+        let component = &key[self.prefix.len()..];
+        let past = self.uppers.iter().any(|(bound, inclusive)| {
+            if key_holds_components(component, bound) {
+                !inclusive
+            } else {
+                component > bound.as_slice()
+            }
+        });
+        if past {
+            return Placed::After;
+        }
+        // A NULL passes no bound. It sorts below every key, so only a scan that has no
+        // lower bound meets one.
+        let null = !self.uppers.is_empty() && component.first() == Some(&TAG_NULL);
+        let excluded = self.start_excluded && key_holds_components(key, &self.start);
+        if null || excluded {
+            Placed::Before
+        } else {
+            Placed::Inside
+        }
+    }
 }
 
 // Amortize seeks when a small LIMIT has a selective residual predicate.
@@ -246,7 +305,6 @@ fn index_key_batch(
         index_name,
         idx_table,
         prefix,
-        num_prefix_cols,
         range_conds,
         is_unique,
         index_columns,
@@ -258,23 +316,19 @@ fn index_key_batch(
     let num_index_cols = schema
         .index_by_name(index_name)
         .map_or(index_columns.len(), |index| index.keys.len());
-    let lower = index_scan_start(prefix, range_conds);
-    let start = resume.unwrap_or_else(|| lower.as_deref().unwrap_or(prefix));
+    let range = IndexRange::new(prefix, range_conds);
     let mut batch = IndexKeyBatch {
         keys: Vec::new(),
         resume: None,
     };
-    txn.scan_index_from(idx_table, start, |key, value| {
-        if !key_holds_components(key, prefix) {
-            return Ok(false);
+    txn.scan_index_from(idx_table, resume.unwrap_or(&range.start), |key, value| {
+        match range.place(key) {
+            Placed::After => return Ok(false),
+            Placed::Before => return Ok(true),
+            Placed::Inside => {}
         }
         if resume == Some(key) {
             return Ok(true);
-        }
-        match check_range_conditions(key, *num_prefix_cols, range_conds, num_index_cols)? {
-            RangeCheck::ExceedsUpper => return Ok(false),
-            RangeCheck::BelowLower => return Ok(true),
-            RangeCheck::Match => {}
         }
         batch
             .keys
@@ -342,7 +396,6 @@ pub(super) fn try_covered_index_collect_read(
     let ScanPlan::IndexScan {
         idx_table,
         prefix,
-        num_prefix_cols,
         range_conds,
         is_unique,
         index_columns,
@@ -363,8 +416,7 @@ pub(super) fn try_covered_index_collect_read(
     let num_pk_cols = pk_cols.len();
     let ncols = table_schema.columns.len();
     let col_map = table_schema.column_map();
-    let start = index_scan_start(prefix, range_conds);
-    let start: &[u8] = start.as_deref().unwrap_or(prefix);
+    let range = IndexRange::new(prefix, range_conds);
     // Output slots per stream position: index components then pk columns.
     let stream_slots: Option<Vec<Vec<usize>>> = emit_direct.map(|order| {
         let mut slots = vec![Vec::new(); num_index_cols + num_pk_cols];
@@ -378,18 +430,11 @@ pub(super) fn try_covered_index_collect_read(
     });
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut scan_err: Option<SqlError> = None;
-    rtx.table_scan_from_fast(idx_table, start, |key, value| {
-        if !key_holds_components(key, prefix) {
-            return Ok(false);
-        }
-        match check_range_conditions(key, *num_prefix_cols, range_conds, num_index_cols) {
-            Ok(RangeCheck::ExceedsUpper) => return Ok(false),
-            Ok(RangeCheck::BelowLower) => return Ok(true),
-            Ok(RangeCheck::Match) => {}
-            Err(e) => {
-                scan_err = Some(e);
-                return Ok(false);
-            }
+    rtx.table_scan_from_fast(idx_table, &range.start, |key, value| {
+        match range.place(key) {
+            Placed::After => return Ok(false),
+            Placed::Before => return Ok(true),
+            Placed::Inside => {}
         }
         let built = (|| -> Result<Vec<Value>> {
             if let (Some(slots), Some(order)) = (&stream_slots, emit_direct) {
@@ -491,9 +536,7 @@ pub(super) fn covered_index_count(
         index_name,
         idx_table,
         prefix,
-        num_prefix_cols,
         range_conds,
-        index_columns,
         ..
     } = plan
     else {
@@ -505,55 +548,13 @@ pub(super) fn covered_index_count(
     if idx.kind != IndexKind::BTree {
         return Ok(None);
     }
-    let has_range_col = *num_prefix_cols < index_columns.len();
-    let start = index_scan_start(prefix, range_conds);
-    let start: &[u8] = start.as_deref().unwrap_or(prefix);
-    // Key encoding is order-preserving: bounds compare as raw component bytes, so the
-    // loop never decodes.
-    let enc = |v: &Value| {
-        let mut b = Vec::new();
-        crate::encoding::encode_key_value_into(v, &mut b);
-        b
-    };
-    let strict_lower: Option<Vec<u8>> = range_conds
-        .iter()
-        .filter(|(op, _)| matches!(op, BinOp::Gt))
-        .map(|(_, v)| enc(v))
-        .max();
-    let uppers: Vec<(Vec<u8>, bool)> = range_conds
-        .iter()
-        .filter_map(|(op, v)| match op {
-            BinOp::Lt => Some((enc(v), false)),
-            BinOp::LtEq => Some((enc(v), true)),
-            _ => None,
-        })
-        .collect();
-    let check_bounds = !range_conds.is_empty() && has_range_col;
+    let range = IndexRange::new(prefix, range_conds);
     let mut count = 0;
-    txn.scan_index_from(idx_table, start, |key, _value| {
-        if !key_holds_components(key, prefix) {
-            return Ok(false);
-        }
-        if check_bounds {
-            let rest = &key[prefix.len()..];
-            // NULL never satisfies a comparison; it sorts below every bound.
-            if rest.first() == Some(&crate::encoding::TAG_NULL) {
-                return Ok(true);
-            }
-            if let Some(lb) = &strict_lower {
-                if key_holds_components(rest, lb) {
-                    return Ok(true);
-                }
-            }
-            for (ub, inclusive) in &uppers {
-                if key_holds_components(rest, ub) {
-                    if !*inclusive {
-                        return Ok(false);
-                    }
-                } else if rest > ub.as_slice() {
-                    return Ok(false);
-                }
-            }
+    txn.scan_index_from(idx_table, &range.start, |key, _value| {
+        match range.place(key) {
+            Placed::After => return Ok(false),
+            Placed::Before => return Ok(true),
+            Placed::Inside => {}
         }
         count += 1;
         Ok(true)
@@ -577,57 +578,6 @@ fn row_key(
         rest = &rest[skip_key_value(rest)?..];
     }
     Ok(rest.to_vec())
-}
-
-pub(super) fn check_range_conditions(
-    idx_key: &[u8],
-    num_prefix_cols: usize,
-    range_conds: &[(BinOp, Value)],
-    num_index_cols: usize,
-) -> Result<RangeCheck> {
-    if range_conds.is_empty() {
-        return Ok(RangeCheck::Match);
-    }
-
-    let num_to_decode = num_prefix_cols + 1;
-    if num_to_decode > num_index_cols {
-        return Ok(RangeCheck::Match);
-    }
-
-    // Decode just enough columns to check the range column
-    let mut pos = 0;
-    for _ in 0..num_prefix_cols {
-        let (_, n) = decode_key_value(&idx_key[pos..])?;
-        pos += n;
-    }
-    let (range_val, _) = decode_key_value(&idx_key[pos..])?;
-
-    let mut exceeds_upper = false;
-    let mut below_lower = false;
-
-    for (op, val) in range_conds {
-        match op {
-            BinOp::Lt if range_val >= *val => exceeds_upper = true,
-            BinOp::LtEq if range_val > *val => exceeds_upper = true,
-            BinOp::Gt if range_val <= *val => below_lower = true,
-            BinOp::GtEq if range_val < *val => below_lower = true,
-            _ => {}
-        }
-    }
-
-    if exceeds_upper {
-        Ok(RangeCheck::ExceedsUpper)
-    } else if below_lower {
-        Ok(RangeCheck::BelowLower)
-    } else {
-        Ok(RangeCheck::Match)
-    }
-}
-
-pub(super) enum RangeCheck {
-    Match,
-    BelowLower,
-    ExceedsUpper,
 }
 
 /// Owned expression/decode metadata, reusable for a compiled schema generation.
