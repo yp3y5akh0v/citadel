@@ -358,6 +358,14 @@ impl IndexKeyBatch {
     }
 }
 
+/// How many components an entry of an index holds before its row key: one for each key of
+/// the index. An expression key is one too, though a plan lists no column for it.
+fn index_key_components(schema: &TableSchema, index_name: &str, index_columns: &[u16]) -> usize {
+    schema
+        .index_by_name(index_name)
+        .map_or(index_columns.len(), |index| index.keys.len())
+}
+
 /// Collect a bounded group of row keys without borrowing the transaction while
 /// their base rows are filtered. The exact index key resumes the same snapshot:
 /// forward, the inclusive seek skips only that previously visited key; backward,
@@ -382,9 +390,7 @@ fn index_key_batch(
     else {
         unreachable!("index-key collection requires an index scan")
     };
-    let num_index_cols = schema
-        .index_by_name(index_name)
-        .map_or(index_columns.len(), |index| index.keys.len());
+    let num_index_cols = index_key_components(schema, index_name, index_columns);
     let range = IndexRange::new(prefix, range_conds);
     let mut batch = IndexKeyBatch {
         keys: Vec::new(),
@@ -475,6 +481,7 @@ pub(super) fn try_covered_index_collect_read(
         return Ok(None);
     };
     let ScanPlan::IndexScan {
+        index_name,
         idx_table,
         prefix,
         range_conds,
@@ -493,7 +500,7 @@ pub(super) fn try_covered_index_collect_read(
         None
     };
 
-    let num_index_cols = index_columns.len();
+    let num_index_cols = index_key_components(table_schema, index_name, index_columns);
     let num_pk_cols = pk_cols.len();
     let ncols = table_schema.columns.len();
     let col_map = table_schema.column_map();

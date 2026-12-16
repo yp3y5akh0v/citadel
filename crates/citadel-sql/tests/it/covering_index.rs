@@ -239,6 +239,73 @@ fn covered_composite_pk_suffix() {
 }
 
 #[test]
+fn an_index_that_begins_with_an_expression_serves_the_plain_columns_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE people (id INTEGER NOT NULL PRIMARY KEY, name TEXT, age INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO people VALUES (1, 'Ann', 30), (2, 'ANN', 41), (3, 'Bob', 52)")
+        .unwrap();
+    // Every column a lookup names is the row's key or a plain column of the index, so the
+    // index's entries alone answer it.
+    let lookups: [(&str, Vec<Vec<Value>>); 4] = [
+        (
+            "SELECT id, name FROM people WHERE LOWER(name) = 'ann'",
+            vec![
+                vec![Value::Integer(1), Value::Text("Ann".into())],
+                vec![Value::Integer(2), Value::Text("ANN".into())],
+            ],
+        ),
+        (
+            "SELECT name, id FROM people WHERE LOWER(name) = 'bob'",
+            vec![vec![Value::Text("Bob".into()), Value::Integer(3)]],
+        ),
+        (
+            "SELECT name FROM people WHERE LOWER(name) = 'bob'",
+            vec![vec![Value::Text("Bob".into())]],
+        ),
+        ("SELECT id FROM people WHERE LOWER(name) = 'cat'", vec![]),
+    ];
+    for unique in ["", "UNIQUE "] {
+        conn.execute(&format!(
+            "CREATE {unique}INDEX people_name ON people (LOWER(name), name)"
+        ))
+        .unwrap();
+        for (lookup, expected) in &lookups {
+            for begin in [None, Some("BEGIN READ ONLY"), Some("BEGIN")] {
+                for prepared in [false, true] {
+                    if let Some(begin) = begin {
+                        conn.execute(begin).unwrap();
+                    }
+                    let mut rows = if prepared {
+                        conn.prepare(lookup)
+                            .unwrap()
+                            .query_collect(&[])
+                            .unwrap()
+                            .rows
+                    } else {
+                        conn.query(lookup).unwrap().rows
+                    };
+                    // Entries of one lowered name come in the order of the name's bytes.
+                    rows.sort_by_key(|row| format!("{row:?}"));
+                    let mut expected = expected.clone();
+                    expected.sort_by_key(|row| format!("{row:?}"));
+                    assert_eq!(
+                        rows, expected,
+                        "{lookup}, {unique}index, {begin:?}, prepared={prepared}"
+                    );
+                    if begin.is_some() {
+                        conn.execute("ROLLBACK").unwrap();
+                    }
+                }
+            }
+        }
+        conn.execute("DROP INDEX people_name").unwrap();
+    }
+}
+
+#[test]
 fn partial_index_not_served_covered() {
     let dir = tempfile::tempdir().unwrap();
     let db = create_db(dir.path());
