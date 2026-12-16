@@ -5018,6 +5018,9 @@ impl SimpleScanPlan {
         let cancel = rtx.cancel_token().cloned();
         let cancel = cancel.as_ref();
         let plan = plan_select_inverted(&self.table_schema, &self.where_expr);
+        if plan.covers_where() {
+            return self.covered_rows(rtx, &plan, cancel);
+        }
         let col_map = self.table_schema.column_map();
         // A fully consumed WHERE needs no per-row re-eval on covered rows.
         let where_for_scan = match &self.where_expr {
@@ -5084,17 +5087,44 @@ impl SimpleScanPlan {
             rows: out,
         })
     }
+
+    /// The rows of a key plan that holds the whole condition: each passes it and is
+    /// decoded straight into its output row.
+    fn covered_rows(
+        &self,
+        rtx: &mut ReadView<'_, '_>,
+        plan: &ScanPlan,
+        cancel: Option<&CancelToken>,
+    ) -> Result<QueryResult> {
+        let mut rows = Vec::new();
+        let mut scratch = Vec::new();
+        visit_planned_rows(rtx, &self.table_schema, plan, None, |key, value| {
+            rows.push(decode_and_project(
+                &self.proj,
+                &self.table_schema,
+                key,
+                value,
+                &mut scratch,
+                cancel,
+            )?);
+            Ok(true)
+        })?;
+        Ok(QueryResult {
+            columns: self.columns.clone(),
+            rows,
+        })
+    }
 }
 
 impl PkPointPlan {
     fn run(&self, rtx: &mut ReadView<'_, '_>) -> Result<QueryResult> {
         let cancel = rtx.cancel_token().cloned();
         let cancel = cancel.as_ref();
-        let decoder = self
-            .decode_plan
-            .as_ref()
-            .map(|plan| plan.bind(&self.table_schema, Some(&self.where_expr)));
         let Some(key) = resolve_point_key(&self.pk_sources, &self.table_schema)? else {
+            let decoder = self
+                .decode_plan
+                .as_ref()
+                .map(|plan| plan.bind(&self.table_schema, Some(&self.where_expr)));
             let (candidates, _) = super::scan::collect_rows_with_read_decoded(
                 rtx,
                 &self.table_schema,
@@ -5116,17 +5146,15 @@ impl PkPointPlan {
             .table_get(self.table_lower.as_bytes(), &key)
             .map_err(SqlError::Storage)?
         {
-            Some(value) => match super::scan::read_scan_row(
+            // The key is the whole condition: the row it names passes it.
+            Some(value) => vec![decode_and_project(
+                &self.proj,
                 &self.table_schema,
                 &key,
                 &value,
-                Some(&self.where_expr),
-                decoder.as_ref(),
+                &mut Vec::new(),
                 cancel,
-            )? {
-                Some(mut row) => vec![self.proj.project_decoded(&mut row, cancel)?],
-                None => Vec::new(),
-            },
+            )?],
             None => Vec::new(),
         };
         Ok(QueryResult {

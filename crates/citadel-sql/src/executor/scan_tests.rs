@@ -1341,6 +1341,33 @@ fn scan_predicate_passes_cancellation_into_scalar_evaluation() {
 }
 
 #[test]
+fn a_planned_row_is_tested_only_against_what_its_plan_left_of_the_condition() {
+    let table = schema(
+        "t",
+        columns(&[("id", DataType::Integer), ("n", DataType::Integer)]),
+        vec![0],
+    );
+    let parsed = |sql: &str| crate::parser::parse_sql_expr(sql).unwrap();
+    // A condition, and what a row its plan reads must still pass.
+    let cases = [
+        ("id = 5", None),
+        ("id >= 5 AND id < 9", None),
+        ("id BETWEEN 5 AND 9", None),
+        ("id IN (5, 9)", None),
+        ("id = 5 AND n = 1", Some("id = 5 AND n = 1")),
+        ("id >= 5 AND n = 1", Some("id >= 5 AND n = 1")),
+        ("id IN (5, 9) AND n = 1", Some("n = 1")),
+    ];
+    for (condition, left) in cases {
+        let where_clause = Some(parsed(condition));
+        let plan = planner::plan_select(&table, &where_clause);
+        let found = row_filter(&plan, &where_clause).map(|filter| format!("{filter:?}"));
+        let expected = left.map(|sql| format!("{:?}", parsed(sql)));
+        assert_eq!(found, expected, "{condition}: {plan:?}");
+    }
+}
+
+#[test]
 fn point_lookup_does_not_turn_scalar_cancellation_into_no_match() {
     use citadel::{Argon2Profile, DatabaseBuilder};
 

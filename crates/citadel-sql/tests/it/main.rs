@@ -84,6 +84,7 @@ mod join_reads;
 mod join_torture;
 mod joins;
 mod json_suite;
+mod key_selects;
 mod lateral;
 mod lateral_torture;
 mod lazy_default_coercion;

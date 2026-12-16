@@ -743,7 +743,7 @@ impl SelectScanDecoder<'_> {
     }
 }
 
-pub(super) fn read_scan_row(
+fn read_scan_row(
     schema: &TableSchema,
     key: &[u8],
     value: &[u8],
@@ -916,7 +916,7 @@ impl KeyRange {
 /// Visits the stored rows `plan` reads of its table, each as its key and value, in the
 /// plan's order. `keep` answers whether it kept the row, and the read ends once it has kept
 /// `limit` rows.
-fn visit_planned_rows(
+pub(super) fn visit_planned_rows(
     txn: &mut impl TableRead,
     schema: &TableSchema,
     plan: &ScanPlan,
@@ -1025,6 +1025,9 @@ pub(super) fn visit_candidate_rows(
 
 /// What a row `plan` reads must still pass to satisfy `where_clause`.
 fn row_filter<'a>(plan: &'a ScanPlan, where_clause: &'a Option<Expr>) -> Option<&'a Expr> {
+    if plan.covers_where() {
+        return None;
+    }
     match plan {
         ScanPlan::PkInList { residual, .. } => residual.as_ref(),
         ScanPlan::InvertedScan {
