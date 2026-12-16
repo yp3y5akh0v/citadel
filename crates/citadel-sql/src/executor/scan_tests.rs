@@ -1822,16 +1822,17 @@ fn row_id(table: &TableSchema, key: &[u8]) -> i64 {
         })
 }
 
-/// The rows `plan` visits until it has kept `limit` of those `keep` accepts.
+/// The rows `plan` visits in `order` until it has kept `limit` of those `keep` accepts.
 fn visited_ids(
     txn: &mut impl TableRead,
     table: &TableSchema,
     plan: &ScanPlan,
+    order: ReadOrder,
     limit: Option<usize>,
     keep: impl Fn(i64) -> bool,
 ) -> Vec<i64> {
     let mut ids = Vec::new();
-    visit_planned_rows(txn, table, plan, limit, |key, _value| {
+    visit_planned_rows(txn, table, plan, order, limit, |key, _value| {
         let id = row_id(table, key);
         ids.push(id);
         Ok(keep(id))
@@ -1841,7 +1842,7 @@ fn visited_ids(
 }
 
 #[test]
-fn each_plan_visits_the_rows_it_names_in_its_order() {
+fn each_plan_visits_the_rows_it_names_in_its_order_and_backward_in_the_reverse() {
     let db = visited_rows_db();
     let schemas = crate::schema::SchemaManager::load(&db).unwrap();
     let items = schemas.get("items").unwrap();
@@ -1898,10 +1899,19 @@ fn each_plan_visits_the_rows_it_names_in_its_order() {
     let mut read = db.begin_read();
     let mut write = db.begin_write().unwrap();
     for (case, table, plan, expected) in &cases {
-        let visited = visited_ids(&mut read.view(), table, plan, None, |_| true);
-        assert_eq!(&visited, expected, "{case} through a read view");
-        let visited = visited_ids(&mut write, table, plan, None, |_| true);
-        assert_eq!(&visited, expected, "{case} through a write transaction");
+        let reversed: Vec<i64> = expected.iter().rev().copied().collect();
+        for (order, expected) in [
+            (ReadOrder::Forward, expected),
+            (ReadOrder::Backward, &reversed),
+        ] {
+            let visited = visited_ids(&mut read.view(), table, plan, order, None, |_| true);
+            assert_eq!(&visited, expected, "{case}, {order:?}, through a read view");
+            let visited = visited_ids(&mut write, table, plan, order, None, |_| true);
+            assert_eq!(
+                &visited, expected,
+                "{case}, {order:?}, through a write transaction"
+            );
+        }
     }
 }
 
@@ -2029,11 +2039,229 @@ fn a_read_ends_once_it_has_kept_its_limit() {
             keep,
             visited,
         } = limited;
-        let seen = visited_ids(&mut read.view(), table, plan, Some(*limit), keep);
+        let forward = ReadOrder::Forward;
+        let seen = visited_ids(&mut read.view(), table, plan, forward, Some(*limit), keep);
         assert_eq!(&seen, visited, "{case} through a read view");
-        let seen = visited_ids(&mut write, table, plan, Some(*limit), keep);
+        let seen = visited_ids(&mut write, table, plan, forward, Some(*limit), keep);
         assert_eq!(&seen, visited, "{case} through a write transaction");
     }
+}
+
+fn early(id: i64) -> bool {
+    id < 300
+}
+
+#[test]
+fn a_backward_read_ends_once_it_has_kept_its_limit() {
+    let db = visited_rows_db();
+    let schemas = crate::schema::SchemaManager::load(&db).unwrap();
+    let items = schemas.get("items").unwrap();
+    let pairs = schemas.get("pairs").unwrap();
+    let with_k = |k: i64| (0..600).rev().filter(move |id| id % 3 == k);
+    let cases = [
+        LimitedRead {
+            case: "table",
+            table: items,
+            plan: ScanPlan::SeqScan,
+            limit: 2,
+            keep: every,
+            visited: vec![599, 598],
+        },
+        LimitedRead {
+            case: "key list",
+            table: items,
+            plan: plan_of(items, "id IN (1, 2, 3, 4, 5)"),
+            limit: 2,
+            keep: every,
+            visited: vec![5, 4],
+        },
+        LimitedRead {
+            case: "key range under a bound, some kept",
+            table: items,
+            plan: plan_of(items, "id < 590"),
+            limit: 3,
+            keep: even,
+            visited: vec![589, 588, 587, 586, 585, 584],
+        },
+        LimitedRead {
+            case: "key range between bounds",
+            table: items,
+            plan: plan_of(items, "id > 5 AND id <= 9"),
+            limit: 2,
+            keep: every,
+            visited: vec![9, 8],
+        },
+        LimitedRead {
+            case: "key range over a bound",
+            table: items,
+            plan: plan_of(items, "id >= 10"),
+            limit: 0,
+            keep: every,
+            visited: vec![],
+        },
+        LimitedRead {
+            case: "key prefix",
+            table: pairs,
+            plan: plan_of(pairs, "a = 2"),
+            limit: 1,
+            keep: every,
+            visited: vec![24],
+        },
+        LimitedRead {
+            case: "index, past one batch",
+            table: items,
+            plan: plan_of(items, "k >= 0"),
+            limit: 300,
+            keep: every,
+            visited: with_k(2).chain(with_k(1).take(100)).collect(),
+        },
+        LimitedRead {
+            case: "index, some kept",
+            table: items,
+            plan: plan_of(items, "k = 0"),
+            limit: 5,
+            keep: early,
+            visited: with_k(0).take_while(|id| *id >= 285).collect(),
+        },
+        LimitedRead {
+            case: "index under a bound",
+            table: items,
+            plan: plan_of(items, "k < 2"),
+            limit: 2,
+            keep: every,
+            visited: vec![598, 595],
+        },
+        LimitedRead {
+            case: "index between bounds",
+            table: items,
+            plan: plan_of(items, "k > 0 AND k <= 1"),
+            limit: 201,
+            keep: every,
+            visited: with_k(1).collect(),
+        },
+    ];
+
+    let mut read = db.begin_read();
+    let mut write = db.begin_write().unwrap();
+    for limited in &cases {
+        let LimitedRead {
+            case,
+            table,
+            plan,
+            limit,
+            keep,
+            visited,
+        } = limited;
+        let backward = ReadOrder::Backward;
+        let seen = visited_ids(&mut read.view(), table, plan, backward, Some(*limit), keep);
+        assert_eq!(&seen, visited, "{case} through a read view");
+        let seen = visited_ids(&mut write, table, plan, backward, Some(*limit), keep);
+        assert_eq!(&seen, visited, "{case} through a write transaction");
+    }
+}
+
+#[test]
+fn a_key_prefix_is_read_from_either_end_without_the_keys_that_only_begin_with_its_bytes() {
+    let db = citadel::DatabaseBuilder::new("")
+        .passphrase(b"visited-rows")
+        .argon2_profile(citadel::Argon2Profile::Iot)
+        .create_in_memory()
+        .unwrap();
+    let conn = crate::Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE named (a TEXT, b INTEGER, PRIMARY KEY (a, b))")
+        .unwrap();
+    // The key of a text that goes on past a zero byte begins with the whole key of `x` and
+    // sorts after every row of `x`.
+    for (a, b) in [("w", 9), ("x", 1), ("x", 2), ("x\0y", 3), ("y", 9)] {
+        conn.execute_params(
+            "INSERT INTO named VALUES ($1, $2)",
+            &[Value::Text(a.into()), Value::Integer(b)],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let schemas = crate::schema::SchemaManager::load(&db).unwrap();
+    let named = schemas.get("named").unwrap();
+    let plan = plan_of(named, "a = 'x'");
+    assert!(matches!(plan, ScanPlan::PkPrefixScan { .. }), "{plan:?}");
+
+    let mut read = db.begin_read();
+    for (order, expected) in [(ReadOrder::Forward, [1, 2]), (ReadOrder::Backward, [2, 1])] {
+        let mut view = read.view();
+        let mut seen = Vec::new();
+        visit_planned_rows(&mut view, named, &plan, order, None, |key, _value| {
+            seen.push(decode_composite_key(key, 2)?.remove(1));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(seen, expected.map(Value::Integer), "{order:?}");
+    }
+}
+
+#[test]
+fn an_index_range_is_read_backward_past_the_entries_that_only_begin_with_its_bound() {
+    let db = citadel::DatabaseBuilder::new("")
+        .passphrase(b"visited-rows")
+        .argon2_profile(citadel::Argon2Profile::Iot)
+        .create_in_memory()
+        .unwrap();
+    let conn = crate::Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE words (id INTEGER PRIMARY KEY, word TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX words_word ON words (word)")
+        .unwrap();
+    // The entry of a text that goes on past a zero byte begins with the whole key of `x`
+    // and lies past a range that ends with `x`.
+    for (id, word) in [(1, "w"), (2, "x"), (3, "x\0y"), (4, "y")] {
+        conn.execute_params(
+            "INSERT INTO words VALUES ($1, $2)",
+            &[Value::Integer(id), Value::Text(word.into())],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let schemas = crate::schema::SchemaManager::load(&db).unwrap();
+    let words = schemas.get("words").unwrap();
+    let plan = plan_of(words, "word <= 'x'");
+    assert!(matches!(plan, ScanPlan::IndexScan { .. }), "{plan:?}");
+
+    let mut read = db.begin_read();
+    for (order, expected) in [(ReadOrder::Forward, [1, 2]), (ReadOrder::Backward, [2, 1])] {
+        let visited = visited_ids(&mut read.view(), words, &plan, order, None, every);
+        assert_eq!(visited, expected, "{order:?}");
+    }
+}
+
+#[test]
+fn the_end_of_a_prefix_is_the_least_key_after_every_key_that_begins_with_it() {
+    assert_eq!(prefix_end(b"ab"), Some(b"ac".to_vec()));
+    assert_eq!(prefix_end(&[1, u8::MAX]), Some(vec![2]));
+    assert_eq!(prefix_end(&[u8::MAX, u8::MAX]), None);
+    assert_eq!(prefix_end(b""), None);
+}
+
+#[test]
+fn an_index_range_ends_at_its_least_upper_bound_or_with_its_prefix() {
+    let prefix = encode_key_value(&Value::Integer(7));
+    let key = |bound: i64| {
+        let bound = encode_key_value(&Value::Integer(bound));
+        [prefix.as_slice(), bound.as_slice()].concat()
+    };
+    let end = |conds: &[(BinOp, Value)]| IndexRange::new(&prefix, conds).end();
+    assert_eq!(end(&[]), prefix_end(&prefix));
+    assert_eq!(end(&[(BinOp::Gt, Value::Integer(3))]), prefix_end(&prefix));
+    assert_eq!(end(&[(BinOp::Lt, Value::Integer(5))]), Some(key(5)));
+    assert_eq!(
+        end(&[(BinOp::LtEq, Value::Integer(5))]),
+        prefix_end(&key(5))
+    );
+    assert_eq!(
+        end(&[
+            (BinOp::Lt, Value::Integer(9)),
+            (BinOp::LtEq, Value::Integer(5)),
+        ]),
+        prefix_end(&key(5))
+    );
 }
 
 #[test]
@@ -2049,15 +2277,16 @@ fn a_failing_visit_ends_the_read_with_its_failure() {
         ("key prefix", pairs, plan_of(pairs, "a = 2")),
         ("index", items, plan_of(items, "k = 1")),
     ];
-    /// Visits `plan` with a visitor that fails at its third row; the failure and the
-    /// rows visited.
+    /// Visits `plan` in `order` with a visitor that fails at its third row; the failure
+    /// and the rows visited.
     fn failing_visit(
         txn: &mut impl TableRead,
         table: &TableSchema,
         plan: &ScanPlan,
+        order: ReadOrder,
     ) -> (Result<()>, usize) {
         let mut visited = 0;
-        let outcome = visit_planned_rows(txn, table, plan, None, |_key, _value| {
+        let outcome = visit_planned_rows(txn, table, plan, order, None, |_key, _value| {
             visited += 1;
             if visited == 3 {
                 return Err(SqlError::InvalidValue("third row".into()));
@@ -2070,18 +2299,24 @@ fn a_failing_visit_ends_the_read_with_its_failure() {
     let mut read = db.begin_read();
     let mut write = db.begin_write().unwrap();
     for (case, table, plan) in &cases {
-        for (side, (outcome, visited)) in [
-            ("a read view", failing_visit(&mut read.view(), table, plan)),
-            (
-                "a write transaction",
-                failing_visit(&mut write, table, plan),
-            ),
-        ] {
-            assert!(
-                matches!(&outcome, Err(SqlError::InvalidValue(message)) if message == "third row"),
-                "{case} through {side}: {outcome:?}"
-            );
-            assert_eq!(visited, 3, "{case} through {side}");
+        for order in [ReadOrder::Forward, ReadOrder::Backward] {
+            let outcomes = [
+                (
+                    "a read view",
+                    failing_visit(&mut read.view(), table, plan, order),
+                ),
+                (
+                    "a write transaction",
+                    failing_visit(&mut write, table, plan, order),
+                ),
+            ];
+            for (side, (outcome, visited)) in outcomes {
+                assert!(
+                    matches!(&outcome, Err(SqlError::InvalidValue(message)) if message == "third row"),
+                    "{case} {order:?} through {side}: {outcome:?}"
+                );
+                assert_eq!(visited, 3, "{case} {order:?} through {side}");
+            }
         }
     }
 }

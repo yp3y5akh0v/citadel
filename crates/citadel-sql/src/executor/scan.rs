@@ -19,8 +19,9 @@ use crate::types::*;
 use super::helpers::*;
 
 /// The tables of a database, a row's or an index's, as a read view and a write transaction
-/// both read them. A scan passes each entry's key and value to `visit` in key order and
-/// ends when `visit` answers `false` or fails; its failure is the scan's.
+/// both read them. A scan passes each entry's key and value to `visit` in key order, a
+/// backward one from the last key down, and ends when `visit` answers `false` or fails; its
+/// failure is the scan's.
 pub(super) trait TableRead {
     /// How many rows `table` holds.
     fn row_count(&mut self, table: &[u8]) -> Result<u64>;
@@ -45,6 +46,16 @@ pub(super) trait TableRead {
         &mut self,
         table: &[u8],
         prefix: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()>;
+
+    /// The entries of `table` whose keys lie in `floor..end`, backward; with no `end`, from
+    /// the table's last entry.
+    fn scan_back(
+        &mut self,
+        table: &[u8],
+        floor: &[u8],
+        end: Option<&[u8]>,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()>;
 
@@ -137,6 +148,24 @@ impl TableRead for ReadView<'_, '_> {
         visitor.finish(scanned)
     }
 
+    fn scan_back(
+        &mut self,
+        table: &[u8],
+        floor: &[u8],
+        end: Option<&[u8]>,
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut visitor = ScanVisitor::new(visit);
+        let scanned =
+            self.table_scan_back_from(
+                table,
+                floor,
+                end,
+                |key, value| Ok(visitor.visit(key, value)),
+            );
+        visitor.finish(scanned)
+    }
+
     fn scan_index_from(
         &mut self,
         index: &[u8],
@@ -192,6 +221,24 @@ impl TableRead for WriteTxn<'_> {
         let mut visitor = ScanVisitor::new(visit);
         let scanned =
             self.table_scan_prefix(table, prefix, |key, value| Ok(visitor.visit(key, value)));
+        visitor.finish(scanned)
+    }
+
+    fn scan_back(
+        &mut self,
+        table: &[u8],
+        floor: &[u8],
+        end: Option<&[u8]>,
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut visitor = ScanVisitor::new(visit);
+        let scanned =
+            self.table_scan_back_from(
+                table,
+                floor,
+                end,
+                |key, value| Ok(visitor.visit(key, value)),
+            );
         visitor.finish(scanned)
     }
 
@@ -280,6 +327,38 @@ impl<'p> IndexRange<'p> {
             Placed::Inside
         }
     }
+
+    /// The least key that sorts after every entry of the range, if there is one: where a
+    /// backward scan starts. An entry between the range and this key is placed `After`.
+    fn end(&self) -> Option<Vec<u8>> {
+        self.uppers
+            .iter()
+            .filter_map(|(bound, inclusive)| {
+                let key = [self.prefix, bound.as_slice()].concat();
+                if *inclusive {
+                    prefix_end(&key)
+                } else {
+                    Some(key)
+                }
+            })
+            .min()
+            .or_else(|| prefix_end(self.prefix))
+    }
+}
+
+/// The least key that sorts after every key beginning with `prefix`, if there is one.
+fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|&byte| byte != u8::MAX)?;
+    let mut end = prefix[..=last].to_vec();
+    end[last] += 1;
+    Some(end)
+}
+
+/// The order a read takes a plan's rows in: the plan's own, or from its last row down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadOrder {
+    Forward,
+    Backward,
 }
 
 // Amortize seeks when a small LIMIT has a selective residual predicate.
@@ -291,13 +370,27 @@ struct IndexKeyBatch {
     resume: Option<Vec<u8>>,
 }
 
+impl IndexKeyBatch {
+    /// Takes the row key of the entry under `index_key`; whether the batch takes more.
+    fn take(&mut self, row_key: Vec<u8>, index_key: &[u8], limit: Option<usize>) -> bool {
+        self.keys.push(row_key);
+        let full = limit.is_some_and(|limit| self.keys.len() >= limit);
+        if full {
+            self.resume = Some(index_key.to_vec());
+        }
+        !full
+    }
+}
+
 /// Collect a bounded group of row keys without borrowing the transaction while
-/// their base rows are filtered. The exact index key resumes the same snapshot;
-/// the inclusive seek skips only that previously visited key.
+/// their base rows are filtered. The exact index key resumes the same snapshot:
+/// forward, the inclusive seek skips only that previously visited key; backward,
+/// the scan ends before it.
 fn index_key_batch(
     txn: &mut impl TableRead,
     schema: &TableSchema,
     plan: &ScanPlan,
+    order: ReadOrder,
     resume: Option<&[u8]>,
     limit: Option<usize>,
 ) -> Result<IndexKeyBatch> {
@@ -321,25 +414,37 @@ fn index_key_batch(
         keys: Vec::new(),
         resume: None,
     };
-    txn.scan_index_from(idx_table, resume.unwrap_or(&range.start), |key, value| {
-        match range.place(key) {
-            Placed::After => return Ok(false),
-            Placed::Before => return Ok(true),
-            Placed::Inside => {}
+    match order {
+        ReadOrder::Forward => {
+            txn.scan_index_from(idx_table, resume.unwrap_or(&range.start), |key, value| {
+                match range.place(key) {
+                    Placed::After => return Ok(false),
+                    Placed::Before => return Ok(true),
+                    Placed::Inside => {}
+                }
+                if resume == Some(key) {
+                    return Ok(true);
+                }
+                let row = row_key(key, value, *is_unique, num_index_cols)?;
+                Ok(batch.take(row, key, limit))
+            })?;
         }
-        if resume == Some(key) {
-            return Ok(true);
+        // From the range's end down, the entries past the range come first and those
+        // before it last.
+        ReadOrder::Backward => {
+            let end = range.end();
+            let end = resume.or(end.as_deref());
+            txn.scan_back(idx_table, &range.start, end, |key, value| {
+                match range.place(key) {
+                    Placed::After => return Ok(true),
+                    Placed::Before => return Ok(false),
+                    Placed::Inside => {}
+                }
+                let row = row_key(key, value, *is_unique, num_index_cols)?;
+                Ok(batch.take(row, key, limit))
+            })?;
         }
-        batch
-            .keys
-            .push(row_key(key, value, *is_unique, num_index_cols)?);
-        if limit.is_some_and(|limit| batch.keys.len() >= limit) {
-            batch.resume = Some(key.to_vec());
-            Ok(false)
-        } else {
-            Ok(true)
-        }
-    })?;
+    }
     Ok(batch)
 }
 
@@ -864,12 +969,13 @@ impl KeyRange {
 }
 
 /// Visits the stored rows `plan` reads of its table, each as its key and value, in the
-/// plan's order. `keep` answers whether it kept the row, and the read ends once it has kept
-/// `limit` rows.
+/// plan's order or, backward, from its last row to its first. `keep` answers whether it kept
+/// the row, and the read ends once it has kept `limit` rows.
 pub(super) fn visit_planned_rows(
     txn: &mut impl TableRead,
     schema: &TableSchema,
     plan: &ScanPlan,
+    order: ReadOrder,
     limit: Option<usize>,
     keep: impl FnMut(&[u8], &[u8]) -> Result<bool>,
 ) -> Result<()> {
@@ -878,48 +984,76 @@ pub(super) fn visit_planned_rows(
     }
     let table = schema.name.as_bytes();
     let mut rows = Kept { keep, left: limit };
-    match plan {
-        ScanPlan::SeqScan => txn.scan(table, |key, value| rows.offer(key, value))?,
-        ScanPlan::PkLookup { pk_values, .. } => {
+    match (plan, order) {
+        (ScanPlan::SeqScan, ReadOrder::Forward) => {
+            txn.scan(table, |key, value| rows.offer(key, value))?;
+        }
+        (ScanPlan::SeqScan, ReadOrder::Backward) => {
+            txn.scan_back(table, b"", None, |key, value| rows.offer(key, value))?;
+        }
+        (ScanPlan::PkLookup { pk_values, .. }, _) => {
             rows.offer_stored(txn, table, [encode_composite_key(pk_values)])?;
         }
-        ScanPlan::PkInList { keys, .. } => {
+        (ScanPlan::PkInList { keys, .. }, order) => {
             let keys = keys
                 .iter()
                 .map(|key| encode_composite_key(std::slice::from_ref(key)));
-            rows.offer_stored(txn, table, keys)?;
+            match order {
+                ReadOrder::Forward => rows.offer_stored(txn, table, keys)?,
+                ReadOrder::Backward => rows.offer_stored(txn, table, keys.rev())?,
+            };
         }
-        ScanPlan::PkPrefixScan { prefix, .. } => {
+        (ScanPlan::PkPrefixScan { prefix, .. }, ReadOrder::Forward) => {
             txn.scan_prefix(table, prefix, |key, value| {
                 Ok(key_holds_components(key, prefix) && rows.offer(key, value)?)
             })?;
         }
-        ScanPlan::PkRangeScan { range_conds, .. } => {
+        // The keys that begin with the prefix without holding its components sort after
+        // those that hold them, so a backward read passes them first.
+        (ScanPlan::PkPrefixScan { prefix, .. }, ReadOrder::Backward) => {
+            let end = prefix_end(prefix);
+            txn.scan_back(table, prefix, end.as_deref(), |key, value| {
+                Ok(!key_holds_components(key, prefix) || rows.offer(key, value)?)
+            })?;
+        }
+        (ScanPlan::PkRangeScan { range_conds, .. }, ReadOrder::Forward) => {
             let range = KeyRange::new(range_conds);
             txn.scan_from(table, &range.first, |key, value| {
                 Ok(range.reaches(key) && rows.offer(key, value)?)
             })?;
         }
-        ScanPlan::IndexScan { .. } => {
+        (ScanPlan::PkRangeScan { range_conds, .. }, ReadOrder::Backward) => {
+            let range = KeyRange::new(range_conds);
+            txn.scan_back(table, &range.first, range.end.as_deref(), |key, value| {
+                rows.offer(key, value)
+            })?;
+        }
+        (ScanPlan::IndexScan { .. }, order) => {
             let mut resume = None;
             loop {
                 let size = rows
                     .left
                     .map(|left| left.clamp(INDEX_KEY_MIN_BATCH_SIZE, INDEX_KEY_BATCH_SIZE));
-                let batch = index_key_batch(txn, schema, plan, resume.as_deref(), size)?;
+                let batch = index_key_batch(txn, schema, plan, order, resume.as_deref(), size)?;
                 if !rows.offer_stored(txn, table, &batch.keys)? || batch.resume.is_none() {
                     break;
                 }
                 resume = batch.resume;
             }
         }
-        ScanPlan::InvertedScan {
-            idx_table,
-            probe_entries,
-            ..
-        } => {
+        (
+            ScanPlan::InvertedScan {
+                idx_table,
+                probe_entries,
+                ..
+            },
+            order,
+        ) => {
             let candidates = inverted_intersect_candidates(txn, idx_table, probe_entries)?;
-            rows.offer_stored(txn, table, &candidates)?;
+            match order {
+                ReadOrder::Forward => rows.offer_stored(txn, table, &candidates)?,
+                ReadOrder::Backward => rows.offer_stored(txn, table, candidates.iter().rev())?,
+            };
         }
     }
     Ok(())
@@ -939,7 +1073,14 @@ fn few_row_keys(
 ) -> Result<Option<Vec<Vec<u8>>>> {
     let most = txn.row_count(schema.name.as_bytes())? / KEYED_ROW_COST_IN_SCANNED_ROWS;
     let most = usize::try_from(most).unwrap_or(usize::MAX);
-    let named = index_key_batch(txn, schema, plan, None, Some(most.saturating_add(1)))?;
+    let named = index_key_batch(
+        txn,
+        schema,
+        plan,
+        ReadOrder::Forward,
+        None,
+        Some(most.saturating_add(1)),
+    )?;
     if named.keys.len() > most {
         return Ok(None);
     }
@@ -959,10 +1100,11 @@ pub(super) fn visit_candidate_rows(
 ) -> Result<()> {
     let keep = |key: &[u8], value: &[u8]| visit(key, value).map(|()| true);
     let ScanPlan::IndexScan { .. } = plan else {
-        return visit_planned_rows(txn, schema, plan, None, keep);
+        return visit_planned_rows(txn, schema, plan, ReadOrder::Forward, None, keep);
     };
     let Some(keys) = few_row_keys(txn, schema, plan)? else {
-        return visit_planned_rows(txn, schema, &ScanPlan::SeqScan, None, keep);
+        let table = ScanPlan::SeqScan;
+        return visit_planned_rows(txn, schema, &table, ReadOrder::Forward, None, keep);
     };
     let table = schema.name.as_bytes();
     for key in &keys {
@@ -989,12 +1131,25 @@ fn row_filter<'a>(plan: &'a ScanPlan, where_clause: &'a Option<Expr>) -> Option<
     }
 }
 
+/// The rows a select may stop reading after: how many, counted in the key order it returns
+/// them in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ScanLimit {
+    pub(super) rows: usize,
+    pub(super) order: ReadOrder,
+}
+
+/// Whether a read under `limit` takes its rows in key order, as one under no limit does.
+fn reads_forward(limit: Option<ScanLimit>) -> bool {
+    limit.is_none_or(|limit| limit.order == ReadOrder::Forward)
+}
+
 /// The rows `plan` reads that pass `where_clause`, decoded.
 fn collect_planned_rows(
     txn: &mut impl TableRead,
     schema: &TableSchema,
     where_clause: &Option<Expr>,
-    limit: Option<usize>,
+    limit: Option<ScanLimit>,
     plan: &ScanPlan,
     projection: Option<&SelectScanDecoder<'_>>,
 ) -> Result<Vec<Vec<Value>>> {
@@ -1002,8 +1157,10 @@ fn collect_planned_rows(
     let filter = row_filter(plan, where_clause);
     // Rows read out of key order are all collected before an ORDER BY cuts them.
     let limit = limit.filter(|_| planner::plan_preserves_pk_order(schema, plan));
+    let order = limit.map_or(ReadOrder::Forward, |limit| limit.order);
+    let limit = limit.map(|limit| limit.rows);
     let mut rows = Vec::new();
-    visit_planned_rows(txn, schema, plan, limit, |key, value| {
+    visit_planned_rows(txn, schema, plan, order, limit, |key, value| {
         let row = read_scan_row(schema, key, value, filter, projection, cancel.as_ref())?;
         let kept = row.is_some();
         rows.extend(row);
@@ -1016,7 +1173,7 @@ pub(super) fn collect_rows_with_read(
     rtx: &mut ReadView<'_, '_>,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
-    limit: Option<usize>,
+    limit: Option<ScanLimit>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
     let plan = planner::plan_select_inverted(table_schema, where_clause);
     collect_rows_with_read_planned(rtx, table_schema, where_clause, limit, plan)
@@ -1026,7 +1183,7 @@ pub(super) fn collect_rows_with_read_planned(
     rtx: &mut ReadView<'_, '_>,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
-    limit: Option<usize>,
+    limit: Option<ScanLimit>,
     plan: ScanPlan,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
     collect_rows_with_read_decoded(rtx, table_schema, where_clause, limit, plan, None)
@@ -1036,7 +1193,7 @@ pub(super) fn collect_select_rows_with_read(
     rtx: &mut ReadView<'_, '_>,
     table_schema: &TableSchema,
     stmt: &SelectStmt,
-    limit: Option<usize>,
+    limit: Option<ScanLimit>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
     let cancel = rtx.cancel_token().cloned();
     let decode_plan = SelectScanDecodePlan::new(table_schema, stmt, cancel.as_ref())?;
@@ -1058,7 +1215,7 @@ pub(super) fn collect_rows_with_read_decoded(
     rtx: &mut ReadView<'_, '_>,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
-    limit: Option<usize>,
+    limit: Option<ScanLimit>,
     plan: ScanPlan,
     projection: Option<&SelectScanDecoder<'_>>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
@@ -1068,7 +1225,8 @@ pub(super) fn collect_rows_with_read_decoded(
     let columns = &table_schema.columns;
 
     match plan {
-        ScanPlan::SeqScan => {
+        ScanPlan::SeqScan if reads_forward(limit) => {
+            let limit = limit.map(|limit| limit.rows);
             let simple_pred = where_clause
                 .as_ref()
                 .and_then(|expr| try_simple_predicate(expr, table_schema));
@@ -1155,9 +1313,12 @@ pub(super) fn collect_rows_with_read_decoded(
             Ok((rows, where_clause.is_some()))
         }
 
-        // A plan that names its rows by key or index filters them as it reads.
-        keyed => collect_planned_rows(rtx, table_schema, where_clause, limit, &keyed, projection)
-            .map(|rows| (rows, true)),
+        // A plan that names its rows by key or index filters them as it reads, and so does
+        // a read of the table from its end.
+        planned => {
+            collect_planned_rows(rtx, table_schema, where_clause, limit, &planned, projection)
+                .map(|rows| (rows, true))
+        }
     }
 }
 
@@ -1250,7 +1411,7 @@ pub(super) fn collect_rows_write(
     wtx: &mut WriteTxn<'_>,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
-    limit: Option<usize>,
+    limit: Option<ScanLimit>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
     let plan = planner::plan_select(table_schema, where_clause);
     collect_rows_write_decoded(wtx, table_schema, where_clause, limit, plan, None)
@@ -1260,7 +1421,7 @@ pub(super) fn collect_select_rows_write(
     wtx: &mut WriteTxn<'_>,
     table_schema: &TableSchema,
     stmt: &SelectStmt,
-    limit: Option<usize>,
+    limit: Option<ScanLimit>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
     let cancel = wtx.cancel_token().cloned();
     let decode_plan = SelectScanDecodePlan::new(table_schema, stmt, cancel.as_ref())?;
@@ -1282,7 +1443,7 @@ pub(super) fn collect_rows_write_decoded(
     wtx: &mut WriteTxn<'_>,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
-    limit: Option<usize>,
+    limit: Option<ScanLimit>,
     plan: ScanPlan,
     projection: Option<&SelectScanDecoder<'_>>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
@@ -1294,7 +1455,8 @@ pub(super) fn collect_rows_write_decoded(
         |key: &[u8], value: &[u8]| decode_full_row_with_cancel(table_schema, key, value, cancel);
 
     match plan {
-        ScanPlan::SeqScan => {
+        ScanPlan::SeqScan if reads_forward(limit) => {
+            let limit = limit.map(|limit| limit.rows);
             if let Some(projection) = projection {
                 let fast_pred = where_clause
                     .as_ref()
@@ -1414,9 +1576,12 @@ pub(super) fn collect_rows_write_decoded(
             Ok((rows, where_clause.is_some()))
         }
 
-        // A plan that names its rows by key or index filters them as it reads.
-        keyed => collect_planned_rows(wtx, table_schema, where_clause, limit, &keyed, projection)
-            .map(|rows| (rows, true)),
+        // A plan that names its rows by key or index filters them as it reads, and so does
+        // a read of the table from its end.
+        planned => {
+            collect_planned_rows(wtx, table_schema, where_clause, limit, &planned, projection)
+                .map(|rows| (rows, true))
+        }
     }
 }
 
@@ -1452,10 +1617,17 @@ pub(super) fn collect_keyed_rows_write(
 
         keyed => {
             let mut rows = Vec::new();
-            visit_planned_rows(wtx, table_schema, &keyed, None, |key, value| {
-                rows.push((key.to_vec(), decode(key, value)?));
-                Ok(true)
-            })?;
+            visit_planned_rows(
+                wtx,
+                table_schema,
+                &keyed,
+                ReadOrder::Forward,
+                None,
+                |key, value| {
+                    rows.push((key.to_vec(), decode(key, value)?));
+                    Ok(true)
+                },
+            )?;
             Ok(rows)
         }
     }

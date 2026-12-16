@@ -50,7 +50,7 @@ pub(super) enum Strategy {
     /// query; their eligibility is interleaved with execution, so it is not
     /// decided here and `Strategy::label` says so.
     Scan {
-        limit: Option<usize>,
+        limit: Option<ScanLimit>,
     },
 }
 
@@ -298,8 +298,15 @@ pub(super) fn exec_select_with_read(
         Strategy::VectorTopK(plan) => return plan.execute(rtx, table_schema, stmt),
         Strategy::TopKScan(plan) => {
             let lower = lower_name.clone();
-            return plan.execute_scan(table_schema, stmt, cancel, |cb| {
-                rtx.table_scan_raw(lower.as_bytes(), |key, value| cb(key, value))
+            return plan.execute_scan(table_schema, stmt, cancel, |order, cb| match order {
+                ReadOrder::Forward => {
+                    rtx.table_scan_raw(lower.as_bytes(), |key, value| cb(key, value))
+                }
+                ReadOrder::Backward => {
+                    rtx.table_scan_back_from(lower.as_bytes(), b"", None, |key, value| {
+                        Ok(cb(key, value))
+                    })
+                }
             });
         }
         Strategy::Scan { limit } => limit,
@@ -1656,14 +1663,16 @@ fn try_inverted_index_only_with_read(
     })))
 }
 
-pub(super) fn compute_scan_limit(stmt: &SelectStmt, table_schema: &TableSchema) -> Option<usize> {
+pub(super) fn compute_scan_limit(
+    stmt: &SelectStmt,
+    table_schema: &TableSchema,
+) -> Option<ScanLimit> {
     if !stmt.group_by.is_empty() || stmt.distinct || stmt.having.is_some() {
         return None;
     }
-    // Pk-prefix ASC order matches tree order; index-order arms ignore the limit.
-    if !stmt.order_by.is_empty() && !order_by_is_pk_prefix_asc(stmt, table_schema) {
-        return None;
-    }
+    // A read in tree order, from either end, gives the rows an ORDER BY of the key's
+    // first column wants first; a read that keeps no key order ignores the limit.
+    let order = key_read_order(stmt, table_schema)?;
     if has_any_window_function(stmt) {
         return None;
     }
@@ -1681,27 +1690,33 @@ pub(super) fn compute_scan_limit(stmt: &SelectStmt, table_schema: &TableSchema) 
         .as_ref()
         .and_then(|e| eval_row_count(e).ok())
         .unwrap_or(0);
-    Some(limit_val.saturating_add(offset_val))
+    Some(ScanLimit {
+        rows: limit_val.saturating_add(offset_val),
+        order,
+    })
 }
 
-fn order_by_is_pk_prefix_asc(stmt: &SelectStmt, table_schema: &TableSchema) -> bool {
+/// The order to read the table's key in for the rows to come as `stmt` orders them: the
+/// tree's own for the key's first column ascending and for no order at all, backward for
+/// that column descending. No key order gives the rows of any other ORDER BY.
+fn key_read_order(stmt: &SelectStmt, table_schema: &TableSchema) -> Option<ReadOrder> {
     let [ob] = &stmt.order_by[..] else {
-        return false;
+        return stmt.order_by.is_empty().then_some(ReadOrder::Forward);
     };
-    if ob.descending {
-        return false;
-    }
     let Expr::Column(name) = &ob.expr else {
-        return false;
+        return None;
     };
-    let Some(&pk0) = table_schema.primary_key_columns.first() else {
-        return false;
-    };
-    let Some(idx) = table_schema.column_index(name) else {
-        return false;
-    };
+    let &pk0 = table_schema.primary_key_columns.first()?;
+    let idx = table_schema.column_index(name)?;
     let column = &table_schema.columns[idx];
-    idx as u16 == pk0 && keys_sort_in_sql_order(column.data_type, column.collation)
+    if idx as u16 != pk0 || !keys_sort_in_sql_order(column.data_type, column.collation) {
+        return None;
+    }
+    Some(if ob.descending {
+        ReadOrder::Backward
+    } else {
+        ReadOrder::Forward
+    })
 }
 
 /// The `SELECT COUNT(*)` shortcut's eligibility, with no counting done.
@@ -5078,10 +5093,11 @@ impl SimpleScanPlan {
     ) -> Result<QueryResult> {
         let mut rows = Vec::new();
         let mut scratch = Vec::new();
-        visit_planned_rows(rtx, &self.table_schema, plan, None, |key, value| {
+        let schema = &self.table_schema;
+        visit_planned_rows(rtx, schema, plan, ReadOrder::Forward, None, |key, value| {
             rows.push(decode_and_project(
                 &self.proj,
-                &self.table_schema,
+                schema,
                 key,
                 value,
                 &mut scratch,

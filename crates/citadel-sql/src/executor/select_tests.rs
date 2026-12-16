@@ -330,7 +330,12 @@ mod strategy {
         s.limit = Some(Expr::Literal(i(10)));
         assert!(matches!(
             choose_strategy(&s, &schema()).unwrap(),
-            Strategy::Scan { limit: Some(10) }
+            Strategy::Scan {
+                limit: Some(ScanLimit {
+                    rows: 10,
+                    order: ReadOrder::Forward
+                })
+            }
         ));
     }
 
@@ -696,7 +701,7 @@ mod post_scan_cancellation {
         let _ = take_topk_sort_comparisons();
 
         let err = plan
-            .execute_scan(&schema, &stmt, Some(&token), |visit| {
+            .execute_scan(&schema, &stmt, Some(&token), |_, visit| {
                 for (key, value) in &records {
                     assert!(visit(key, value));
                 }
@@ -1025,6 +1030,14 @@ mod materialized_row_clone_cancellation {
     }
 }
 
+/// A limit of `rows` rows on a read in key order.
+fn forward(rows: usize) -> Option<ScanLimit> {
+    Some(ScanLimit {
+        rows,
+        order: ReadOrder::Forward,
+    })
+}
+
 #[test]
 fn compute_scan_limit_none_when_no_limit() {
     let s = empty_select("t");
@@ -1035,7 +1048,7 @@ fn compute_scan_limit_none_when_no_limit() {
 fn compute_scan_limit_simple_limit() {
     let mut s = empty_select("t");
     s.limit = Some(Expr::Literal(i(10)));
-    assert_eq!(compute_scan_limit(&s, &scan_limit_schema()), Some(10));
+    assert_eq!(compute_scan_limit(&s, &scan_limit_schema()), forward(10));
 }
 
 #[test]
@@ -1043,7 +1056,7 @@ fn compute_scan_limit_with_offset_adds() {
     let mut s = empty_select("t");
     s.limit = Some(Expr::Literal(i(5)));
     s.offset = Some(Expr::Literal(i(3)));
-    assert_eq!(compute_scan_limit(&s, &scan_limit_schema()), Some(8));
+    assert_eq!(compute_scan_limit(&s, &scan_limit_schema()), forward(8));
 }
 
 #[test]
@@ -1062,7 +1075,7 @@ fn compute_scan_limit_saturates_large_counts_and_their_sum() {
             (limit.max(0) as u128 + offset.max(0) as u128).min(usize::MAX as u128) as usize;
         assert_eq!(
             compute_scan_limit(&s, &scan_limit_schema()),
-            Some(expected),
+            forward(expected),
             "LIMIT {limit} OFFSET {offset}"
         );
     }
@@ -1098,7 +1111,7 @@ fn scan_limit_prediction_leaves_expression_errors_to_execution() {
     s.offset = Some(Expr::Literal(Value::Text("bad".into())));
     assert_eq!(compute_scan_limit(&s, &scan_limit_schema()), None);
     s.limit = Some(Expr::Literal(i(3)));
-    assert_eq!(compute_scan_limit(&s, &scan_limit_schema()), Some(3));
+    assert_eq!(compute_scan_limit(&s, &scan_limit_schema()), forward(3));
     assert!(apply_offset_limit(&mut vec![vec![i(1)]], &s).is_err());
 }
 
@@ -1453,7 +1466,7 @@ mod parallel {
 }
 
 #[test]
-fn compute_scan_limit_allows_pk_asc_order() {
+fn compute_scan_limit_follows_the_pk_order_from_either_end() {
     use crate::parser::OrderByItem;
     let mut s = empty_select("t");
     s.limit = Some(Expr::Literal(i(10)));
@@ -1465,10 +1478,16 @@ fn compute_scan_limit_allows_pk_asc_order() {
         descending: false,
         nulls_first: None,
     }];
-    assert_eq!(compute_scan_limit(&s, &scan_limit_schema()), Some(15));
+    assert_eq!(compute_scan_limit(&s, &scan_limit_schema()), forward(15));
 
     s.order_by[0].descending = true;
-    assert_eq!(compute_scan_limit(&s, &scan_limit_schema()), None);
+    assert_eq!(
+        compute_scan_limit(&s, &scan_limit_schema()),
+        Some(ScanLimit {
+            rows: 15,
+            order: ReadOrder::Backward
+        })
+    );
 }
 
 #[test]

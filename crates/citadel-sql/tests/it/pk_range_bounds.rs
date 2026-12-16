@@ -95,8 +95,95 @@ fn ordered_primary_key_pages_preserve_ascending_and_descending_results() {
         "id >= 0 AND id > 900 ORDER BY id DESC",
         &[],
         &(1_016..1_024).rev().collect::<Vec<_>>(),
-        123,
+        8,
     );
+}
+
+#[test]
+fn descending_primary_key_pages_read_from_the_end_of_their_range() {
+    let db = database(0);
+    let below_500: Vec<i64> = (492..500).rev().collect();
+    select_page(&db, "id < 500 ORDER BY id DESC", &[], &below_500, 8);
+    select_page(
+        &db,
+        "id < $1 ORDER BY id DESC",
+        &[Value::Integer(500)],
+        &below_500,
+        8,
+    );
+    select_page(
+        &db,
+        "id <= 500 AND id > 100 ORDER BY id DESC",
+        &[],
+        &(493..=500).rev().collect::<Vec<_>>(),
+        8,
+    );
+    select_page(
+        &db,
+        "id > 1020 ORDER BY id DESC",
+        &[],
+        &[1_023, 1_022, 1_021],
+        3,
+    );
+    // A condition on no key reads the whole table from its end.
+    select_page(
+        &db,
+        "marker + 1 = 1 ORDER BY id DESC",
+        &[],
+        &(1_016..1_024).rev().collect::<Vec<_>>(),
+        8,
+    );
+    // A row that fails the rest of the condition is read and passed over.
+    select_page(
+        &db,
+        "id < 500 AND id % 2 = 0 ORDER BY id DESC",
+        &[],
+        &(484..=498).rev().step_by(2).collect::<Vec<_>>(),
+        16,
+    );
+}
+
+#[test]
+fn the_last_rows_of_a_table_are_read_from_its_end() {
+    let db = database(0);
+    // A statement, its ids and the rows it reads: the limit and its offset.
+    let statements: [(&str, [i64; 3], u64); 3] = [
+        (
+            "SELECT id FROM items ORDER BY id DESC LIMIT 3",
+            [1_023, 1_022, 1_021],
+            3,
+        ),
+        (
+            "SELECT id FROM items ORDER BY id DESC LIMIT 3 OFFSET 2",
+            [1_021, 1_020, 1_019],
+            5,
+        ),
+        (
+            "SELECT id FROM items WHERE marker = 0 ORDER BY id DESC LIMIT 3",
+            [1_023, 1_022, 1_021],
+            3,
+        ),
+    ];
+    for begin in [None, Some("BEGIN READ ONLY"), Some("BEGIN")] {
+        for (sql, ids, scanned) in statements {
+            let conn = Connection::open(&db).unwrap();
+            if let Some(begin) = begin {
+                conn.execute(begin).unwrap();
+            }
+            let measurement = db.measure_scans();
+            let rows = conn.query(sql).unwrap().rows;
+            assert_eq!(
+                rows,
+                ids.map(|id| vec![Value::Integer(id)]),
+                "{sql}, {begin:?}"
+            );
+            assert_eq!(measurement.rows_scanned(), scanned, "{sql}, {begin:?}");
+            drop(measurement);
+            if begin.is_some() {
+                conn.execute("ROLLBACK").unwrap();
+            }
+        }
+    }
 }
 
 #[test]
@@ -128,8 +215,8 @@ fn parameterized_primary_key_pages_seek_negative_and_large_integer_bounds() {
     }
 }
 
-#[test]
-fn binary_text_primary_key_pages_seek_the_strongest_lower_bound() {
+/// `items` keyed by the texts `key-0000` to `key-1023`, each row's marker its number.
+fn text_keyed_database() -> citadel::Database {
     let db = DatabaseBuilder::new("")
         .passphrase(b"range-bound-test")
         .argon2_profile(Argon2Profile::Iot)
@@ -150,6 +237,84 @@ fn binary_text_primary_key_pages_seek_the_strongest_lower_bound() {
         .unwrap();
     }
     conn.execute("COMMIT").unwrap();
+    drop(conn);
+    db
+}
+
+#[test]
+fn a_descending_page_of_a_binary_text_key_reads_from_the_end_of_its_range() {
+    let db = text_keyed_database();
+    let conn = Connection::open(&db).unwrap();
+    let statement = conn
+        .prepare("SELECT marker FROM items WHERE id < 'key-0100' ORDER BY id DESC LIMIT 8")
+        .unwrap();
+    let measurement = db.measure_scans();
+    assert_eq!(
+        statement.query_collect(&[]).unwrap().rows,
+        (92..100)
+            .rev()
+            .map(|id| vec![Value::Integer(id)])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(measurement.rows_scanned(), 8);
+}
+
+/// `items` with ids 0 to 599 in three groups by `id % 3`, under the index `index` makes.
+fn grouped_database(index: &str) -> citadel::Database {
+    let db = DatabaseBuilder::new("")
+        .passphrase(b"range-bound-test")
+        .argon2_profile(Argon2Profile::Iot)
+        .create_in_memory()
+        .unwrap();
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL)",
+        index,
+        "BEGIN",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for id in 0..600 {
+        conn.execute(&format!("INSERT INTO items VALUES ({id}, {})", id % 3))
+            .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+    drop(conn);
+    db
+}
+
+#[test]
+fn a_descending_page_under_an_index_reads_from_the_end_of_its_entries() {
+    let last_of_group: Vec<i64> = (577..=598).rev().step_by(3).collect();
+    let under_300: Vec<i64> = (277..=298).rev().step_by(3).collect();
+
+    let db = grouped_database("CREATE INDEX items_grp ON items (grp)");
+    // A group's entries come in id order, and a page takes one batch of them.
+    select_page(&db, "grp = 1 ORDER BY id DESC", &[], &last_of_group, 32);
+    // This index cannot narrow a key range, whose rows of other groups are passed over.
+    select_page(
+        &db,
+        "grp = 1 AND id < 300 ORDER BY id DESC",
+        &[],
+        &under_300,
+        23,
+    );
+
+    let db = grouped_database("CREATE INDEX items_grp_id ON items (grp, id)");
+    // An index that ends in the key reads the group's entries under the bound, from the
+    // last of them.
+    select_page(
+        &db,
+        "grp = 1 AND id < 300 ORDER BY id DESC",
+        &[],
+        &under_300,
+        32,
+    );
+}
+
+#[test]
+fn binary_text_primary_key_pages_seek_the_strongest_lower_bound() {
+    let db = text_keyed_database();
     for predicate in [
         "id >= 'key-0000' AND id > 'key-0900'",
         "id > 'key-0900' AND id >= 'key-0000'",

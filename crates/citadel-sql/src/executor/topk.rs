@@ -10,7 +10,7 @@ use crate::parser::*;
 use crate::types::*;
 
 use super::helpers::*;
-use super::scan::FastPredicate;
+use super::scan::{FastPredicate, ReadOrder};
 use super::select::resolve_simple_col;
 use super::window::has_any_window_function;
 
@@ -324,12 +324,26 @@ impl TopKScanPlan {
         }))
     }
 
+    /// The order to read the table in for its rows to come in the output's order: there is
+    /// one when the sort column is the key's first, whose order the tree keeps.
+    fn tree_order(&self, schema: &TableSchema) -> Option<ReadOrder> {
+        let kept = matches!(self.sort_target, SortTarget::Primary(0))
+            && keys_sort_in_sql_order(schema.columns[self.sort_column].data_type, self.collation);
+        kept.then_some(if self.descending {
+            ReadOrder::Backward
+        } else {
+            ReadOrder::Forward
+        })
+    }
+
+    /// Runs the plan over the table, which `scan` reads in the order it is asked for.
     pub(super) fn execute_scan(
         &self,
         schema: &TableSchema,
         stmt: &SelectStmt,
         cancel: Option<&CancelToken>,
         scan: impl FnOnce(
+            ReadOrder,
             &mut dyn FnMut(&[u8], &[u8]) -> bool,
         ) -> std::result::Result<(), citadel::Error>,
     ) -> Result<ExecutionResult> {
@@ -352,14 +366,12 @@ impl TopKScanPlan {
             return finish_topk(schema, stmt, Vec::new(), cancel);
         }
         let decoder = SelectRowDecoder::new(schema, stmt, cancel)?;
-        // Primary-tree order == output order: keep the first k, skip the heap.
-        if matches!(self.sort_target, SortTarget::Primary(0))
-            && !self.descending
-            && keys_sort_in_sql_order(schema.columns[self.sort_column].data_type, self.collation)
-        {
+        // Primary-tree order, from either end, == output order: keep the first k, skip the
+        // heap.
+        if let Some(tree_order) = self.tree_order(schema) {
             let mut firsts = Vec::new();
             let mut scan_err = None;
-            scan(&mut |key, value| {
+            scan(tree_order, &mut |key, value| {
                 match accepts(key, value) {
                     Ok(true) => {}
                     Ok(false) => return true,
@@ -410,13 +422,16 @@ impl TopKScanPlan {
             }
             Ok(true)
         };
-        scan(&mut |key, value| match visit(key, value) {
-            Ok(keep_going) => keep_going,
-            Err(error) => {
-                scan_err = Some(error);
-                false
-            }
-        })
+        scan(
+            ReadOrder::Forward,
+            &mut |key, value| match visit(key, value) {
+                Ok(keep_going) => keep_going,
+                Err(error) => {
+                    scan_err = Some(error);
+                    false
+                }
+            },
+        )
         .map_err(SqlError::Storage)?;
 
         if let Some(e) = scan_err {
