@@ -1814,6 +1814,38 @@ fn a_key_component_decodes_from_its_place_in_the_key() {
 }
 
 #[test]
+fn a_stored_row_gives_its_columns_in_whatever_order_they_are_asked_for() {
+    let values = [
+        Value::Integer(-100),
+        Value::Null,
+        Value::Text("hello world".into()),
+        Value::Null,
+        Value::Real(2.5),
+        Value::Blob(vec![0xDE, 0xAD]),
+    ];
+    let encoded = encode_row(&values);
+    let orders: [&[usize]; 5] = [
+        &[0, 1, 2, 3, 4, 5],
+        &[5, 4, 3, 2, 1, 0],
+        &[2, 2, 2, 4, 4, 0, 0],
+        &[4, 1, 5, 0, 3, 2],
+        &[3, 3, 1, 1],
+    ];
+    for order in orders {
+        let mut row = StoredRow::new(&encoded);
+        for &column in order {
+            let read = row.column(column).unwrap().map(RawColumn::to_value);
+            assert_eq!(
+                read.transpose().unwrap().as_ref(),
+                Some(&values[column]),
+                "column {column} of {order:?}"
+            );
+        }
+        assert!(row.column(values.len()).unwrap().is_none(), "{order:?}");
+    }
+}
+
+#[test]
 fn raw_composite_operations_propagate_malformed_payload_errors() {
     let array_count = [2, 0, 0, 0, 0xff];
     let array_marker = [1, 0, 0, 0, 0x7f];

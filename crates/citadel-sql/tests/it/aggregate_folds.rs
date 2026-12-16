@@ -103,6 +103,70 @@ fn an_aggregate_over_a_key_column_answers_whatever_type_the_key_holds() {
 }
 
 #[test]
+fn aggregates_answer_whatever_order_they_name_their_columns_in() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    // Rows 1 and 2 are older than `d` and read its default.
+    for sql in [
+        "CREATE TABLE wide (id INTEGER PRIMARY KEY, n INTEGER, a INTEGER, b TEXT, c REAL)",
+        "INSERT INTO wide VALUES (1, 1, 10, 'x', 1.5), (2, 2, NULL, NULL, NULL)",
+        "ALTER TABLE wide ADD COLUMN d INTEGER DEFAULT 5",
+        "INSERT INTO wide VALUES (3, 3, 30, 'z', 2.5, 50), (4, 4, 40, NULL, NULL, NULL)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let text = |text: &str| Value::Text(text.into());
+    let aggregates = [
+        (
+            "SELECT SUM(a), MIN(b), MAX(c), SUM(d) FROM wide",
+            vec![
+                Value::Integer(80),
+                text("x"),
+                Value::Real(2.5),
+                Value::Integer(60),
+            ],
+        ),
+        (
+            "SELECT SUM(d), MAX(c), MIN(b), SUM(a) FROM wide",
+            vec![
+                Value::Integer(60),
+                Value::Real(2.5),
+                text("x"),
+                Value::Integer(80),
+            ],
+        ),
+        (
+            "SELECT MIN(a), MAX(a), SUM(a), COUNT(a), AVG(a) FROM wide",
+            vec![
+                Value::Integer(10),
+                Value::Integer(40),
+                Value::Integer(80),
+                Value::Integer(3),
+                Value::Real(80.0 / 3.0),
+            ],
+        ),
+        (
+            "SELECT MAX(c), COUNT(*), SUM(a), SUM(id), MIN(c), COUNT(b), SUM(a), MAX(d), MIN(n) \
+             FROM wide",
+            vec![
+                Value::Real(2.5),
+                Value::Integer(4),
+                Value::Integer(80),
+                Value::Integer(10),
+                Value::Real(1.5),
+                Value::Integer(2),
+                Value::Integer(80),
+                Value::Integer(50),
+                Value::Integer(1),
+            ],
+        ),
+    ];
+    for (select, expected) in aggregates {
+        assert_answers(&conn, select, &expected);
+    }
+}
+
+#[test]
 fn a_sum_names_the_type_of_a_value_that_is_no_number() {
     let db = database();
     let conn = Connection::open(&db).unwrap();

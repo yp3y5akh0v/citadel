@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 
 use crate::encoding::{
     decode_composite_key, decode_key_component, decode_pk_integer, decode_stored_column_raw,
-    keys_sort_in_sql_order, RawColumn,
+    keys_sort_in_sql_order, RawColumn, StoredRow,
 };
 use crate::error::{Result, SqlError};
 use crate::eval::{
@@ -2242,6 +2242,8 @@ pub(super) struct RawFeed<'a> {
 }
 
 impl RawFeed<'_> {
+    /// Feeds the aggregates a stored row: first those that read its key or count it, then
+    /// those that read its stored columns.
     pub(super) fn feed(
         &self,
         key: &[u8],
@@ -2249,6 +2251,7 @@ impl RawFeed<'_> {
         states: &mut [AggState],
         scan_err: &mut Option<SqlError>,
     ) -> bool {
+        let mut reads_stored = false;
         for (i, target) in self.raw_targets.iter().enumerate() {
             let raw = match target {
                 RawAggTarget::CountStar => {
@@ -2293,27 +2296,39 @@ impl RawFeed<'_> {
                     }
                     continue;
                 }
-                RawAggTarget::NonPk(idx) => match decode_stored_column_raw(value, *idx) {
-                    Ok(Some(raw)) => raw,
-                    Ok(None) => {
-                        if let Some(ref default) = self.nonpk_agg_defaults[i] {
-                            if let Err(e) = states[i].feed_val(default) {
-                                *scan_err = Some(e);
-                                return false;
-                            }
-                        } else if let Err(e) = states[i].feed_raw(&RawColumn::Null) {
-                            *scan_err = Some(e);
-                            return false;
-                        }
-                        continue;
-                    }
-                    Err(e) => {
-                        *scan_err = Some(e);
-                        return false;
-                    }
-                },
+                RawAggTarget::NonPk(_) => {
+                    reads_stored = true;
+                    continue;
+                }
             };
             if let Err(e) = states[i].feed_raw(&raw) {
+                *scan_err = Some(e);
+                return false;
+            }
+        }
+        !reads_stored || self.feed_stored(value, states, scan_err)
+    }
+
+    /// Feeds the aggregates over stored columns, in one walk of the row.
+    fn feed_stored(
+        &self,
+        value: &[u8],
+        states: &mut [AggState],
+        scan_err: &mut Option<SqlError>,
+    ) -> bool {
+        let mut row = StoredRow::new(value);
+        for (i, target) in self.raw_targets.iter().enumerate() {
+            let RawAggTarget::NonPk(idx) = target else {
+                continue;
+            };
+            let fed = row.column(*idx).and_then(|read| match read {
+                Some(raw) => states[i].feed_raw(&raw),
+                None => match &self.nonpk_agg_defaults[i] {
+                    Some(default) => states[i].feed_val(default),
+                    None => states[i].feed_raw(&RawColumn::Null),
+                },
+            });
+            if let Err(e) = fed {
                 *scan_err = Some(e);
                 return false;
             }

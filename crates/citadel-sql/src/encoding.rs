@@ -1786,6 +1786,91 @@ fn read_column_with_offset(data: &[u8], target: usize) -> Result<Option<(RawColu
     unreachable!()
 }
 
+/// A stored row read column by column. Asking for columns in rising order, or for the same
+/// one again, walks the row once; a row no column is asked of is not read at all.
+pub(crate) struct StoredRow<'a> {
+    data: &'a [u8],
+    walk: Option<CellWalk<'a>>,
+}
+
+impl<'a> StoredRow<'a> {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
+        Self { data, walk: None }
+    }
+
+    /// The row's column `target`; `None` when the row was stored before the column existed.
+    pub(crate) fn column(&mut self, target: usize) -> Result<Option<RawColumn<'a>>> {
+        let walk = match &mut self.walk {
+            Some(walk) => walk,
+            None => self.walk.insert(CellWalk::begin(self.data)?),
+        };
+        walk.column(self.data, target)
+    }
+}
+
+/// A walk of a stored row's cells, in column order.
+struct CellWalk<'a> {
+    version: RowVersion,
+    /// How many columns the row holds.
+    count: usize,
+    first_offset: usize,
+    /// The column whose cell starts at `next_offset`.
+    next_column: usize,
+    next_offset: usize,
+    /// The column read last, and its value.
+    last: Option<(usize, RawColumn<'a>)>,
+}
+
+impl<'a> CellWalk<'a> {
+    /// A walk of the row in `data`, standing at its first cell.
+    fn begin(data: &[u8]) -> Result<Self> {
+        let (version, count, _, first_offset) = parse_row_header(data)?;
+        Ok(Self {
+            version,
+            count,
+            first_offset,
+            next_column: 0,
+            next_offset: first_offset,
+            last: None,
+        })
+    }
+
+    /// Column `target` of the row in `data`, the row this walk began on.
+    fn column(&mut self, data: &'a [u8], target: usize) -> Result<Option<RawColumn<'a>>> {
+        if target >= self.count {
+            return Ok(None);
+        }
+        if let Some((_, raw)) = self.last.filter(|(column, _)| *column == target) {
+            return Ok(Some(raw));
+        }
+        if target < self.next_column {
+            self.next_column = 0;
+            self.next_offset = self.first_offset;
+        }
+        while self.next_column < target {
+            if !stores_null(data, self.next_column) {
+                self.next_offset = skip_cell(data, self.next_offset, self.version)?;
+            }
+            self.next_column += 1;
+        }
+        let raw = if stores_null(data, target) {
+            RawColumn::Null
+        } else {
+            let (type_tag, body, next_offset) = read_cell(data, self.next_offset, self.version)?;
+            self.next_offset = next_offset;
+            decode_value_raw(type_tag, body)?
+        };
+        self.next_column = target + 1;
+        self.last = Some((target, raw));
+        Ok(Some(raw))
+    }
+}
+
+/// Whether the stored row in `data` marks `column` NULL in its bitmap.
+fn stores_null(data: &[u8], column: usize) -> bool {
+    data[2 + column / 8] & (1 << (column % 8)) != 0
+}
+
 /// Patch at a known byte offset. Returns `Ok(false)` for a NULL offset or a
 /// change in payload size or cell framing.
 pub fn patch_at_offset(data: &mut [u8], offset: usize, new_val: &Value) -> Result<bool> {
