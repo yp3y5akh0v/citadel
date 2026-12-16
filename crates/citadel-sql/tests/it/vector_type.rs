@@ -225,3 +225,65 @@ fn vector_keys_sort_by_value_under_limit() {
         vec![vector(0.5), vector(2.0)]
     );
 }
+
+/// Asserts that inequalities over the vectors of the table `t` that `design` makes select
+/// rows by the vectors' values, in reads and in writes.
+fn assert_vector_inequalities_select_by_value(design: &[&str]) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    for statement in design {
+        conn.execute(statement).unwrap();
+    }
+    conn.execute(
+        "INSERT INTO t VALUES (1, '[2]'::VECTOR(1), 20), (2, '[10]'::VECTOR(1), 100), \
+         (3, '[-1]'::VECTOR(1), -10), (4, '[0.5]'::VECTOR(1), 5)",
+    )
+    .unwrap();
+    let rows = |sql: &str| conn.query(sql).unwrap().rows;
+    let numbers = |values: &[i64]| -> Vec<Vec<Value>> {
+        values.iter().map(|&n| vec![Value::Integer(n)]).collect()
+    };
+    // A condition over the vectors, and the `n` of the rows it selects.
+    let selections: [(&str, &[i64]); 4] = [
+        ("v < '[1]'::VECTOR(1)", &[-10, 5]),
+        ("v >= '[0.5]'::VECTOR(1)", &[5, 20, 100]),
+        ("v > '[-1]'::VECTOR(1) AND v <= '[2]'::VECTOR(1)", &[5, 20]),
+        ("v BETWEEN '[0]'::VECTOR(1) AND '[5]'::VECTOR(1)", &[5, 20]),
+    ];
+    for (condition, selected) in selections {
+        assert_eq!(
+            rows(&format!("SELECT n FROM t WHERE {condition} ORDER BY n")),
+            numbers(selected),
+            "{condition}"
+        );
+        assert_eq!(
+            rows(&format!("SELECT COUNT(*) FROM t WHERE {condition}")),
+            numbers(&[selected.len() as i64]),
+            "{condition}"
+        );
+    }
+    conn.execute("UPDATE t SET n = n + 1000 WHERE v > '[1]'::VECTOR(1)")
+        .unwrap();
+    conn.execute("DELETE FROM t WHERE v < '[0]'::VECTOR(1)")
+        .unwrap();
+    assert_eq!(
+        rows("SELECT n FROM t ORDER BY n"),
+        numbers(&[5, 1020, 1100])
+    );
+}
+
+#[test]
+fn vector_inequalities_select_by_value_under_a_key() {
+    assert_vector_inequalities_select_by_value(&[
+        "CREATE TABLE t (id INTEGER, v VECTOR(1), n INTEGER, PRIMARY KEY (v))",
+    ]);
+}
+
+#[test]
+fn vector_inequalities_select_by_value_under_an_index() {
+    assert_vector_inequalities_select_by_value(&[
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v VECTOR(1), n INTEGER)",
+        "CREATE INDEX t_v ON t (v)",
+    ]);
+}

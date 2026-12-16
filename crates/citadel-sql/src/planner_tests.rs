@@ -90,6 +90,27 @@ fn typed_key_bounds_preserve_numeric_comparison_sets() {
     assert!(key_predicate(DataType::Real, BinOp::Eq, &Value::Real(-0.0)).is_none());
 }
 
+#[test]
+fn an_inequality_bounds_no_keys_that_sort_in_another_order_than_their_values() {
+    let vector = Value::Vector(vec![1.0].into());
+    let array = Value::Array(vec![Value::Integer(1)].into());
+    for (data_type, bound) in [
+        (DataType::Vector { dim: 1 }, &vector),
+        (DataType::Array, &array),
+    ] {
+        for op in [BinOp::Lt, BinOp::LtEq, BinOp::Gt, BinOp::GtEq] {
+            assert!(
+                key_predicate(data_type, op, bound).is_none(),
+                "{data_type:?} {op:?}"
+            );
+        }
+    }
+    assert_eq!(
+        key_predicate(DataType::Vector { dim: 1 }, BinOp::Eq, &vector),
+        Some((BinOp::Eq, vector))
+    );
+}
+
 fn col(name: &str, dt: DataType, nullable: bool, pos: u16) -> ColumnDef {
     ColumnDef {
         name: name.into(),

@@ -1,6 +1,6 @@
 //! Query planner: chooses between seq scan, PK lookup, or index scan.
 
-use crate::encoding::encode_composite_key;
+use crate::encoding::{encode_composite_key, keys_sort_in_sql_order};
 use crate::eval::{
     bound_column_operand, collation_of, compile_collation, eval_expr, is_statement_constant,
     resolve_scoped_param, ColumnMap, EvalCtx,
@@ -16,6 +16,10 @@ pub(crate) fn key_predicate(
     op: BinOp,
     value: &Value,
 ) -> Option<(BinOp, Value)> {
+    // An inequality selects a range of keys only where keys sort as their values compare.
+    if is_range_op(op) && !keys_sort_in_sql_order(data_type, Collation::Binary) {
+        return None;
+    }
     match (data_type, value) {
         // Keys hold an interval's fields, alone or in an array, but SQL compares its
         // length with 30-day months ('1 month' = '30 days' < '31 days'), so no key
