@@ -2,7 +2,9 @@
 //! holds before them.
 
 use citadel::{Argon2Profile, Database, DatabaseBuilder};
-use citadel_sql::{Connection, Value};
+use citadel_sql::parser::parse_sql_expr;
+use citadel_sql::planner::{describe_plan, plan_select};
+use citadel_sql::{Connection, ReadBudget, Value};
 
 fn database() -> Database {
     DatabaseBuilder::new("")
@@ -124,5 +126,191 @@ fn an_index_range_with_an_upper_bound_gives_no_row_whose_column_is_null() {
             vec![vec![Value::Integer(found.len() as i64)]],
             "{condition}"
         );
+    }
+}
+
+/// Creates `items` with the ids 0 to 999 (`grp` is an id's hundreds digit, `val` its last
+/// two digits, `word` a text of `val`) and the indexes `indexes` name.
+fn items(conn: &Connection<'_>, indexes: &[&str]) {
+    conn.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, val INTEGER, \
+         word TEXT)",
+    )
+    .unwrap();
+    for index in indexes {
+        conn.execute(index).unwrap();
+    }
+    conn.execute("BEGIN").unwrap();
+    let insert = conn
+        .prepare("INSERT INTO items VALUES ($1, $2, $3, $4)")
+        .unwrap();
+    for id in 0..1_000 {
+        let val = id % 100;
+        let row = [
+            Value::Integer(id),
+            Value::Integer(id / 100),
+            Value::Integer(val),
+            Value::Text(format!("w{val:02}").into()),
+        ];
+        insert.execute(&row).unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+}
+
+/// What `SELECT id FROM items WHERE {condition}` answers and how many rows it reads: alone,
+/// in a read transaction and in a write transaction, each plain and prepared.
+fn item_reads(db: &Database, condition: &str) -> Vec<(Vec<Vec<Value>>, u64)> {
+    let sql = format!("SELECT id FROM items WHERE {condition}");
+    let mut reads = Vec::new();
+    for begin in [None, Some("BEGIN READ ONLY"), Some("BEGIN")] {
+        for prepared in [false, true] {
+            let conn = Connection::open(db).unwrap();
+            if let Some(begin) = begin {
+                conn.execute(begin).unwrap();
+            }
+            let statement = prepared.then(|| conn.prepare(&sql).unwrap());
+            let measurement = db.measure_scans();
+            let rows = match &statement {
+                Some(statement) => statement.query_collect(&[]).unwrap().rows,
+                None => conn.query(&sql).unwrap().rows,
+            };
+            reads.push((rows, measurement.rows_scanned()));
+            drop(measurement);
+            if begin.is_some() {
+                conn.execute("ROLLBACK").unwrap();
+            }
+        }
+    }
+    reads
+}
+
+/// How `items` is read under `condition`.
+fn item_plan(conn: &Connection<'_>, condition: &str) -> String {
+    let schema = conn.table_schema("items").unwrap();
+    let predicate = Some(parse_sql_expr(condition).unwrap());
+    describe_plan(&plan_select(&schema, &predicate), &schema)
+}
+
+#[test]
+fn a_between_plans_and_reads_as_its_two_comparisons() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    // An index that took the bounds of another column than its own would come first.
+    items(
+        &conn,
+        &[
+            "CREATE INDEX items_grp_id ON items (grp, id)",
+            "CREATE INDEX items_grp_val ON items (grp, val)",
+            "CREATE INDEX items_val ON items (val)",
+            "CREATE INDEX items_word ON items (word)",
+        ],
+    );
+    // A BETWEEN, the comparisons it stands for, and the plan of both.
+    for (between, comparisons, plan) in [
+        (
+            "val BETWEEN 30 AND 32",
+            "val >= 30 AND val <= 32",
+            "USING INDEX items_val (val >= ?, val <= ?)",
+        ),
+        (
+            "grp = 3 AND val BETWEEN 30 AND 32",
+            "grp = 3 AND val >= 30 AND val <= 32",
+            "USING INDEX items_grp_val (grp = ?, val >= ?, val <= ?)",
+        ),
+        (
+            "val BETWEEN 30 AND 32 AND word <> 'w31'",
+            "val >= 30 AND val <= 32 AND word <> 'w31'",
+            "USING INDEX items_val (val >= ?, val <= ?)",
+        ),
+        (
+            "val BETWEEN 30 AND 40 AND val BETWEEN 35 AND 50",
+            "val >= 30 AND val <= 40 AND val >= 35 AND val <= 50",
+            "USING INDEX items_val (val >= ?, val <= ?, val >= ?, val <= ?)",
+        ),
+        (
+            "val BETWEEN 5 AND 1",
+            "val >= 5 AND val <= 1",
+            "USING INDEX items_val (val >= ?, val <= ?)",
+        ),
+        (
+            "word BETWEEN 'w30' AND 'w32'",
+            "word >= 'w30' AND word <= 'w32'",
+            "USING INDEX items_word (word >= ?, word <= ?)",
+        ),
+        // Bounds on the key that an index of a group and the key narrows.
+        (
+            "grp = 3 AND id BETWEEN 310 AND 320",
+            "grp = 3 AND id >= 310 AND id <= 320",
+            "USING INDEX items_grp_id (grp = ?, id >= ?, id <= ?)",
+        ),
+        // The key alone, and a negated BETWEEN, which is no range.
+        (
+            "id BETWEEN 310 AND 320",
+            "id >= 310 AND id <= 320",
+            "USING PRIMARY KEY RANGE (id >= 310, id <= 320)",
+        ),
+        ("val NOT BETWEEN 1 AND 98", "val < 1 OR val > 98", ""),
+    ] {
+        assert_eq!(item_plan(&conn, between), plan, "{between}");
+        assert_eq!(item_plan(&conn, comparisons), plan, "{comparisons}");
+        assert_eq!(
+            item_reads(&db, between),
+            item_reads(&db, comparisons),
+            "{between}"
+        );
+    }
+}
+
+#[test]
+fn a_between_shows_a_partial_index_that_its_column_is_not_null() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    items(
+        &conn,
+        &["CREATE INDEX items_grp_set ON items (grp) WHERE val IS NOT NULL"],
+    );
+    conn.execute("UPDATE items SET val = NULL WHERE id = 331")
+        .unwrap();
+    for (condition, ids) in [
+        ("grp = 3 AND val BETWEEN 30 AND 32", [330, 332]),
+        ("grp = 3 AND val NOT BETWEEN 1 AND 98", [300, 399]),
+    ] {
+        assert_eq!(
+            item_plan(&conn, condition),
+            "USING INDEX items_grp_set (grp = ?)",
+            "{condition}"
+        );
+        let rows: Vec<Vec<Value>> = ids.iter().map(|&id| vec![Value::Integer(id)]).collect();
+        for (read, _) in item_reads(&db, condition) {
+            assert_eq!(read, rows, "{condition}");
+        }
+    }
+}
+
+#[test]
+fn a_count_over_a_between_is_answered_from_the_index_alone() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, val INTEGER, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX notes_val ON notes (val)")
+        .unwrap();
+    // Reading any of these rows would exceed the budget below.
+    for id in 1..=5 {
+        conn.execute_params(
+            "INSERT INTO notes VALUES ($1, $1, $2)",
+            &[Value::Integer(id), Value::Text("x".repeat(32_768).into())],
+        )
+        .unwrap();
+    }
+    for condition in ["val >= $1 AND val <= $2", "val BETWEEN $1 AND $2"] {
+        let counted = conn
+            .query_params_bounded(
+                &format!("SELECT COUNT(*) FROM notes WHERE {condition}"),
+                &[Value::Integer(2), Value::Integer(4)],
+                &ReadBudget::new(128, 128),
+            )
+            .unwrap();
+        assert_eq!(counted.rows, vec![vec![Value::Integer(3)]], "{condition}");
     }
 }

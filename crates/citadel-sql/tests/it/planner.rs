@@ -1056,7 +1056,7 @@ fn interval_keys_do_not_change_comparison_results() {
         ("v = INTERVAL '30 days'", indexed, &[1, 3, 4]),
         (
             "v BETWEEN INTERVAL '30 days' AND INTERVAL '1 month'",
-            "SeqScan",
+            indexed,
             &[1, 3, 4],
         ),
     ];

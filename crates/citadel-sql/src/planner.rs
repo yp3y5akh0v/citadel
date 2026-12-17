@@ -314,44 +314,23 @@ fn extract_simple_predicate(expr: &Expr, schema: &TableSchema) -> Option<SimpleP
     }
 }
 
-/// Decompose BETWEEN into two range predicates for planner use.
-fn flatten_between(expr: &Expr, schema: &TableSchema, out: &mut Vec<SimplePredicate>) {
-    match expr {
-        Expr::Between {
-            expr: col_expr,
-            low,
-            high,
-            negated: false,
-        } => {
-            if let (Some(name), Some(lo), Some(hi)) = (
-                resolve_column_name(col_expr),
-                resolve_literal(low),
-                resolve_literal(high),
-            ) {
-                if let Some(col_idx) = schema.column_index(name) {
-                    out.push(SimplePredicate {
-                        col_idx,
-                        op: BinOp::GtEq,
-                        value: lo,
-                    });
-                    out.push(SimplePredicate {
-                        col_idx,
-                        op: BinOp::LtEq,
-                        value: hi,
-                    });
-                }
-            }
-        }
-        Expr::BinaryOp {
-            left,
-            op: BinOp::And,
-            right,
-        } => {
-            flatten_between(left, schema, out);
-            flatten_between(right, schema, out);
-        }
-        _ => {}
-    }
+/// The two bounds a literal BETWEEN on a column stands for.
+fn between_bounds(expr: &Expr, schema: &TableSchema) -> Option<[SimplePredicate; 2]> {
+    let Expr::Between {
+        expr: column,
+        low,
+        high,
+        negated: false,
+    } = expr
+    else {
+        return None;
+    };
+    let col_idx = schema.column_index(resolve_column_name(column)?)?;
+    let bound = |op, value| SimplePredicate { col_idx, op, value };
+    Some([
+        bound(BinOp::GtEq, resolve_literal(low)?),
+        bound(BinOp::LtEq, resolve_literal(high)?),
+    ])
 }
 
 impl ScanPlan {
@@ -399,32 +378,27 @@ fn plan_select_inner(
         return plan;
     }
 
-    let mut range_preds: Vec<SimplePredicate> = simple
+    // Every bound the condition puts on a column: its range predicates, then the two each
+    // literal BETWEEN stands for.
+    let between: Vec<SimplePredicate> = predicates
         .iter()
-        .filter_map(|p| {
-            let p = p.as_ref()?;
-            if is_range_op(p.op) {
-                Some(SimplePredicate {
-                    col_idx: p.col_idx,
-                    op: p.op,
-                    value: p.value.clone(),
-                })
-            } else {
-                None
-            }
-        })
+        .filter_map(|conjunct| between_bounds(conjunct, schema))
+        .flatten()
         .collect();
-    flatten_between(where_expr, schema, &mut range_preds);
+    let range_preds: Vec<&SimplePredicate> = simple
+        .iter()
+        .flatten()
+        .filter(|p| is_range_op(p.op))
+        .chain(&between)
+        .collect();
 
     if let Some(plan) = try_pk_range_scan(
         schema,
         &range_preds,
         pk_range_full_cover(schema, &predicates, &simple),
     ) {
-        if let Some(narrower) = try_narrower_pk_index(schema, where_expr, &simple, &plan) {
-            return narrower;
-        }
-        return plan;
+        let narrower = try_narrower_pk_index(schema, where_expr, &simple, &range_preds, &plan);
+        return narrower.unwrap_or(plan);
     }
 
     if allow_inverted {
@@ -439,7 +413,7 @@ fn plan_select_inner(
         return plan;
     }
 
-    if let Some(plan) = try_best_index(schema, where_expr, &simple) {
+    if let Some(plan) = try_best_index(schema, where_expr, &simple, &range_preds) {
         return plan;
     }
 
@@ -614,7 +588,7 @@ fn collect_required(
 
 fn try_pk_range_scan(
     schema: &TableSchema,
-    range_preds: &[SimplePredicate],
+    range_preds: &[&SimplePredicate],
     full_cover: bool,
 ) -> Option<ScanPlan> {
     if schema.primary_key_columns.len() != 1 || !schema.primary_key_has_binary_collation() {
@@ -662,7 +636,15 @@ pub fn index_scan_full_cover(schema: &TableSchema, where_expr: &Expr, plan: &Sca
     let mut range_seen = 0usize;
     for c in flatten_and(where_expr) {
         let Some(p) = extract_simple_predicate(c, schema) else {
-            return false;
+            // A literal BETWEEN on the range column is two of the plan's bounds.
+            let Some([low, _]) = between_bounds(c, schema) else {
+                return false;
+            };
+            if range_col != Some(&(low.col_idx as u16)) {
+                return false;
+            }
+            range_seen += 2;
+            continue;
         };
         if p.value.is_null() {
             return false;
@@ -689,7 +671,7 @@ pub fn index_scan_full_cover(schema: &TableSchema, where_expr: &Expr, plan: &Sca
 fn key_bounds(
     schema: &TableSchema,
     column: usize,
-    range_preds: &[SimplePredicate],
+    range_preds: &[&SimplePredicate],
 ) -> Option<Vec<(BinOp, Value)>> {
     range_preds
         .iter()
@@ -708,10 +690,7 @@ fn bounds_column(
 ) -> bool {
     match simple {
         Some(p) => p.col_idx == column && is_range_op(p.op),
-        None => matches!(raw, Expr::Between { expr: col_expr, low, high, negated: false }
-            if resolve_column_name(col_expr).and_then(|n| schema.column_index(n)) == Some(column)
-                && resolve_literal(low).is_some()
-                && resolve_literal(high).is_some()),
+        None => between_bounds(raw, schema).is_some_and(|[low, _]| low.col_idx == column),
     }
 }
 
@@ -737,7 +716,7 @@ fn try_pk_prefix_scan(
     schema: &TableSchema,
     expressions: &[&Expr],
     predicates: &[Option<SimplePredicate>],
-    range_preds: &[SimplePredicate],
+    range_preds: &[&SimplePredicate],
 ) -> Option<(ScanPlan, bool)> {
     let mut prefix_values = Vec::new();
     for &column in &schema.primary_key_columns {
@@ -932,6 +911,7 @@ fn try_best_index(
     schema: &TableSchema,
     where_expr: &Expr,
     predicates: &[Option<SimplePredicate>],
+    range_preds: &[&SimplePredicate],
 ) -> Option<ScanPlan> {
     let mut best_score: Option<IndexScore> = None;
     let mut best_plan: Option<ScanPlan> = None;
@@ -941,7 +921,7 @@ fn try_best_index(
         if !partial_predicate_implied(idx, where_expr, &conjuncts) {
             continue;
         }
-        if let Some((score, plan)) = try_index_scan(schema, idx, predicates) {
+        if let Some((score, plan)) = try_index_scan(schema, idx, predicates, range_preds) {
             if best_score.is_none() || score > *best_score.as_ref().unwrap() {
                 best_score = Some(score);
                 best_plan = Some(plan);
@@ -967,6 +947,7 @@ fn try_narrower_pk_index(
     schema: &TableSchema,
     where_expr: &Expr,
     predicates: &[Option<SimplePredicate>],
+    range_preds: &[&SimplePredicate],
     primary: &ScanPlan,
 ) -> Option<ScanPlan> {
     let ScanPlan::PkRangeScan {
@@ -983,7 +964,7 @@ fn try_narrower_pk_index(
         if !partial_predicate_implied(index, where_expr, &conjuncts) {
             continue;
         }
-        let Some((score, plan)) = try_index_scan(schema, index, predicates) else {
+        let Some((score, plan)) = try_index_scan(schema, index, predicates, range_preds) else {
             continue;
         };
         let ScanPlan::IndexScan {
@@ -1235,7 +1216,7 @@ fn conjunct_proves_not_null(expr: &Expr, col: &str) -> bool {
             op: BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq,
             right,
         } => mentions(left) || mentions(right),
-        Expr::IsNotNull(inner) => mentions(inner),
+        Expr::IsNotNull(inner) | Expr::Between { expr: inner, .. } => mentions(inner),
         _ => false,
     }
 }
@@ -1259,6 +1240,7 @@ fn try_index_scan(
     schema: &TableSchema,
     idx: &IndexDef,
     predicates: &[Option<SimplePredicate>],
+    range_preds: &[&SimplePredicate],
 ) -> Option<(IndexScore, ScanPlan)> {
     let mut used = Vec::new();
     let mut equality_values: Vec<Value> = Vec::new();
@@ -1299,21 +1281,13 @@ fn try_index_scan(
             }
         }
         if !found_eq {
-            for (i, pred) in predicates.iter().enumerate() {
-                if used.contains(&i) {
-                    continue;
-                }
-                if let Some(sp) = pred {
-                    if sp.col_idx == col_idx as usize && is_range_op(sp.op) {
-                        range_conds.push(index_key_bound(
-                            schema.columns[col_idx as usize].data_type,
-                            coll,
-                            sp.op,
-                            &sp.value,
-                        )?);
-                        used.push(i);
-                    }
-                }
+            for bound in range_preds.iter().filter(|p| p.col_idx == col_idx as usize) {
+                range_conds.push(index_key_bound(
+                    schema.columns[col_idx as usize].data_type,
+                    coll,
+                    bound.op,
+                    &bound.value,
+                )?);
             }
             break;
         }

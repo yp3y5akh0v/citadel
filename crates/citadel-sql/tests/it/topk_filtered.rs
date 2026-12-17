@@ -202,6 +202,7 @@ fn filtered_topk_preserves_index_and_primary_key_range_plans() {
         .unwrap();
     for (predicate, expected_plan) in [
         ("bucket = 2", "USING INDEX by_bucket"),
+        ("bucket BETWEEN 1 AND 3", "USING INDEX by_bucket"),
         ("id >= 3", "USING PRIMARY KEY RANGE"),
         ("id >= 3 AND id <= 30", "USING PRIMARY KEY RANGE"),
         ("id BETWEEN 3 AND 30", "USING PRIMARY KEY RANGE"),
@@ -222,10 +223,11 @@ fn filtered_topk_preserves_index_and_primary_key_range_plans() {
             );
         });
     }
+    // A condition the index gives no range for is still read as a top-k scan.
     in_transactions(&conn, || {
         assert_ordering(
             &conn,
-            "bucket BETWEEN 1 AND 3",
+            "bucket NOT BETWEEN 1 AND 3",
             "score DESC NULLS LAST",
             "score + 0 DESC NULLS LAST",
             true,
