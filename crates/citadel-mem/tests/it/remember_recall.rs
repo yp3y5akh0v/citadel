@@ -185,21 +185,18 @@ fn remember_batch_inserts_all_with_unique_ids() {
     );
 }
 
-/// Reopening re-attaches every region from one grouped MAX snapshot; later
-/// writes and recall must see both old and new atoms in each region.
-#[test]
-fn reattach_multi_region_reopen_recalls_and_extends() {
+/// An engine on a reopened database whose encrypted regions `alpha` and `beta`, of three
+/// atoms and of one, are attached again.
+fn reattached_regions() -> (tempfile::TempDir, MemoryEngine) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("m.db");
-    let db = Arc::new(
+    let builder = || {
         DatabaseBuilder::new(&path)
             .passphrase(b"test-passphrase")
             .argon2_profile(Argon2Profile::Iot)
             .enable_region_keys(true)
-            .create()
-            .unwrap(),
-    );
-    let eng = MemoryEngine::open(db).unwrap();
+    };
+    let eng = MemoryEngine::open(Arc::new(builder().create().unwrap())).unwrap();
     for (name, n) in [("alpha", 3usize), ("beta", 1)] {
         eng.create_encrypted_region(name, Arc::new(MockEmbedder::new(64)))
             .unwrap();
@@ -210,23 +207,19 @@ fn reattach_multi_region_reopen_recalls_and_extends() {
     }
     drop(eng);
 
-    let db = Arc::new(
-        DatabaseBuilder::new(&path)
-            .passphrase(b"test-passphrase")
-            .argon2_profile(Argon2Profile::Iot)
-            .enable_region_keys(true)
-            .open()
-            .unwrap(),
-    );
-    let eng = MemoryEngine::open(db).unwrap();
-    // Second attach is served by the snapshot built on the first.
-    eng.create_encrypted_region("alpha", Arc::new(MockEmbedder::new(64)))
-        .unwrap();
-    eng.create_encrypted_region("beta", Arc::new(MockEmbedder::new(64)))
-        .unwrap();
+    let eng = MemoryEngine::open(Arc::new(builder().open().unwrap())).unwrap();
+    for name in ["alpha", "beta"] {
+        eng.create_encrypted_region(name, Arc::new(MockEmbedder::new(64)))
+            .unwrap();
+    }
+    (dir, eng)
+}
 
-    // A write after reattach must extend, not shadow: recall sees old + new
-    // atoms, proving init_max seeded correctly from the snapshot.
+/// A write after a reattach must extend, not shadow: recall sees the old atoms and the
+/// new one in its region, and the other region's own.
+#[test]
+fn reattach_multi_region_reopen_recalls_and_extends() {
+    let (_dir, eng) = reattached_regions();
     eng.remember("alpha", AtomInput::new("turn", "alpha note new"))
         .unwrap();
     let alpha = eng
@@ -237,4 +230,19 @@ fn reattach_multi_region_reopen_recalls_and_extends() {
         .recall("beta", RecallQuery::by_text("beta note", 10))
         .unwrap();
     assert_eq!(beta.len(), 1, "persisted atom recalled after reattach");
+}
+
+/// So does a write that follows the region's first recall, which has indexed the old atoms.
+#[test]
+fn reattached_region_recalls_an_atom_stored_after_its_first_recall() {
+    let (_dir, eng) = reattached_regions();
+    let recalled = || {
+        eng.recall("alpha", RecallQuery::by_text("alpha note", 10))
+            .unwrap()
+            .len()
+    };
+    assert_eq!(recalled(), 3);
+    eng.remember("alpha", AtomInput::new("turn", "alpha note new"))
+        .unwrap();
+    assert_eq!(recalled(), 4);
 }

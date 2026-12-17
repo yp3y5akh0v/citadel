@@ -190,3 +190,52 @@ fn attach_never_creates_and_rejects_mismatched_embedders() {
     eng.attach_existing_region("plain", Arc::new(MockEmbedder::new(8)))
         .unwrap();
 }
+
+/// How many rows each way of attaching an existing region reads, in a process that has
+/// attached nothing yet, when a plaintext and an encrypted region hold `atoms` atoms each.
+fn rows_read_by_attaching(atoms: usize) -> [u64; 4] {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let eng = MemoryEngine::open(create_db(dir.path())).unwrap();
+        eng.create_region("plain", Arc::new(MockEmbedder::new(8)))
+            .unwrap();
+        eng.create_encrypted_region("vault", Arc::new(MockEmbedder::new(8)))
+            .unwrap();
+        for region in ["plain", "vault"] {
+            let facts = (0..atoms)
+                .map(|i| AtomInput::new("fact", format!("{region} {i}")))
+                .collect();
+            eng.remember_batch(region, facts).unwrap();
+        }
+    }
+    let attaches: [&dyn Fn(&MemoryEngine); 4] = [
+        &|eng| {
+            eng.attach_existing_region("plain", Arc::new(MockEmbedder::new(8)))
+                .unwrap();
+        },
+        &|eng| {
+            eng.attach_existing_region("vault", Arc::new(MockEmbedder::new(8)))
+                .unwrap();
+        },
+        &|eng| {
+            eng.create_region("plain", Arc::new(MockEmbedder::new(8)))
+                .unwrap();
+        },
+        &|eng| {
+            eng.create_encrypted_region("vault", Arc::new(MockEmbedder::new(8)))
+                .unwrap();
+        },
+    ];
+    attaches.map(|attach| {
+        let db = reopen_db(dir.path());
+        let eng = MemoryEngine::open(Arc::clone(&db)).unwrap();
+        let measured = db.measure_scans();
+        attach(&eng);
+        measured.rows_scanned()
+    })
+}
+
+#[test]
+fn attaching_a_region_reads_no_more_rows_as_the_region_grows() {
+    assert_eq!(rows_read_by_attaching(64), rows_read_by_attaching(512));
+}

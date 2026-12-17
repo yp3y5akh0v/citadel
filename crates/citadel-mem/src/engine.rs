@@ -288,8 +288,10 @@ struct RegionState {
     identity_mac: Option<Arc<IdentityMacKey>>,
     /// Lazy in-RAM ANN index over decrypted vectors for sealed recall.
     ann: Arc<RwLock<Option<SealedAnn>>>,
-    /// Highest atom id; sealed recall reads it to detect post-snapshot inserts
-    /// without a per-call `MAX(id)` scan.
+    /// The highest atom id this engine has stored since it attached the region.
+    /// Sealed recall ranks the atoms past its index's snapshot up to this id
+    /// exactly, with no `MAX(id)` scan per call. An index is built from every
+    /// atom there is, so nothing stored before the attach lies past one.
     max_id: Arc<AtomicI64>,
 }
 
@@ -638,19 +640,11 @@ pub struct MemoryEngine {
     /// = linear fusion). Snapshotted before the callback so the guard is not
     /// held across a re-entrant reranker.
     reranker: RwLock<Option<(Arc<dyn Reranker>, RerankStrategy)>>,
-    /// Per-table `region_id -> MAX(id)` re-attach snapshot, tagged with the
-    /// commit generation (any commit invalidates it): one grouped scan for R
-    /// regions instead of R full scans.
-    attach_max: Mutex<FxHashMap<String, AttachMaxSnapshot>>,
     /// In-process read tracking feeding the `Lru`/`Stale` eviction policies.
     /// Reads stay write-free, so this is engine-lifetime state layered over the
     /// persisted insert-time floor.
     access_stats: Mutex<FxHashMap<RegionId, RegionAccessStats>>,
 }
-
-/// Re-attach `MAX(id)` snapshot for one atoms table: `(commit generation at
-/// scan, region_id -> MAX(id))`.
-type AttachMaxSnapshot = (u64, FxHashMap<RegionId, i64>);
 
 /// One region's in-process read hits: `atom -> (last access micros, count)`.
 type RegionAccessStats = FxHashMap<AtomId, (i64, u32)>;
@@ -1800,7 +1794,6 @@ impl MemoryEngine {
             _region_invalidator: region_invalidator,
             _atom_invalidator: atom_invalidator,
             reranker: RwLock::new(None),
-            attach_max: Mutex::new(FxHashMap::default()),
             access_stats: Mutex::new(FxHashMap::default()),
         };
         if engine.db.region_keys_enabled() && engine.db.region_store_path().exists() {
@@ -2413,8 +2406,7 @@ impl MemoryEngine {
         let _kl = self.db.key_lifecycle_lock();
         check_cancel(cancel)?;
         let conn = Connection::open(&self.db)?;
-        // A fresh region has no atoms; only a re-attach needs the MAX(id) scan.
-        let (id, keys, init_max) = match self.load_region_row(&conn, &key)? {
+        let (id, keys) = match self.load_region_row(&conn, &key)? {
             Some(existing) => {
                 // Refused rather than served: a marked region holds vectors from
                 // two models at once, so recall would rank across vector spaces
@@ -2453,23 +2445,18 @@ impl MemoryEngine {
                 } else {
                     None
                 };
-                let table = atoms_table(dim, metric, keys.is_some());
-                let max = self.reattach_max_id(&conn, &table, existing.id, cancel)?;
                 check_cancel(cancel)?;
-                (existing.id, keys, max)
+                (existing.id, keys)
             }
             None if encrypted => {
                 check_cancel(cancel)?;
-                let (id, keys) =
-                    self.insert_encrypted_region(&conn, &key, dim, metric, &model_id, &_kl)?;
-                (id, keys, 0)
+                self.insert_encrypted_region(&conn, &key, dim, metric, &model_id, &_kl)?
             }
             None => {
                 check_cancel(cancel)?;
                 (
                     self.insert_region(&conn, &key, dim, metric, &model_id)?,
                     None,
-                    0,
                 )
             }
         };
@@ -2489,7 +2476,7 @@ impl MemoryEngine {
                 atom_wrap,
                 identity_mac,
                 ann: Arc::new(RwLock::new(None)),
-                max_id: Arc::new(AtomicI64::new(init_max)),
+                max_id: Arc::new(AtomicI64::new(0)),
             },
         );
         if let Some(state) = replaced {
@@ -2595,8 +2582,6 @@ impl MemoryEngine {
         } else {
             (None, None)
         };
-        let table = atoms_table(dim, metric, atom_wrap.is_some());
-        let init_max = self.reattach_max_id(&conn, &table, existing.id, cancel)?;
         check_cancel(cancel)?;
         let replaced = self.regions.lock().unwrap().insert(
             key,
@@ -2609,7 +2594,7 @@ impl MemoryEngine {
                 atom_wrap,
                 identity_mac,
                 ann: Arc::new(RwLock::new(None)),
-                max_id: Arc::new(AtomicI64::new(init_max)),
+                max_id: Arc::new(AtomicI64::new(0)),
             },
         );
         if let Some(state) = replaced {
@@ -8899,42 +8884,6 @@ impl MemoryEngine {
 /// Encrypted-region paths: sealed writes, decrypt-then-rank reads, and key
 /// lifecycle.
 impl MemoryEngine {
-    /// `MAX(id)` per region from one `GROUP BY region_id` scan (a per-region
-    /// full scan was O(R x table)); tagged with the commit generation, so a hit
-    /// is never stale.
-    fn reattach_max_id(
-        &self,
-        conn: &Connection<'_>,
-        table: &str,
-        region_id: RegionId,
-        cancel: Option<&citadel_core::CancelToken>,
-    ) -> Result<i64> {
-        let generation = self.db.manager().commit_generation();
-        if let Some((tagged, snap)) = self.attach_max.lock().unwrap().get(table) {
-            if *tagged == generation {
-                return Ok(snap.get(&region_id).copied().unwrap_or(0));
-            }
-        }
-        let mut snap = FxHashMap::default();
-        if conn.table_schema(table).is_some() {
-            let qr = conn.query_params(
-                &format!("SELECT region_id, MAX(id) FROM {table} GROUP BY region_id"),
-                &[],
-            )?;
-            for row in &qr.rows {
-                check_cancel(cancel)?;
-                snap.insert(as_int(&row[0])?, as_int(&row[1])?);
-            }
-        }
-        check_cancel(cancel)?;
-        let max = snap.get(&region_id).copied().unwrap_or(0);
-        self.attach_max
-            .lock()
-            .unwrap()
-            .insert(table.to_string(), (generation, snap));
-        Ok(max)
-    }
-
     /// Attach an existing encrypted region: read its live slot, unwrap the RCK,
     /// derive the atom-wrap key. `RegionForgotten` if the slot was tombstoned
     /// or its generation moved.
