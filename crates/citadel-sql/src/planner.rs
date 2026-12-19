@@ -420,47 +420,68 @@ fn plan_select_inner(
     pk_prefix.map_or(ScanPlan::SeqScan, |(plan, _)| plan)
 }
 
+/// The source column and the tokenizer used by the document on the left of `@@`.
+/// A stored TSVECTOR already contains its lexemes. The query on the right can
+/// use a different configuration and says nothing about how to read the text.
+fn fts_document(schema: &TableSchema, expr: &Expr) -> Option<(u16, Option<u8>)> {
+    use crate::fts::TokenizerKind;
+    let (column, tokenizer) = match expr {
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+            filter: None,
+        } if name.eq_ignore_ascii_case("to_tsvector") => match args.as_slice() {
+            [column] => (column, Some(TokenizerKind::English)),
+            [config, column] => {
+                let Value::Text(name) = resolve_literal(config)? else {
+                    return None;
+                };
+                (column, Some(TokenizerKind::from_name(&name).ok()?))
+            }
+            _ => return None,
+        },
+        _ => (expr, None),
+    };
+    let pos = schema.column_index(resolve_column_name(column)?)?;
+    let config = match schema.columns[pos].data_type {
+        DataType::Text => Some(tokenizer.unwrap_or(TokenizerKind::English).as_config_id()),
+        DataType::TsVector if tokenizer.is_none() => None,
+        _ => return None,
+    };
+    Some((pos as u16, config))
+}
+
 fn try_inverted_scan(schema: &TableSchema, where_expr: &Expr) -> Option<ScanPlan> {
-    use crate::parser::BinOp as B;
-    let (col_idx, rhs_val, op) = match where_expr {
-        Expr::BinaryOp {
-            left,
-            op: B::JsonContains,
-            right,
-        } => {
-            let name = resolve_column_name(left)?;
-            let col_idx = schema.column_index(name)? as u16;
-            let rhs = resolve_literal(right)?;
-            (col_idx, rhs, B::JsonContains)
-        }
-        Expr::BinaryOp {
-            left,
-            op: B::JsonPathMatch,
-            right,
-        } => {
-            let name = resolve_column_name(left)?;
-            let col_idx = schema.column_index(name)? as u16;
-            let rhs = resolve_literal(right)?;
-            (col_idx, rhs, B::JsonPathMatch)
-        }
+    let Expr::BinaryOp { left, op, right } = where_expr else {
+        return None;
+    };
+    let (col_idx, config) = match op {
+        BinOp::JsonContains => (
+            schema.column_index(resolve_column_name(left)?)? as u16,
+            None,
+        ),
+        BinOp::JsonPathMatch => fts_document(schema, left)?,
         _ => return None,
     };
-    let idx = schema.indices.iter().find(|i| {
-        matches!(i.kind, IndexKind::Inverted(_))
-            && i.column_positions_iter()
-                .next()
-                .is_some_and(|c| c == col_idx)
-            && i.predicate_expr.is_none()
+    let rhs_val = resolve_literal(right)?;
+    let (idx, kind) = schema.indices.iter().find_map(|idx| {
+        let IndexKind::Inverted(kind) = idx.kind else {
+            return None;
+        };
+        if idx.predicate_expr.is_some() || idx.column_positions_iter().next() != Some(col_idx) {
+            return None;
+        }
+        match (kind, op) {
+            (InvertedKind::Gin(_), BinOp::JsonContains) => Some((idx, kind)),
+            (InvertedKind::Fts { config_id }, BinOp::JsonPathMatch)
+                if config.is_none_or(|id| id == config_id) =>
+            {
+                Some((idx, kind))
+            }
+            _ => None,
+        }
     })?;
-    let kind = match idx.kind {
-        IndexKind::Inverted(k) => k,
-        _ => return None,
-    };
-    match (kind, op) {
-        (InvertedKind::Gin(_), B::JsonContains) => {}
-        (InvertedKind::Fts { .. }, B::JsonPathMatch) => {}
-        _ => return None,
-    }
     let probe_entries = extract_inverted_probe(&rhs_val, kind)?;
     if probe_entries.is_empty() {
         return None;

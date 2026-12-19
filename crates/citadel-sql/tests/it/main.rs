@@ -60,6 +60,7 @@ mod fk_actions;
 mod fk_cascade;
 mod fk_index;
 mod fts;
+mod fts_index_configs;
 mod fts_inverted;
 mod fts_query;
 mod fts_ranking;
