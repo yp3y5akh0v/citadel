@@ -61,10 +61,10 @@ impl Studio {
             .as_ref()
             .expect("Studio renders the vector canvas with wgpu and has no path without it");
         self.state.renderer = crate::gpu::status_items(&render.adapter.get_info());
-        let vector_rendering = crate::cloud::install(render);
+        self.state.vector_renderer = crate::cloud::install(render);
         self.state
             .renderer
-            .push(vector_rendering.status().to_owned());
+            .push(self.state.vector_renderer.backend().status().to_owned());
     }
 }
 

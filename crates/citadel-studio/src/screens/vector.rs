@@ -117,14 +117,7 @@ pub fn pane(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
     );
     let plot = projection_rect(canvas, (!present.is_empty()).then_some(legend.bottom()));
 
-    crate::cloud::paint(
-        ui.painter(),
-        canvas,
-        plot,
-        state,
-        &column.qualified(),
-        &column.points,
-    );
+    crate::cloud::paint(ui.painter(), canvas, plot, state, &column.points);
     paint_dimension_axes(ui.painter(), plot, p);
     if let Some(point) = state.selected_point.and_then(|i| points.get(i)) {
         marker(ui.painter(), plot, state, point);

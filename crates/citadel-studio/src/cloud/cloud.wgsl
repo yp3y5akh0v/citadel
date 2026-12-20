@@ -19,10 +19,11 @@ struct Point {
     unused: u32,
 }
 
-struct Bin {
-    coverage: atomic<u32>,
-    states: atomic<u32>,
-}
+// A bin is one word. The six high bits are evidence flags. The remaining
+// 26 bits hold fixed-point coverage. The host bounds the total point count
+// so even coincident centres cannot carry into a flag bit.
+const STATE_SHIFT: u32 = 32u - CLASSES;
+const COVERAGE_MASK: u32 = (1u << STATE_SHIFT) - 1u;
 
 struct Uniforms {
     colours: array<vec4<f32>, 6>,
@@ -38,7 +39,7 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<storage, read> points: array<Point>;
-@group(0) @binding(2) var<storage, read_write> bins: array<Bin>;
+@group(0) @binding(2) var<storage, read_write> bins: array<atomic<u32>>;
 
 fn origin() -> vec2<f32> { return u.viewport.xy; }
 fn extent() -> vec2<f32> { return u.viewport.zw; }
@@ -82,15 +83,15 @@ fn bin_points(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
             // Fixed-point coverage keeps atomic accumulation deterministic while retaining
-            // the point's fractional-pixel center. Squaring gives a bright core and soft halo.
+            // the point's fractional-pixel center. Smooth the edge without a hard pixel rim.
             let kernel = 1.0 - distance_sq / support_sq;
-            let weight = u32(kernel * kernel * COVERAGE_SCALE + 0.5);
+            let weight = u32(smoothstep(0.0, 1.0, kernel) * COVERAGE_SCALE + 0.5);
             if weight == 0u {
                 continue;
             }
             let idx = u32(pixel.y) * u.grid.y + u32(pixel.x);
-            atomicAdd(&bins[idx].coverage, weight);
-            atomicOr(&bins[idx].states, 1u << points[i].state);
+            atomicAdd(&bins[idx], weight);
+            atomicOr(&bins[idx], 1u << (STATE_SHIFT + points[i].state));
         }
     }
 }
@@ -137,16 +138,17 @@ fn fs_cloud(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         discard;
     }
     let idx = y * u.grid.y + x;
-    let coverage = atomicLoad(&bins[idx].coverage);
+    let packed = atomicLoad(&bins[idx]);
+    let coverage = packed & COVERAGE_MASK;
     if coverage == 0u {
         discard;
     }
-    let state = worst(atomicLoad(&bins[idx].states));
+    let state = worst(packed >> STATE_SHIFT);
 
     // One unit of fixed-point coverage is one point at the center of its kernel. Overlap
     // still deepens monotonically without changing semantic colour.
     let density = f32(coverage) / COVERAGE_SCALE;
-    var alpha = 1.0 - exp(-density * u.camera.w);
+    let alpha = 1.0 - exp(-density * u.camera.w);
     var rgb = u.colours[state].rgb;
     if SRGB_TARGET {
         rgb = linear_from_gamma(rgb);

@@ -11,7 +11,19 @@ pub const CLASSES: usize = 6;
 const SEVERITY: [u32; CLASSES] = [3, 4, 2, 1, 5, 0];
 
 /// Density curve: a lone point is legible while overlap still reads as depth.
-const DENSITY: f32 = 1.7;
+const DENSITY: f32 = 1.45;
+
+/// The two renderers share the ink. Plain SQL points use a distinct blue
+/// so density never implies verified or unverified memory.
+pub(super) fn ink(ev: crate::theme::Evidence, p: &Palette) -> egui::Color32 {
+    ev.colour(p).unwrap_or_else(|| {
+        if p.is_light() {
+            egui::Color32::from_rgb(11, 111, 142)
+        } else {
+            egui::Color32::from_rgb(95, 209, 236)
+        }
+    })
+}
 
 /// Aim to cover a small, stable fraction of the canvas. Sparse samples get larger
 /// marks while dense samples avoid becoming a solid field.
@@ -54,7 +66,7 @@ pub fn packed_severity() -> u32 {
 ///
 /// Four vec4s keep the host layout aligned with WGSL without padding members.
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Uniforms {
     /// One RGBA per evidence class, indexed by `class_of`.
     colours: [[f32; 4]; CLASSES],
@@ -77,13 +89,14 @@ impl Uniforms {
         palette: &Palette,
         points: u32,
     ) -> Self {
+        // Match egui's physical viewport rounding at fractional display scales.
         let origin = [
-            canvas.min.x * pixels_per_point,
-            canvas.min.y * pixels_per_point,
+            (canvas.min.x * pixels_per_point).round(),
+            (canvas.min.y * pixels_per_point).round(),
         ];
         let size = [
-            (canvas.width() * pixels_per_point).max(1.0),
-            (canvas.height() * pixels_per_point).max(1.0),
+            ((canvas.max.x * pixels_per_point).round() - origin[0]).max(1.0),
+            ((canvas.max.y * pixels_per_point).round() - origin[1]).max(1.0),
         ];
         let plot = [
             plot.min.x * pixels_per_point,
@@ -93,9 +106,7 @@ impl Uniforms {
         ];
         let mut colours = [[0.0; 4]; CLASSES];
         for ev in crate::rail::ALL {
-            // A vector with no per-row proof is neutral, not faint. `text2` keeps these
-            // points readable without assigning them an evidence colour.
-            let c = ev.colour(palette).unwrap_or(palette.text2);
+            let c = ink(ev, palette);
             colours[class_of(ev) as usize] = [
                 f32::from(c.r()) / 255.0,
                 f32::from(c.g()) / 255.0,

@@ -4858,3 +4858,44 @@ fn a_failed_check_hides_the_payload_in_both_grids_copy_and_find() {
     assert_eq!(find.text, contents);
     assert!(find.hits.is_empty());
 }
+
+#[test]
+fn overlapping_samples_respect_evidence_on_both_renderers_and_refresh_in_place() {
+    use citadel_studio::model::{Projected, VectorColumn};
+    let mut d = workspace(|s| {
+        citadel_studio::state::apply(
+            s,
+            Action::OpenDoc(Doc::Vector("documents.embedding".into())),
+        );
+    });
+    let renderer = d.state().vector_renderer;
+    println!("vector renderer {:?} {:?}", renderer, d.state().renderer);
+    for backend in [renderer, Default::default()] {
+        for warning in [true, false] {
+            d.with_state(|s| {
+                s.vector_renderer = backend;
+                let mut points = vec![
+                    Projected {
+                        x: 0.5,
+                        y: 0.5,
+                        evidence: Evidence::Verified
+                    };
+                    512
+                ];
+                if warning {
+                    points[0].evidence = Evidence::Tampered;
+                }
+                s.vault.as_mut().unwrap().vectors[0] =
+                    VectorColumn::new("documents", "embedding", 2, points.len() as u64, points);
+            });
+            let centre = d.rect_of(egui::Id::new("vector_canvas")).center();
+            let image = d.harness.render().expect("render overlapping points");
+            let pixel = image.get_pixel(centre.x.floor() as u32, centre.y.floor() as u32);
+            let gap = i16::from(pixel[0]) - i16::from(pixel[1]);
+            assert!(
+                if warning { gap > 25 } else { gap < -25 },
+                "wrong colour {pixel:?} for tampered={warning} on {backend:?}"
+            );
+        }
+    }
+}

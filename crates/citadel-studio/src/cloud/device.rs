@@ -3,29 +3,11 @@
 use super::params::{packed_severity, GpuPoint, Uniforms};
 use eframe::egui_wgpu::{wgpu, RenderState};
 
-/// A projected column within one vault snapshot. The revision prevents reuse across
-/// refreshed snapshots and different vaults with the same qualified column name.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct UploadKey {
-    revision: u64,
-    column: String,
-}
+use crate::model::Projected;
+use std::sync::{Arc, Weak};
 
-impl UploadKey {
-    pub(super) fn new(revision: u64, column: &str) -> Self {
-        Self {
-            revision,
-            column: column.to_owned(),
-        }
-    }
-}
-
-fn needs_upload(uploaded: Option<&UploadKey>, next: &UploadKey) -> bool {
-    uploaded != Some(next)
-}
-
-/// Per-pixel weighted coverage plus an evidence-state bitset.
-const BIN_BYTES: u64 = 8;
+/// One packed coverage and status word per physical pixel.
+pub(super) const BIN_BYTES: u64 = 4;
 pub const WORKGROUP: u32 = 256;
 
 pub fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
@@ -47,8 +29,10 @@ pub struct Resources {
     points: wgpu::Buffer,
     bins: wgpu::Buffer,
     bind: wgpu::BindGroup,
-    /// The snapshot and column currently uploaded.
-    uploaded: Option<UploadKey>,
+    /// Identity of the immutable sample. A new projection of the same
+    /// column also requires an upload. Do not keep the old sample alive.
+    uploaded: Weak<Vec<Projected>>,
+    previous: Option<Uniforms>,
     point_capacity: u64,
     bin_capacity: u64,
 }
@@ -145,7 +129,8 @@ impl Resources {
             points,
             bins,
             bind,
-            uploaded: None,
+            uploaded: Weak::new(),
+            previous: None,
             point_capacity,
             bin_capacity: BIN_BYTES,
         }
@@ -165,7 +150,7 @@ impl Resources {
         if points > self.point_capacity {
             self.point_capacity = points.next_power_of_two();
             self.points = storage(device, "cloud points", self.point_capacity);
-            self.uploaded = None;
+            self.uploaded = Weak::new();
         }
         if bins > self.bin_capacity {
             self.bin_capacity = bins.next_power_of_two();
@@ -180,27 +165,32 @@ impl Resources {
         );
     }
 
-    /// Uploads changed points and this frame's uniforms, returning the used bin bytes.
+    /// A static projection can reuse the previous frame's coverage buffer.
+    /// Return the byte count to clear only when a new binning pass is needed.
     pub fn upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        key: &UploadKey,
-        points: &[crate::model::Projected],
+        points: &Arc<Vec<Projected>>,
         uniforms: &Uniforms,
-    ) -> u64 {
+    ) -> Option<u64> {
+        let sample = Arc::downgrade(points);
+        if self.uploaded.ptr_eq(&sample) && self.previous.as_ref() == Some(uniforms) {
+            return None;
+        }
         let (bin_w, bin_h) = uniforms.bins();
         let bins_bytes = u64::from(bin_w) * u64::from(bin_h) * BIN_BYTES;
-        let points_bytes = (points.len().max(1) * std::mem::size_of::<GpuPoint>()) as u64;
+        let points_bytes = point_bytes(points.len());
         self.fit(device, points_bytes, bins_bytes);
 
-        if needs_upload(self.uploaded.as_ref(), key) {
+        if !self.uploaded.ptr_eq(&sample) {
             let staged: Vec<GpuPoint> = points.iter().map(GpuPoint::from).collect();
             queue.write_buffer(&self.points, 0, bytemuck::cast_slice(&staged));
-            self.uploaded = Some(key.clone());
+            self.uploaded = sample;
         }
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(uniforms));
-        bins_bytes
+        self.previous = Some(*uniforms);
+        Some(bins_bytes)
     }
 
     pub fn clear_bins(&self, encoder: &mut wgpu::CommandEncoder, bytes: u64) {
@@ -259,26 +249,6 @@ fn bind_group(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{needs_upload, UploadKey};
-
-    #[test]
-    fn upload_identity_changes_with_the_snapshot_revision() {
-        let uploaded = UploadKey::new(7, "notes.embedding");
-
-        assert!(!needs_upload(
-            Some(&uploaded),
-            &UploadKey::new(7, "notes.embedding")
-        ));
-        assert!(needs_upload(
-            Some(&uploaded),
-            &UploadKey::new(8, "notes.embedding")
-        ));
-        assert!(needs_upload(
-            Some(&uploaded),
-            &UploadKey::new(7, "notes.summary_embedding")
-        ));
-        assert!(needs_upload(None, &uploaded));
-    }
+pub(super) fn point_bytes(count: usize) -> u64 {
+    count.max(1) as u64 * std::mem::size_of::<GpuPoint>() as u64
 }

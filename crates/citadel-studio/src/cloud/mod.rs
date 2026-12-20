@@ -13,22 +13,48 @@ use device::Resources;
 use eframe::egui_wgpu::{self, wgpu, RenderState};
 use egui::{Painter, Rect};
 use params::Uniforms;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-static COMPUTE_RENDERING: AtomicBool = AtomicBool::new(false);
+/// Bound to the device of this window. Another window may have no compute
+/// pipeline or smaller limits. Default is the portable fallback.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Renderer {
+    max_binding: u64,
+    max_groups: u32,
+}
 
-/// Current vector renderer. CPU is the safe default before GPU resources are installed.
-pub fn availability() -> crate::gpu::VectorRendering {
-    if COMPUTE_RENDERING.load(Ordering::Relaxed) {
-        crate::gpu::VectorRendering::Compute
-    } else {
-        crate::gpu::VectorRendering::Cpu
+impl Renderer {
+    pub fn backend(self) -> crate::gpu::VectorRendering {
+        if self.max_groups == 0 {
+            crate::gpu::VectorRendering::Cpu
+        } else {
+            crate::gpu::VectorRendering::Compute
+        }
+    }
+
+    fn accepts(self, bins: (u32, u32), count: usize) -> bool {
+        // Even if all points coincide, each contributes at most 256 units.
+        const LIMIT: usize = ((1 << (32 - params::CLASSES)) - 1) / 256;
+        if count == 0
+            || count > LIMIT
+            || count.div_ceil(device::WORKGROUP as usize) > self.max_groups as usize
+        {
+            return false;
+        }
+        let bytes = u64::from(bins.0)
+            .saturating_mul(u64::from(bins.1))
+            .saturating_mul(device::BIN_BYTES);
+        // Resource growth rounds up. Checking the unrounded size alone can
+        // put an otherwise legal canvas over the device's binding limit.
+        bytes
+            .max(device::point_bytes(count))
+            .checked_next_power_of_two()
+            .is_some_and(|n| n <= self.max_binding)
     }
 }
 
 /// Installs pipelines through the shared application/test wiring path.
-pub fn install(render_state: &RenderState) -> crate::gpu::VectorRendering {
+pub fn install(render_state: &RenderState) -> Renderer {
     let rendering = crate::gpu::vector_rendering(&render_state.adapter, &render_state.device);
     if rendering == crate::gpu::VectorRendering::Compute {
         render_state
@@ -36,11 +62,16 @@ pub fn install(render_state: &RenderState) -> crate::gpu::VectorRendering {
             .write()
             .callback_resources
             .insert(Resources::new(render_state));
-        COMPUTE_RENDERING.store(true, Ordering::Relaxed);
+        let limits = render_state.device.limits();
+        Renderer {
+            max_binding: limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size),
+            max_groups: limits.max_compute_workgroups_per_dimension,
+        }
     } else {
-        COMPUTE_RENDERING.store(false, Ordering::Relaxed);
+        Renderer::default()
     }
-    rendering
 }
 
 /// Queues every sampled point for GPU rendering.
@@ -49,22 +80,28 @@ pub fn paint(
     canvas: Rect,
     plot: Rect,
     state: &State,
-    key: &str,
     points: &Arc<Vec<Projected>>,
 ) {
-    if availability() == crate::gpu::VectorRendering::Cpu {
+    if points.is_empty() {
+        return;
+    }
+    let uniforms = Uniforms::new(
+        canvas,
+        plot,
+        painter.ctx().pixels_per_point(),
+        state.camera,
+        &state.palette,
+        points.len() as u32,
+    );
+    if !state.vector_renderer.accepts(uniforms.bins(), points.len()) {
         paint_cpu(painter, canvas, plot, state, points);
         return;
     }
     painter.add(egui_wgpu::Callback::new_paint_callback(
         canvas,
         Cloud {
-            key: device::UploadKey::new(state.vault_revision, key),
             points: Arc::clone(points),
-            canvas,
-            plot,
-            camera: state.camera,
-            palette: state.palette,
+            uniforms,
         },
     ));
 }
@@ -81,13 +118,10 @@ fn paint_cpu(painter: &Painter, canvas: Rect, plot: Rect, state: &State, points:
         / pixels_per_point;
     let painter = painter.with_clip_rect(canvas);
     for evidence in CPU_EVIDENCE_ORDER {
-        let colour = evidence
-            .colour(&state.palette)
-            .unwrap_or(state.palette.text2)
-            .gamma_multiply(0.82);
+        let colour = params::ink(evidence, &state.palette).gamma_multiply(0.765);
         for point in points.iter().filter(|point| point.evidence == evidence) {
             let position = state.camera.to_screen(plot, egui::vec2(point.x, point.y));
-            if canvas.expand(radius).contains(position) {
+            if canvas.contains(position) {
                 painter.circle_filled(position, radius, colour);
             }
         }
@@ -105,12 +139,8 @@ const CPU_EVIDENCE_ORDER: [crate::theme::Evidence; 6] = [
 
 /// One frame's parameters. The callback may outlive the frame that queued it.
 struct Cloud {
-    key: device::UploadKey,
     points: Arc<Vec<Projected>>,
-    canvas: Rect,
-    plot: Rect,
-    camera: crate::state::Camera,
-    palette: crate::theme::Palette,
+    uniforms: Uniforms,
 }
 
 impl egui_wgpu::CallbackTrait for Cloud {
@@ -118,7 +148,7 @@ impl egui_wgpu::CallbackTrait for Cloud {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        screen: &egui_wgpu::ScreenDescriptor,
+        _screen: &egui_wgpu::ScreenDescriptor,
         encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
@@ -126,15 +156,10 @@ impl egui_wgpu::CallbackTrait for Cloud {
             .get_mut::<Resources>()
             .expect("cloud::install did not run: the canvas has no pipeline to draw with");
 
-        let uniforms = Uniforms::new(
-            self.canvas,
-            self.plot,
-            screen.pixels_per_point,
-            self.camera,
-            &self.palette,
-            self.points.len() as u32,
-        );
-        let bins = res.upload(device, queue, &self.key, &self.points, &uniforms);
+        let Some(bins) = res.upload(device, queue, &self.points, &self.uniforms) else {
+            // Hover, focus and selection are painted above the retained cloud.
+            return Vec::new();
+        };
 
         // Weighted coverage accumulates unless the used bins are cleared each frame.
         res.clear_bins(encoder, bins);
@@ -170,6 +195,27 @@ impl egui_wgpu::CallbackTrait for Cloud {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_coverage_cannot_carry_into_an_evidence_bit() {
+        let gpu = Renderer {
+            max_binding: 128 << 20,
+            max_groups: 65535,
+        };
+        assert!(gpu.accepts((3840, 2160), 20000));
+        assert_eq!(device::BIN_BYTES, 4);
+        assert!(gpu.accepts((1, 1), 262143));
+        assert!(!gpu.accepts((1, 1), 262144));
+        assert!(!gpu.accepts((u32::MAX, u32::MAX), 1));
+        let small = Renderer {
+            max_binding: 24 << 20,
+            max_groups: 1,
+        };
+        assert!(small.accepts((2048, 2048), 256));
+        assert!(!small.accepts((2049, 2048), 256));
+        assert!(!small.accepts((64, 64), 257));
+        assert!(!Renderer::default().accepts((1, 1), 1));
+    }
 
     #[test]
     fn cpu_overlap_paints_the_worst_evidence_last() {
