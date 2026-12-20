@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["database", "buffer-pool", "sieve-cache", "b-plus-tree", "copy-on-write"]
 categories = ["database-implementations", "caching", "cryptography"]
-description = "Buffer pool with SIEVE eviction and encrypt/decrypt pipeline for Citadel"
+description = "Buffer pool with SIEVE eviction and copy-on-write B+ trees for Citadel"
 readme = "README.md"
 
 [lib]

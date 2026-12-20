@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["benchmark", "agent", "swe", "evaluation", "sandbox"]
 categories = ["development-tools"]
-description = "mini-SWE benchmark harness for evaluating citadel-ai agents on sandboxed code-edit tasks"
+description = "Mini-SWE benchmark for evaluating Citadel agents on sandboxed code editing tasks"
 publish = false
 
 [lib]

@@ -1,6 +1,6 @@
 # citadeldb-cli
 
-Interactive SQL shell for [Citadel](https://github.com/yp3y5akh0v/citadel).
+Interactive SQL shell for local [Citadel](https://github.com/yp3y5akh0v/citadel) databases.
 
 ## Install
 

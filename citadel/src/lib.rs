@@ -1,3 +1,10 @@
+//! Embedded database at the core of Citadel's local-first data ecosystem.
+//!
+//! Use [`DatabaseBuilder`] to create or open an encrypted [`Database`].
+//! This crate provides key-value transactions and peer synchronization.
+//! Add [`citadeldb-sql`](https://crates.io/crates/citadeldb-sql) for SQL and vector
+//! queries or [`citadeldb-mem`](https://crates.io/crates/citadeldb-mem) for AI memory.
+
 mod atom_store;
 mod builder;
 mod database;

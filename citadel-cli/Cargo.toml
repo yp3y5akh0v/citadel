@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["sql-shell", "repl", "encrypted-database", "cli", "database-client"]
 categories = ["command-line-utilities", "database"]
-description = "Interactive SQL shell for Citadel encrypted database"
+description = "Interactive SQL shell for local Citadel databases"
 readme = "README.md"
 
 [lib]

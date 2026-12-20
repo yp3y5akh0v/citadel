@@ -7,9 +7,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords = ["encrypted-database", "embedded-database", "encryption", "database", "key-management"]
+keywords = ["embedded-database", "encryption", "local-first", "key-value", "transactions"]
 categories = ["database-implementations", "database", "cryptography"]
-description = "Citadel: encrypted-first embedded SQL/vector database, the foundation of the Citadel memory engine for AI agents"
+description = "Encrypted, embedded key-value database at the core of Citadel's local-first data ecosystem"
 readme = "../README.md"
 
 [lib]

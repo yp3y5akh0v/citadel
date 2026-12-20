@@ -1,4 +1,5 @@
-//! The `LLMClient` trait and its types; sync (no tokio) to match citadel.
+//! Citadel clients for Claude, OpenAI, Ollama and Gemini share the synchronous
+//! `LLMClient` interface.
 
 pub(crate) mod mock;
 

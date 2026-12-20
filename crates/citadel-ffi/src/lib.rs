@@ -1,4 +1,4 @@
-//! C FFI bindings for Citadel encrypted database.
+//! C bindings for Citadel's SQL and key-value APIs.
 //!
 //! Provides opaque handle types and C-compatible functions. All
 //! functions are panic-safe via catch_unwind.

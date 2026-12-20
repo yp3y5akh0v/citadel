@@ -1,5 +1,5 @@
-//! Long-term-memory benchmark harness: a dataset-agnostic engine (`core`)
-//! driving pluggable benchmarks (`benchmarks::{locomo, longmemeval}`).
+//! LoCoMo and LongMemEval benchmarks for Citadel's memory engine.
+//! Both runners share the evaluation harness in [`core`].
 
 pub mod benchmarks;
 pub mod core;

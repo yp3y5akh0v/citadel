@@ -7,9 +7,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords = ["benchmark", "memory", "evaluation", "conversational", "locomo"]
+keywords = ["benchmark", "memory", "evaluation", "locomo", "longmemeval"]
 categories = ["development-tools"]
-description = "LoCoMo long-term-conversational-memory benchmark harness for citadel-mem"
+description = "LoCoMo and LongMemEval benchmarks for Citadel's memory engine"
 readme = "README.md"
 publish = false
 

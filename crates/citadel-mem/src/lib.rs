@@ -1,4 +1,5 @@
-//! Encrypted-first memory engine: regions, atoms, edges, traces.
+//! Citadel's memory engine stores linked records in regions and retrieves
+//! them by vector similarity and keyword relevance.
 
 pub mod embed;
 pub mod engine;

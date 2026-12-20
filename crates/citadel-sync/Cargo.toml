@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["database-sync", "replication", "crdt", "merkle-tree", "distributed"]
 categories = ["database-implementations", "network-programming", "algorithms", "data-structures"]
-description = "Replication and sync layer for Citadel encrypted database"
+description = "Peer-to-peer synchronization for Citadel databases using Merkle trees and change sets"
 readme = "README.md"
 
 [lib]

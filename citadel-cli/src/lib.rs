@@ -12,11 +12,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::formatter::OutputMode;
 
 #[derive(Parser)]
-#[command(
-    name = "citadel",
-    about = "Interactive SQL shell for Citadel encrypted database"
-)]
-#[command(version)]
+#[command(name = "citadel", version, about)]
 struct Cli {
     /// Path to database file
     database: Option<PathBuf>,
@@ -57,7 +53,7 @@ struct Cli {
     cmd: Option<String>,
 }
 
-/// Run the CLI with the given argv (argv[0] is the program name); returns exit code.
+/// Run the CLI and return its exit code. Pass the program name in `args[0]`.
 pub fn run(args: Vec<String>) -> i32 {
     let mut cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,

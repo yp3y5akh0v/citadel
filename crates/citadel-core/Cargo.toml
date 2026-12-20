@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["database", "encryption", "paging", "types"]
 categories = ["database", "cryptography", "encoding"]
-description = "Core types, errors, and constants for Citadel encrypted database"
+description = "Shared types, constants and error handling for Citadel"
 readme = "README.md"
 
 [lib]

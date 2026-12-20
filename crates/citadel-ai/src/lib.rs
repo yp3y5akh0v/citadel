@@ -1,4 +1,4 @@
-//! Autonomous agent runtime on top of citadel-mem.
+//! Citadel's agent runtime combines tool calls, persistent memory and plan caching.
 
 pub mod agent;
 pub mod budget;

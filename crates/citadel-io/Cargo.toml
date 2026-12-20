@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["database", "page-io", "file-locking", "memory-mapping", "io-uring"]
 categories = ["database-implementations", "filesystem"]
-description = "I/O layer for Citadel: PageIO trait, sync I/O, file locking, file management"
+description = "Page I/O, file locking and storage backends for Citadel"
 readme = "README.md"
 
 [lib]

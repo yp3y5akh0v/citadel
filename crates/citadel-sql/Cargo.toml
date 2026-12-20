@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["sql", "database", "query-engine", "sql-parser", "transactions"]
 categories = ["database-implementations", "database", "parsing", "encoding"]
-description = "SQL parser, planner, and executor for Citadel encrypted database"
+description = "SQL parser, query planner and execution engine for Citadel"
 readme = "README.md"
 
 [lib]

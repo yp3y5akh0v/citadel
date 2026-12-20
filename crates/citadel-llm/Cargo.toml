@@ -7,9 +7,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords = ["llm", "client", "openai", "claude", "ollama"]
+keywords = ["llm", "openai", "claude", "ollama", "gemini"]
 categories = ["api-bindings"]
-description = "Provider-neutral LLM client layer for Citadel: request identity, canonical hashing, Claude/OpenAI/Ollama/Gemini backends"
+description = "Citadel clients for Claude, OpenAI, Ollama and Gemini behind a common Rust interface"
 readme = "README.md"
 
 [lib]

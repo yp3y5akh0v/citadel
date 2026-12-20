@@ -1,4 +1,4 @@
-//! VECTOR(N) type and filtered ANN index for Citadel.
+//! Vector types, distance functions and filtered nearest-neighbor search for Citadel.
 
 pub mod ann;
 pub mod prism;

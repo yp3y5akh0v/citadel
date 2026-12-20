@@ -1,3 +1,5 @@
+//! WebAssembly bindings for in-memory Citadel databases in browsers and Node.js.
+
 use citadel::{Argon2Profile, Database, DatabaseBuilder};
 use citadel_sql::types::{ExecutionResult, Value};
 use citadel_sql::Connection;

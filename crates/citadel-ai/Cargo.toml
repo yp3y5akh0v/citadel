@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["ai", "llm", "agent", "autonomous", "memory"]
 categories = ["artificial-intelligence", "api-bindings"]
-description = "Autonomous agent runtime for Citadel: ReAct + Reflexion + memory-backed plan caching"
+description = "Citadel agent runtime with tool calls, persistent memory, plan caching and execution limits"
 readme = "README.md"
 
 [lib]

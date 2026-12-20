@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["database", "mvcc", "transactions", "snapshot-isolation", "shadow-paging"]
 categories = ["database-implementations", "cryptography"]
-description = "Transaction manager with MVCC, commit protocol, and pending-free chain for Citadel"
+description = "Transactions, snapshot isolation and shadow paging for Citadel"
 readme = "README.md"
 
 [lib]

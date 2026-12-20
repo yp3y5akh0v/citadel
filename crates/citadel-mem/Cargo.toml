@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["agent-memory", "ai", "embeddings", "vector-search", "encrypted-memory"]
 categories = ["database-implementations", "artificial-intelligence", "cryptography", "data-structures", "caching"]
-description = "Encrypted-first memory engine for AI agents, built on the Citadel database"
+description = "Persistent AI memory for Citadel with linked records, vector search and keyword retrieval"
 readme = "README.md"
 
 [lib]

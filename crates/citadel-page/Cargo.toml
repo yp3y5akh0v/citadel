@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["database", "b-plus-tree", "page-format", "slotted-pages", "checksum"]
 categories = ["database-implementations", "data-structures", "encoding"]
-description = "Page format, serialization, and checksum for Citadel B+ tree pages"
+description = "B+ tree page layouts, serialization and checksums for Citadel"
 readme = "README.md"
 
 [lib]

@@ -7,9 +7,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords = ["vector-search", "embeddings", "ann", "vector", "database"]
+keywords = ["vector-search", "embeddings", "ann", "prism", "database"]
 categories = ["database-implementations", "data-structures", "algorithms"]
-description = "VECTOR(N) type and filtered ANN index for Citadel encrypted database"
+description = "Vector types, distance functions and filtered nearest-neighbor search for Citadel"
 readme = "README.md"
 
 [lib]

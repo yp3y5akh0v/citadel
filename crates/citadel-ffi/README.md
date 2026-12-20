@@ -1,6 +1,6 @@
 # citadeldb-ffi
 
-C bindings for [Citadel](https://github.com/yp3y5akh0v/citadel).
+C bindings for the SQL and key-value APIs in [Citadel](https://github.com/yp3y5akh0v/citadel).
 Build the static and dynamic libraries from the repository root.
 
 ```sh
