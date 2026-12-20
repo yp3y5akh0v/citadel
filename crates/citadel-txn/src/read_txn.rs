@@ -795,10 +795,10 @@ impl<'db> ReadTxn<'db> {
     /// Visit the values present under `keys` in the supplied order, including
     /// duplicates. A missing key is skipped. Each hit uses the same read budget
     /// as a single get. Returning `false` ends the batch immediately.
-    pub fn table_visit_keys<'k>(
+    pub fn table_visit_keys(
         &mut self,
         table: &[u8],
-        keys: impl IntoIterator<Item = &'k [u8]>,
+        keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
         self.check_cancel()?;

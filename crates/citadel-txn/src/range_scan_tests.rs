@@ -215,6 +215,24 @@ fn point_batches_visit_only_hits_in_caller_order_and_charge_each_hit() {
 }
 
 #[test]
+fn a_point_batch_encodes_owned_keys_only_until_the_visitor_stops() {
+    let (mut view, root, _) = fixture();
+    let mut encoded = 0;
+    let keys = [1, 17].into_iter().map(|i| {
+        encoded += 1;
+        fixture_key(i).to_vec()
+    });
+    let mut hits = 0;
+    visit_keys(&mut view, root, keys, None, None, |key, _| {
+        assert_eq!(key, fixture_key(1));
+        hits += 1;
+        Ok(false)
+    })
+    .unwrap();
+    assert_eq!((encoded, hits), (1, 1));
+}
+
+#[test]
 fn point_batches_load_each_leaf_once_for_consecutive_keys_in_either_direction() {
     for reverse in [false, true] {
         let (mut view, root, mut expected) = fixture();

@@ -39,10 +39,10 @@ pub(super) trait TableRead {
     fn stored_value(&mut self, table: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>>;
 
     /// Visit only the named rows, in the order their keys were supplied.
-    fn visit_keys<'k>(
+    fn visit_keys(
         &mut self,
         table: &[u8],
-        keys: impl IntoIterator<Item = &'k [u8]>,
+        keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()>;
 
@@ -129,10 +129,10 @@ impl TableRead for ReadView<'_, '_> {
         self.table_get(table, key).map_err(SqlError::Storage)
     }
 
-    fn visit_keys<'k>(
+    fn visit_keys(
         &mut self,
         table: &[u8],
-        keys: impl IntoIterator<Item = &'k [u8]>,
+        keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
         let mut visitor = ScanVisitor::new(visit);
@@ -217,10 +217,10 @@ impl TableRead for WriteTxn<'_> {
         self.table_get(table, key).map_err(SqlError::Storage)
     }
 
-    fn visit_keys<'k>(
+    fn visit_keys(
         &mut self,
         table: &[u8],
-        keys: impl IntoIterator<Item = &'k [u8]>,
+        keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
         let mut visitor = ScanVisitor::new(visit);
@@ -562,23 +562,20 @@ impl<K: FnMut(&[u8], &[u8]) -> Result<bool>> Kept<K> {
         Ok(())
     }
 
-    /// Offers the rows `table` stores under `keys`, in their order; whether the read takes
-    /// more.
-    fn offer_stored(
+    /// Only produce keys until the page is full. A single traversal can
+    /// serve adjacent keys from the same leaf without copying their values.
+    fn offer_keys(
         &mut self,
         txn: &mut impl TableRead,
         table: &[u8],
-        keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
-    ) -> Result<bool> {
-        for key in keys {
-            let key = key.as_ref();
-            if let Some(value) = txn.stored_value(table, key)? {
-                if !self.offer(key, &value)? {
-                    return Ok(false);
-                }
-            }
+        keys: impl DoubleEndedIterator<Item = impl AsRef<[u8]>>,
+        order: ReadOrder,
+    ) -> Result<()> {
+        let visit = |key: &[u8], value: &[u8]| self.offer(key, value);
+        match order {
+            ReadOrder::Forward => txn.visit_keys(table, keys, visit),
+            ReadOrder::Backward => txn.visit_keys(table, keys.rev(), visit),
         }
-        Ok(true)
     }
 }
 
@@ -606,16 +603,15 @@ pub(super) fn visit_planned_rows(
             txn.scan_back(table, b"", None, |key, value| rows.offer(key, value))?;
         }
         (ScanPlan::PkLookup { pk_values, .. }, _) => {
-            rows.offer_stored(txn, table, [encode_composite_key(pk_values)])?;
+            txn.visit_keys(table, [encode_composite_key(pk_values)], |key, value| {
+                rows.offer(key, value)
+            })?;
         }
         (ScanPlan::PkInList { keys, .. }, order) => {
             let keys = keys
                 .iter()
                 .map(|key| encode_composite_key(std::slice::from_ref(key)));
-            match order {
-                ReadOrder::Forward => rows.offer_stored(txn, table, keys)?,
-                ReadOrder::Backward => rows.offer_stored(txn, table, keys.rev())?,
-            };
+            rows.offer_keys(txn, table, keys, order)?;
         }
         (
             ScanPlan::PkPrefixScan {
@@ -664,10 +660,7 @@ pub(super) fn visit_planned_rows(
             order,
         ) => {
             let candidates = inverted_intersect_candidates(txn, idx_table, probe_entries)?;
-            match order {
-                ReadOrder::Forward => rows.offer_stored(txn, table, &candidates)?,
-                ReadOrder::Backward => rows.offer_stored(txn, table, candidates.iter().rev())?,
-            };
+            rows.offer_keys(txn, table, candidates.iter(), order)?;
         }
     }
     Ok(())

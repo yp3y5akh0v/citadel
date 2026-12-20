@@ -72,10 +72,10 @@ fn key_leaf<P: LeafLoader>(view: &mut P, root: PageId, key: &[u8]) -> Result<P::
 /// Point reads in caller order. Retain the current leaf across neighboring
 /// keys, even across an overflow read. A miss outside its stored key range
 /// always descends from the root again.
-pub(crate) fn visit_keys<'k, P: LeafLoader>(
+pub(crate) fn visit_keys<P: LeafLoader>(
     view: &mut P,
     root: PageId,
-    keys: impl IntoIterator<Item = &'k [u8]>,
+    keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
     cancel: Option<&CancelToken>,
     budget: Option<&ReadBudget>,
     mut f: impl FnMut(&[u8], &[u8]) -> Result<bool>,
@@ -86,6 +86,7 @@ pub(crate) fn visit_keys<'k, P: LeafLoader>(
         if let Some(token) = cancel {
             token.check()?;
         }
+        let key = key.as_ref();
         let previous = held.as_ref().map(AsRef::as_ref).filter(|page| {
             let n = page.num_cells();
             n != 0 && leaf_node::read_key(page, 0) <= key && key <= leaf_node::read_key(page, n - 1)

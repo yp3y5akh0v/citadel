@@ -95,10 +95,10 @@ impl<'db> ReadView<'_, 'db> {
     }
 
     /// Visit the hits of a batch of point reads in the supplied order.
-    pub fn table_visit_keys<'k>(
+    pub fn table_visit_keys(
         &mut self,
         table: &[u8],
-        keys: impl IntoIterator<Item = &'k [u8]>,
+        keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
         self.reader.table_visit_keys(table, keys, visit)
