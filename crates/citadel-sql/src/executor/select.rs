@@ -805,6 +805,27 @@ fn ts_rank_probe_indices(
     Ok(Some(indices))
 }
 
+/// GIN always needs the document. Leave its metadata check to the row scan
+/// instead of reading the same key in both full-text shortcuts as well.
+fn full_text_plan(
+    rtx: &mut ReadView<'_, '_>,
+    schema: &TableSchema,
+    condition: &Option<Expr>,
+) -> Result<Option<ScanPlan>> {
+    let plan = plan_select_inverted(schema, condition);
+    if matches!(
+        plan,
+        ScanPlan::InvertedScan {
+            kind: InvertedKind::Fts { .. },
+            ..
+        }
+    ) && !matches!(usable_inverted_plan(rtx, &plan)?, ScanPlan::SeqScan)
+    {
+        return Ok(Some(plan));
+    }
+    Ok(None)
+}
+
 fn try_inverted_ts_rank_topk_with_read(
     rtx: &mut ReadView<'_, '_>,
     table_schema: &TableSchema,
@@ -826,29 +847,17 @@ fn try_inverted_ts_rank_topk_with_read(
     if stmt.where_clause.is_none() {
         return Ok(None);
     }
-    let plan = plan_select_inverted(table_schema, &stmt.where_clause);
-    if matches!(
-        super::scan::usable_inverted_plan(rtx, &plan)?,
-        ScanPlan::SeqScan
-    ) {
+    let Some(ScanPlan::InvertedScan {
+        idx_table,
+        probe_entries,
+        recheck_needed: false,
+        column_idx,
+        ..
+    }) = full_text_plan(rtx, table_schema, &stmt.where_clause)?
+    else {
         return Ok(None);
-    }
-    let (idx_table, probe_entries, fts_col_idx, _kind) = match plan {
-        ScanPlan::InvertedScan {
-            kind: crate::types::InvertedKind::Fts { .. },
-            idx_table,
-            probe_entries,
-            recheck_needed,
-            column_idx,
-            ..
-        } if !recheck_needed => (
-            idx_table,
-            probe_entries,
-            column_idx as usize,
-            crate::types::InvertedKind::Fts { config_id: 0 },
-        ),
-        _ => return Ok(None),
     };
+    let fts_col_idx = column_idx as usize;
     // TEXT FTS indexes tokenize their source, but scalar TS_RANK requires a
     // TSVECTOR. Do not turn its type error into an index-only numeric result.
     if table_schema.columns[fts_col_idx].data_type != DataType::TsVector {
@@ -1114,46 +1123,24 @@ fn try_inverted_index_only_with_read(
     {
         return Ok(None);
     }
-    let where_expr = match &stmt.where_clause {
-        Some(e) => e,
-        None => return Ok(None),
-    };
-    let plan = plan_select_inverted(table_schema, &stmt.where_clause);
-    if matches!(
-        super::scan::usable_inverted_plan(rtx, &plan)?,
-        ScanPlan::SeqScan
-    ) {
+    let Some(ScanPlan::InvertedScan {
+        idx_table,
+        probe_entries,
+        recheck_needed,
+        recheck_expr,
+        ..
+    }) = full_text_plan(rtx, table_schema, &stmt.where_clause)?
+    else {
         return Ok(None);
-    }
-    let (idx_table, probe_entries, phrase_ast) = match plan {
-        ScanPlan::InvertedScan {
-            kind: crate::types::InvertedKind::Fts { .. },
-            idx_table,
-            probe_entries,
-            recheck_needed,
-            recheck_expr,
-            ..
-        } => {
-            let ast = fts_phrase_ast_from_predicate(&recheck_expr);
-            if !recheck_needed {
-                (idx_table, probe_entries, None)
-            } else if let Some(ast) = ast {
-                if fts_ast_is_pure_phrase(&ast) {
-                    (idx_table, probe_entries, Some(ast))
-                } else {
-                    return Ok(None);
-                }
-            } else {
-                return Ok(None);
-            }
-        }
-        ScanPlan::InvertedScan {
-            idx_table,
-            probe_entries,
-            recheck_needed,
-            ..
-        } if !recheck_needed => (idx_table, probe_entries, None),
-        _ => return Ok(None),
+    };
+    let phrase_ast = if recheck_needed {
+        let Some(ast) = fts_phrase_ast_from_predicate(&recheck_expr).filter(fts_ast_is_pure_phrase)
+        else {
+            return Ok(None);
+        };
+        Some(ast)
+    } else {
+        None
     };
     let pk_col_indices: Vec<usize> = table_schema
         .primary_key_columns
@@ -1198,8 +1185,6 @@ fn try_inverted_index_only_with_read(
             return Ok(None);
         }
     }
-    let _ = where_expr;
-
     let single_int_pk = pk_col_indices.len() == 1
         && table_schema.columns[pk_col_indices[0]].data_type == DataType::Integer;
 

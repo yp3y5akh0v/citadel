@@ -110,6 +110,10 @@ a table's indexes, and `REINDEX INDEX name` rebuilds one index. `REINDEX name`
 resolves a table name before an index name. Rebuilds are atomic and can run inside
 an explicit transaction.
 
+GIN and full-text indexes built before 3.3.0 may lack entries for rows inserted
+with `ON CONFLICT`. Queries scan the table until you rebuild these indexes. Upgrade
+all writers first, then run `REINDEX INDEX name` for each index.
+
 `INTERVAL` keys compare by length. `'1 month'`, `'30 days'` and `'720 hours'`
 represent the same primary, unique, foreign or index key. Stored fields remain
 unchanged. `COLLATE` on an INTERVAL column or index key is an error. Interval

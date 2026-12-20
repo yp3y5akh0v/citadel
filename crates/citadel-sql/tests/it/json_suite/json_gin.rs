@@ -60,6 +60,53 @@ fn gin_index_accelerates_contains_query() {
 }
 
 #[test]
+fn legacy_gin_cannot_hide_an_upserted_row_before_reindex() {
+    for ops in ["", " WITH (ops = 'jsonb_path_ops')"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = create_db(dir.path());
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, data JSONB)")
+            .unwrap();
+        conn.execute(&format!(
+            "CREATE INDEX by_data ON docs USING gin (data){ops}"
+        ))
+        .unwrap();
+        conn.execute(r#"INSERT INTO docs VALUES (1, '{"k":1}'::JSONB) ON CONFLICT DO NOTHING"#)
+            .unwrap();
+
+        // A 3.2.0 upsert could leave the first row without any postings.
+        let index = citadel_sql::TableSchema::index_table_name("docs", "by_data");
+        let mut write = db.begin_write().unwrap();
+        write.table_truncate(&index).unwrap();
+        write.commit().unwrap();
+
+        // Later writes maintain their own postings but cannot certify earlier ones.
+        conn.execute("BEGIN").unwrap();
+        for id in 2..=32 {
+            conn.execute(&format!(
+                r#"INSERT INTO docs VALUES ({id}, '{{"k":2}}'::JSONB)"#
+            ))
+            .unwrap();
+        }
+        conn.execute("COMMIT").unwrap();
+        let sql = r#"SELECT id FROM docs WHERE data @> '{"k":1}'::JSONB"#;
+        let check = || {
+            let reads = db.measure_scans();
+            assert_eq!(conn.query(sql).unwrap().rows, vec![vec![Value::Integer(1)]]);
+            reads.rows_scanned()
+        };
+        assert!(check() >= 32);
+        conn.execute("BEGIN").unwrap();
+        check();
+        conn.execute("REINDEX INDEX by_data").unwrap();
+        conn.execute("ROLLBACK").unwrap();
+        assert!(check() >= 32);
+        conn.execute("REINDEX INDEX by_data").unwrap();
+        assert!(check() < 32);
+    }
+}
+
+#[test]
 fn gin_index_maintained_on_insert_after_create() {
     let dir = tempfile::tempdir().unwrap();
     let db = create_db(dir.path());

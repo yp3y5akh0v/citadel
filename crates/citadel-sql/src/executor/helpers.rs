@@ -2643,11 +2643,25 @@ pub(crate) fn build_inverted_key(entry_bytes: &[u8], row_pk_encoded: &[u8]) -> V
     k
 }
 
-/// Every posting key contains 0x1f. This key cannot be a posting, even for
-/// a lexeme containing zero bytes. Its value counts documents with the
-/// TSVECTOR overflow flag, including documents with no searchable words.
-/// An older index has no count. Only a full build can certify it.
-pub(super) const FTS_OVERFLOWS: &[u8] = &[0];
+/// Every posting key contains 0x1f, so this key cannot be a posting.
+/// Its presence records a complete build. Its value is zero for GIN and
+/// the number of documents with overflowing positions for full-text search.
+pub(super) const INVERTED_META: &[u8] = &[0];
+
+/// Only a full build or an empty table establishes that no postings are
+/// missing. An ordinary write cannot repair an earlier ON CONFLICT insert.
+pub(super) fn finish_inverted_build(
+    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
+    table: &[u8],
+    kind: InvertedKind,
+    overflows: u64,
+) -> Result<()> {
+    if matches!(kind, InvertedKind::Gin(_) | InvertedKind::Fts { .. }) {
+        wtx.table_insert_index(table, INVERTED_META, &overflows.to_le_bytes())
+            .map_err(SqlError::Storage)?;
+    }
+    Ok(())
+}
 
 pub(super) fn truncate_index(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
@@ -2655,9 +2669,8 @@ pub(super) fn truncate_index(
     index: &IndexDef,
 ) -> Result<()> {
     wtx.table_truncate(table).map_err(SqlError::Storage)?;
-    if matches!(index.kind, IndexKind::Inverted(InvertedKind::Fts { .. })) {
-        wtx.table_insert(table, FTS_OVERFLOWS, &0_u64.to_le_bytes())
-            .map_err(SqlError::Storage)?;
+    if let IndexKind::Inverted(kind) = index.kind {
+        finish_inverted_build(wtx, table, kind, 0)?;
     }
     Ok(())
 }
@@ -2668,7 +2681,7 @@ fn adjust_fts_overflows(
     insert: bool,
 ) -> Result<()> {
     let Some(count) = wtx
-        .table_get(table, FTS_OVERFLOWS)
+        .table_get(table, INVERTED_META)
         .map_err(SqlError::Storage)?
     else {
         return Ok(());
@@ -2687,11 +2700,11 @@ fn adjust_fts_overflows(
         .map(u64::from_le_bytes)
         .and_then(change);
     if let Some(next) = next {
-        wtx.table_insert(table, FTS_OVERFLOWS, &next.to_le_bytes())
+        wtx.table_insert(table, INVERTED_META, &next.to_le_bytes())
             .map_err(SqlError::Storage)?;
     } else {
         // An inconsistent count cannot justify any position-only answers.
-        wtx.table_delete(table, FTS_OVERFLOWS)
+        wtx.table_delete(table, INVERTED_META)
             .map_err(SqlError::Storage)?;
     }
     Ok(())

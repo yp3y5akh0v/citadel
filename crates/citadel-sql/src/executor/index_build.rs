@@ -202,14 +202,7 @@ impl<'a> IndexBuildPlan<'a> {
                             .map_err(SqlError::Storage)?;
                     }
                 }
-                if matches!(kind, InvertedKind::Fts { .. }) {
-                    wtx.table_insert_index(
-                        table,
-                        super::helpers::FTS_OVERFLOWS,
-                        &overflows.to_le_bytes(),
-                    )
-                    .map_err(SqlError::Storage)?;
-                }
+                super::helpers::finish_inverted_build(wtx, table, kind, overflows)?;
             }
         }
         Ok(())

@@ -243,9 +243,21 @@ fn reindex_rebuilds_temporary_materialized_and_inverted_indexes() {
             "SELECT id FROM docs WHERE payload @> '{\"a\": 1}'::JSONB",
         ),
     ] {
+        let name = conn.table_schema(table).unwrap().name;
+        let storage = TableSchema::index_table_name(&name, index);
+        let entries = || db.begin_read().table_entry_count(&storage).unwrap();
+        let before = entries();
+        assert!(before > 0);
         empty_index(&db, &conn, table, index);
-        assert!(ids(&conn, lookup).is_empty(), "{lookup}");
+        assert_eq!(entries(), 0);
+        // A GIN index without build metadata falls back to the table.
+        if table == "docs" {
+            assert_eq!(ids(&conn, lookup), [Value::Integer(1)]);
+        } else {
+            assert!(ids(&conn, lookup).is_empty(), "{lookup}");
+        }
         conn.execute(reindex).unwrap();
+        assert_eq!(entries(), before, "{reindex}");
         assert_eq!(ids(&conn, lookup), [Value::Integer(1)], "{reindex}");
     }
 }

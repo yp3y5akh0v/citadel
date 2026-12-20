@@ -776,29 +776,29 @@ pub(super) fn visit_candidate_rows(
     txn.visit_keys(schema.name.as_bytes(), keys, keep)
 }
 
-/// A phrase may report a position overflow on a row with none of the
-/// searched words. A posting intersection would never visit such a row.
-/// Legacy indexes lack a count and can also hold terms beyond the limit.
-/// REINDEX supplies the count and reconstructs exactly the searchable terms.
+/// Older GIN and full-text indexes can lack postings for rows inserted
+/// with ON CONFLICT. Until REINDEX, evaluate the predicate on the table.
+/// A phrase must also see position overflows on rows without a matching word.
 pub(super) fn usable_inverted_plan<'a>(
     txn: &mut impl TableRead,
     plan: &'a ScanPlan,
 ) -> Result<&'a ScanPlan> {
     if let ScanPlan::InvertedScan {
-        kind: InvertedKind::Fts { .. },
+        kind: InvertedKind::Gin(_) | InvertedKind::Fts { .. },
         idx_table,
         recheck_needed,
         ..
     } = plan
     {
-        let count = txn.stored_value(idx_table, FTS_OVERFLOWS)?;
-        let Some(count) = count
+        let meta = txn.stored_value(idx_table, INVERTED_META)?;
+        let Some(count) = meta
             .as_deref()
             .and_then(|b| b.try_into().ok())
             .map(u64::from_le_bytes)
         else {
             return Ok(&ScanPlan::SeqScan);
         };
+        // GIN always rechecks the document and its reserved count must be zero.
         if *recheck_needed && count != 0 {
             return Ok(&ScanPlan::SeqScan);
         }
