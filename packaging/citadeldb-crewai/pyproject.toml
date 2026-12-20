@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "citadeldb-crewai"
 dynamic = ["version"]
-description = "CrewAI memory backed by Citadel: encrypted at rest, with deletes that destroy the key"
+description = "Citadel memory backend for CrewAI with local storage and similarity search"
 readme = "README.md"
 # No upper bound: crewai's own applies, and when crewai raises it nothing changes here.
 requires-python = ">=3.10"
@@ -26,6 +26,7 @@ test = ["pytest>=8"]
 
 [project.urls]
 Homepage = "https://citadeldb.dev"
+Documentation = "https://github.com/yp3y5akh0v/citadel/blob/HEAD/packaging/citadeldb-crewai/README.md"
 Repository = "https://github.com/yp3y5akh0v/citadel"
 
 # The version comes from the release tag, so there is nothing to bump.

@@ -1,7 +1,8 @@
 # citadeldb-llamaindex
 
-[LlamaIndex](https://github.com/run-llama/llama_index) vector store for nodes and
-metadata backed by [Citadel](https://citadeldb.dev) encrypted storage.
+Store [LlamaIndex](https://github.com/run-llama/llama_index) nodes in an encrypted
+[Citadel](https://citadeldb.dev) vault. Search by vector similarity and filter
+the results by metadata.
 
 ## Install
 

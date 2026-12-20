@@ -1,4 +1,4 @@
-"""Haystack document storage backed by Citadel, encrypted at rest."""
+"""Citadel document store for Haystack with vector search and metadata filters."""
 
 from importlib.metadata import PackageNotFoundError, version
 

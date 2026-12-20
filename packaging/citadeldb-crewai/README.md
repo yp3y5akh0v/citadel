@@ -1,7 +1,8 @@
 # citadeldb-crewai
 
-[CrewAI](https://github.com/crewAIInc/crewAI) memory for `Crew` and `Memory`
-using [Citadel](https://citadeldb.dev) encrypted storage.
+Store [CrewAI](https://github.com/crewAIInc/crewAI) memories in an encrypted
+[Citadel](https://citadeldb.dev) vault and search them by similarity.
+The backend works with both `Crew` and `Memory`.
 
 ## Install
 

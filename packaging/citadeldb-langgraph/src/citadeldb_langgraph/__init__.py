@@ -1,4 +1,4 @@
-"""LangGraph store backed by Citadel: encrypted, semantic, real deletes."""
+"""Citadel store for LangGraph with namespaces, expiration and semantic search."""
 
 from importlib.metadata import PackageNotFoundError, version
 

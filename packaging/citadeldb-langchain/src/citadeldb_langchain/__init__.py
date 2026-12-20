@@ -1,4 +1,4 @@
-"""LangChain storage backed by Citadel, encrypted at rest."""
+"""Citadel vector store and chat history for LangChain."""
 
 from importlib.metadata import PackageNotFoundError, version
 

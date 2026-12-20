@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 # Bare "strands" is an unrelated package on PyPI.
 name = "citadeldb-strands-agents"
 dynamic = ["version"]
-description = "Strands Agents session storage backed by Citadel: encrypted at rest, with deletes that destroy the key"
+description = "Citadel session manager and repository for Strands Agents"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -26,6 +26,7 @@ test = ["pytest>=8"]
 
 [project.urls]
 Homepage = "https://citadeldb.dev"
+Documentation = "https://github.com/yp3y5akh0v/citadel/blob/HEAD/packaging/citadeldb-strands-agents/README.md"
 Repository = "https://github.com/yp3y5akh0v/citadel"
 
 # The version comes from the release tag, so there is nothing to bump.

@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 # Named for the framework's owner: "agent framework" alone reads as a category.
 name = "citadeldb-ms-agent-framework"
 dynamic = ["version"]
-description = "Microsoft Agent Framework chat history backed by Citadel: encrypted at rest, with deletes that destroy the key"
+description = "Citadel chat history and context providers for Microsoft Agent Framework"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -29,6 +29,7 @@ test = ["pytest>=8", "pytest-asyncio>=0.23"]
 
 [project.urls]
 Homepage = "https://citadeldb.dev"
+Documentation = "https://github.com/yp3y5akh0v/citadel/blob/HEAD/packaging/citadeldb-ms-agent-framework/README.md"
 Repository = "https://github.com/yp3y5akh0v/citadel"
 
 # The version comes from the release tag, so there is nothing to bump.

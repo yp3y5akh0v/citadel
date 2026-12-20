@@ -1,6 +1,7 @@
 # citadeldb
 
-Embedded SQL, vector search and encrypted agent memory for Python 3.10 or later.
+Python bindings for [Citadel](https://citadeldb.dev), the local-first data ecosystem.
+Use SQL, vector search and AI memory from Python 3.10 or later.
 Keep the companion `.citadel-keys` file with its database.
 
 ## Install

@@ -1,4 +1,4 @@
-"""Citadel: encrypted-first embedded database for Python."""
+"""Python bindings for Citadel's local-first data ecosystem."""
 
 from citadeldb import agent, exceptions, mcp, memory, vector
 from citadeldb._core import CancelToken, Database, DatabaseOptions, QueryResult, __version__, connect

@@ -1,7 +1,8 @@
 # citadeldb-haystack
 
-[Haystack](https://github.com/deepset-ai/haystack) implementation of
-`DocumentStore` backed by [Citadel](https://citadeldb.dev) encrypted storage.
+Store [Haystack](https://github.com/deepset-ai/haystack) documents in an
+encrypted [Citadel](https://citadeldb.dev) vault. This `DocumentStore`
+supports vector search and metadata filters.
 
 ## Install
 

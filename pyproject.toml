@@ -4,21 +4,21 @@ build-backend = "maturin"
 
 [project]
 name = "citadeldb"
-description = "Encrypted-first embedded database, memory engine, and agent runtime for Python"
+description = "Python bindings for Citadel's local-first data ecosystem, including SQL, vector search and AI memory"
 readme = "python/README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE-APACHE"]
 authors = [{ name = "Yuriy Peysakhov" }]
 keywords = [
+    "local-first",
     "database",
     "encryption",
     "sql",
     "vector-search",
     "ann",
     "embedded-database",
-    "memory",
-    "agent",
+    "agent-memory",
     "llm",
     "cryptography",
 ]
@@ -48,7 +48,7 @@ dependencies = ["numpy>=1.16"]
 
 [project.urls]
 Homepage = "https://citadeldb.dev"
-Documentation = "https://citadeldb.dev"
+Documentation = "https://citadeldb.dev/docs/#python"
 Repository = "https://github.com/yp3y5akh0v/citadel"
 Issues = "https://github.com/yp3y5akh0v/citadel/issues"
 Changelog = "https://github.com/yp3y5akh0v/citadel/releases"

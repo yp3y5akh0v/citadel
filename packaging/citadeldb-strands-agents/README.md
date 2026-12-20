@@ -1,7 +1,8 @@
 # citadeldb-strands-agents
 
-[Strands Agents](https://strandsagents.com/) session manager and repository backed
-by [Citadel](https://citadeldb.dev) encrypted storage.
+Save [Strands Agents](https://strandsagents.com/) sessions, agent state and
+messages in an encrypted [Citadel](https://citadeldb.dev) vault. The package
+provides a session manager and a session repository.
 
 ## Install
 

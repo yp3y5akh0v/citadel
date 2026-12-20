@@ -1,7 +1,8 @@
 # citadeldb-langgraph
 
-[LangGraph](https://github.com/langchain-ai/langgraph) implementation of
-`BaseStore` backed by [Citadel](https://citadeldb.dev) encrypted storage.
+Store [LangGraph](https://github.com/langchain-ai/langgraph) items in an
+encrypted [Citadel](https://citadeldb.dev) vault. This `BaseStore`
+implementation supports namespaces, expiration and semantic search.
 
 ## Install
 

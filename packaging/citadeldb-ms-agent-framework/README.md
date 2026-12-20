@@ -1,8 +1,8 @@
 # citadeldb-ms-agent-framework
 
-[Microsoft Agent Framework](https://github.com/microsoft/agent-framework) history
-and context providers backed by [Citadel](https://citadeldb.dev) encrypted
-storage.
+Keep [Microsoft Agent Framework](https://github.com/microsoft/agent-framework)
+chat history in an encrypted [Citadel](https://citadeldb.dev) vault and
+retrieve relevant memories through a context provider.
 
 ## Install
 

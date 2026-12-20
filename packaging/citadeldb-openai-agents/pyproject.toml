@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "citadeldb-openai-agents"
 dynamic = ["version"]
-description = "OpenAI Agents SDK sessions backed by Citadel: encrypted at rest, with deletes that destroy the key"
+description = "Citadel session storage for the OpenAI Agents SDK"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -25,6 +25,7 @@ test = ["pytest>=8", "pytest-asyncio>=0.23"]
 
 [project.urls]
 Homepage = "https://citadeldb.dev"
+Documentation = "https://github.com/yp3y5akh0v/citadel/blob/HEAD/packaging/citadeldb-openai-agents/README.md"
 Repository = "https://github.com/yp3y5akh0v/citadel"
 
 # The version comes from the release tag, so there is nothing to bump.

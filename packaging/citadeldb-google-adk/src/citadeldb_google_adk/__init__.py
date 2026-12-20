@@ -1,4 +1,4 @@
-"""Google ADK memory backed by Citadel, encrypted at rest."""
+"""Citadel memory service for Google ADK with hybrid search across sessions."""
 
 from importlib.metadata import PackageNotFoundError, version
 

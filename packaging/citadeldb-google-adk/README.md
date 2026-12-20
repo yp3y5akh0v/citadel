@@ -1,7 +1,8 @@
 # citadeldb-google-adk
 
-[Google ADK](https://github.com/google/adk-python) implementation of
-`BaseMemoryService` backed by [Citadel](https://citadeldb.dev) encrypted storage.
+Search past [Google ADK](https://github.com/google/adk-python) sessions with
+[Citadel](https://citadeldb.dev). This `BaseMemoryService` implementation
+combines keyword and vector search in a local encrypted vault.
 
 ## Install
 

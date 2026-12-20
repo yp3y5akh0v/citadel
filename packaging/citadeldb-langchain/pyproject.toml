@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "citadeldb-langchain"
 dynamic = ["version"]
-description = "LangChain vector store and chat history backed by Citadel: encrypted at rest, with deletes that destroy the key"
+description = "Citadel vector store and chat history for LangChain"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -26,6 +26,7 @@ test = ["pytest>=8", "pytest-asyncio>=0.23", "langchain-tests>=0.3.6,<2"]
 
 [project.urls]
 Homepage = "https://citadeldb.dev"
+Documentation = "https://github.com/yp3y5akh0v/citadel/blob/HEAD/packaging/citadeldb-langchain/README.md"
 Repository = "https://github.com/yp3y5akh0v/citadel"
 
 # The version comes from the release tag, so there is nothing to bump.

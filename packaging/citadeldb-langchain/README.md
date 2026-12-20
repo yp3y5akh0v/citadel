@@ -1,7 +1,8 @@
 # citadeldb-langchain
 
-[LangChain](https://github.com/langchain-ai/langchain) vector store and chat
-history backed by [Citadel](https://citadeldb.dev) encrypted storage.
+Keep [LangChain](https://github.com/langchain-ai/langchain) vectors and chat
+history in an encrypted [Citadel](https://citadeldb.dev) vault. Use the
+vector store and chat history independently or together.
 
 ## Install
 

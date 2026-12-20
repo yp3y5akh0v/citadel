@@ -1,4 +1,4 @@
-"""Microsoft Agent Framework storage backed by Citadel, encrypted at rest."""
+"""Citadel chat history and context providers for Microsoft Agent Framework."""
 
 from importlib.metadata import PackageNotFoundError, version
 

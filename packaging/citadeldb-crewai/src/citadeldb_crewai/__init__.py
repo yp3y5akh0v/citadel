@@ -1,4 +1,4 @@
-"""CrewAI memory backed by Citadel, encrypted at rest."""
+"""Citadel memory backend for CrewAI with local storage and similarity search."""
 
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any

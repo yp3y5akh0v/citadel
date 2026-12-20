@@ -1,4 +1,4 @@
-"""OpenAI Agents SDK sessions backed by Citadel, encrypted at rest."""
+"""Citadel session storage for the OpenAI Agents SDK."""
 
 from importlib.metadata import PackageNotFoundError, version
 

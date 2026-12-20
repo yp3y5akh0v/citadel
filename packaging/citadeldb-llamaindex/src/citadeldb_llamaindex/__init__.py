@@ -1,4 +1,4 @@
-"""LlamaIndex vector storage backed by Citadel, encrypted at rest."""
+"""Citadel vector store for LlamaIndex with metadata filtering."""
 
 from importlib.metadata import PackageNotFoundError, version
 

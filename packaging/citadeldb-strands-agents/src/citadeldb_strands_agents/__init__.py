@@ -1,4 +1,4 @@
-"""Strands Agents session storage backed by Citadel, encrypted at rest."""
+"""Citadel session manager and repository for Strands Agents."""
 
 from importlib.metadata import PackageNotFoundError, version
 

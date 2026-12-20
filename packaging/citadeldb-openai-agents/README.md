@@ -1,7 +1,8 @@
 # citadeldb-openai-agents
 
-[OpenAI Agents SDK](https://github.com/openai/openai-agents-python) implementation
-of `Session` backed by [Citadel](https://citadeldb.dev) encrypted storage.
+Persist [OpenAI Agents SDK](https://github.com/openai/openai-agents-python)
+conversation history in an encrypted [Citadel](https://citadeldb.dev) vault.
+This `Session` implementation keeps conversations separate by session ID.
 
 ## Install
 

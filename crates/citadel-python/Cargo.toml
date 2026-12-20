@@ -7,7 +7,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Python bindings for the Citadel encrypted database"
+description = "Python bindings for Citadel's local-first data ecosystem, including SQL, vector search and AI memory"
 publish = false
 
 [lib]
