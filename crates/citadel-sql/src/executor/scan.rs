@@ -5,7 +5,7 @@ use citadel_txn::write_txn::WriteTxn;
 
 use crate::encoding::{
     components_end, decode_composite_key, decode_key_value, decode_stored_column_raw,
-    encode_composite_key, encode_key_value, skip_key_value, RawColumn, TAG_NULL,
+    encode_composite_key, encode_key_value, RawColumn, TAG_NULL,
 };
 use crate::error::{Result, SqlError};
 use crate::eval::{
@@ -17,6 +17,10 @@ use crate::planner::{self, ScanPlan};
 use crate::types::*;
 
 use super::helpers::*;
+
+mod index;
+pub(super) use index::{covered_index_components, covered_index_count, covered_index_rows};
+use index::{IndexEntries, IndexKeyBatch};
 
 /// The tables of a database, a row's or an index's, as a read view and a write transaction
 /// both read them. A scan passes each entry's key and value to `visit` in key order, a
@@ -303,319 +307,6 @@ fn next_index_batch(left: usize, visited: usize, matched: usize) -> usize {
     (left.min(INDEX_KEY_BATCH_SIZE) * visited)
         .div_ceil(matched)
         .min(INDEX_KEY_BATCH_SIZE)
-}
-
-/// Keep variable-width keys together. A row key is often just a few bytes.
-struct IndexKeyBatch {
-    bytes: Vec<u8>,
-    ends: Vec<usize>,
-    resume: Option<Vec<u8>>,
-}
-
-impl IndexKeyBatch {
-    fn keys(&self) -> impl ExactSizeIterator<Item = &[u8]> {
-        let mut start = 0;
-        self.ends.iter().map(move |&end| {
-            let key = &self.bytes[start..end];
-            start = end;
-            key
-        })
-    }
-
-    /// Takes the row key of the entry under `index_key`; whether the batch takes more.
-    fn take(&mut self, row_key: &[u8], index_key: &[u8], order: ReadOrder, limit: usize) -> bool {
-        self.bytes.extend_from_slice(row_key);
-        self.ends.push(self.bytes.len());
-        let full = self.ends.len() >= limit;
-        if full {
-            // A forward seek includes its start. Appending a zero gives the
-            // least byte string strictly after this complete entry key.
-            let mut next = index_key.to_vec();
-            if order == ReadOrder::Forward {
-                next.push(0);
-            }
-            self.resume = Some(next);
-        }
-        !full
-    }
-}
-
-/// How many components an entry of an index holds before its row key: one for each key of
-/// the index. An expression key is one too, though a plan lists no column for it.
-fn index_key_components(schema: &TableSchema, index_name: &str, index_columns: &[u16]) -> usize {
-    schema
-        .index_by_name(index_name)
-        .map_or(index_columns.len(), |index| index.keys.len())
-}
-
-/// Collect a bounded group of row keys without borrowing the transaction while
-/// their base rows are filtered. Resume in the same snapshot without reading
-/// or charging for the last entry a second time.
-fn index_key_batch(
-    txn: &mut impl TableRead,
-    schema: &TableSchema,
-    plan: &ScanPlan,
-    order: ReadOrder,
-    resume: Option<&[u8]>,
-    limit: usize,
-) -> Result<IndexKeyBatch> {
-    let ScanPlan::IndexScan {
-        index_name,
-        idx_table,
-        prefix,
-        range_conds,
-        is_unique,
-        index_columns,
-        ..
-    } = plan
-    else {
-        unreachable!("index-key collection requires an index scan")
-    };
-    let num_index_cols = index_key_components(schema, index_name, index_columns);
-    let range = KeyRange::for_index(prefix, range_conds);
-    let mut batch = IndexKeyBatch {
-        bytes: Vec::new(),
-        ends: Vec::with_capacity(limit.min(INDEX_KEY_MIN_BATCH_SIZE)),
-        resume: None,
-    };
-    range.scan_index(txn, idx_table, order, resume, |key, value| {
-        let row = row_key(key, value, *is_unique, num_index_cols)?;
-        Ok(batch.take(row, key, order, limit))
-    })?;
-    Ok(batch)
-}
-
-/// Column index -> key-component position when the index covers every need.
-pub(super) fn covered_index_components(
-    table_schema: &TableSchema,
-    plan: &ScanPlan,
-    needed: &[usize],
-) -> Option<rustc_hash::FxHashMap<usize, usize>> {
-    let ScanPlan::IndexScan { index_name, .. } = plan else {
-        return None;
-    };
-    let idx = table_schema
-        .indices
-        .iter()
-        .find(|i| &i.name == index_name)?;
-    if idx.predicate_expr.is_some() || idx.kind != IndexKind::BTree {
-        return None;
-    }
-    let mut comp_of: rustc_hash::FxHashMap<usize, usize> = Default::default();
-    for (pos, key) in idx.keys.iter().enumerate() {
-        if let IndexKey::Column {
-            idx: ci,
-            collate: Collation::Binary,
-        } = key
-        {
-            comp_of.insert(*ci as usize, pos);
-        }
-    }
-    let pk_cols = &table_schema.primary_key_columns;
-    for &n in needed {
-        if !pk_cols.iter().any(|&c| c as usize == n) && !comp_of.contains_key(&n) {
-            return None;
-        }
-    }
-    Some(comp_of)
-}
-
-/// Index-only row service; only Binary components and pk columns reconstruct. A `limit` is
-/// one that fits the plan.
-pub(super) fn covered_index_rows(
-    txn: &mut impl TableRead,
-    table_schema: &TableSchema,
-    plan: &ScanPlan,
-    where_clause: &Option<Expr>,
-    needed: &[usize],
-    limit: Option<&ScanLimit>,
-    emit_direct: Option<&[usize]>,
-) -> Result<Option<Vec<Vec<Value>>>> {
-    let cancel = txn.operation_token();
-    let cancel = cancel.as_ref();
-    let read_order = limit.map_or(ReadOrder::Forward, |limit| limit.order);
-    let limit = limit.map(|limit| limit.rows);
-    let Some(comp_of) = covered_index_components(table_schema, plan, needed) else {
-        return Ok(None);
-    };
-    if limit == Some(0) {
-        return Ok(Some(Vec::new()));
-    }
-    let ScanPlan::IndexScan {
-        index_name,
-        idx_table,
-        prefix,
-        range_conds,
-        is_unique,
-        index_columns,
-        ..
-    } = plan
-    else {
-        return Ok(None);
-    };
-    let pk_cols = &table_schema.primary_key_columns;
-    // Direct emission has no full-width row for a residual re-eval.
-    let emit_direct = if where_clause.is_none() {
-        emit_direct
-    } else {
-        None
-    };
-
-    let num_index_cols = index_key_components(table_schema, index_name, index_columns);
-    let num_pk_cols = pk_cols.len();
-    let ncols = table_schema.columns.len();
-    let col_map = table_schema.column_map();
-    let range = KeyRange::for_index(prefix, range_conds);
-    // Output slots per stream position: index components then pk columns.
-    let stream_slots: Option<Vec<Vec<usize>>> = emit_direct.map(|order| {
-        let mut slots = vec![Vec::new(); num_index_cols + num_pk_cols];
-        for (out_i, ci) in order.iter().enumerate() {
-            match pk_cols.iter().position(|&pc| pc as usize == *ci) {
-                Some(p) => slots[num_index_cols + p].push(out_i),
-                None => slots[comp_of[ci]].push(out_i),
-            }
-        }
-        slots
-    });
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-    let mut scan_err: Option<SqlError> = None;
-    range.scan_index(txn, idx_table, read_order, None, |key, value| {
-        let built = (|| -> Result<Vec<Value>> {
-            if let (Some(slots), Some(order)) = (&stream_slots, emit_direct) {
-                // One pass over the key/value bytes straight into the output.
-                let mut out = vec![Value::Null; order.len()];
-                let mut pos = 0;
-                for slot in &slots[..num_index_cols] {
-                    if slot.is_empty() {
-                        pos += skip_key_value(&key[pos..])?;
-                    } else {
-                        let (v, n) = decode_key_value(&key[pos..])?;
-                        pos += n;
-                        match slot.as_slice() {
-                            [oi] => out[*oi] = v,
-                            many => {
-                                for &oi in many {
-                                    out[oi] = v.clone();
-                                }
-                            }
-                        }
-                    }
-                }
-                let (pk_stream, mut ppos) = if *is_unique && !value.is_empty() {
-                    (value, 0)
-                } else {
-                    (key, pos)
-                };
-                for slot in &slots[num_index_cols..] {
-                    if slot.is_empty() {
-                        ppos += skip_key_value(&pk_stream[ppos..])?;
-                    } else {
-                        let (v, n) = decode_key_value(&pk_stream[ppos..])?;
-                        ppos += n;
-                        match slot.as_slice() {
-                            [oi] => out[*oi] = v,
-                            many => {
-                                for &oi in many {
-                                    out[oi] = v.clone();
-                                }
-                            }
-                        }
-                    }
-                }
-                return Ok(out);
-            }
-            let (mut comps, pk_vals) = if *is_unique && !value.is_empty() {
-                (
-                    decode_composite_key(key, num_index_cols)?,
-                    decode_composite_key(value, num_pk_cols)?,
-                )
-            } else {
-                let mut all = decode_composite_key(key, num_index_cols + num_pk_cols)?;
-                let pk_vals = all.split_off(num_index_cols);
-                (all, pk_vals)
-            };
-            let mut row = vec![Value::Null; ncols];
-            for (&ci, &pos) in &comp_of {
-                row[ci] = std::mem::replace(&mut comps[pos], Value::Null);
-            }
-            for (i, &pc) in pk_cols.iter().enumerate() {
-                row[pc as usize] = pk_vals[i].clone();
-            }
-            Ok(row)
-        })();
-        let row = match built {
-            Ok(r) => r,
-            Err(e) => {
-                scan_err = Some(e);
-                return Ok(false);
-            }
-        };
-        if let Some(expr) = where_clause {
-            match eval_expr(expr, &EvalCtx::new(col_map, &row).with_cancel(cancel)) {
-                Ok(v) if is_truthy(&v) => {}
-                Ok(_) => return Ok(true),
-                Err(e) => {
-                    scan_err = Some(e);
-                    return Ok(false);
-                }
-            }
-        }
-        rows.push(row);
-        Ok(limit.is_none_or(|n| rows.len() < n))
-    })?;
-    if let Some(e) = scan_err {
-        return Err(e);
-    }
-    Ok(Some(rows))
-}
-
-/// Entry count in bounds; caller proves full cover, NULL components skip.
-pub(super) fn covered_index_count(
-    txn: &mut impl TableRead,
-    table_schema: &TableSchema,
-    plan: &ScanPlan,
-) -> Result<Option<i64>> {
-    let ScanPlan::IndexScan {
-        index_name,
-        idx_table,
-        prefix,
-        range_conds,
-        ..
-    } = plan
-    else {
-        return Ok(None);
-    };
-    let Some(idx) = table_schema.indices.iter().find(|i| &i.name == index_name) else {
-        return Ok(None);
-    };
-    if idx.kind != IndexKind::BTree {
-        return Ok(None);
-    }
-    let range = KeyRange::for_index(prefix, range_conds);
-    let mut count = 0;
-    range.scan_index(txn, idx_table, ReadOrder::Forward, None, |_key, _value| {
-        count += 1;
-        Ok(true)
-    })?;
-    Ok(Some(count))
-}
-
-/// The key of the row an index entry names: the entry's value where a unique index keeps
-/// it, else what follows the index columns in the entry's key.
-fn row_key<'a>(
-    idx_key: &'a [u8],
-    idx_value: &'a [u8],
-    is_unique: bool,
-    num_index_cols: usize,
-) -> Result<&'a [u8]> {
-    if is_unique && !idx_value.is_empty() {
-        return Ok(idx_value);
-    }
-    let mut rest = idx_key;
-    for _ in 0..num_index_cols {
-        rest = &rest[skip_key_value(rest)?..];
-    }
-    Ok(rest)
 }
 
 /// Owned expression/decode metadata, reusable for a compiled schema generation.
@@ -923,30 +614,6 @@ impl KeyRange {
         range
     }
 
-    /// Pass both bounds to storage. In a unique index even the first entry
-    /// outside the range may carry a value that would exhaust a read budget.
-    fn scan_index(
-        &self,
-        txn: &mut impl TableRead,
-        index: &[u8],
-        order: ReadOrder,
-        resume: Option<&[u8]>,
-        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
-    ) -> Result<()> {
-        let end = self.end.as_deref();
-        match order {
-            ReadOrder::Forward => {
-                let start = resume.unwrap_or(&self.first);
-                if end.is_none() {
-                    txn.scan_index_from(index, start, visit)
-                } else {
-                    txn.scan_range(index, start, end, visit)
-                }
-            }
-            ReadOrder::Backward => txn.scan_back(index, &self.first, resume.or(end), visit),
-        }
-    }
-
     /// Whether the range goes on to `key`, a key at or after `first`.
     #[cfg(test)]
     pub(super) fn reaches(&self, key: &[u8]) -> bool {
@@ -1003,16 +670,17 @@ pub(super) fn visit_planned_rows(
             rows.offer_range(txn, table, &KeyRange::new(&[], range_conds), order)?;
         }
         (ScanPlan::IndexScan { .. }, order) => {
-            let mut resume = None;
+            let mut entries = IndexEntries::new(schema, plan);
+            let mut batch = IndexKeyBatch::default();
             let budgeted = txn.has_read_budget();
             let mut size = limit
                 .unwrap_or(INDEX_KEY_BATCH_SIZE)
                 .min(INDEX_KEY_BATCH_SIZE);
             loop {
                 let before = rows.left;
-                let batch = index_key_batch(txn, schema, plan, order, resume.as_deref(), size)?;
+                let full = entries.next_keys(txn, order, size, &mut batch)?;
                 txn.visit_keys(table, batch.keys(), |key, value| rows.offer(key, value))?;
-                if rows.left == Some(0) || batch.resume.is_none() {
+                if rows.left == Some(0) || !full {
                     break;
                 }
                 if let (Some(wanted), Some(left)) = (before, rows.left) {
@@ -1024,7 +692,6 @@ pub(super) fn visit_planned_rows(
                         next_index_batch(left, size, wanted - left)
                     };
                 }
-                resume = batch.resume;
             }
         }
         (
@@ -1086,7 +753,7 @@ impl OrderProbe {
         order: ReadOrder,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let batch = index_key_batch(txn, schema, &self.plan, order, None, self.entries)?;
+        let batch = IndexEntries::new(schema, &self.plan).first_keys(txn, order, self.entries)?;
         txn.visit_keys(schema.name.as_bytes(), batch.keys(), visit)
     }
 }
@@ -1104,15 +771,12 @@ fn candidate_keys(
     } else {
         most_keyed_rows(txn.row_count(schema.name.as_bytes())?)
     };
-    let named = index_key_batch(
+    let named = IndexEntries::new(schema, plan).first_keys(
         txn,
-        schema,
-        plan,
         ReadOrder::Forward,
-        None,
         most.saturating_add(1),
     )?;
-    Ok((named.ends.len() <= most).then_some(named))
+    Ok((named.len() <= most).then_some(named))
 }
 
 /// Passes `visit` the stored rows that can satisfy the condition `plan` was made for, in
@@ -1129,13 +793,17 @@ pub(super) fn visit_candidate_rows(
     let ScanPlan::IndexScan { .. } = plan else {
         return visit_planned_rows(txn, schema, plan, ReadOrder::Forward, None, keep);
     };
-    if txn.has_read_budget() && planner::plan_preserves_pk_order(schema, plan) {
+    let ordered = planner::plan_preserves_pk_order(schema, plan);
+    if ordered && txn.has_read_budget() {
         return visit_planned_rows(txn, schema, plan, ReadOrder::Forward, None, keep);
     }
     let Some(batch) = candidate_keys(txn, schema, plan)? else {
         let table = ScanPlan::SeqScan;
         return visit_planned_rows(txn, schema, &table, ReadOrder::Forward, None, keep);
     };
+    if ordered {
+        return txn.visit_keys(schema.name.as_bytes(), batch.keys(), keep);
+    }
     let cancel = txn.operation_token();
     let keys = sort_vec_unstable_by(batch.keys().collect(), cancel.as_ref(), Ord::cmp)?;
     txn.visit_keys(schema.name.as_bytes(), keys, keep)

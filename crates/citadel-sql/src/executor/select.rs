@@ -5129,7 +5129,7 @@ impl SimpleScanPlan {
         let cancel = cancel.as_ref();
         let plan = plan_select_inverted(&self.table_schema, &self.where_expr);
         if plan.covers_where() {
-            return self.covered_rows(rtx, &plan, cancel);
+            return self.project_plan_rows(rtx, &plan, cancel);
         }
         let col_map = self.table_schema.column_map();
         // A fully consumed WHERE needs no per-row re-eval on covered rows.
@@ -5174,7 +5174,7 @@ impl SimpleScanPlan {
             && matches!(&plan, ScanPlan::IndexScan { range_conds, .. }
                 if !range_conds.iter().any(|(_, v)| matches!(v, Value::Real(_))))
         {
-            return self.covered_rows(rtx, &plan, cancel);
+            return self.project_plan_rows(rtx, &plan, cancel);
         }
         let decoder = self
             .decode_plan
@@ -5210,7 +5210,7 @@ impl SimpleScanPlan {
 
     /// Decode the rows of a plan that holds the whole condition straight into
     /// their output rows.
-    fn covered_rows(
+    fn project_plan_rows(
         &self,
         rtx: &mut ReadView<'_, '_>,
         plan: &ScanPlan,

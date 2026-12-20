@@ -1,3 +1,4 @@
+use super::index::row_key;
 use super::*;
 use crate::encoding::{decode_columns, RawColumn};
 use crate::parser::{BinOp, Expr};

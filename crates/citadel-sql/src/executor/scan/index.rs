@@ -1,0 +1,282 @@
+//! Reads of secondary B-tree entries. The stored key has one component per
+//! declared index key, including expressions. The row key follows them or,
+//! for a unique entry without NULLs, occupies the value.
+
+use rustc_hash::FxHashMap;
+
+use super::{KeyRange, ReadOrder, ScanLimit, TableRead, INDEX_KEY_MIN_BATCH_SIZE};
+use crate::encoding::{decode_key_value, skip_key_value};
+use crate::error::Result;
+use crate::eval::{eval_expr, is_truthy, EvalCtx};
+use crate::parser::Expr;
+use crate::planner::ScanPlan;
+use crate::types::{Collation, IndexDef, IndexKey, IndexKind, TableSchema, Value};
+
+pub(super) struct IndexEntries<'a> {
+    table: &'a [u8],
+    unique: bool,
+    columns: usize,
+    range: KeyRange,
+}
+
+fn index_def<'s>(schema: &'s TableSchema, plan: &ScanPlan) -> Option<&'s IndexDef> {
+    let ScanPlan::IndexScan { index_name, .. } = plan else {
+        return None;
+    };
+    schema
+        .indices
+        .iter()
+        .find(|i| &i.name == index_name && i.kind == IndexKind::BTree)
+}
+
+impl<'a> IndexEntries<'a> {
+    pub(super) fn new(schema: &TableSchema, plan: &'a ScanPlan) -> Self {
+        let ScanPlan::IndexScan {
+            idx_table,
+            prefix,
+            range_conds,
+            is_unique,
+            index_columns,
+            ..
+        } = plan
+        else {
+            unreachable!("a secondary index read needs an index scan")
+        };
+        Self {
+            table: idx_table,
+            unique: *is_unique,
+            columns: index_def(schema, plan).map_or(index_columns.len(), |index| index.keys.len()),
+            range: KeyRange::for_index(prefix, range_conds),
+        }
+    }
+
+    fn scan(
+        &self,
+        txn: &mut impl TableRead,
+        order: ReadOrder,
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let start = self.range.first.as_slice();
+        let end = self.range.end.as_deref();
+        match order {
+            ReadOrder::Forward if end.is_none() => txn.scan_index_from(self.table, start, visit),
+            ReadOrder::Forward => txn.scan_range(self.table, start, end, visit),
+            ReadOrder::Backward => txn.scan_back(self.table, start, end, visit),
+        }
+    }
+
+    /// Fill the same buffers on each pass. Tighten the range before the next
+    /// batch so its first seek cannot charge the previous entry again.
+    pub(super) fn next_keys(
+        &mut self,
+        txn: &mut impl TableRead,
+        order: ReadOrder,
+        limit: usize,
+        batch: &mut IndexKeyBatch,
+    ) -> Result<bool> {
+        batch.bytes.clear();
+        batch.ends.clear();
+        batch.ends.reserve(limit.min(INDEX_KEY_MIN_BATCH_SIZE));
+        let mut next = None;
+        self.scan(txn, order, |key, value| {
+            let row = row_key(key, value, self.unique, self.columns)?;
+            batch.bytes.extend_from_slice(row);
+            batch.ends.push(batch.bytes.len());
+            if batch.ends.len() < limit {
+                return Ok(true);
+            }
+            let mut cursor = Vec::with_capacity(key.len() + 1);
+            cursor.extend_from_slice(key);
+            if order == ReadOrder::Forward {
+                // The least byte string strictly after this complete key.
+                cursor.push(0);
+            }
+            next = Some(cursor);
+            Ok(false)
+        })?;
+        let Some(next) = next else {
+            return Ok(false);
+        };
+        match order {
+            ReadOrder::Forward => self.range.first = next,
+            ReadOrder::Backward => self.range.end = Some(next),
+        }
+        Ok(true)
+    }
+
+    pub(super) fn first_keys(
+        mut self,
+        txn: &mut impl TableRead,
+        order: ReadOrder,
+        limit: usize,
+    ) -> Result<IndexKeyBatch> {
+        let mut batch = IndexKeyBatch::default();
+        self.next_keys(txn, order, limit, &mut batch)?;
+        Ok(batch)
+    }
+}
+
+/// Pack the variable-width row keys into a single reusable buffer.
+#[derive(Default)]
+pub(super) struct IndexKeyBatch {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl IndexKeyBatch {
+    pub(super) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub(super) fn keys(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let key = &self.bytes[start..end];
+            start = end;
+            key
+        })
+    }
+}
+
+pub(super) fn row_key<'a>(
+    key: &'a [u8],
+    value: &'a [u8],
+    unique: bool,
+    columns: usize,
+) -> Result<&'a [u8]> {
+    if unique && !value.is_empty() {
+        return Ok(value);
+    }
+    let mut rest = key;
+    for _ in 0..columns {
+        rest = &rest[skip_key_value(rest)?..];
+    }
+    Ok(rest)
+}
+
+/// Map column positions to their components in the index entry. A folded
+/// value cannot recover the original column, but the primary key can.
+pub(in crate::executor) fn covered_index_components(
+    schema: &TableSchema,
+    plan: &ScanPlan,
+    needed: &[usize],
+) -> Option<FxHashMap<usize, usize>> {
+    let index = index_def(schema, plan)?;
+    if index.predicate_expr.is_some() {
+        return None;
+    }
+    let mut components = FxHashMap::default();
+    for (pos, key) in index.keys.iter().enumerate() {
+        if let IndexKey::Column {
+            idx,
+            collate: Collation::Binary,
+        } = key
+        {
+            components.insert(*idx as usize, pos);
+        }
+    }
+    for (pos, &col) in schema.primary_key_columns.iter().enumerate() {
+        components.insert(col as usize, index.keys.len() + pos);
+    }
+    needed
+        .iter()
+        .all(|ci| components.contains_key(ci))
+        .then_some(components)
+}
+
+/// One decode per selected component, even if several outputs use it.
+fn decode_slots<'a>(
+    mut input: &'a [u8],
+    slots: &[Vec<usize>],
+    row: &mut [Value],
+) -> Result<&'a [u8]> {
+    for targets in slots {
+        let Some((&first, others)) = targets.split_first() else {
+            input = &input[skip_key_value(input)?..];
+            continue;
+        };
+        let (value, n) = decode_key_value(input)?;
+        for &target in others {
+            row[target] = value.clone();
+        }
+        row[first] = value;
+        input = &input[n..];
+    }
+    Ok(input)
+}
+
+pub(in crate::executor) fn covered_index_rows(
+    txn: &mut impl TableRead,
+    schema: &TableSchema,
+    plan: &ScanPlan,
+    where_clause: &Option<Expr>,
+    needed: &[usize],
+    limit: Option<&ScanLimit>,
+    emit_direct: Option<&[usize]>,
+) -> Result<Option<Vec<Vec<Value>>>> {
+    let Some(components) = covered_index_components(schema, plan, needed) else {
+        return Ok(None);
+    };
+    if limit.is_some_and(|page| page.rows == 0) {
+        return Ok(Some(Vec::new()));
+    }
+    let entries = IndexEntries::new(schema, plan);
+    let mut slots = vec![Vec::new(); entries.columns + schema.primary_key_columns.len()];
+    // A residual predicate needs a row in schema order before projection.
+    let width = if let Some(output) = emit_direct.filter(|_| where_clause.is_none()) {
+        for (pos, column) in output.iter().enumerate() {
+            let Some(&source) = components.get(column) else {
+                return Ok(None);
+            };
+            slots[source].push(pos);
+        }
+        output.len()
+    } else {
+        for &column in needed {
+            slots[components[&column]].push(column);
+        }
+        schema.columns.len()
+    };
+    let (index_slots, key_slots) = slots.split_at(entries.columns);
+    let order = limit.map_or(ReadOrder::Forward, |page| page.order);
+    let cancel = txn.operation_token();
+    let col_map = schema.column_map();
+    let mut rows = Vec::new();
+    entries.scan(txn, order, |key, value| {
+        let mut row = vec![Value::Null; width];
+        let suffix = decode_slots(key, index_slots, &mut row)?;
+        let pk = if entries.unique && !value.is_empty() {
+            value
+        } else {
+            suffix
+        };
+        decode_slots(pk, key_slots, &mut row)?;
+        if let Some(expr) = where_clause {
+            let ctx = EvalCtx::new(col_map, &row).with_cancel(cancel.as_ref());
+            if !is_truthy(&eval_expr(expr, &ctx)?) {
+                return Ok(true);
+            }
+        }
+        rows.push(row);
+        Ok(limit.is_none_or(|page| rows.len() < page.rows))
+    })?;
+    Ok(Some(rows))
+}
+
+/// The caller proves that the plan covers the entire predicate.
+pub(in crate::executor) fn covered_index_count(
+    txn: &mut impl TableRead,
+    schema: &TableSchema,
+    plan: &ScanPlan,
+) -> Result<Option<i64>> {
+    if index_def(schema, plan).is_none() {
+        return Ok(None);
+    }
+    let entries = IndexEntries::new(schema, plan);
+    let mut count = 0;
+    entries.scan(txn, ReadOrder::Forward, |_, _| {
+        count += 1;
+        Ok(true)
+    })?;
+    Ok(Some(count))
+}
