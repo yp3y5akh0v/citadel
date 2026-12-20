@@ -5,182 +5,280 @@ use crate::engine::Statement;
 use crate::fonts::role;
 use crate::grid::{self, Align, Cell, Column, Row};
 use crate::state::{Action, EditorNotice, QueryState, State};
-use crate::theme::{metrics, Evidence, Palette};
+use crate::theme::{Evidence, Palette};
 use crate::ui;
 use crate::widgets as w;
 use egui::{Align2, Frame, Margin, Modal, Pos2, Rect, RichText, Stroke, Ui, Vec2};
 
 pub fn pane(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
     let p = &state.palette;
-    // Avoid holding a shared painter borrow across mutable UI calls.
-    let painter = &ui.painter().clone();
-    w::fill(painter, rect, p.ground1);
-
-    // Render editor input before toolbar intents so an IME/text commit and Run in the same
-    // frame submit the buffer the user can see, never the previous model snapshot.
-    let editor_h = (rect.height() * 0.36).clamp(200.0, 320.0);
-    let editor = Rect::from_min_size(
-        Pos2::new(rect.left(), rect.top() + metrics::TOOLBAR_H),
-        Vec2::new(rect.width(), editor_h),
-    );
+    w::fill(ui.painter(), rect, p.ground1);
+    let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 56.));
+    let editor_h = (rect.height() * 0.33).clamp(132., 300.);
+    let editor = Rect::from_min_size(bar.left_bottom(), Vec2::new(rect.width(), editor_h));
+    // Consume the shortcut before TextEdit can turn it into a newline. Apply
+    // any committed edit before dispatching Run, and ignore key repeats.
+    let run_key = run_shortcut(ui, state);
     sql_editor(ui, editor, state, out);
+    toolbar(ui, bar, state, run_key, out);
+    let results = Rect::from_min_max(editor.left_bottom(), rect.max);
+    if results.is_positive() {
+        result_pane(ui, results, state, out);
+    }
+    if let Some(destination) = state.query_discard.as_ref() {
+        discard_dialog(ui, rect, state, destination, out);
+    }
+}
 
-    let bar = Rect::from_min_size(rect.left_top(), Vec2::new(rect.width(), metrics::TOOLBAR_H));
-    paint_toolbar(painter, bar, p);
-    // This is informational, not a vault or schema picker.
-    let title = w::elide_galley(
-        painter,
-        &state.vault().name,
-        role::chrome(),
-        (bar.width() - 12.0 - 440.0).max(0.0),
-        p.text2,
-    );
-    painter.galley(
-        Pos2::new(bar.left() + 12.0, bar.center().y - title.size().y * 0.5),
-        title,
-        p.text2,
-    );
+fn run_shortcut(ui: &mut Ui, state: &State) -> bool {
+    if state.palette_open
+        || state.about_open
+        || state.query_discard.is_some()
+        || state.query_composing
+    {
+        return false;
+    }
+    ui.input_mut(|i| {
+        if i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))) {
+            return false;
+        }
+        let mut request = false;
+        i.events.retain(|e| {
+            if let egui::Event::Key {
+                key: egui::Key::Enter,
+                pressed: true,
+                modifiers,
+                repeat,
+                ..
+            } = e
+            {
+                if modifiers.command && !modifiers.shift && !modifiers.alt {
+                    request |= !*repeat;
+                    return false;
+                }
+            }
+            true
+        });
+        request
+    })
+}
+
+fn toolbar(ui: &mut Ui, bar: Rect, state: &State, run_key: bool, out: &mut Vec<Action>) {
+    let p = &state.palette;
+    paint_toolbar(ui.painter(), bar, p);
     let running = state.result.busy();
-    let blocker = state.query_blocker();
-    // Analyze executes the statement; Explain does not.
-    let explain = ui::button(
-        ui,
-        Rect::from_min_size(
-            Pos2::new(bar.right() - 90.0 - 108.0 - 76.0, bar.top() + 3.0),
-            Vec2::new(72.0, 26.0),
-        ),
-        {
-            let btn = ui::Btn::new("Explain", ui::ButtonKind::Ghost)
-                .tip("Estimates the plan without running the statement");
-            if let Some(reason) = blocker {
-                btn.unavailable(reason)
-            } else {
-                btn
-            }
-        },
-        p,
-    );
-    if explain.clicked() {
-        out.push(Action::ExplainQuery);
-    }
-    let analyze = ui::button(
-        ui,
-        Rect::from_min_size(
-            Pos2::new(bar.right() - 90.0 - 108.0, bar.top() + 3.0),
-            Vec2::new(104.0, 26.0),
-        ),
-        {
-            let btn = ui::Btn::new("Analyze (runs)", ui::ButtonKind::Ghost)
-                .keyed("Analyze")
-                .tip("Runs the statement and reports the time and rows it really took");
-            if let Some(reason) = blocker {
-                btn.unavailable(reason)
-            } else {
-                btn
-            }
-        },
-        p,
-    );
-    if analyze.clicked() {
-        out.push(Action::AnalyzeQuery);
-    }
-    let format = ui::button(
-        ui,
-        Rect::from_min_size(
-            Pos2::new(bar.right() - 90.0 - 108.0 - 76.0 - 76.0, bar.top() + 3.0),
-            Vec2::new(72.0, 26.0),
-        ),
-        {
-            let btn = ui::Btn::new("Format", ui::ButtonKind::Ghost)
-                .tip("Reformats SQL while preserving leading comments and hints");
-            if state.query_composing {
-                btn.unavailable("Finish or cancel text composition before formatting")
-            } else {
-                btn
-            }
-        },
-        p,
-    );
-    if format.clicked() {
-        out.push(Action::FormatQuery);
-    }
-    let run = ui::button(
-        ui,
-        Rect::from_min_size(
-            Pos2::new(bar.right() - 78.0, bar.top() + 3.0),
-            Vec2::new(66.0, 26.0),
-        ),
-        // A single stable control represents the operation's current action.
-        if running {
-            ui::Btn::new("Cancel", ui::ButtonKind::Danger).keyed("Run")
-        } else if let Some(reason) = blocker {
-            ui::Btn::new("Run", ui::ButtonKind::Primary).unavailable(reason)
+    let blocked = state.query_blocker().or_else(|| {
+        state
+            .query
+            .trim()
+            .is_empty()
+            .then_some("Enter a statement first")
+    });
+    let mut x = bar.left() + 16.;
+    let mut control = |width| {
+        let rect = Rect::from_min_size(Pos2::new(x, bar.center().y - 17.), Vec2::new(width, 34.));
+        x += width + 5.;
+        rect
+    };
+    let keys = format!("{}   ·   F5", state::shortcut("Enter"));
+    let run = if running {
+        ui::Btn::new("Cancel", ui::ButtonKind::Danger).keyed("Run")
+    } else {
+        let btn = ui::Btn::new("Run", ui::ButtonKind::Primary);
+        if let Some(why) = blocked {
+            btn.unavailable(why)
         } else {
-            ui::Btn::new("Run", ui::ButtonKind::Primary)
-        },
-        p,
-    );
-    if run.clicked() {
+            btn.tip(&keys)
+        }
+    };
+    if ui::button(ui, control(88.), run, p).clicked() {
         out.push(if running {
             Action::CancelQuery
         } else {
             Action::RunQuery
         });
+    } else if run_key && blocked.is_none() {
+        out.push(Action::RunQuery);
     }
-
-    let results = Rect::from_min_max(Pos2::new(rect.left(), editor.bottom()), rect.right_bottom());
-    painter.rect_filled(
-        Rect::from_min_size(results.left_top(), Vec2::new(results.width(), 1.0)),
-        0.0,
-        p.hairline,
-    );
-    let rbar = Rect::from_min_size(
-        Pos2::new(results.left(), results.top() + 1.0),
-        Vec2::new(results.width(), metrics::TOOLBAR_H),
-    );
-    paint_toolbar(painter, rbar, p);
-    let mut rx = rbar.left() + 12.0;
-    // Every fact on this bar comes from the outcome.
-    let summary = summary(state);
-    rx += w::text_left(
-        painter,
-        Pos2::new(rx, rbar.center().y),
-        &summary.headline,
-        role::chrome(),
-        p.text1,
-    ) + 10.0;
-    if let Some(note) = &summary.note {
-        // Engine diagnostics are unbounded, so elide to the remaining width.
-        w::chip(
-            painter,
-            Pos2::new(rx, rbar.center().y),
-            note,
-            p,
-            summary.colour(p),
-            summary.wash(p),
-            rbar.right() - 12.0 - rx,
+    let format =
+        ui::Btn::new("Format", ui::ButtonKind::Ghost).tip("Format the SQL without running it");
+    let format = if state.query_composing {
+        format.unavailable("Finish composing text first")
+    } else {
+        format
+    };
+    if ui::button(ui, control(82.), format, p).clicked() {
+        out.push(Action::FormatQuery);
+    }
+    for (key, label, tip, w, action) in [
+        (
+            "Explain",
+            "Explain",
+            "Preview the query plan without executing SQL",
+            80.,
+            Action::ExplainQuery,
+        ),
+        (
+            "Analyze",
+            "Analyze (runs)",
+            "Execute the statement, including any writes, and measure it",
+            126.,
+            Action::AnalyzeQuery,
+        ),
+    ] {
+        let btn = ui::Btn::new(label, ui::ButtonKind::Ghost).keyed(key);
+        let btn = if let Some(why) = blocked {
+            btn.unavailable(why)
+        } else {
+            btn.tip(tip)
+        };
+        if ui::button(ui, control(w), btn, p).clicked() {
+            out.push(action);
+        }
+    }
+    if bar.right() - x > 170. {
+        w::text_right(
+            ui.painter(),
+            bar.right_center() - egui::vec2(20., 0.),
+            &keys,
+            role::meta(),
+            p.text3,
         );
     }
-    let semantic_summary = summary.note.as_ref().map_or_else(
+}
+
+fn result_pane(ui: &mut Ui, r: Rect, state: &State, out: &mut Vec<Action>) {
+    let p = &state.palette;
+    let bar = Rect::from_min_size(r.min, Vec2::new(r.width(), 48.));
+    w::fill(ui.painter(), bar, p.ground1);
+    w::hairline_top(ui.painter(), bar, p.hairline);
+    w::hairline_bottom(ui.painter(), bar, p.hairline_quiet);
+    let mut right = bar.right() - 12.;
+    let data = state.result.done().and_then(|run| run.last_rows());
+    if let Some(rows) = data.filter(|rows| state.plan.is_none() && !rows.rows.is_empty()) {
+        right = row_actions(ui, bar, right, rows, state, out);
+    }
+    let summary = summary(state);
+    let semantic = summary.note.as_ref().map_or_else(
         || summary.headline.clone(),
         |note| format!("{}{}{}", summary.headline, w::SEP, note),
     );
+    let status = Rect::from_min_max(bar.min, Pos2::new(right, bar.bottom()));
+    let empty_state = matches!(state.result, QueryState::None)
+        && state.plan.is_none()
+        && state.query_notice.is_none();
+    let headline = if empty_state {
+        "Results"
+    } else {
+        &summary.headline
+    };
+    let line = w::elide_galley(
+        ui.painter(),
+        headline,
+        role::display(17.),
+        (status.width() - 32.).max(0.),
+        p.text1,
+    );
+    let x = bar.left() + 18.;
+    let y = bar.center().y;
+    let note_x = x + line.size().x + 16.;
+    ui.painter()
+        .galley(Pos2::new(x, y - line.size().y * 0.5), line, p.text1);
+    if let Some(note) = &summary.note {
+        let ink = summary.colour(p);
+        let text = w::elide_galley(
+            ui.painter(),
+            note,
+            role::body(),
+            (right - note_x - 10.).max(0.),
+            ink,
+        );
+        ui.painter()
+            .galley(Pos2::new(note_x, y - text.size().y * 0.5), text, ink);
+    }
     w::semantic_status(
         ui,
-        rbar,
+        status,
         ("query_result", state.query_editor_revision),
-        &semantic_summary,
+        &semantic,
         summary.failed,
     );
-
-    let body = Rect::from_min_max(
-        Pos2::new(results.left(), rbar.bottom()),
-        results.right_bottom(),
-    );
-    report_grid(result_grid(ui, body, state), out);
-    if let Some(destination) = state.query_discard.as_ref() {
-        discard_dialog(ui, rect, state, destination, out);
+    ui.interact(status, egui::Id::new("query-summary"), egui::Sense::hover())
+        .on_hover_text(&semantic);
+    let body = Rect::from_min_max(bar.left_bottom(), r.max);
+    if !body.is_positive() {
+        return;
     }
+    report_grid(result_grid(ui, body, state), out);
+    if state.plan.is_none() && data.is_none_or(|d| d.rows.is_empty()) {
+        if state.result.busy() {
+            empty(ui, body, "Running query…", "", p);
+        } else if let Some(error) = state.result.done().and_then(|r| r.failed.as_ref()) {
+            empty(ui, body, error.kind.headline(), &error.detail, p);
+        } else if data.is_some() {
+            empty(ui, body, "No rows returned", "", p);
+        } else if state.result.done().is_none() {
+            empty(
+                ui,
+                body,
+                "No results yet",
+                "Run a statement to see its rows, or use Explain to inspect the plan.",
+                p,
+            );
+        }
+    }
+}
+
+pub(super) fn empty(ui: &mut Ui, body: Rect, heading: &str, note: &str, p: &Palette) {
+    if body.height() < 72. || body.width() < 110. {
+        return;
+    }
+    let c = body.center();
+    let paint = ui.painter().with_clip_rect(body);
+    let h = if body.height() < 136. { 0. } else { 40. };
+    let y = c.y - (if note.is_empty() { 0. } else { 14. }) + h * 0.5;
+    if h > 0. {
+        crate::glyph::Glyph::Query.paint(&paint, Pos2::new(c.x, y - 40.), 28., p.accent);
+    }
+    paint.text(
+        Pos2::new(c.x, y),
+        Align2::CENTER_CENTER,
+        heading,
+        role::display(19.),
+        p.text1,
+    );
+    if !note.is_empty() {
+        let text = paint.layout(
+            note.into(),
+            role::body(),
+            p.text3,
+            (body.width() - 56.).min(570.),
+        );
+        paint.galley(Pos2::new(c.x - text.size().x / 2., y + 18.), text, p.text3);
+    }
+}
+
+pub(super) fn row_actions(
+    ui: &mut Ui,
+    bar: Rect,
+    right: f32,
+    data: &citadel_sql::QueryResult,
+    state: &State,
+    _out: &mut Vec<Action>,
+) -> f32 {
+    let Some(row) = data.rows.get(state.selected_row) else {
+        return right;
+    };
+    let copy = Rect::from_center_size(Pos2::new(right - 18., bar.center().y), Vec2::splat(34.));
+    ui::copy(
+        ui,
+        copy,
+        "copy-row",
+        "Copy selected row with column names (tab-separated)",
+        || crate::engine::value::clipboard_row(&data.columns, row),
+        &state.palette,
+    );
+    copy.left() - 6.
 }
 
 fn discard_dialog(
@@ -392,7 +490,7 @@ fn sql_editor(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
 
 /// Width of the line-number gutter.
 const GUTTER_W: f32 = 54.0;
-const EDITOR_PAD_Y: f32 = 6.0;
+const EDITOR_PAD_Y: f32 = 13.0;
 
 /// End the viewport between text rows so the results divider never slices through one.
 fn complete_editor_bottom(top: f32, bottom: f32, row_h: f32) -> f32 {
@@ -453,10 +551,6 @@ impl Summary {
         } else {
             p.text3
         }
-    }
-
-    fn wash(&self, p: &Palette) -> Option<egui::Color32> {
-        self.failed.then(|| Palette::tint(p.tampered, 30))
     }
 }
 

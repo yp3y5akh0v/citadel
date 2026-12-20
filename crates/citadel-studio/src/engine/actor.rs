@@ -196,7 +196,7 @@ fn describe_fresh(session: &mut Session) -> Result<Opened, StudioError> {
 }
 
 /// Compose a bounded table query with a safely quoted identifier.
-fn browse_sql(table: &str, limit: usize) -> String {
+pub(super) fn browse_sql(table: &str, limit: usize) -> String {
     format!(
         "SELECT * FROM \"{}\" LIMIT {limit}",
         table.replace('"', "\"\"")

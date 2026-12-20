@@ -4725,3 +4725,56 @@ fn memory_text_and_evidence_are_usable_without_losing_selection() {
     assert_eq!(d.state().selected_row, 1);
     assert_eq!(d.click_for_copy(id("copy-memory")), text);
 }
+
+#[test]
+fn inspect_columns_draft_and_run_from_a_table() {
+    use egui::Id;
+    use egui_kittest::kittest::Queryable;
+    let mut d = workspace(|s| {
+        citadel_studio::state::apply(s, Action::ToggleTheme);
+        citadel_studio::state::apply(s, Action::OpenDoc(Doc::Table("customers".into())));
+    });
+    let id = |s: &str| Id::new(("btn", s));
+    let copied = d.click_for_copy(id("copy-row"));
+    assert!(
+        copied.starts_with("id\tname\ttier\tregion\tsigned_up\n1\t"),
+        "{copied}"
+    );
+    d.click_id(Id::new(("seg", "table-view", "Columns")));
+    assert!(d.state().table_structure);
+    assert!(d.harness.query_by_label_contains("Primary key").is_some());
+    assert!(d.harness.query_by_label_contains("standard").is_some());
+    d.shot("65-columns");
+    d.click_id(id("Query table"));
+    let sql = "SELECT * FROM \"customers\" LIMIT 100;";
+    assert_eq!(d.state().query, sql);
+    assert!(!d.state().query_dirty);
+    assert!(d.state().result.done().is_none());
+    assert_eq!(d.state().active_doc(), Some(&Doc::Query));
+    d.click_id(d.state().query_editor_id());
+    d.key_mod(egui::Key::Enter, egui::Modifiers::COMMAND);
+    assert_eq!(d.state().query, sql);
+    let rows = d.state().result.done().unwrap().last_rows().unwrap();
+    assert_eq!(rows.rows.len(), 8);
+    assert_eq!(d.click_for_copy(id("copy-row")), copied);
+    d.shot("66-query-rows");
+    let draft = "select 'keep this draft'";
+    d.apply(Action::EditQuery(draft.into()));
+    d.apply(Action::OpenDoc(Doc::Table("customers".into())));
+    assert_eq!(d.click_for_copy(id("Copy SELECT")), sql);
+    d.apply(Action::PrepareTableQuery);
+    assert_eq!(d.state().query, draft);
+    assert_eq!(
+        d.state().active_doc(),
+        Some(&Doc::Table("customers".into()))
+    );
+    assert!(d.state().query_dirty);
+}
+
+#[test]
+fn query_shortcut_does_not_run_through_a_dialog() {
+    let mut d = workspace(|s| citadel_studio::state::apply(s, Action::OpenDoc(Doc::Query)));
+    d.apply(Action::ShowAbout);
+    d.key_mod(egui::Key::Enter, egui::Modifiers::COMMAND);
+    assert!(d.state().result.request().is_none());
+}

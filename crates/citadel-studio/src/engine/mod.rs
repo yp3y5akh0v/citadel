@@ -18,6 +18,11 @@ use citadel_sql::QueryResult;
 pub use error::{Kind, StudioError};
 pub use session::{CreateSpec, Run, Statement};
 
+/// Draft only. The editor must never execute this automatically.
+pub(crate) fn starter_sql(table: &str) -> String {
+    format!("{};", actor::browse_sql(table, 100))
+}
+
 /// Work the interface sends to the engine actor.
 #[derive(Debug)]
 pub enum Command {

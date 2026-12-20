@@ -523,6 +523,9 @@ impl Studio {
 
     /// Read the focused table with Studio's bounded query.
     fn fetch_browse(&mut self) {
+        if self.state.table_structure {
+            return;
+        }
         let Some(Doc::Table(name)) = self.state.active_doc() else {
             return;
         };

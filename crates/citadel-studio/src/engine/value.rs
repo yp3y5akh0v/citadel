@@ -58,10 +58,59 @@ impl Cell {
     }
 }
 
+/// Clipboard text uses the full engine display of each value. Double quotes
+/// protect tabs, returns and embedded quotes. Only a database NULL is emitted
+/// as bare NULL, including when a text cell contains that exact word.
+pub(crate) fn clipboard_row(columns: &[String], values: &[Value]) -> String {
+    fn field(out: &mut String, text: &str) {
+        if text == "NULL" || text.contains(['\t', '\r', '\n', '"']) {
+            out.push('"');
+            out.push_str(&text.replace('"', "\"\""));
+            out.push('"');
+        } else {
+            out.push_str(text);
+        }
+    }
+    let mut out = String::new();
+    for (i, name) in columns.iter().enumerate() {
+        if i != 0 {
+            out.push('\t');
+        }
+        field(&mut out, name);
+    }
+    out.push('\n');
+    for (i, value) in values.iter().enumerate() {
+        if i != 0 {
+            out.push('\t');
+        }
+        if matches!(value, Value::Null) {
+            out.push_str("NULL");
+        } else {
+            field(&mut out, &value.to_string());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn clipboard_uses_full_values_and_handles_quoted_fields() {
+        let long = "α".repeat(120);
+        let cells = [
+            Value::Null,
+            Value::Text("NULL".into()),
+            Value::Text("key\t\"a\"\nb".into()),
+            Value::Vector(Arc::from([1., 0.5, -3.])),
+            Value::Blob(vec![0xab, 0x0f]),
+            Value::Text(long.as_str().into()),
+        ];
+        let header = ["a", "a", "b", "c", "d", "e"].map(str::to_string);
+        assert_eq!(clipboard_row(&header,&cells),format!("a\ta\tb\tc\td\te\nNULL\t\"NULL\"\t\"key\t\"\"a\"\"\nb\"\t[1,0.5,-3]\tX'AB0F'\t{long}"));
+    }
 
     #[test]
     fn null_is_a_placeholder_not_the_word() {

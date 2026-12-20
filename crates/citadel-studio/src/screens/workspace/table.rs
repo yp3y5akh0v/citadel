@@ -1,12 +1,11 @@
-//! Table browser; SQL rows carry no per-atom evidence rail.
-
+//! Bounded data preview and stored column definitions for a table.
 use super::super::*;
+use crate::engine::ColumnFacts;
 use crate::fonts::role;
-use crate::grid::{self, Align, Cell, Column, Row};
+use crate::grid;
 use crate::state::{Action, State};
-use crate::theme::{metrics, Evidence};
 use crate::widgets as w;
-use egui::{Pos2, Rect, Ui, Vec2};
+use egui::{pos2, vec2, Rect, Ui};
 
 pub(super) fn table_pane(
     ui: &mut Ui,
@@ -16,126 +15,207 @@ pub(super) fn table_pane(
     out: &mut Vec<Action>,
 ) {
     let p = &state.palette;
-    let vault = state.vault();
-    let Some(table) = vault.tables.iter().find(|t| t.name == name) else {
+    let Some(table) = state
+        .session
+        .opened()
+        .and_then(|v| v.tables.iter().find(|t| t.name == name))
+    else {
         return;
     };
-
-    let bar = Rect::from_min_size(
-        centre.left_top(),
-        Vec2::new(centre.width(), metrics::TOOLBAR_H),
-    );
+    let bar = Rect::from_min_size(centre.min, vec2(centre.width(), 56.));
+    let body = Rect::from_min_max(bar.left_bottom(), centre.max);
     paint_toolbar(ui.painter(), bar, p);
-    let mut tx = bar.left() + 12.0;
-    let title = w::elide_galley(
-        ui.painter(),
-        name,
-        role::chrome(),
-        (bar.width() - 150.0).max(0.0),
-        p.text1,
-    );
-    let title_w = title.size().x;
-    ui.painter().galley(
-        Pos2::new(tx, bar.center().y - title.size().y * 0.5),
-        title,
-        p.text1,
-    );
-    tx += title_w + 10.0;
-    w::chip(
-        ui.painter(),
-        Pos2::new(tx, bar.center().y),
-        &format!("{} rows", w::thousands(table.rows)),
+    let mode = Rect::from_min_size(bar.min + vec2(8., 0.), vec2(200., bar.height()));
+    if let Some(i) = ui::view_tabs(
+        ui,
+        mode,
+        "table-view",
+        &["Rows", "Columns"],
+        usize::from(state.table_structure),
         p,
-        p.text3,
-        None,
-        bar.right() - 12.0 - tx,
-    );
-
-    let action = Rect::from_min_size(
-        Pos2::new(centre.left(), centre.bottom() - 30.0),
-        Vec2::new(centre.width(), 30.0),
-    );
-    let body = Rect::from_min_max(
-        Pos2::new(centre.left(), bar.bottom()),
-        Pos2::new(centre.right(), action.top()),
-    );
-
-    let (event, browse) = browsed(ui, body, state, name);
-    report_grid(event, out);
-    w::fill(ui.painter(), action, p.ground3);
-    w::hairline_top(ui.painter(), action, p.hairline);
-    // Evidence guidance applies only to displayed data rows.
-    // Count only data rows, not synthetic failure rows.
-    let counted = match browse {
-        Browse::Reading => "reading...".to_owned(),
-        Browse::Failed => format!("{} rows, none read", w::thousands(table.rows)),
-        // Distinguish rows read under the browse limit from the table total.
-        Browse::Rows(n) => format!(
-            "showing {} of {}",
-            w::thousands(n as u64),
-            w::thousands(table.rows)
-        ),
+    ) {
+        out.push(Action::ShowTableStructure(i == 1));
+    }
+    let x = bar.right() - 15.;
+    let primary = Rect::from_center_size(pos2(x - 60., bar.center().y), vec2(120., 34.));
+    let dirty = state.query_dirty || state.query_composing;
+    let (title, hint) = if dirty {
+        (
+            "Copy SELECT",
+            "You have an SQL draft. Copy a quoted SELECT without replacing it.",
+        )
+    } else {
+        (
+            "Query table",
+            "Open a SELECT in the editor without running it",
+        )
     };
-    let count_w = ui
+    let mut btn = ui::Btn::new(title, ui::ButtonKind::Outlined).tip(hint);
+    if let Some(reason) = state.query_blocker().filter(|_| !dirty) {
+        btn = btn.unavailable(reason);
+    }
+    if ui::button(ui, primary, btn, p).clicked() {
+        if dirty {
+            ui.ctx().copy_text(crate::engine::starter_sql(name));
+        } else {
+            out.push(Action::PrepareTableQuery);
+        }
+    }
+    let rows = state
+        .browse
+        .as_ref()
+        .filter(|b| b.table == name)
+        .map(|b| &b.rows);
+    let mut end = primary.left() - 10.;
+    if state.table_structure {
+        columns(ui, body, &table.columns, state);
+        count(
+            ui,
+            mode.right(),
+            end,
+            bar.center().y,
+            &format!("{} columns", table.columns.len()),
+            p,
+        );
+        return;
+    }
+    match rows {
+        Some(Ok(data)) => {
+            let event = query::sql_rows(ui, body, state, data);
+            report_grid(event, out);
+            if data.rows.is_empty() {
+                query::empty(
+                    ui,
+                    body,
+                    "Empty table",
+                    "Open Columns to see the schema.",
+                    p,
+                );
+            } else {
+                end = query::row_actions(ui, bar, end, data, state, out);
+            }
+            let shown = w::thousands(data.rows.len() as u64);
+            let total = w::thousands(table.rows);
+            let status = if data.rows.len() as u64 == table.rows {
+                format!("{total} rows")
+            } else {
+                format!("First {shown} of {total}")
+            };
+            count(ui, mode.right(), end, bar.center().y, &status, p);
+        }
+        error => {
+            report_grid(grid::Event::default(), out);
+            if let Some(Err(e)) = error {
+                query::empty(ui, body, e.kind.headline(), &e.detail, p);
+            } else {
+                query::empty(ui, body, "Reading rows…", "", p);
+            }
+        }
+    }
+}
+
+fn count(ui: &Ui, left: f32, right: f32, y: f32, value: &str, p: &Palette) {
+    let text = ui
         .painter()
-        .layout_no_wrap(counted.clone(), role::meta_mono(), p.text3)
-        .size()
-        .x;
-    w::text_right(
-        ui.painter(),
-        Pos2::new(action.right() - 12.0, action.center().y),
-        &counted,
-        role::meta_mono(),
-        p.text3,
-    );
-    if matches!(browse, Browse::Rows(_)) {
-        let guidance = "SQL rows have no per-row attestation.";
-        let room = action.width() - count_w - 44.0;
-        if room > 80.0 {
-            let galley = w::elide_galley(ui.painter(), guidance, role::meta(), room, p.text4);
-            ui.painter().galley(
-                Pos2::new(
-                    action.left() + 12.0,
-                    action.center().y - galley.size().y * 0.5,
-                ),
-                galley,
-                p.text4,
-            );
-        }
+        .layout_no_wrap(value.into(), role::body(), p.text3);
+    if right - left > text.size().x + 20. {
+        ui.painter().galley(
+            pos2(right - 10. - text.size().x, y - text.size().y / 2.),
+            text,
+            p.text3,
+        );
     }
 }
 
-/// Semantic grid state used by the footer.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Browse {
-    Reading,
-    /// The grid holds one synthetic row carrying the engine's message, not data.
-    Failed,
-    Rows(usize),
-}
-
-fn browsed(ui: &mut Ui, body: Rect, state: &State, name: &str) -> (grid::Event, Browse) {
-    let Some(browsed) = state.browse.as_ref().filter(|b| b.table == name) else {
-        return (grid::Event::default(), Browse::Reading);
-    };
-    match &browsed.rows {
-        Ok(result) => (
-            query::sql_rows(ui, body, state, result),
-            Browse::Rows(result.rows.len()),
-        ),
-        Err(error) => {
-            // An error must remain distinguishable from an empty table.
-            let columns = [Column::flex(error.kind.headline(), Align::Left)];
-            let event = grid::show(
-                ui,
-                body,
-                &columns,
-                1,
-                |_| Row::new(Evidence::NotAttestable, vec![Cell::new(&error.detail)]),
-                state.scroll(),
-                &state.palette,
-            );
-            (event, Browse::Failed)
+fn attributes(col: &ColumnFacts) -> String {
+    let mut parts = Vec::new();
+    if col.primary_key {
+        parts.push("Primary key".to_string());
+    }
+    if !col.nullable {
+        parts.push("Required".to_string());
+    }
+    if let Some(dim) = col.vector_dim {
+        parts.push(format!("{dim} dimensions"));
+    }
+    for (label, expr) in [
+        ("Default", &col.default_sql),
+        ("Check", &col.check_sql),
+        ("Generated", &col.generated_sql),
+    ] {
+        if let Some(sql) = expr {
+            parts.push(format!("{label} {sql}"));
         }
     }
+    if parts.is_empty() {
+        "Nullable".into()
+    } else {
+        parts.join(w::SEP)
+    }
+}
+
+fn columns(ui: &mut Ui, area: Rect, columns: &[ColumnFacts], state: &State) {
+    let p = &state.palette;
+    let head = Rect::from_min_size(area.min, vec2(area.width(), metrics::HEADER_H));
+    w::fill(ui.painter(), head, p.ground2);
+    let offsets = [
+        22.,
+        area.width() * 0.31,
+        area.width() * 0.53,
+        area.width() - 6.,
+    ];
+    for (&x, title) in offsets.iter().zip(["Column", "Type", "Properties"]) {
+        w::text_left(
+            ui.painter(),
+            pos2(area.left() + x, head.center().y),
+            title,
+            role::column_header(),
+            p.text3,
+        );
+    }
+    let body = Rect::from_min_max(head.left_bottom(), area.max);
+    if !body.is_positive() {
+        return;
+    }
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+    child.set_clip_rect(body);
+    let id = ("schema", state.vault_revision, state.active_doc());
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show_rows(&mut child, 48., columns.len(), |ui, range| {
+            for i in range {
+                let col = &columns[i];
+                let props = attributes(col);
+                let (_, r) = ui.allocate_space(vec2(ui.available_width(), 48.));
+                let tip = format!("{}  ·  {}\n{props}", col.name, col.data_type);
+                let response = ui.interact(r, ui.next_auto_id(), egui::Sense::hover());
+                response
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &tip));
+                if response.hovered() {
+                    ui.painter().rect_filled(r, 0., p.wash(10));
+                }
+                response.on_hover_text(&tip);
+                let cells = [
+                    (&col.name, role::cell(), p.text1),
+                    (&col.data_type, role::cell(), p.accent),
+                    (&props, role::body(), p.text2),
+                ];
+                for (pair, (label, font, ink)) in offsets.windows(2).zip(cells) {
+                    let g = w::elide_galley(
+                        ui.painter(),
+                        label,
+                        font,
+                        (pair[1] - pair[0] - 12.).max(0.),
+                        ink,
+                    );
+                    ui.painter().galley(
+                        pos2(area.left() + pair[0], r.center().y - g.size().y * 0.5),
+                        g,
+                        ink,
+                    );
+                }
+                w::hairline_bottom(ui.painter(), r, p.hairline_quiet);
+            }
+        });
 }

@@ -683,6 +683,8 @@ pub enum Action {
     CancelForget,
     ConfirmForget,
     SetGridTab(GridTab),
+    ShowTableStructure(bool),
+    PrepareTableQuery,
     CycleDensity,
     ToggleTheme,
     ShowAbout,
@@ -1021,6 +1023,7 @@ pub struct State {
     pub plan: Option<crate::engine::QueryPlan>,
     pub plan_request: Option<QueryRequest>,
     pub browse: Option<Browsed>,
+    pub table_structure: bool,
     /// Changes whenever the vault model or its stored data is replaced. GPU and browse
     /// caches include it so two vaults with the same table names cannot share bytes.
     pub vault_revision: u64,
@@ -1272,6 +1275,7 @@ impl Default for State {
             plan: None,
             plan_request: None,
             browse: None,
+            table_structure: false,
             vault_revision: 0,
         }
     }
@@ -1683,6 +1687,7 @@ impl State {
 
     /// The reported viewport and point index belong to the document that painted them.
     fn reset_document_view(&mut self) {
+        self.table_structure = false;
         self.selected_row = 0;
         self.scroll_row = 0;
         self.pane_scroll = 0.0;
@@ -2204,8 +2209,9 @@ pub fn apply(state: &mut State, action: Action) {
         Action::CancelForget => state.forget_prompt = None,
         Action::TableBrowsed(browsed) => {
             if matches!(state.active_doc(), Some(Doc::Table(name)) if name == &browsed.table) {
+                // Opening the tab already reset the viewport. A background
+                // reply must not switch back to Rows while reading Columns.
                 state.browse = Some(*browsed);
-                state.reset_document_view();
             }
         }
         Action::BeginVectorSample {
@@ -2401,6 +2407,34 @@ pub fn apply(state: &mut State, action: Action) {
             );
         }
         Action::SetGridTab(tab) => state.grid_tab = tab,
+        Action::ShowTableStructure(on) => {
+            if matches!(state.active_doc(), Some(Doc::Table(_))) {
+                state.table_structure = on;
+            }
+        }
+        Action::PrepareTableQuery => {
+            if state.route != Route::Workspace
+                || state.query_dirty
+                || state.query_discard.is_some()
+                || state.query_blocker().is_some()
+            {
+                return;
+            }
+            let Some(Doc::Table(table)) = state.active_doc() else {
+                return;
+            };
+            if !state.vault().tables.iter().any(|t| t.name == *table) {
+                return;
+            }
+            state.query = crate::engine::starter_sql(table);
+            state.commit_query_text();
+            state.mark_query_clean();
+            state.query_editor_revision = state.query_editor_revision.wrapping_add(1);
+            state.result = QueryState::None;
+            state.plan = None;
+            state.plan_request = None;
+            state.open_or_focus(Doc::Query);
+        }
         Action::CycleDensity => {
             state.density = match state.density {
                 Density::Compact => Density::Default,
@@ -2536,6 +2570,24 @@ mod reducer_tests {
         apply(&mut s, Action::OpenDoc(Doc::Vector("b.v".into())));
         assert_eq!(s.selected_point, None);
         assert_eq!(s.camera, Camera::default());
+    }
+
+    #[test]
+    fn choosing_columns_while_rows_load_survives_the_reply() {
+        let mut s = State::default();
+        apply(&mut s, Action::OpenDoc(Doc::Table("logs".into())));
+        apply(&mut s, Action::ShowTableStructure(true));
+        apply(
+            &mut s,
+            Action::TableBrowsed(Box::new(Browsed {
+                table: "logs".into(),
+                rows: Err(error("load failed")),
+            })),
+        );
+        assert!(s.table_structure);
+        assert!(s.browse.is_some());
+        apply(&mut s, Action::OpenDoc(Doc::Table("accounts".into())));
+        assert!(!s.table_structure);
     }
 
     fn vault_facts() -> crate::engine::VaultFacts {
