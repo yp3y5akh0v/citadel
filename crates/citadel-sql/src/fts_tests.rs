@@ -933,3 +933,66 @@ fn setweight_selective_unknown_lexeme_in_filter_is_ignored() {
     };
     assert_eq!(out.as_ref(), v.as_slice());
 }
+
+#[test]
+fn weighted_prefix_phrases_follow_position_order() {
+    let mut doc = TsVectorBuilder::new();
+    doc.push(b"cat", 1, Weight::A).unwrap();
+    doc.push(b"mat", 2, Weight::D).unwrap();
+    doc.push(b"cat", 3, Weight::D).unwrap();
+    doc.push(b"cape", 3, Weight::D).unwrap();
+    doc.push(b"cap", 3, Weight::B).unwrap();
+    let vector = doc.build();
+    let token = citadel::CancelToken::new();
+    for (text, found) in [
+        ("cat <-> mat", true),
+        ("ca:* <-> mat", true),
+        ("ca:*A <-> mat", true),
+        ("ca:*D <-> mat", false),
+        ("mat <-> ca:*", true),
+        ("ca:* <-> mat <-> ca:*", true),
+        ("ca:* <-> ca:*", false),
+    ] {
+        let Value::TsQuery(query) = fn_to_tsquery_with(TokenizerKind::Simple, text).unwrap() else {
+            panic!("expected TSQUERY")
+        };
+        for cancel in [None, Some(&token)] {
+            let matched = op_match_with_cancel(&vector, &query, cancel).unwrap();
+            assert_eq!(matched, Value::Boolean(found), "{text}");
+        }
+    }
+}
+
+#[test]
+fn weighted_document_transforms_keep_position_overflow() {
+    let mut doc = TsVectorBuilder::new();
+    doc.push(b"cat", 1, Weight::A).unwrap();
+    doc.push(b"mat", 2, Weight::D).unwrap();
+    doc.push(b"last", MAX_POSITION + 1, Weight::B).unwrap();
+    let vector = doc.build();
+    let mut plain = TsVectorBuilder::new();
+    plain.push(b"dog", 3, Weight::D).unwrap();
+    let other = plain.build();
+    let filter = [Value::Text("cat".into())];
+    let token = citadel::CancelToken::new();
+    let Value::TsQuery(query) = fn_to_tsquery("cat <-> mat").unwrap() else {
+        panic!("expected TSQUERY")
+    };
+    for cancel in [None, Some(&token)] {
+        for result in [
+            fn_setweight_with_cancel(&vector, Weight::B, cancel),
+            fn_setweight_selective_with_cancel(&vector, Weight::C, &filter, cancel),
+            op_concat_with_cancel(&vector, &other, cancel),
+            op_concat_with_cancel(&other, &vector, cancel),
+        ] {
+            let Value::TsVector(bytes) = result.unwrap() else {
+                panic!("expected TSVECTOR")
+            };
+            assert!(tsvector_overflowed(&bytes));
+            assert!(matches!(
+                op_match_with_cancel(&bytes, &query, cancel),
+                Err(crate::error::SqlError::Unsupported(_))
+            ));
+        }
+    }
+}

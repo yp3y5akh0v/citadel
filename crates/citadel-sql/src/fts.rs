@@ -80,6 +80,14 @@ impl TsVectorBuilder {
         }
     }
 
+    // Reweighting or merging cannot recover positions lost in an input vector.
+    fn with_input_flags(flags: u8) -> Self {
+        Self {
+            overflowed: flags & TSV_FLAG_POSITION_OVERFLOW != 0,
+            ..Self::new()
+        }
+    }
+
     pub fn push(&mut self, lexeme: &[u8], position: u16, weight: Weight) -> Result<()> {
         validate_lexeme_length(lexeme)?;
         if position == 0 || position > MAX_POSITION {
@@ -1456,6 +1464,12 @@ fn lexeme_matches(
     Ok(false)
 }
 
+// Phrase joins walk positions in document order. The high bits store the
+// weight, which should only break ties at the same position.
+fn position_key(&packed: &u16) -> (u16, u16) {
+    (packed & MAX_POSITION, packed)
+}
+
 fn collect_lex_positions(
     entries: &[(Vec<u8>, Vec<u16>)],
     query_lex: &[u8],
@@ -1479,7 +1493,7 @@ fn collect_lex_positions(
             }
             collect_from(positions, &mut out);
         }
-        out.sort_unstable();
+        out.sort_unstable_by_key(position_key);
         out.dedup();
     } else {
         if let Ok(i) = entries.binary_search_by(|(lex, _)| lex.as_slice().cmp(query_lex)) {
@@ -2303,7 +2317,9 @@ fn collect_lex_positions_with_cancel(
             }
             collect_positions_with_cancel(positions, weight_mask, cancel, work, &mut out)?;
         }
-        out = crate::executor::helpers::sort_vec_by(out, cancel, |left, right| left.cmp(right))?;
+        out = crate::executor::helpers::sort_vec_by(out, cancel, |left, right| {
+            position_key(left).cmp(&position_key(right))
+        })?;
         out.dedup();
     } else if let Ok(index) =
         entries.binary_search_by(|(lexeme, _)| lexeme.as_slice().cmp(query_lex))
@@ -2975,8 +2991,8 @@ pub(crate) fn fn_setweight_with_cancel(
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<crate::types::Value> {
     check_cancel(cancel)?;
-    let (_flags, reader) = TsVectorReader::open(tsv)?;
-    let mut b = TsVectorBuilder::new();
+    let (flags, reader) = TsVectorReader::open(tsv)?;
+    let mut b = TsVectorBuilder::with_input_flags(flags);
     for (work, item) in reader.enumerate() {
         check_cancel_at(cancel, work)?;
         let (lex, positions) = item?;
@@ -3025,8 +3041,8 @@ pub(crate) fn fn_setweight_selective_with_cancel(
             }
         }
     }
-    let (_flags, reader) = TsVectorReader::open(tsv)?;
-    let mut b = TsVectorBuilder::new();
+    let (flags, reader) = TsVectorReader::open(tsv)?;
+    let mut b = TsVectorBuilder::with_input_flags(flags);
     for (work, item) in reader.enumerate() {
         check_cancel_at(cancel, work)?;
         let (lex, positions) = item?;
@@ -3072,9 +3088,9 @@ pub(crate) fn fn_strip_with_cancel(
 
 /// `tsvector || tsvector`: union the lexeme sets, merging positions per lexeme.
 pub fn op_concat(a: &[u8], b: &[u8]) -> Result<crate::types::Value> {
-    let (_, reader_a) = TsVectorReader::open(a)?;
-    let (_, reader_b) = TsVectorReader::open(b)?;
-    let mut builder = TsVectorBuilder::new();
+    let (flags_a, reader_a) = TsVectorReader::open(a)?;
+    let (flags_b, reader_b) = TsVectorReader::open(b)?;
+    let mut builder = TsVectorBuilder::with_input_flags(flags_a | flags_b);
     for item in reader_a {
         let (lex, positions) = item?;
         if positions.is_empty() {
@@ -3109,9 +3125,9 @@ pub(crate) fn op_concat_with_cancel(
         return op_concat(left, right);
     }
     check_cancel(cancel)?;
-    let (_, left_reader) = TsVectorReader::open(left)?;
-    let (_, right_reader) = TsVectorReader::open(right)?;
-    let mut builder = TsVectorBuilder::new();
+    let (left_flags, left_reader) = TsVectorReader::open(left)?;
+    let (right_flags, right_reader) = TsVectorReader::open(right)?;
+    let mut builder = TsVectorBuilder::with_input_flags(left_flags | right_flags);
     let mut work = 0usize;
     for item in left_reader.chain(right_reader) {
         check_cancel_at(cancel, work)?;
