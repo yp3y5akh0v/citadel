@@ -73,6 +73,7 @@ mod generated_columns_torture;
 mod grouped_windows;
 mod implicit_groups;
 mod index_collation_presence;
+mod index_lists;
 mod index_order_pages;
 mod index_range_bounds;
 mod indexes;

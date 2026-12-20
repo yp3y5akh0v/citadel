@@ -31,7 +31,7 @@ fn index_def<'s>(schema: &'s TableSchema, plan: &ScanPlan) -> Option<&'s IndexDe
 }
 
 impl<'a> IndexEntries<'a> {
-    pub(super) fn new(schema: &TableSchema, plan: &'a ScanPlan) -> Self {
+    pub(super) fn new(schema: &TableSchema, plan: &'a ScanPlan, condition: Option<&Expr>) -> Self {
         let ScanPlan::IndexScan {
             idx_table,
             prefix,
@@ -47,7 +47,8 @@ impl<'a> IndexEntries<'a> {
             table: idx_table,
             unique: *is_unique,
             columns: index_def(schema, plan).map_or(index_columns.len(), |index| index.keys.len()),
-            ranges: KeyRanges::new(prefix, range_conds),
+            ranges: crate::planner::list_probe_keys(schema, plan, condition)
+                .map_or_else(|| KeyRanges::new(prefix, range_conds), KeyRanges::prefixes),
             resume: None,
         }
     }
@@ -243,7 +244,7 @@ pub(in crate::executor) fn covered_index_rows(
     if limit.is_some_and(|page| page.rows == 0) {
         return Ok(Some(Vec::new()));
     }
-    let entries = IndexEntries::new(schema, plan);
+    let entries = IndexEntries::new(schema, plan, where_clause.as_ref());
     let mut slots = vec![Vec::new(); entries.columns + schema.primary_key_columns.len()];
     // A residual predicate needs a row in schema order before projection.
     let width = if let Some(output) = emit_direct.filter(|_| where_clause.is_none()) {
@@ -295,7 +296,7 @@ pub(in crate::executor) fn covered_index_count(
     if index_def(schema, plan).is_none() {
         return Ok(None);
     }
-    let entries = IndexEntries::new(schema, plan);
+    let entries = IndexEntries::new(schema, plan, None);
     let mut count = 0;
     entries.scan(txn, ReadOrder::Forward, |_, _| {
         count += 1;

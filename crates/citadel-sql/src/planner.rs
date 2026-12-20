@@ -7,8 +7,11 @@ use crate::eval::{
 };
 use crate::parser::{BinOp, Expr};
 use crate::types::{
-    Collation, DataType, IndexDef, IndexKey, IndexKind, InvertedKind, TableSchema, Value,
+    Collation, ColumnDef, DataType, IndexDef, IndexKey, IndexKind, InvertedKind, TableSchema, Value,
 };
+
+mod lists;
+pub(crate) use lists::list_probe_keys;
 
 /// Normalize comparison bounds for typed key encoding.
 pub(crate) fn key_predicate(
@@ -383,18 +386,20 @@ pub(crate) fn plan_select_ordered(
         return plan;
     }
 
-    // Every bound the condition puts on a column: its range predicates, then the two each
-    // literal BETWEEN stands for.
-    let between: Vec<SimplePredicate> = predicates
+    // The endpoints of an IN list are only a prefilter. Unlike BETWEEN,
+    // the list must still be checked, even if the reader can seek each key.
+    let intervals: Vec<SimplePredicate> = predicates
         .iter()
-        .filter_map(|conjunct| between_bounds(conjunct, schema))
+        .filter_map(|conjunct| {
+            between_bounds(conjunct, schema).or_else(|| lists::bounds(conjunct, schema))
+        })
         .flatten()
         .collect();
     let range_preds: Vec<&SimplePredicate> = simple
         .iter()
         .flatten()
         .filter(|p| is_range_op(p.op))
-        .chain(&between)
+        .chain(&intervals)
         .collect();
 
     if let Some(plan) = try_pk_range_scan(
@@ -757,6 +762,22 @@ fn pk_range_full_cover(
         .all(|(raw, s)| bounds_column(schema, raw, s, pk_col as usize))
 }
 
+/// Scalar columns whose binary keys represent equality without folding.
+/// Used for both fixed key prefixes and disjoint list probes.
+fn plain_key_column(column: &ColumnDef) -> bool {
+    column.key_collation() == Collation::Binary
+        && matches!(
+            column.data_type,
+            DataType::Integer
+                | DataType::Boolean
+                | DataType::Text
+                | DataType::Blob
+                | DataType::Date
+                | DataType::Time
+                | DataType::Timestamp
+        )
+}
+
 /// The plan that reads the rows under a key prefix: a direct equality on each leading key
 /// column it can take, then the bounds of the key column after those. With the plan,
 /// whether it holds the whole condition.
@@ -798,17 +819,7 @@ fn try_pk_prefix_scan(
         let value = &predicate.value;
         if value.is_null()
             || value.data_type() != definition.data_type
-            || !matches!(
-                definition.data_type,
-                DataType::Integer
-                    | DataType::Boolean
-                    | DataType::Text
-                    | DataType::Blob
-                    | DataType::Date
-                    | DataType::Time
-                    | DataType::Timestamp
-            )
-            || definition.key_collation() != Collation::Binary
+            || !plain_key_column(definition)
         {
             break;
         }

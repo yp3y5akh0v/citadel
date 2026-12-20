@@ -1927,7 +1927,7 @@ fn visited_ids(
     keep: impl Fn(i64) -> bool,
 ) -> Vec<i64> {
     let mut ids = Vec::new();
-    visit_planned_rows(txn, table, plan, order, limit, |key, _value| {
+    visit_planned_rows(txn, table, plan, None, order, limit, |key, _value| {
         let id = row_id(table, key);
         ids.push(id);
         Ok(keep(id))
@@ -2284,7 +2284,7 @@ fn a_key_prefix_is_read_from_either_end_without_the_keys_that_only_begin_with_it
     for (order, expected) in [(ReadOrder::Forward, [1, 2]), (ReadOrder::Backward, [2, 1])] {
         let mut view = read.view();
         let mut seen = Vec::new();
-        visit_planned_rows(&mut view, named, &plan, order, None, |key, _value| {
+        visit_planned_rows(&mut view, named, &plan, None, order, None, |key, _value| {
             seen.push(decode_composite_key(key, 2)?.remove(1));
             Ok(true)
         })
@@ -2376,7 +2376,7 @@ fn a_failing_visit_ends_the_read_with_its_failure() {
         order: ReadOrder,
     ) -> (Result<()>, usize) {
         let mut visited = 0;
-        let outcome = visit_planned_rows(txn, table, plan, order, None, |_key, _value| {
+        let outcome = visit_planned_rows(txn, table, plan, None, order, None, |_key, _value| {
             visited += 1;
             if visited == 3 {
                 return Err(SqlError::InvalidValue("third row".into()));

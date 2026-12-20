@@ -55,10 +55,22 @@ impl KeyRange {
 /// tie with any number for ordered SQL comparisons (see `Value::cmp`).
 pub(in crate::executor) enum KeyRanges {
     Single(KeyRange),
-    WithNaNs(Box<[KeyRange; 3]>),
+    Disjoint(Box<[KeyRange]>),
 }
 
 impl KeyRanges {
+    /// The caller supplies distinct component prefixes in key order.
+    pub(super) fn prefixes(keys: Vec<Vec<u8>>) -> Self {
+        Self::Disjoint(
+            keys.into_iter()
+                .map(|first| KeyRange {
+                    end: Some(components_end(&first)),
+                    first,
+                })
+                .collect(),
+        )
+    }
+
     pub(in crate::executor) fn new(prefix: &[u8], bounds: &[(BinOp, Value)]) -> Self {
         if !matches!(bounds.first(), Some((_, Value::Real(_)))) {
             return Self::Single(KeyRange::for_index(prefix, bounds));
@@ -82,7 +94,7 @@ impl KeyRanges {
         // even if the numeric bounds contradict one another.
         middle.first = middle.first.max(low.clone());
         middle.end = middle.end.into_iter().chain([high.clone()]).min();
-        Self::WithNaNs(Box::new([
+        Self::Disjoint(Box::new([
             KeyRange {
                 first: [prefix, &[TAG_REAL]].concat(),
                 end: Some(low),
@@ -98,7 +110,7 @@ impl KeyRanges {
     pub(in crate::executor) fn iter(&self, order: ReadOrder) -> impl Iterator<Item = &KeyRange> {
         let ranges = match self {
             Self::Single(range) => std::slice::from_ref(range),
-            Self::WithNaNs(ranges) => ranges.as_slice(),
+            Self::Disjoint(ranges) => ranges.as_ref(),
         };
         let mut ranges = ranges.iter();
         std::iter::from_fn(move || match order {

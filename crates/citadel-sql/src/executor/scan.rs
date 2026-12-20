@@ -581,11 +581,13 @@ impl<K: FnMut(&[u8], &[u8]) -> Result<bool>> Kept<K> {
 
 /// Visits the stored rows `plan` reads of its table, each as its key and value, in the
 /// plan's order or, backward, from its last row to its first. `keep` answers whether it kept
-/// the row, and the read ends once it has kept `limit` rows.
+/// the row, and the read ends once it has kept `limit` rows. A list in
+/// `condition` can narrow the seeks. The caller still tests the predicate.
 pub(super) fn visit_planned_rows(
     txn: &mut impl TableRead,
     schema: &TableSchema,
     plan: &ScanPlan,
+    condition: Option<&Expr>,
     order: ReadOrder,
     limit: Option<usize>,
     keep: impl FnMut(&[u8], &[u8]) -> Result<bool>,
@@ -616,18 +618,26 @@ pub(super) fn visit_planned_rows(
         (
             ScanPlan::PkPrefixScan {
                 prefix,
+                prefix_values,
                 range_conds,
-                ..
             },
             order,
         ) => {
-            rows.offer_range(txn, table, &KeyRanges::new(prefix, range_conds), order)?;
+            if let Some(keys) = planner::list_probe_keys(schema, plan, condition) {
+                if prefix_values.len() + 1 == schema.primary_key_columns.len() {
+                    rows.offer_keys(txn, table, keys.into_iter(), order)?;
+                } else {
+                    rows.offer_range(txn, table, &KeyRanges::prefixes(keys), order)?;
+                }
+            } else {
+                rows.offer_range(txn, table, &KeyRanges::new(prefix, range_conds), order)?;
+            }
         }
         (ScanPlan::PkRangeScan { range_conds, .. }, order) => {
             rows.offer_range(txn, table, &KeyRanges::new(&[], range_conds), order)?;
         }
         (ScanPlan::IndexScan { .. }, order) => {
-            let mut entries = IndexEntries::new(schema, plan);
+            let mut entries = IndexEntries::new(schema, plan, condition);
             let mut batch = IndexKeyBatch::default();
             let budgeted = txn.has_read_budget();
             let mut size = limit
@@ -707,7 +717,8 @@ impl OrderProbe {
         order: ReadOrder,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let batch = IndexEntries::new(schema, &self.plan).first_keys(txn, order, self.entries)?;
+        let batch =
+            IndexEntries::new(schema, &self.plan, None).first_keys(txn, order, self.entries)?;
         txn.visit_keys(schema.name.as_bytes(), batch.keys(), visit)
     }
 }
@@ -719,13 +730,14 @@ fn candidate_keys(
     txn: &mut impl TableRead,
     schema: &TableSchema,
     plan: &ScanPlan,
+    condition: Option<&Expr>,
 ) -> Result<Option<IndexKeyBatch>> {
     let most = if txn.has_read_budget() {
         usize::MAX
     } else {
         most_keyed_rows(txn.row_count(schema.name.as_bytes())?)
     };
-    let named = IndexEntries::new(schema, plan).first_keys(
+    let named = IndexEntries::new(schema, plan, condition).first_keys(
         txn,
         ReadOrder::Forward,
         most.saturating_add(1),
@@ -740,20 +752,21 @@ pub(super) fn visit_candidate_rows(
     txn: &mut impl TableRead,
     schema: &TableSchema,
     plan: &ScanPlan,
+    condition: Option<&Expr>,
     mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
 ) -> Result<()> {
     let plan = usable_inverted_plan(txn, plan)?;
     let keep = |key: &[u8], value: &[u8]| visit(key, value).map(|()| true);
     let ScanPlan::IndexScan { .. } = plan else {
-        return visit_planned_rows(txn, schema, plan, ReadOrder::Forward, None, keep);
+        return visit_planned_rows(txn, schema, plan, condition, ReadOrder::Forward, None, keep);
     };
     let ordered = planner::plan_preserves_pk_order(schema, plan);
     if ordered && txn.has_read_budget() {
-        return visit_planned_rows(txn, schema, plan, ReadOrder::Forward, None, keep);
+        return visit_planned_rows(txn, schema, plan, condition, ReadOrder::Forward, None, keep);
     }
-    let Some(batch) = candidate_keys(txn, schema, plan)? else {
+    let Some(batch) = candidate_keys(txn, schema, plan, condition)? else {
         let table = ScanPlan::SeqScan;
-        return visit_planned_rows(txn, schema, &table, ReadOrder::Forward, None, keep);
+        return visit_planned_rows(txn, schema, &table, None, ReadOrder::Forward, None, keep);
     };
     if ordered {
         return txn.visit_keys(schema.name.as_bytes(), batch.keys(), keep);
@@ -903,7 +916,7 @@ fn collect_planned_rows(
     let order = limit.map_or(ReadOrder::Forward, |limit| limit.order);
     let limit = limit.map(|limit| limit.rows);
     let mut rows = Vec::new();
-    visit_planned_rows(txn, schema, plan, order, limit, |key, value| {
+    visit_planned_rows(txn, schema, plan, filter, order, limit, |key, value| {
         let row = read_scan_row(schema, key, value, filter, projection, cancel.as_ref())?;
         let kept = row.is_some();
         rows.extend(row);
@@ -1479,12 +1492,20 @@ fn visit_passing_rows(
     let condition = row_filter(plan, where_clause);
     let stored = StoredCondition::new(condition, schema, cancel)?;
     let test = stored.on(schema, condition, cancel);
-    visit_planned_rows(txn, schema, plan, ReadOrder::Forward, None, |key, value| {
-        if test.passes(key, value)? {
-            visit(key, value)?;
-        }
-        Ok(true)
-    })
+    visit_planned_rows(
+        txn,
+        schema,
+        plan,
+        condition,
+        ReadOrder::Forward,
+        None,
+        |key, value| {
+            if test.passes(key, value)? {
+                visit(key, value)?;
+            }
+            Ok(true)
+        },
+    )
 }
 
 /// Copies into `rows` the stored rows `plan` names that pass `where_clause`, each as its

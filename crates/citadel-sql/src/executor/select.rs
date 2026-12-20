@@ -2764,6 +2764,7 @@ impl StreamAggPlan {
                 txn,
                 table_schema,
                 &scan_plan,
+                condition,
                 order,
                 Some(1),
                 |key, value| {
@@ -2842,7 +2843,7 @@ impl StreamAggPlan {
         // condition that about half the rows pass.
         let test = self.condition.on(table_schema, condition, cancel);
         let mut count = 0;
-        visit_candidate_rows(txn, table_schema, scan_plan, |key, value| {
+        visit_candidate_rows(txn, table_schema, scan_plan, condition, |key, value| {
             count += i64::from(test.passes(key, value)?);
             Ok(())
         })?;
@@ -2860,7 +2861,7 @@ impl StreamAggPlan {
         mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
     ) -> Result<()> {
         let test = self.condition.on(table_schema, condition, cancel);
-        visit_candidate_rows(txn, table_schema, scan_plan, |key, value| {
+        visit_candidate_rows(txn, table_schema, scan_plan, condition, |key, value| {
             if test.passes(key, value)? {
                 visit(key, value)?;
             }
@@ -3188,21 +3189,27 @@ impl StreamGroupByPlan {
             .where_pred
             .as_ref()
             .filter(|_| !scan_plan.covers_where());
-        visit_candidate_rows(txn, table_schema, &scan_plan, |key, value| {
-            if let Some(condition) = condition {
-                if !condition.matches_raw(key, value)? {
-                    return Ok(());
+        visit_candidate_rows(
+            txn,
+            table_schema,
+            &scan_plan,
+            where_clause.as_ref(),
+            |key, value| {
+                if let Some(condition) = condition {
+                    if !condition.matches_raw(key, value)? {
+                        return Ok(());
+                    }
                 }
-            }
-            let states = match self.group_key(key, value)? {
-                Some(group) => groups
-                    .entry(group)
-                    .or_insert_with(|| self.agg_ops.iter().map(AggState::new).collect()),
-                None => null_group
-                    .get_or_insert_with(|| self.agg_ops.iter().map(AggState::new).collect()),
-            };
-            raw_feed.try_feed(key, value, states)
-        })?;
+                let states = match self.group_key(key, value)? {
+                    Some(group) => groups
+                        .entry(group)
+                        .or_insert_with(|| self.agg_ops.iter().map(AggState::new).collect()),
+                    None => null_group
+                        .get_or_insert_with(|| self.agg_ops.iter().map(AggState::new).collect()),
+                };
+                raw_feed.try_feed(key, value, states)
+            },
+        )?;
         check_cancel(cancel)?;
 
         let col_names: Vec<String> = self.output.iter().map(|(_, name)| name.clone()).collect();
@@ -5214,17 +5221,25 @@ impl SimpleScanPlan {
         let mut rows = Vec::new();
         let mut scratch = Vec::new();
         let schema = &self.table_schema;
-        visit_planned_rows(rtx, schema, plan, ReadOrder::Forward, None, |key, value| {
-            rows.push(decode_and_project(
-                &self.proj,
-                schema,
-                key,
-                value,
-                &mut scratch,
-                cancel,
-            )?);
-            Ok(true)
-        })?;
+        visit_planned_rows(
+            rtx,
+            schema,
+            plan,
+            None,
+            ReadOrder::Forward,
+            None,
+            |key, value| {
+                rows.push(decode_and_project(
+                    &self.proj,
+                    schema,
+                    key,
+                    value,
+                    &mut scratch,
+                    cancel,
+                )?);
+                Ok(true)
+            },
+        )?;
         Ok(QueryResult {
             columns: self.columns.clone(),
             rows,
