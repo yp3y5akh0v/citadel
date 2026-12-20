@@ -2453,7 +2453,7 @@ fn application_menu_opens_versioned_about_information() {
     );
     for text in [
         concat!("Version ", env!("CARGO_PKG_VERSION")),
-        "Inspect, query, verify, and maintain encrypted vaults locally.",
+        "Explore memories, run SQL and compare vectors in a local vault.",
         "Copyright © 2026 Yuriy Peysakhov",
         env!("CARGO_PKG_LICENSE"),
     ] {
@@ -2478,6 +2478,53 @@ fn application_menu_opens_versioned_about_information() {
         "the dialog action is not aligned to the trailing edge"
     );
     d.shot("60-about");
+    let pipeline = d.state().vector_renderer.backend().status();
+    assert!(d.harness.query_by_label(pipeline).is_some());
+    let expected = format!(
+        "Citadel Studio Version {}\n{}\n{pipeline}",
+        env!("CARGO_PKG_VERSION"),
+        d.state().renderer.join(" · ")
+    );
+    assert_eq!(
+        d.click_for_copy(egui::Id::new(("btn", "copy-graphics"))),
+        expected
+    );
+    d.click_id(egui::Id::new(("btn", "close-about")));
+    assert!(!d.state().about_open);
+}
+
+#[test]
+fn graphics_details_exclude_the_open_vault_and_sql_draft() {
+    use egui_kittest::kittest::Queryable;
+    let mut d = sized_workspace(900.0, 540.0, |s| {
+        s.vector_renderer = Default::default();
+        s.renderer = vec!["Test adapter".into(), "OpenGL".into()];
+    });
+    let draft = "SELECT 'private draft'";
+    d.apply(Action::ToggleTheme)
+        .apply(Action::OpenDoc(Doc::Query))
+        .apply(Action::EditQuery(draft.to_owned()))
+        .apply(Action::ShowAbout);
+    assert!(d
+        .harness
+        .query_by_label("Vector plots use the CPU fallback")
+        .is_some());
+    let copy = egui::Id::new(("btn", "copy-graphics"));
+    let close = egui::Id::new(("btn", "close-about"));
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, d.size);
+    assert!(window.contains_rect(d.rect_of(copy)));
+    assert!(window.contains_rect(d.rect_of(close)));
+    assert_eq!(
+        d.click_for_copy(copy),
+        concat!(
+            "Citadel Studio Version ",
+            env!("CARGO_PKG_VERSION"),
+            "\nTest adapter · OpenGL\nVector plots use the CPU fallback"
+        )
+    );
+    d.click_id(close);
+    assert_eq!(d.state().query, draft);
+    assert!(d.state().vault.is_some());
 }
 
 #[test]

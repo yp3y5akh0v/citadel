@@ -2,6 +2,7 @@ use super::app_mark;
 use crate::fonts::role;
 use crate::state::{Action, State};
 use crate::theme::{radius, Palette};
+use crate::ui::{self, Btn, ButtonKind};
 use egui::{Align, Frame, Layout, Margin, Modal, Pos2, Rect, RichText, Stroke, Ui, Vec2};
 
 const WEBSITE: &str = env!("CARGO_PKG_HOMEPAGE");
@@ -26,7 +27,7 @@ pub fn about(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
             ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
                 node.set_role(egui::accesskit::Role::Dialog);
                 node.set_label("About Citadel Studio");
-                node.set_description("Version, copyright, license, and project links");
+                node.set_description("Version, graphics, copyright, license and project links");
             });
 
             let (_, header) = ui.allocate_space(Vec2::new(ui.available_width(), 48.0));
@@ -55,19 +56,17 @@ pub fn about(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
             ui.add_space(16.0);
             ui.add(
                 egui::Label::new(
-                    RichText::new("Inspect, query, verify, and maintain encrypted vaults locally.")
-                        .font(role::body())
-                        .color(p.text2),
+                    RichText::new(
+                        "Explore memories, run SQL and compare vectors in a local vault.",
+                    )
+                    .font(role::body())
+                    .color(p.text2),
                 )
                 .wrap(),
             );
             if !state.renderer.is_empty() {
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(state.renderer.join(" · "))
-                        .font(role::meta())
-                        .color(p.text3),
-                );
+                ui.add_space(12.);
+                graphics(ui, state);
             }
             ui.add_space(16.0);
             ui.label(
@@ -90,13 +89,15 @@ pub fn about(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
             });
 
             ui.add_space(16.0);
-            let (_, actions) = ui.allocate_space(Vec2::new(ui.available_width(), 30.0));
-            let close = ui.put(
+            let (_, actions) = ui.allocate_space(Vec2::new(ui.available_width(), 34.0));
+            let close = ui::button(
+                ui,
                 Rect::from_min_size(
                     Pos2::new(actions.right() - 96.0, actions.top()),
-                    Vec2::new(96.0, 30.0),
+                    Vec2::new(96.0, actions.height()),
                 ),
-                egui::Button::new("Close"),
+                Btn::new("Close", ButtonKind::Outlined).keyed("close-about"),
+                p,
             );
             (close.clicked(), close.id)
         });
@@ -112,6 +113,43 @@ pub fn about(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
     if modal.inner.0 || modal.should_close() {
         out.push(Action::CloseAbout);
     }
+}
+
+fn graphics(ui: &mut Ui, state: &State) {
+    let p = &state.palette;
+    let adapter = state.renderer.join(" · ");
+    let pipeline = state.vector_renderer.backend().status();
+    Frame::new()
+        .fill(p.ground2)
+        .corner_radius(radius::CONTROL)
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (_, row) = ui.allocate_space(Vec2::new(ui.available_width(), 32.));
+            ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_max(
+                        row.left_top(),
+                        row.right_bottom() - Vec2::new(40., 0.),
+                    ))
+                    .layout(Layout::left_to_right(Align::Center)),
+            )
+            .label(
+                RichText::new("Graphics")
+                    .font(role::section())
+                    .color(p.text1),
+            );
+            ui::copy(
+                ui,
+                Rect::from_min_size(row.right_top() - Vec2::new(32., 0.), Vec2::splat(32.)),
+                "copy-graphics",
+                "Copy Studio version and graphics details",
+                || format!("Citadel Studio {VERSION_LABEL}\n{adapter}\n{pipeline}"),
+                p,
+            );
+            ui.label(RichText::new(adapter).font(role::body()).color(p.text2));
+            ui.label(RichText::new(pipeline).font(role::meta()).color(p.text3));
+        });
 }
 
 #[cfg(test)]

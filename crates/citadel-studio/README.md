@@ -88,6 +88,13 @@ The plot shows only two components. For a point with a supported key,
 **Find similar** prepares a cosine-distance query using all components. Review
 the SQL before running it. With an edited draft, use **Copy query** instead.
 
+## Graphics
+
+**Help → About Citadel Studio** shows the selected adapter and whether the
+vector compute shader is available. The copy button includes the Studio
+version and graphics details only. Software drivers can run the shader.
+Studio also draws plots on the CPU when the shader cannot run.
+
 ## Tests
 
 ```sh

@@ -28,8 +28,9 @@ pub enum VectorRendering {
 impl VectorRendering {
     pub fn status(self) -> &'static str {
         match self {
-            Self::Compute => "GPU vector rendering",
-            Self::Cpu => "CPU vector rendering",
+            // A software Vulkan adapter can also expose a compute pipeline.
+            Self::Compute => "Vector compute shader available",
+            Self::Cpu => "Vector plots use the CPU fallback",
         }
     }
 }
@@ -59,8 +60,9 @@ fn vector_rendering_for_capabilities(
     }
 }
 
-/// Preference order, with a native backend ranked above device class.
-fn rank(info: &wgpu::AdapterInfo) -> u32 {
+/// Prefer a native backend among comparable devices. A software adapter
+/// on a native backend must not displace a display-capable graphics device.
+fn rank(info: &wgpu::AdapterInfo) -> (bool, u32) {
     let backend = match info.backend {
         wgpu::Backend::Metal => 500,
         wgpu::Backend::Dx12 => {
@@ -75,22 +77,25 @@ fn rank(info: &wgpu::AdapterInfo) -> u32 {
         wgpu::Backend::Gl => 100,
         wgpu::Backend::Noop => 0,
     };
-    let class = match info.device_type {
-        wgpu::DeviceType::DiscreteGpu => 40,
-        wgpu::DeviceType::IntegratedGpu => 30,
-        wgpu::DeviceType::VirtualGpu => 20,
-        wgpu::DeviceType::Cpu => 10,
-        wgpu::DeviceType::Other => 0,
+    let (gpu, class) = match info.device_type {
+        wgpu::DeviceType::DiscreteGpu => (true, 40),
+        wgpu::DeviceType::IntegratedGpu => (true, 30),
+        wgpu::DeviceType::VirtualGpu => (true, 20),
+        wgpu::DeviceType::Cpu => (false, 10),
+        wgpu::DeviceType::Other => (false, 0),
     };
-    backend + class
+    (gpu, backend + class)
 }
 
 fn selection_key(
     surface_supported: bool,
     info: &wgpu::AdapterInfo,
     flags: wgpu::DownlevelFlags,
-) -> Option<(u32, bool)> {
-    surface_supported.then(|| (rank(info), flags.contains(CLOUD_FLAGS)))
+) -> Option<(bool, u32, bool)> {
+    surface_supported.then(|| {
+        let (gpu, preference) = rank(info);
+        (gpu, preference, flags.contains(CLOUD_FLAGS))
+    })
 }
 
 /// Select the highest-ranked surface-capable adapter. Compute breaks an otherwise exact
@@ -153,15 +158,20 @@ pub fn backend_label(backend: wgpu::Backend) -> &'static str {
     }
 }
 
-/// Status-bar adapter facts. Device class is included only for software or virtual
-/// adapters, where it materially changes performance expectations.
+/// Graphics details for About. Keep the adapter class independent from
+/// the vector pipeline because software drivers can run shaders too.
 pub fn status_items(info: &wgpu::AdapterInfo) -> Vec<String> {
-    let mut items = vec![info.name.clone(), backend_label(info.backend).to_owned()];
+    let mut items = Vec::with_capacity(3);
+    if !info.name.trim().is_empty() {
+        items.push(info.name.clone());
+    }
+    items.push(backend_label(info.backend).to_owned());
     match info.device_type {
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu => {}
-        wgpu::DeviceType::Cpu => items.push("software rendering".to_owned()),
-        wgpu::DeviceType::VirtualGpu => items.push("virtual GPU".to_owned()),
-        wgpu::DeviceType::Other => items.push("unrecognised adapter".to_owned()),
+        wgpu::DeviceType::DiscreteGpu => items.push("Discrete GPU".to_owned()),
+        wgpu::DeviceType::IntegratedGpu => items.push("Integrated GPU".to_owned()),
+        wgpu::DeviceType::Cpu => items.push("Software rendering".to_owned()),
+        wgpu::DeviceType::VirtualGpu => items.push("Virtual GPU".to_owned()),
+        wgpu::DeviceType::Other => {}
     }
     items
 }
@@ -201,6 +211,27 @@ mod tests {
 
         let native_compute = selection_key(true, &native, CLOUD_FLAGS).unwrap();
         assert!(native_compute > native_key);
+    }
+
+    #[test]
+    fn hardware_outranks_software_even_with_a_lower_ranked_backend() {
+        let cpu = wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan);
+        let gpu = wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Gl);
+        let software = selection_key(true, &cpu, CLOUD_FLAGS).unwrap();
+        let hardware = selection_key(true, &gpu, wgpu::DownlevelFlags::empty()).unwrap();
+        assert!(hardware > software);
+        assert!(selection_key(false, &gpu, CLOUD_FLAGS).is_none());
+        assert!(status_items(&cpu)
+            .iter()
+            .any(|item| item == "Software rendering"));
+        assert!(!VectorRendering::Compute.status().contains("GPU"));
+    }
+
+    #[test]
+    fn hardware_on_vulkan_outranks_software_on_directx() {
+        let cpu = wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Dx12);
+        let gpu = wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Vulkan);
+        assert!(selection_key(true, &gpu, CLOUD_FLAGS) > selection_key(true, &cpu, CLOUD_FLAGS));
     }
 
     #[test]
