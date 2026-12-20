@@ -60,19 +60,8 @@ pub(super) fn table_pane(
         Pos2::new(centre.right(), action.top()),
     );
 
-    let (columns, rows, browse) = browsed(state, name);
-    let event = grid::show(ui, body, &columns, &rows, state.scroll(), p);
-    if let Some(i) = event.clicked.or(event.selected_to) {
-        out.push(Action::SelectRow(i));
-    }
-    out.push(Action::ReportWindow {
-        visible: event.visible,
-        total: rows.len(),
-    });
-    if let Some(i) = event.scrolled_to {
-        out.push(Action::ScrollTo(i));
-    }
-
+    let (event, browse) = browsed(ui, body, state, name);
+    report_grid(event, out);
     w::fill(ui.painter(), action, p.ground3);
     w::hairline_top(ui.painter(), action, p.hairline);
     // Evidence guidance applies only to displayed data rows.
@@ -119,61 +108,34 @@ pub(super) fn table_pane(
 /// Semantic grid state used by the footer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Browse {
-    /// A column-less placeholder means the read is in flight.
     Reading,
     /// The grid holds one synthetic row carrying the engine's message, not data.
     Failed,
     Rows(usize),
 }
 
-/// Browsed rows with statement-derived columns, or a pending placeholder.
-fn browsed(state: &State, name: &str) -> (Vec<Column>, Vec<Row>, Browse) {
+fn browsed(ui: &mut Ui, body: Rect, state: &State, name: &str) -> (grid::Event, Browse) {
     let Some(browsed) = state.browse.as_ref().filter(|b| b.table == name) else {
-        return (
-            vec![Column::flex("reading", Align::Left)],
-            Vec::new(),
-            Browse::Reading,
-        );
+        return (grid::Event::default(), Browse::Reading);
     };
-    let result = match &browsed.rows {
-        // Successful statements have columns; a column-less result is the pending marker.
-        Ok(result) if result.columns.is_empty() => {
-            return (
-                vec![Column::flex("reading", Align::Left)],
-                Vec::new(),
-                Browse::Reading,
-            )
-        }
-        Ok(result) => result,
-        // Put failures in the row surface so they cannot resemble an empty table.
+    match &browsed.rows {
+        Ok(result) => (
+            query::sql_rows(ui, body, state, result),
+            Browse::Rows(result.rows.len()),
+        ),
         Err(error) => {
-            return (
-                vec![Column::flex(error.kind.headline(), Align::Left)],
-                vec![Row::new(
-                    Evidence::NotAttestable,
-                    vec![Cell::new(error.detail.clone())],
-                )],
-                Browse::Failed,
-            )
+            // An error must remain distinguishable from an empty table.
+            let columns = [Column::flex(error.kind.headline(), Align::Left)];
+            let event = grid::show(
+                ui,
+                body,
+                &columns,
+                1,
+                |_| Row::new(Evidence::NotAttestable, vec![Cell::new(&error.detail)]),
+                state.scroll(),
+                &state.palette,
+            );
+            (event, Browse::Failed)
         }
-    };
-    let columns = result
-        .columns
-        .iter()
-        .map(|c| Column::flex(c, Align::Left))
-        .collect();
-    let rows = result
-        .rows
-        .iter()
-        .map(|row| {
-            let cells = row
-                .iter()
-                .map(|value| Cell::new(crate::engine::value::cell(value).display()))
-                .collect();
-            // SQL rows have no per-row proof.
-            Row::new(Evidence::NotAttestable, cells)
-        })
-        .collect::<Vec<Row>>();
-    let n = rows.len();
-    (columns, rows, Browse::Rows(n))
+    }
 }

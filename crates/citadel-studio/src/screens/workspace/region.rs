@@ -46,9 +46,7 @@ pub(super) fn region_pane(
     } else {
         btn.tip("Authenticates only the atom rows visible on screen")
     };
-    if ui::button(ui, verify, btn, p).clicked() {
-        out.push(Action::VerifyPage);
-    }
+    let verify_requested = ui::button(ui, verify, btn, p).clicked();
     let action_left = if show_forget_fallback {
         let forget = Rect::from_min_size(
             Pos2::new(bar.right() - 118.0 - 108.0, bar.top() + 3.0),
@@ -146,27 +144,25 @@ pub(super) fn region_pane(
     match state.grid_tab {
         GridTab::Data | GridTab::Attestation => {
             let columns = data_columns(state.grid_tab);
-            let rows: Vec<Row> = region
-                .atoms
-                .iter()
-                .map(|a| {
+            let event = grid::show(
+                ui,
+                body,
+                &columns,
+                region.atoms.len(),
+                |i| {
+                    let a = &region.atoms[i];
                     Row::new(a.evidence(), cells_for(a, state.grid_tab, p)).tooltip(rail::tooltip(
                         a.evidence(),
                         a.verified_at.as_deref(),
                         a.evidence().scope(),
                     ))
-                })
-                .collect();
-            let event = grid::show(ui, body, &columns, &rows, state.scroll(), p);
-            if let Some(i) = event.clicked.or(event.selected_to) {
-                out.push(Action::SelectRow(i));
-            }
-            out.push(Action::ReportWindow {
-                visible: event.visible,
-                total: rows.len(),
-            });
-            if let Some(i) = event.scrolled_to {
-                out.push(Action::ScrollTo(i));
+                },
+                state.scroll(),
+                p,
+            );
+            report_grid(event, out);
+            if verify_requested {
+                out.push(Action::VerifyPage);
             }
         }
         GridTab::Structure => structure_pane(ui.painter(), body, region, p),

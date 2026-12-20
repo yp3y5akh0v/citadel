@@ -2916,6 +2916,51 @@ fn a_fresh_vault_starts_with_no_proof_claimed() {
     assert_eq!(s.page_check_label(), "no visible rows verified");
 }
 
+#[test]
+fn dragging_a_table_scrollbar_stays_in_the_visible_window() {
+    let mut d = workspace(|_| {});
+    d.apply(Action::OpenDoc(Doc::Table("documents".into())));
+    let track = d.rect_of(d.state().scroll().id.with(("track", 1usize)));
+    let start = egui::pos2(track.center().x, track.top() + 10.0);
+    d.drag(start, egui::vec2(0.0, track.height() * 0.5));
+    let state = d.state();
+    assert!(state.scroll_row > 200);
+    assert_eq!(state.selected_row, state.scroll_row);
+    d.click(track.center().x, track.bottom() - 1.0);
+    let state = d.state();
+    assert_eq!(
+        state.scroll_row + state.visible_rows,
+        state.fixture_row_count
+    );
+}
+
+#[test]
+fn a_wide_query_has_a_separate_column_scrollbar() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let mut d = workspace(|_| {});
+    let fields = (1..=18)
+        .map(|i| format!("{i} AS field_{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    d.apply(Action::OpenDoc(Doc::Query))
+        .apply(Action::EditQuery(format!("SELECT {fields}")))
+        .apply(Action::RunQuery);
+    let track = d.rect_of(d.state().scroll().id.with(("track", 0usize)));
+    d.click(track.right() - 1.0, track.center().y);
+    let slider = d
+        .harness
+        .query_by_label("Scroll columns")
+        .expect("horizontal slider");
+    assert_eq!(slider.accesskit_node().numeric_value(), Some(100.0));
+    assert_eq!(d.state().scroll_row, 0);
+    d.key(egui::Key::ArrowLeft);
+    let slider = d
+        .harness
+        .query_by_label("Scroll columns")
+        .expect("horizontal slider");
+    assert!(slider.accesskit_node().numeric_value().unwrap() < 100.0);
+}
+
 /// A modal owns wheel input as well as keyboard input.
 #[test]
 fn the_palette_stops_the_grid_scrolling_behind_it() {

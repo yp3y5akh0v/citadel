@@ -177,19 +177,7 @@ pub fn pane(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
         Pos2::new(results.left(), rbar.bottom()),
         results.right_bottom(),
     );
-    // Result columns come from the statement.
-    let (columns, rows) = result_grid(state);
-    let event = grid::show(ui, body, &columns, &rows, state.scroll(), p);
-    if let Some(i) = event.clicked.or(event.selected_to) {
-        out.push(Action::SelectRow(i));
-    }
-    out.push(Action::ReportWindow {
-        visible: event.visible,
-        total: rows.len(),
-    });
-    if let Some(i) = event.scrolled_to {
-        out.push(Action::ScrollTo(i));
-    }
+    report_grid(result_grid(ui, body, state), out);
     if let Some(destination) = state.query_discard.as_ref() {
         discard_dialog(ui, rect, state, destination, out);
     }
@@ -450,9 +438,6 @@ fn summarise(v: &[f32]) -> String {
     format!("[{}, ..., {}]", head.join(", "), tail.join(", "))
 }
 
-/// Maximum rendered rows; this never changes or limits the executed statement.
-const RENDER_CAP: usize = crate::engine::session::RETAINED_QUERY_ROWS;
-
 /// What the results bar says, read from the outcome rather than declared.
 struct Summary {
     headline: String,
@@ -621,41 +606,56 @@ fn mark_stale(state: &State, mut summary: Summary) -> Summary {
 }
 
 /// The columns and rows of the last result, named by the statement that produced them.
-fn result_grid(state: &State) -> (Vec<Column>, Vec<Row>) {
+fn result_grid(ui: &mut Ui, rect: Rect, state: &State) -> grid::Event {
     // Plans replace stale rows and preserve the engine's own formatting.
     if let Some(plan) = &state.plan {
-        let rows = plan
-            .lines
-            .iter()
-            .map(|line| Row::new(Evidence::NotAttestable, vec![Cell::new(line.clone())]))
-            .collect();
         let header = if plan.measured {
             "measured operation"
         } else {
             "planned operation"
         };
-        return (vec![Column::flex(header, Align::Left)], rows);
+        return grid::show(
+            ui,
+            rect,
+            &[Column::flex(header, Align::Left)],
+            plan.lines.len(),
+            |i| Row::new(Evidence::NotAttestable, vec![Cell::new(&plan.lines[i])]),
+            state.scroll(),
+            &state.palette,
+        );
     }
-    // The results bar already distinguishes the initial empty state.
     let Some(result) = state.result.done().and_then(|run| run.last_rows()) else {
-        return (Vec::new(), Vec::new());
+        return grid::Event::default();
     };
-    let columns = result
+    sql_rows(ui, rect, state, result)
+}
+
+/// Query and table views use the same bounded row renderer, including vector strips.
+pub(super) fn sql_rows(
+    ui: &mut Ui,
+    rect: Rect,
+    state: &State,
+    result: &citadel_sql::QueryResult,
+) -> grid::Event {
+    let columns: Vec<_> = result
         .columns
         .iter()
         .map(|name| Column::flex(name, Align::Left))
         .collect();
-    let rows = result
-        .rows
-        .iter()
-        .take(RENDER_CAP)
-        .map(|row| {
-            let cells = row.iter().map(cell).collect();
-            // SQL rows carry no per-atom evidence.
-            Row::new(Evidence::NotAttestable, cells)
-        })
-        .collect();
-    (columns, rows)
+    grid::show(
+        ui,
+        rect,
+        &columns,
+        result.rows.len(),
+        |i| {
+            Row::new(
+                Evidence::NotAttestable,
+                result.rows[i].iter().map(cell).collect(),
+            )
+        },
+        state.scroll(),
+        &state.palette,
+    )
 }
 
 fn cell(value: &citadel_sql::Value) -> Cell {

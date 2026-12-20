@@ -55,7 +55,10 @@ impl From<ExecutionResult> for Statement {
         match result {
             ExecutionResult::Query(mut result) => {
                 let total_rows = result.rows.len();
-                result.rows.truncate(RETAINED_QUERY_ROWS);
+                if total_rows > RETAINED_QUERY_ROWS {
+                    result.rows.truncate(RETAINED_QUERY_ROWS);
+                    result.rows.shrink_to_fit();
+                }
                 Self::Rows(RowSet { result, total_rows })
             }
             ExecutionResult::RowsAffected(n) => Self::Changed(n),

@@ -29,6 +29,20 @@ use crate::ui;
 use crate::widgets as w;
 use egui::{Color32, Painter, Pos2, Rect, Ui, Vec2};
 
+/// Apply viewport measurements before actions that depend on the visible rows.
+fn report_grid(event: crate::grid::Event, out: &mut Vec<Action>) {
+    if let Some(i) = event.clicked.or(event.selected_to) {
+        out.push(Action::SelectRow(i));
+    }
+    out.push(Action::ReportWindow {
+        visible: event.visible,
+        total: event.total,
+    });
+    if let Some(i) = event.scrolled_to {
+        out.push(Action::ScrollTo(i));
+    }
+}
+
 /// The four horizontal bands every document screen has, resolved once.
 pub struct Shell {
     pub band: Rect,

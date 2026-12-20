@@ -9,7 +9,7 @@ use egui::{
 
 const CAPTION_W: f32 = 46.0;
 /// Resize perimeter width, kept usable at high display scaling.
-const GRIP: f32 = 6.0;
+pub(crate) const GRIP: f32 = 6.0;
 
 /// Total width the band must leave clear on its right for the caption buttons.
 pub const CAPTION_STRIP_W: f32 = 3.0 * CAPTION_W;

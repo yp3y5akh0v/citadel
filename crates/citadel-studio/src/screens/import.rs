@@ -147,9 +147,13 @@ fn source_grid(
         Column::fixed("rows", 110.0, Align::Right),
         Column::flex("columns", Align::Left),
     ];
-    let rows: Vec<Row> = tables
-        .iter()
-        .map(|t| {
+    let event = grid::show(
+        ui,
+        body,
+        &columns,
+        tables.len(),
+        |i| {
+            let t = &tables[i];
             let names = t
                 .columns
                 .iter()
@@ -173,20 +177,11 @@ fn source_grid(
                     .collect::<Vec<_>>()
                     .join("\n"),
             )
-        })
-        .collect();
-
-    let event = grid::show(ui, body, &columns, &rows, state.scroll(), p);
-    if let Some(i) = event.clicked.or(event.selected_to) {
-        out.push(Action::SelectRow(i));
-    }
-    out.push(Action::ReportWindow {
-        visible: event.visible,
-        total: rows.len(),
-    });
-    if let Some(i) = event.scrolled_to {
-        out.push(Action::ScrollTo(i));
-    }
+        },
+        state.scroll(),
+        p,
+    );
+    report_grid(event, out);
 }
 
 /// Paint loading, failure and no-source states.

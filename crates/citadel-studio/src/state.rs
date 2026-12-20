@@ -1474,6 +1474,17 @@ impl State {
 
     pub fn scroll(&self) -> grid::Scroll {
         grid::Scroll {
+            id: egui::Id::new((
+                "grid",
+                self.vault_revision,
+                self.active_doc(),
+                self.route == Route::Import,
+                if self.active_doc() == Some(&Doc::Query) {
+                    self.next_query_execution
+                } else {
+                    0
+                },
+            )),
             density: self.density,
             selected: self.selected_row,
             first: self.scroll_row,

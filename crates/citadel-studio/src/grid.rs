@@ -1,5 +1,7 @@
 //! Virtualized evidence-aware data grid.
 
+mod viewport;
+
 use crate::fonts::role;
 use crate::rail;
 use crate::theme::{metrics, Evidence, Palette};
@@ -126,75 +128,6 @@ impl Row {
     }
 }
 
-/// Minimum readable width of a flex column.
-const FLEX_MIN: f32 = 220.0;
-
-/// Resolve shared header/body extents; omit rightmost fixed columns when space runs out.
-fn lay_out(rect: Rect, columns: &[Column]) -> Vec<Option<(f32, f32)>> {
-    let budget = rect.width() - metrics::GUTTER_W;
-    let flex_count = columns.iter().filter(|c| c.width.is_none()).count();
-    // All-fixed grids keep their declared widths and may leave slack.
-    let Some(flex_count) = std::num::NonZeroUsize::new(flex_count) else {
-        let mut x = rect.left() + metrics::GUTTER_W;
-        return columns
-            .iter()
-            .map(|c| {
-                let w = c.width.expect("no flex columns in this branch");
-                let bound = (x, x + w);
-                x += w;
-                Some(bound)
-            })
-            .collect();
-    };
-    let flex_count = flex_count.get();
-
-    // Drop from the right until flex columns reach their minimum.
-    let mut keep: Vec<bool> = columns.iter().map(|_| true).collect();
-    loop {
-        let fixed: f32 = columns
-            .iter()
-            .zip(&keep)
-            .filter(|(_, k)| **k)
-            .filter_map(|(c, _)| c.width)
-            .sum();
-        if budget - fixed >= FLEX_MIN * flex_count as f32 {
-            break;
-        }
-        let droppable = columns
-            .iter()
-            .zip(&keep)
-            .enumerate()
-            .filter(|(_, (c, k))| **k && c.width.is_some())
-            .map(|(i, _)| i)
-            .next_back();
-        match droppable {
-            Some(i) => keep[i] = false,
-            None => break, // only flex columns remain; they take what is left
-        }
-    }
-
-    let fixed: f32 = columns
-        .iter()
-        .zip(&keep)
-        .filter(|(_, k)| **k)
-        .filter_map(|(c, _)| c.width)
-        .sum();
-    let flex_w = ((budget - fixed) / flex_count as f32).max(80.0);
-
-    let mut out = Vec::with_capacity(columns.len());
-    let mut x = rect.left() + metrics::GUTTER_W;
-    for (c, k) in columns.iter().zip(&keep) {
-        if !k {
-            out.push(None);
-            continue;
-        }
-        let w = c.width.unwrap_or(flex_w);
-        out.push(Some((x, x + w)));
-        x += w;
-    }
-    out
-}
-
 /// Cell painting inputs.
 struct Ink<'a> {
     align: Align,
@@ -236,28 +169,36 @@ fn draw_cell(painter: &Painter, bounds: (f32, f32), y: f32, cell: &Cell, ink: &I
     }
 }
 
-/// Magnitude by height and sign by baseline direction, without semantic colour.
+/// Preserve the largest component of each sign in every screen-space bucket.
+fn peaks(components: &[f32], bars: usize) -> impl Iterator<Item = (f32, f32)> + '_ {
+    (0..bars).map(move |i| {
+        let range = (i * components.len() / bars)..((i + 1) * components.len() / bars);
+        components[range]
+            .iter()
+            .fold((0_f32, 0_f32), |(lo, hi), &x| (lo.min(x), hi.max(x)))
+    })
+}
+
 pub fn paint_strip(painter: &Painter, rect: Rect, components: &[f32], p: &Palette) {
-    if components.is_empty() {
+    if components.is_empty() || !rect.is_positive() {
         return;
     }
     let peak = components
         .iter()
         .fold(0.0_f32, |a, b| a.max(b.abs()))
         .max(f32::EPSILON);
-    let bar_w = rect.width() / components.len() as f32;
-    let ink = Palette::tint(p.text2, 110);
-    for (i, v) in components.iter().enumerate() {
-        let h = (v.abs() / peak * rect.height()).max(0.5);
-        let x = rect.left() + i as f32 * bar_w;
-        // Positive grows up from the baseline, negative grows down.
-        let (y0, y1) = if *v >= 0.0 {
-            (rect.bottom() - h, rect.bottom())
-        } else {
-            (rect.top(), rect.top() + h)
-        };
+    let bars = components.len().min((rect.width() as usize).max(1));
+    let width = rect.width() / bars as f32;
+    let ink = Palette::tint(p.accent, 160);
+    let y = rect.center().y;
+    let k = rect.height() * 0.5 / peak;
+    for (i, (lo, hi)) in peaks(components, bars).enumerate() {
+        let x = rect.left() + i as f32 * width;
         painter.rect_filled(
-            Rect::from_min_max(Pos2::new(x, y0), Pos2::new(x + bar_w.max(1.0) - 0.4, y1)),
+            Rect::from_min_max(
+                Pos2::new(x, y - (hi * k).max(0.25)),
+                Pos2::new(x + width * 0.85, y + (-lo * k).max(0.25)),
+            ),
             0.0,
             ink,
         );
@@ -280,6 +221,8 @@ struct View<'a> {
     first_index: usize,
     selected: Option<usize>,
     hovered: Option<usize>,
+    widths: &'a [f32],
+    across: f32,
 }
 
 /// Paint header plus rows.
@@ -291,18 +234,35 @@ fn paint(painter: &Painter, rect: Rect, columns: &[Column], rows: &[Row], view: 
         first_index,
         selected,
         hovered,
+        widths,
+        across,
     } = *view;
-    let bounds = lay_out(rect, columns);
+    let left = rect.left() + metrics::GUTTER_W;
+    let cells = painter.with_clip_rect(Rect::from_min_max(
+        Pos2::new(left, rect.top()),
+        rect.right_bottom(),
+    ));
+    let mut x = left - across;
+    let mut bounds = Vec::new();
+    for (i, &width) in widths.iter().enumerate() {
+        if x >= rect.right() {
+            break;
+        }
+        if x + width > left {
+            bounds.push((i, (x, x + width)));
+        }
+        x += width;
+    }
 
     let (header, _) = split(rect);
     widgets::fill(painter, header, p.ground3);
     widgets::hairline_bottom(painter, header, p.hairline);
-    for (col, bound) in columns.iter().zip(&bounds) {
-        let Some(bound) = bound else { continue };
+    for &(i, bound) in &bounds {
+        let col = &columns[i];
         let cell = Cell::new(col.label.to_uppercase());
         draw_cell(
-            painter,
-            *bound,
+            &cells,
+            bound,
             header.center().y,
             &cell,
             &Ink {
@@ -344,11 +304,14 @@ fn paint(painter: &Painter, rect: Rect, columns: &[Column], rows: &[Row], view: 
             p.text4,
         );
 
-        for ((col, bound), cell) in columns.iter().zip(&bounds).zip(&row.cells) {
-            let Some(bound) = bound else { continue };
+        for &(i, bound) in &bounds {
+            let Some(cell) = row.cells.get(i) else {
+                continue;
+            };
+            let col = &columns[i];
             draw_cell(
-                painter,
-                *bound,
+                &cells,
+                bound,
                 r.center().y,
                 cell,
                 &Ink {
@@ -366,6 +329,7 @@ fn paint(painter: &Painter, rect: Rect, columns: &[Column], rows: &[Row], view: 
 /// What the user did to a grid this frame.
 #[derive(Default)]
 pub struct Event {
+    pub total: usize,
     pub clicked: Option<usize>,
     /// A wheel move that would otherwise leave the selected row off screen moves it to
     /// the nearest visible edge.
@@ -379,6 +343,7 @@ pub struct Event {
 /// Caller-owned scrolling, selection and modal state.
 #[derive(Clone, Copy)]
 pub struct Scroll {
+    pub id: egui::Id,
     pub density: Density,
     pub selected: usize,
     pub first: usize,
@@ -386,65 +351,42 @@ pub struct Scroll {
     pub modal: bool,
 }
 
-/// Interactive virtualized grid; only visible rows are laid out.
+/// Construct display cells only for complete rows in the current viewport.
 pub fn show(
     ui: &mut Ui,
     rect: Rect,
     columns: &[Column],
-    rows: &[Row],
+    count: usize,
+    row_at: impl FnMut(usize) -> Row,
     scroll: Scroll,
     p: &Palette,
 ) -> Event {
-    let Scroll {
-        density,
-        selected,
-        first,
-        modal: _,
-    } = scroll;
+    let density = scroll.density;
     let ppp = ui.ctx().pixels_per_point();
     let row_h = density.row_height();
-    let mut event = Event::default();
-
+    // A borderless window reserves the far edge for native resize drags.
+    let mut rect = rect;
+    rect.max.x = rect
+        .right()
+        .min(ui.max_rect().right() - crate::window::GRIP);
+    let layout = viewport::Layout::new(rect, row_h, count, columns);
+    let viewport::Window {
+        first,
+        selected,
+        across,
+    } = layout.window(ui, scroll, count, p);
+    let rect = layout.rect;
     let (_, body) = split(rect);
-    let visible = ((body.height() / row_h).floor() as usize).max(1);
-    event.visible = visible;
-    let max_first = rows.len().saturating_sub(visible);
-
-    // Report clamping so verification scope matches the rows actually painted.
-    let mut first = first.min(max_first);
-    if first != scroll.first {
-        event.scrolled_to = Some(first);
-    }
-
-    // Keep keyboard selection visible.
-    if selected < first {
-        first = selected;
-        event.scrolled_to = Some(first);
-    } else if selected >= first + visible {
-        // Re-clamp stale selections inherited from longer documents.
-        first = (selected + 1 - visible).min(max_first);
-        event.scrolled_to = Some(first);
-    }
-
-    // Modal overlays own scrolling.
-    let wheel = ui.input(|i| i.smooth_scroll_delta.y);
-    if !scroll.modal && wheel != 0.0 && ui.rect_contains_pointer(body) {
-        let by = (wheel / row_h).round() as i32;
-        if by != 0 {
-            let next = (first as i32 - by).clamp(0, max_first as i32) as usize;
-            if next != first {
-                first = next;
-                event.scrolled_to = Some(first);
-                let last = (first + visible).min(rows.len()).saturating_sub(1);
-                let selected = selected.clamp(first, last);
-                if selected != scroll.selected {
-                    event.selected_to = Some(selected);
-                }
-            }
-        }
-    }
-
-    let window = &rows[first.min(rows.len())..(first + visible).min(rows.len())];
+    let mut event = Event {
+        total: count,
+        visible: layout.visible,
+        scrolled_to: (first != scroll.first).then_some(first),
+        selected_to: (selected != scroll.selected).then_some(selected),
+        clicked: None,
+    };
+    let window: Vec<_> = (first..first.saturating_add(layout.visible).min(count))
+        .map(row_at)
+        .collect();
 
     // Hit test first so hover fills paint underneath the text in one pass.
     let mut hovered = None;
@@ -470,9 +412,9 @@ pub fn show(
         }
 
         // AccessKit lacks a portable grid-row role, so the node name carries the row.
-        let name = row_name(index, rows.len(), row, columns);
         let is_selected = index == selected;
         response.widget_info(|| {
+            let name = row_name(index, count, row, columns);
             egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, is_selected, &name)
         });
 
@@ -485,13 +427,15 @@ pub fn show(
         }
     }
 
-    let painter = ui.painter().clone();
+    let painter = ui.painter().with_clip_rect(rect);
     paint(
         &painter,
         rect,
         columns,
-        window,
+        &window,
         &View {
+            widths: &layout.widths,
+            across,
             density,
             palette: p,
             ppp,
@@ -501,9 +445,6 @@ pub fn show(
         },
     );
 
-    if rows.len() > visible {
-        scrollbar(&painter, body, first, visible, rows.len(), p);
-    }
     if let Some(r) = focused {
         ui::focus_ring(ui, r, p, 0);
     }
@@ -534,32 +475,66 @@ fn row_values(row: &Row, columns: &[Column]) -> String {
         .join("\n")
 }
 
-/// A thin overlay scrollbar. Present only when there is something off screen, so its
-/// absence is itself information: everything is visible.
-fn scrollbar(
-    painter: &Painter,
-    body: Rect,
-    first: usize,
-    visible: usize,
-    total: usize,
-    p: &Palette,
-) {
-    let track = Rect::from_min_max(
-        Pos2::new(body.right() - 8.0, body.top()),
-        Pos2::new(body.right() - 4.0, body.bottom()),
-    );
-    painter.rect_filled(track, egui::CornerRadius::same(2), p.wash(10));
-    let frac = visible as f32 / total as f32;
-    let thumb_h = (track.height() * frac).max(24.0);
-    let span = track.height() - thumb_h;
-    let pos = first as f32 / (total - visible).max(1) as f32;
-    let top = track.top() + span * pos;
-    painter.rect_filled(
-        Rect::from_min_size(
-            Pos2::new(track.left(), top),
-            Vec2::new(track.width(), thumb_h),
-        ),
-        egui::CornerRadius::same(2),
-        p.wash(60),
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_only_rows_that_fit_and_never_counts_a_partial_row() {
+        struct Probe;
+        impl eframe::App for Probe {
+            fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+                for n in [0, 8] {
+                    let scroll = Scroll {
+                        id: egui::Id::new(("probe", n)),
+                        density: Density::Default,
+                        first: 1100,
+                        selected: 1101,
+                        modal: false,
+                    };
+                    let rect = Rect::from_min_size(
+                        Pos2::new(0.0, if n == 0 { 0.0 } else { 65.0 }),
+                        Vec2::new(
+                            460.0,
+                            metrics::HEADER_H + (n as f32 + 0.9) * scroll.density.row_height(),
+                        ),
+                    );
+                    let mut calls = Vec::new();
+                    let event = show(
+                        ui,
+                        rect,
+                        &[Column::flex("id", Align::Left)],
+                        2_000,
+                        |index| {
+                            calls.push(index);
+                            Row::new(Evidence::NotAttestable, vec![Cell::new(index.to_string())])
+                        },
+                        scroll,
+                        &Palette::DARK,
+                    );
+                    assert_eq!(event.visible, n);
+                    assert_eq!(calls, (1100..1100 + n).collect::<Vec<_>>());
+                }
+            }
+        }
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(Vec2::new(500.0, 400.0))
+            .build_eframe(|cc| {
+                cc.egui_ctx.set_fonts(crate::fonts::definitions());
+                Probe
+            });
+        harness.run();
+    }
+
+    #[test]
+    fn dense_vector_strips_preserve_both_signs_and_the_tail() {
+        let mut xs = [0.0; 4097];
+        xs[0] = -0.5;
+        xs[3] = 0.75;
+        xs[4096] = -1.0;
+        let bars: Vec<_> = peaks(&xs, 100).collect();
+        assert_eq!(bars.len(), 100);
+        assert_eq!(bars[0], (-0.5, 0.75));
+        assert_eq!(bars[99], (-1.0, 0.0));
+    }
 }
