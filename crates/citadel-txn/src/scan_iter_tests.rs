@@ -188,7 +188,7 @@ fn table_scan_iter_returns_the_first_load_error_without_skipping_the_row() {
     let cursor = Cursor::seek_lazy(&mut adapter, id, b"").unwrap();
     adapter.fail_next = true;
     let loads = adapter.loads;
-    let mut iter = super::TableIter::new(adapter, cursor);
+    let mut iter = super::TableIter::new(adapter, cursor, |_, _| unreachable!("inline cells"));
     assert!(matches!(iter.next(), Err(Error::ChecksumMismatch(page)) if page == id));
     assert_eq!(iter.inner.loads, loads + 1);
     assert_eq!(iter.next().unwrap(), Some((&b"a"[..], &b"first"[..])));

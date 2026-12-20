@@ -36,8 +36,7 @@ pub(crate) struct PendingReadRoots {
 struct ReadPages<'a> {
     cache: &'a mut FxHashMap<PageId, Arc<Page>>,
     manager: &'a TxnManager,
-    high_water_mark: u32,
-    snapshot_txn_id: TxnId,
+    snapshot: &'a CommitSlot,
 }
 
 impl PageMap for ReadPages<'_> {
@@ -51,8 +50,8 @@ impl PageLoader for ReadPages<'_> {
         if !self.cache.contains_key(&id) {
             let arc = self.manager.fetch_reachable_page(
                 id,
-                self.high_water_mark,
-                self.snapshot_txn_id,
+                self.snapshot.high_water_mark,
+                self.snapshot.txn_id,
             )?;
             self.cache.insert(id, arc);
         }
@@ -69,6 +68,15 @@ impl LeafLoader for ReadPages<'_> {
             return Err(Error::PageOutOfBounds(id));
         };
         Ok(Arc::clone(page))
+    }
+
+    fn read_overflow(
+        &mut self,
+        reference: &OverflowRef,
+        cancel: Option<&CancelToken>,
+        budget: Option<&ReadBudget>,
+    ) -> Result<Vec<u8>> {
+        overflow_io::read_for_snapshot(self.manager, self.snapshot, self, reference, cancel, budget)
     }
 }
 
@@ -242,13 +250,13 @@ impl Drop for ScanCount<'_> {
     }
 }
 
-/// Cell iteration over one leaf (materializing overflow through `view`).
+/// Cell iteration over one leaf, using the caller's snapshot for overflow.
 /// Returns `false` when the callback stops the scan.
 ///
 /// Checked once per leaf, not per cell: a leaf bounds the work between checks,
 /// and an atomic load per cell would show up in the scan benchmarks.
 fn scan_leaf<F>(
-    view: &mut impl PageLoader,
+    mut read_overflow: impl FnMut(&OverflowRef) -> Result<Vec<u8>>,
     page: &Page,
     cancel: Option<&CancelToken>,
     budget: Option<&ReadBudget>,
@@ -277,10 +285,8 @@ where
             }
             ValueType::Overflow => {
                 let oref = OverflowRef::from_bytes(cell.value);
-                let key_owned = cell.key.to_vec();
-                let materialized =
-                    overflow_io::read_chain_value_with_budget(view, &oref, cancel, budget)?;
-                if !f(&key_owned, &materialized) {
+                let materialized = read_overflow(&oref)?;
+                if !f(cell.key, &materialized) {
                     return Ok(false);
                 }
             }
@@ -301,7 +307,14 @@ where
     F: FnMut(&[u8], &[u8]) -> bool,
 {
     for page in leaves {
-        if !scan_leaf(view, page, cancel, budget, count, &mut f)? {
+        if !scan_leaf(
+            |reference| view.read_overflow(reference, cancel, budget),
+            page,
+            cancel,
+            budget,
+            count,
+            &mut f,
+        )? {
             break;
         }
     }
@@ -310,14 +323,12 @@ where
 
 /// Leaf-slice scanner detached from the transaction's page cache so shards
 /// can run concurrently, borrow-tied to the registered read txn. Touches
-/// exactly the pages the serial [`ReadTxn::scan_leaves`] would; overflow
-/// chains are read through the manager into a shard-local cache.
+/// exactly the pages the serial [`ReadTxn::scan_leaves`] would.
 pub struct LeafShardScanner<'t> {
     manager: &'t TxnManager,
     cache: FxHashMap<PageId, Arc<Page>>,
     measurements: Vec<Arc<AtomicU64>>,
-    high_water_mark: u32,
-    snapshot_txn_id: TxnId,
+    snapshot: &'t CommitSlot,
     /// Inherited from the producing txn so a cancel reaches every shard; a
     /// per-shard flag would let the rest run on after one stopped.
     cancel: Option<CancelToken>,
@@ -335,8 +346,7 @@ impl LeafShardScanner<'_> {
             manager,
             cache,
             measurements,
-            high_water_mark,
-            snapshot_txn_id,
+            snapshot,
             cancel,
             budget,
         } = self;
@@ -347,8 +357,7 @@ impl LeafShardScanner<'_> {
         let mut view = ReadPages {
             cache,
             manager,
-            high_water_mark: *high_water_mark,
-            snapshot_txn_id: *snapshot_txn_id,
+            snapshot,
         };
         scan_leaf_cells(
             &mut view,
@@ -756,10 +765,9 @@ impl<'db> ReadTxn<'db> {
                 current: None,
                 cached_leaves: Vec::new(),
             };
-            // Pending overflow pages have not passed commit-time Merkle
-            // finalization. Read them with the writer's validated chain walk;
-            // uncaptured disk pages still use the pinned committed bounds.
-            return overflow_io::read_chain_value_with_budget(
+            return overflow_io::read_for_snapshot(
+                self.manager,
+                &self.snapshot,
                 &mut view,
                 oref,
                 self.cancel.as_ref(),
@@ -877,8 +885,7 @@ impl<'db> ReadTxn<'db> {
         let mut view = ReadPages {
             cache: &mut self.page_cache,
             manager: self.manager,
-            high_water_mark: self.snapshot.high_water_mark,
-            snapshot_txn_id: self.snapshot.txn_id,
+            snapshot: &self.snapshot,
         };
         range_scan::scan_from::<CHECK_EACH_ROW, _, _>(
             &mut view,
@@ -922,8 +929,7 @@ impl<'db> ReadTxn<'db> {
         let mut view = ReadPages {
             cache: &mut self.page_cache,
             manager: self.manager,
-            high_water_mark: self.snapshot.high_water_mark,
-            snapshot_txn_id: self.snapshot.txn_id,
+            snapshot: &self.snapshot,
         };
         range_scan::scan_back_from(
             &mut view,
@@ -950,8 +956,7 @@ impl<'db> ReadTxn<'db> {
             let mut view = ReadPages {
                 cache: &mut self.page_cache,
                 manager: self.manager,
-                high_water_mark: self.snapshot.high_water_mark,
-                snapshot_txn_id: self.snapshot.txn_id,
+                snapshot: &self.snapshot,
             };
             Cursor::seek_lazy(&mut view, root, start_key)?
         };
@@ -960,7 +965,11 @@ impl<'db> ReadTxn<'db> {
             txn: self,
             measurements,
         };
-        Ok(crate::scan_iter::TableIter::new(adapter, cursor))
+        Ok(crate::scan_iter::TableIter::new(
+            adapter,
+            cursor,
+            |adapter, reference| adapter.txn.materialize_overflow(reference),
+        ))
     }
 
     /// Consume self and return a lending iterator that owns the read txn.
@@ -976,8 +985,7 @@ impl<'db> ReadTxn<'db> {
             let mut view = ReadPages {
                 cache: &mut self.page_cache,
                 manager: self.manager,
-                high_water_mark: self.snapshot.high_water_mark,
-                snapshot_txn_id: self.snapshot.txn_id,
+                snapshot: &self.snapshot,
             };
             Cursor::seek_lazy(&mut view, root, start_key)?
         };
@@ -986,7 +994,11 @@ impl<'db> ReadTxn<'db> {
             txn: self,
             measurements,
         };
-        Ok(crate::scan_iter::TableIter::new(adapter, cursor))
+        Ok(crate::scan_iter::TableIter::new(
+            adapter,
+            cursor,
+            |adapter, reference| adapter.txn.materialize_overflow(reference),
+        ))
     }
 
     /// Explicitly collect a table's leaf pages left-to-right, so a caller can
@@ -1025,8 +1037,7 @@ impl<'db> ReadTxn<'db> {
         let mut view = ReadPages {
             cache: &mut self.page_cache,
             manager: self.manager,
-            high_water_mark: self.snapshot.high_water_mark,
-            snapshot_txn_id: self.snapshot.txn_id,
+            snapshot: &self.snapshot,
         };
         scan_leaf_cells(
             &mut view,
@@ -1053,8 +1064,7 @@ impl<'db> ReadTxn<'db> {
                 FxHashMap::default()
             },
             measurements,
-            high_water_mark: self.snapshot.high_water_mark,
-            snapshot_txn_id: self.snapshot.txn_id,
+            snapshot: &self.snapshot,
             cancel: self.cancel.clone(),
             budget: self.read_budget.clone(),
         }
@@ -1083,7 +1093,16 @@ impl<'db> ReadTxn<'db> {
             view.load_scan_page(id, pending)
         })? {
             if !scan_leaf(
-                &mut view,
+                |reference| {
+                    overflow_io::read_for_snapshot(
+                        self.manager,
+                        &self.snapshot,
+                        &mut view,
+                        reference,
+                        self.cancel.as_ref(),
+                        self.read_budget.as_ref(),
+                    )
+                },
                 &page,
                 self.cancel.as_ref(),
                 self.read_budget.as_ref(),
@@ -1310,8 +1329,7 @@ impl<'a, 'db: 'a> crate::scan_iter::TxnScanAdapter for ReadTxnScanAdapter<'a, 'd
         let mut view = ReadPages {
             cache: &mut self.txn.page_cache,
             manager: self.txn.manager,
-            high_water_mark: self.txn.snapshot.high_water_mark,
-            snapshot_txn_id: self.txn.snapshot.txn_id,
+            snapshot: &self.txn.snapshot,
         };
         f(&mut view)
     }
@@ -1342,8 +1360,7 @@ impl<'db> crate::scan_iter::TxnScanAdapter for OwnedReadTxnAdapter<'db> {
         let mut view = ReadPages {
             cache: &mut self.txn.page_cache,
             manager: self.txn.manager,
-            high_water_mark: self.txn.snapshot.high_water_mark,
-            snapshot_txn_id: self.txn.snapshot.txn_id,
+            snapshot: &self.txn.snapshot,
         };
         f(&mut view)
     }

@@ -2,10 +2,10 @@
 
 use citadel_buffer::cursor::{Cursor, PageLoader};
 use citadel_core::{CancelToken, PageId, Result, ValueType};
-use citadel_page::leaf_node::{self, OverflowRef};
+use citadel_page::leaf_node::{self, LeafCell, OverflowRef};
 use citadel_page::page::Page;
 
-use crate::{overflow_io, ReadBudget};
+use crate::ReadBudget;
 
 /// The handle must remain valid while loading other pages through this view.
 /// Read snapshots pin an Arc; writer scans can also borrow an owned page for
@@ -14,6 +14,37 @@ pub(crate) trait LeafLoader: PageLoader {
     type Leaf: AsRef<Page>;
 
     fn load_leaf(&mut self, id: PageId) -> Result<Self::Leaf>;
+
+    fn read_overflow(
+        &mut self,
+        reference: &OverflowRef,
+        cancel: Option<&CancelToken>,
+        budget: Option<&ReadBudget>,
+    ) -> Result<Vec<u8>>;
+}
+
+#[inline]
+fn visit_cell(
+    view: &mut impl LeafLoader,
+    cell: LeafCell<'_>,
+    cancel: Option<&CancelToken>,
+    budget: Option<&ReadBudget>,
+    f: &mut impl FnMut(&[u8], &[u8]) -> Result<bool>,
+) -> Result<bool> {
+    match cell.val_type {
+        ValueType::Tombstone => Ok(true),
+        ValueType::Inline => {
+            if let Some(budget) = budget {
+                budget.try_charge(cell.value.len())?;
+            }
+            f(cell.key, cell.value)
+        }
+        ValueType::Overflow => {
+            let reference = OverflowRef::from_bytes(cell.value);
+            let value = view.read_overflow(&reference, cancel, budget)?;
+            f(cell.key, &value)
+        }
+    }
 }
 
 /// The entries whose keys lie in `start_key..end`, in key order; with no `end`, to the last
@@ -55,23 +86,7 @@ where
                 return Ok(());
             }
             *rows_scanned += 1;
-            let keep_scanning = match cell.val_type {
-                ValueType::Tombstone => true,
-                ValueType::Inline => {
-                    if let Some(budget) = budget {
-                        budget.try_charge(cell.value.len())?;
-                    }
-                    f(cell.key, cell.value)?
-                }
-                ValueType::Overflow => {
-                    let reference = OverflowRef::from_bytes(cell.value);
-                    let value = overflow_io::read_chain_value_with_budget(
-                        view, &reference, cancel, budget,
-                    )?;
-                    f(cell.key, &value)?
-                }
-            };
-            if !keep_scanning {
+            if !visit_cell(view, cell, cancel, budget, &mut f)? {
                 return Ok(());
             }
         }
@@ -114,23 +129,7 @@ where
                 return Ok(());
             }
             *rows_scanned += 1;
-            let keep_scanning = match cell.val_type {
-                ValueType::Tombstone => true,
-                ValueType::Inline => {
-                    if let Some(budget) = budget {
-                        budget.try_charge(cell.value.len())?;
-                    }
-                    f(cell.key, cell.value)?
-                }
-                ValueType::Overflow => {
-                    let reference = OverflowRef::from_bytes(cell.value);
-                    let value = overflow_io::read_chain_value_with_budget(
-                        view, &reference, cancel, budget,
-                    )?;
-                    f(cell.key, &value)?
-                }
-            };
-            if !keep_scanning {
+            if !visit_cell(view, cell, cancel, budget, &mut f)? {
                 return Ok(());
             }
         }

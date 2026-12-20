@@ -4,11 +4,38 @@ use citadel_buffer::allocator::PageAllocator;
 use citadel_buffer::cursor::PageLoader;
 use citadel_core::types::{PageId, PageType};
 use citadel_core::{CancelToken, Error, Result, MAX_VALUE_SIZE};
+use citadel_io::file_manager::CommitSlot;
 use citadel_page::leaf_node::OverflowRef;
 use citadel_page::overflow;
 use rustc_hash::FxHashSet;
 
-use crate::ReadBudget;
+use crate::{manager::TxnManager, ReadBudget};
+
+/// Every committed value goes through the snapshot's authenticated reader.
+/// Only a writer can have an already resident head newer than that snapshot.
+pub(crate) fn read_for_snapshot(
+    manager: &TxnManager,
+    snapshot: &CommitSlot,
+    pages: &mut dyn PageLoader,
+    reference: &OverflowRef,
+    cancel: Option<&CancelToken>,
+    budget: Option<&ReadBudget>,
+) -> Result<Vec<u8>> {
+    if pages
+        .get_page(&reference.first_page)
+        .is_some_and(|head| head.txn_id() > snapshot.txn_id)
+    {
+        return read_chain_value_with_budget(pages, reference, cancel, budget);
+    }
+    manager.read_overflow_value(
+        reference,
+        snapshot.high_water_mark,
+        snapshot.txn_id,
+        snapshot.merkle_scheme,
+        cancel,
+        budget,
+    )
+}
 
 #[cfg(test)]
 pub(crate) fn read_chain_value(loader: &mut dyn PageLoader, oref: &OverflowRef) -> Result<Vec<u8>> {

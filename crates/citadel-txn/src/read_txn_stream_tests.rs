@@ -1210,6 +1210,118 @@ fn normal_operations_reject_authenticated_cross_page_branch_cycle() {
 }
 
 #[test]
+fn committed_overflow_is_checked_before_any_reader_exposes_its_bytes() {
+    for digest in [
+        [0; citadel_core::MERKLE_HASH_SIZE],
+        [1; citadel_core::MERKLE_HASH_SIZE],
+    ] {
+        let (manager, io, expected) = seeded(1);
+        let key = expected[0].0.as_slice();
+        let root = manager
+            .begin_read()
+            .table_root_page(TABLE)
+            .unwrap()
+            .unwrap();
+        let leaf = io.read_plain(root);
+        let cell = leaf_node::read_cell(&leaf, 0);
+        assert_eq!(cell.val_type, ValueType::Overflow);
+        let head = leaf_node::OverflowRef::from_bytes(cell.value).first_page;
+        let mut page = io.read_plain(head);
+        assert_ne!(page.merkle_hash(), digest);
+        page.set_merkle_hash(&digest);
+        io.rewrite(page);
+        drop(manager);
+        let manager = io.open();
+        let mut exposed = Vec::new();
+        let mut check = |path, result: Result<()>| {
+            if !matches!(result, Err(Error::CorruptOverflowChain(ref reason)) if reason.contains("digest"))
+            {
+                exposed.push((path, result));
+            }
+        };
+        let mut read = manager.begin_read();
+        let mut calls = 0;
+        let mut accept = |_: &[u8], _: &[u8]| {
+            calls += 1;
+            true
+        };
+        check("get", read.table_get(TABLE, key).map(drop));
+        check("raw", read.table_scan_raw(TABLE, &mut accept));
+        check(
+            "range",
+            read.table_scan_from(TABLE, b"", |k, v| Ok(accept(k, v))),
+        );
+        check(
+            "reverse",
+            read.table_scan_back_from(TABLE, b"", None, |k, v| Ok(accept(k, v))),
+        );
+        let leaves = read.collect_table_leaves(TABLE).unwrap();
+        check("leaves", read.scan_leaves(&leaves, &mut accept));
+        check(
+            "shard",
+            read.shard_scanner().scan_leaves(&leaves, &mut accept),
+        );
+        check(
+            "pull",
+            read.table_scan_iter(TABLE, b"").unwrap().next().map(drop),
+        );
+        check(
+            "owned",
+            read.into_table_scan_iter(TABLE, b"")
+                .unwrap()
+                .next()
+                .map(drop),
+        );
+        {
+            let mut writer = manager.begin_write().unwrap();
+            check("writer get", writer.table_get(TABLE, key).map(drop));
+            check(
+                "writer range",
+                writer.table_scan_from(TABLE, b"", |k, v| Ok(accept(k, v))),
+            );
+            check(
+                "writer reverse",
+                writer.table_scan_back_from(TABLE, b"", None, |k, v| Ok(accept(k, v))),
+            );
+            check(
+                "writer pull",
+                writer.table_scan_iter(TABLE, b"").unwrap().next().map(drop),
+            );
+            let mut statement = writer.read_snapshot().unwrap();
+            check(
+                "statement",
+                statement.view().table_get(TABLE, key).map(drop),
+            );
+            check(
+                "statement range",
+                statement
+                    .view()
+                    .table_scan_from(TABLE, b"", |k, v| Ok(accept(k, v))),
+            );
+        }
+        let mut writer = manager.begin_write().unwrap();
+        check(
+            "insert or fetch",
+            writer
+                .table_insert_or_fetch(TABLE, key, b"unchanged")
+                .map(drop),
+        );
+        drop(writer);
+        let mut writer = manager.begin_write().unwrap();
+        let result: Result<u64> = writer.table_update_range(TABLE, b"", |_, _| {
+            calls += 1;
+            Ok(None)
+        });
+        check("update range", result.map(drop));
+        assert!(
+            exposed.is_empty(),
+            "paths missing digest errors: {exposed:?}"
+        );
+        assert_eq!(calls, 0);
+    }
+}
+
+#[test]
 fn snapshot_overflow_bridge_rejects_future_page_metadata_anywhere_in_chain() {
     for target_link in [0, 1] {
         let (manager, io, _) = seeded(1);

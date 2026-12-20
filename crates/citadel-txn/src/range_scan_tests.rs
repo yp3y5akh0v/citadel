@@ -46,6 +46,15 @@ impl LeafLoader for TestPages {
         self.leaf_loads.push(id);
         Ok(Arc::clone(&self.loaded[&id]))
     }
+
+    fn read_overflow(
+        &mut self,
+        reference: &OverflowRef,
+        cancel: Option<&CancelToken>,
+        budget: Option<&ReadBudget>,
+    ) -> Result<Vec<u8>> {
+        crate::overflow_io::read_chain_value_with_budget(self, reference, cancel, budget)
+    }
 }
 
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;

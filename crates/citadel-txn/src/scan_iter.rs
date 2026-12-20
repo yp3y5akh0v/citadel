@@ -5,7 +5,6 @@ use citadel_core::types::ValueType;
 use citadel_core::Result;
 use citadel_page::leaf_node::OverflowRef;
 
-use crate::overflow_io;
 use crate::ReadBudget;
 
 /// Lending iterator over `(key, value)` byte pairs for a table scan.
@@ -20,6 +19,7 @@ use crate::ReadBudget;
 /// spans that start or end midway through it.
 pub struct TableIter<T: TxnScanAdapter> {
     inner: T,
+    read_overflow: fn(&mut T, &OverflowRef) -> Result<Vec<u8>>,
     /// The token cannot change while the iterator owns or borrows its adapter,
     /// so capture it once rather than cloning the `Arc` for every row.
     cancel: Option<citadel_core::CancelToken>,
@@ -60,11 +60,16 @@ pub trait TxnScanAdapter {
 }
 
 impl<T: TxnScanAdapter> TableIter<T> {
-    pub(crate) fn new(inner: T, cursor: Cursor) -> Self {
+    pub(crate) fn new(
+        inner: T,
+        cursor: Cursor,
+        read_overflow: fn(&mut T, &OverflowRef) -> Result<Vec<u8>>,
+    ) -> Self {
         let cancel = inner.cancel().cloned();
         let budget = inner.read_budget().cloned();
         Self {
             inner,
+            read_overflow,
             cancel,
             budget,
             cursor,
@@ -94,7 +99,7 @@ impl<T: TxnScanAdapter> TableIter<T> {
                 *finished = true;
                 return Ok(None);
             }
-            let cancel = self.cancel.as_ref();
+            let mut overflow = None;
             *rows += 1;
             let found = self.inner.with_loader(&mut |pages| {
                 let mut emit = false;
@@ -113,23 +118,22 @@ impl<T: TxnScanAdapter> TableIter<T> {
                             emit = true;
                         }
                         ValueType::Overflow => {
-                            let oref = OverflowRef::from_bytes(entry.value);
+                            overflow = Some(OverflowRef::from_bytes(entry.value));
                             key_buf.clear();
                             key_buf.extend_from_slice(entry.key);
-                            let materialized = overflow_io::read_chain_value_with_budget(
-                                pages,
-                                &oref,
-                                cancel,
-                                self.budget.as_ref(),
-                            )?;
-                            *value_buf = materialized;
-                            emit = true;
+                            return Ok(true);
                         }
                     },
                 }
                 cursor.next_lazy(pages)?;
                 Ok(emit)
             })?;
+            if let Some(reference) = overflow {
+                // Leave the cursor on this key if verification or the budget fails.
+                *value_buf = (self.read_overflow)(&mut self.inner, &reference)?;
+                self.inner
+                    .with_loader(&mut |pages| cursor.next_lazy(pages))?;
+            }
             if found {
                 return Ok(Some((&self.key_buf, &self.value_buf)));
             }

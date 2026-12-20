@@ -169,13 +169,15 @@ struct WriteScanPages<'a> {
     owned: &'a OwnedPages,
     loaded: FxHashMap<PageId, WriteScanPage<'a>>,
     manager: &'a TxnManager,
-    high_water_mark: u32,
-    snapshot_txn_id: TxnId,
+    snapshot: &'a CommitSlot,
 }
 
 impl PageMap for WriteScanPages<'_> {
     fn get_page(&self, id: &PageId) -> Option<&Page> {
-        self.loaded.get(id).map(AsRef::as_ref)
+        self.loaded
+            .get(id)
+            .map(AsRef::as_ref)
+            .or_else(|| self.owned.get_page(id))
     }
 }
 
@@ -186,8 +188,8 @@ impl PageLoader for WriteScanPages<'_> {
                 Some(page) => WriteScanPage::Borrowed(page),
                 None => WriteScanPage::Shared(self.manager.fetch_reachable_page(
                     id,
-                    self.high_water_mark,
-                    self.snapshot_txn_id,
+                    self.snapshot.high_water_mark,
+                    self.snapshot.txn_id,
                 )?),
             };
             entry.insert(page);
@@ -205,6 +207,15 @@ impl<'a> LeafLoader for WriteScanPages<'a> {
             return Err(Error::PageOutOfBounds(id));
         };
         Ok(page.clone())
+    }
+
+    fn read_overflow(
+        &mut self,
+        reference: &OverflowRef,
+        cancel: Option<&CancelToken>,
+        budget: Option<&ReadBudget>,
+    ) -> Result<Vec<u8>> {
+        overflow_io::read_for_snapshot(self.manager, self.snapshot, self, reference, cancel, budget)
     }
 }
 
@@ -856,7 +867,9 @@ impl<'db> WriteTxn<'db> {
             ..
         } = self;
         let mut view = WritePages { pages, manager };
-        overflow_io::read_chain_value_with_budget(
+        overflow_io::read_for_snapshot(
+            manager,
+            &self.old_slot,
             &mut view,
             oref,
             cancel.as_ref(),
@@ -947,8 +960,7 @@ impl<'db> WriteTxn<'db> {
             owned: &self.pages,
             loaded: FxHashMap::default(),
             manager: self.manager,
-            high_water_mark: self.old_slot.high_water_mark,
-            snapshot_txn_id: self.old_slot.txn_id,
+            snapshot: &self.old_slot,
         };
         range_scan::scan_from::<true, _, _>(
             &mut view,
@@ -984,8 +996,7 @@ impl<'db> WriteTxn<'db> {
             owned: &self.pages,
             loaded: FxHashMap::default(),
             manager: self.manager,
-            high_water_mark: self.old_slot.high_water_mark,
-            snapshot_txn_id: self.old_slot.txn_id,
+            snapshot: &self.old_slot,
         };
         range_scan::scan_back_from(
             &mut view,
@@ -1020,7 +1031,11 @@ impl<'db> WriteTxn<'db> {
             txn: self,
             measurements,
         };
-        Ok(crate::scan_iter::TableIter::new(adapter, cursor))
+        Ok(crate::scan_iter::TableIter::new(
+            adapter,
+            cursor,
+            |adapter, reference| adapter.txn.materialize_overflow(reference),
+        ))
     }
 
     pub fn create_table(&mut self, name: &[u8]) -> Result<()> {
@@ -1543,7 +1558,9 @@ impl<'db> WriteTxn<'db> {
             Some((ValueType::Overflow, payload)) => {
                 let oref = OverflowRef::from_bytes(&payload);
                 let mut view = WritePages { pages, manager };
-                overflow_io::read_chain_value_with_budget(
+                overflow_io::read_for_snapshot(
+                    manager,
+                    &self.old_slot,
                     &mut view,
                     &oref,
                     cancel.as_ref(),
@@ -1805,7 +1822,9 @@ impl<'db> WriteTxn<'db> {
                         let cell = citadel_page::leaf_node::read_cell(page, cursor.cell_index());
                         (cell.key.to_vec(), OverflowRef::from_bytes(cell.value))
                     };
-                    let mut scratch = overflow_io::read_chain_value_with_budget(
+                    let mut scratch = overflow_io::read_for_snapshot(
+                        manager,
+                        &self.old_slot,
                         &mut view,
                         &oref,
                         cancel.as_ref(),
