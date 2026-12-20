@@ -1086,6 +1086,7 @@ pub(super) fn visit_candidate_rows(
     plan: &ScanPlan,
     mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
 ) -> Result<()> {
+    let plan = usable_inverted_plan(txn, plan)?;
     let keep = |key: &[u8], value: &[u8]| visit(key, value).map(|()| true);
     let ScanPlan::IndexScan { .. } = plan else {
         return visit_planned_rows(txn, schema, plan, ReadOrder::Forward, None, keep);
@@ -1104,6 +1105,36 @@ pub(super) fn visit_candidate_rows(
 }
 
 /// What a row `plan` reads must still pass to satisfy `where_clause`.
+/// A phrase may report a position overflow on a row with none of the
+/// searched words. A posting intersection would never visit such a row.
+/// Legacy indexes lack a count and can also hold terms beyond the limit.
+/// REINDEX supplies the count and reconstructs exactly the searchable terms.
+pub(super) fn usable_inverted_plan<'a>(
+    txn: &mut impl TableRead,
+    plan: &'a ScanPlan,
+) -> Result<&'a ScanPlan> {
+    if let ScanPlan::InvertedScan {
+        kind: InvertedKind::Fts { .. },
+        idx_table,
+        recheck_needed,
+        ..
+    } = plan
+    {
+        let count = txn.stored_value(idx_table, FTS_OVERFLOWS)?;
+        let Some(count) = count
+            .as_deref()
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+        else {
+            return Ok(&ScanPlan::SeqScan);
+        };
+        if *recheck_needed && count != 0 {
+            return Ok(&ScanPlan::SeqScan);
+        }
+    }
+    Ok(plan)
+}
+
 fn row_filter<'a>(plan: &'a ScanPlan, where_clause: &'a Option<Expr>) -> Option<&'a Expr> {
     if plan.covers_where() {
         return None;
@@ -1156,6 +1187,7 @@ fn collect_planned_rows(
     projection: Option<&SelectScanDecoder<'_>>,
 ) -> Result<Vec<Vec<Value>>> {
     let cancel = txn.operation_token();
+    let plan = usable_inverted_plan(txn, plan)?;
     let filter = row_filter(plan, where_clause);
     let order = limit.map_or(ReadOrder::Forward, |limit| limit.order);
     let limit = limit.map(|limit| limit.rows);
@@ -1671,6 +1703,7 @@ fn visit_passing_rows(
 ) -> Result<()> {
     let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
+    let plan = usable_inverted_plan(txn, plan)?;
     let condition = row_filter(plan, where_clause);
     let stored = StoredCondition::new(condition, schema, cancel)?;
     let test = stored.on(schema, condition, cancel);

@@ -281,8 +281,11 @@ pub(super) fn exec_refresh_matview_in_txn(
             wtx.table_truncate(backing.name.as_bytes())
                 .map_err(SqlError::Storage)?;
             for index in &backing.indices {
-                wtx.table_truncate(&TableSchema::index_table_name(&backing.name, &index.name))
-                    .map_err(SqlError::Storage)?;
+                super::helpers::truncate_index(
+                    wtx,
+                    &TableSchema::index_table_name(&backing.name, &index.name),
+                    index,
+                )?;
             }
             #[cfg(test)]
             mutation_tests::after_removal();

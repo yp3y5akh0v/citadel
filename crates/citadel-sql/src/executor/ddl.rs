@@ -437,7 +437,7 @@ fn truncate_tables(
             .map_err(SqlError::Storage)?;
         for idx in &table_schema.indices {
             let idx_table = TableSchema::index_table_name(name, &idx.name);
-            wtx.table_truncate(&idx_table).map_err(SqlError::Storage)?;
+            super::helpers::truncate_index(wtx, &idx_table, idx)?;
         }
         schema.mark_dml(name);
         super::ann_persist::purge_segment(wtx, name)?;

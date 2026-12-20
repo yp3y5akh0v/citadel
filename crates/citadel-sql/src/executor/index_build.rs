@@ -186,6 +186,7 @@ impl<'a> IndexBuildPlan<'a> {
                 }
             }
             IndexEntries::Inverted { kind, rows, .. } => {
+                let mut overflows = 0_u64;
                 for row in rows {
                     check_cancel(self.cancel)?;
                     let inverted = extract_inverted_entries_with_values_and_cancel(
@@ -193,12 +194,21 @@ impl<'a> IndexBuildPlan<'a> {
                         kind,
                         self.cancel,
                     )?;
-                    for (entry, value) in inverted {
+                    overflows += u64::from(inverted.overflowed);
+                    for (entry, value) in inverted.entries {
                         check_cancel(self.cancel)?;
                         let key = build_inverted_key(&entry, &row.primary_key);
                         wtx.table_insert_index(table, &key, &value)
                             .map_err(SqlError::Storage)?;
                     }
+                }
+                if matches!(kind, InvertedKind::Fts { .. }) {
+                    wtx.table_insert_index(
+                        table,
+                        super::helpers::FTS_OVERFLOWS,
+                        &overflows.to_le_bytes(),
+                    )
+                    .map_err(SqlError::Storage)?;
                 }
             }
         }

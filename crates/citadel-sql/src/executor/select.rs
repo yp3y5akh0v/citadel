@@ -817,6 +817,12 @@ fn try_inverted_ts_rank_topk_with_read(
         return Ok(None);
     }
     let plan = plan_select_inverted(table_schema, &stmt.where_clause);
+    if matches!(
+        super::scan::usable_inverted_plan(rtx, &plan)?,
+        ScanPlan::SeqScan
+    ) {
+        return Ok(None);
+    }
     let (idx_table, probe_entries, fts_col_idx, _kind) = match plan {
         ScanPlan::InvertedScan {
             kind: crate::types::InvertedKind::Fts { .. },
@@ -1103,6 +1109,12 @@ fn try_inverted_index_only_with_read(
         None => return Ok(None),
     };
     let plan = plan_select_inverted(table_schema, &stmt.where_clause);
+    if matches!(
+        super::scan::usable_inverted_plan(rtx, &plan)?,
+        ScanPlan::SeqScan
+    ) {
+        return Ok(None);
+    }
     let (idx_table, probe_entries, phrase_ast) = match plan {
         ScanPlan::InvertedScan {
             kind: crate::types::InvertedKind::Fts { .. },

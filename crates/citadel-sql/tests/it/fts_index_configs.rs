@@ -156,3 +156,144 @@ fn the_document_selects_the_matching_index_in_either_creation_order() {
         assert_eq!(found(&db, "body @@ to_tsquery('cat')").0, ids(&[1, 2]));
     }
 }
+
+#[test]
+fn the_index_keeps_the_same_positions_as_the_document() {
+    let db = docs("english");
+    let conn = Connection::open(&db).unwrap();
+    // The 256th occurrence of one lexeme has no position in a TSVECTOR.
+    for count in [255, 256] {
+        conn.execute_params(
+            "UPDATE docs SET body = $1 WHERE id = 1",
+            &[Value::Text(format!("{}mat", "cat ".repeat(count)).into())],
+        )
+        .unwrap();
+        let expected = if count == 255 { ids(&[1]) } else { ids(&[]) };
+        for search in [
+            "body @@ phraseto_tsquery('cat mat')",
+            "to_tsvector(body) @@ phraseto_tsquery('cat mat')",
+        ] {
+            assert_eq!(found(&db, search).0, expected, "{count}: {search}");
+        }
+    }
+}
+
+#[test]
+fn the_index_respects_the_document_position_limit() {
+    let db = docs("english");
+    let conn = Connection::open(&db).unwrap();
+    // Stop words consume positions too. The final term has no representable
+    // position and a phrase query must report the overflow even with no hits.
+    conn.execute_params(
+        "UPDATE docs SET body = $1 WHERE id = 1",
+        &[Value::Text(
+            format!("{}zebra", "the ".repeat(16_383)).into(),
+        )],
+    )
+    .unwrap();
+    assert!(found(&db, "body @@ to_tsquery('zebra')").0.is_empty());
+    for projection in ["id", "body", "count(*)"] {
+        let sql =
+            format!("SELECT {projection} FROM docs WHERE body @@ phraseto_tsquery('red mat')");
+        assert!(conn
+            .query(&sql)
+            .unwrap_err()
+            .to_string()
+            .contains("position overflow"));
+    }
+}
+
+#[test]
+fn phrase_overflow_follows_rows_across_builds_updates_and_rollback() {
+    for (ty, value) in [("TEXT", "$1"), ("TSVECTOR", "to_tsvector($1)")] {
+        let db = docs("english");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("DROP TABLE docs").unwrap();
+        conn.execute(&format!(
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, body {ty})"
+        ))
+        .unwrap();
+        let insert = format!("INSERT INTO docs VALUES ($2, {value})");
+        let long = Value::Text(format!("{}fox", "the ".repeat(16_383)).into());
+        let short = Value::Text("red fox".into());
+        conn.execute_params(&insert, &[long.clone(), Value::Integer(1)])
+            .unwrap();
+        conn.execute_params(&insert, &[short.clone(), Value::Integer(2)])
+            .unwrap();
+        let sql = "SELECT id FROM docs WHERE body @@ phraseto_tsquery('red fox') ORDER BY id";
+        let check_error = || {
+            assert!(conn
+                .query(sql)
+                .unwrap_err()
+                .to_string()
+                .contains("position overflow"));
+        };
+        check_error();
+        conn.execute("CREATE INDEX docs_body ON docs USING fts(body)")
+            .unwrap();
+        check_error();
+        conn.execute("REINDEX INDEX docs_body").unwrap();
+        check_error();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("DELETE FROM docs WHERE id=1").unwrap();
+        assert_eq!(conn.query(sql).unwrap().rows, ids(&[2]));
+        conn.execute("ROLLBACK").unwrap();
+        check_error();
+        conn.execute_params(&insert, &[long, Value::Integer(3)])
+            .unwrap();
+        conn.execute("DELETE FROM docs WHERE id=1").unwrap();
+        check_error();
+        let update = format!("UPDATE docs SET body={value} WHERE id=3");
+        conn.execute_params(&update, std::slice::from_ref(&short))
+            .unwrap();
+        assert_eq!(conn.query(sql).unwrap().rows, ids(&[2, 3]));
+        // Once the last overflowing document goes away, the postings suffice again.
+        let mut read = db.begin_read();
+        let index = citadel_sql::TableSchema::index_table_name("docs", "docs_body");
+        assert_eq!(
+            read.table_get(&index, &[0]).unwrap().unwrap(),
+            0_u64.to_le_bytes()
+        );
+    }
+}
+
+#[test]
+fn an_index_without_a_position_count_cannot_answer_until_rebuilt() {
+    let db = docs("english");
+    let index = citadel_sql::TableSchema::index_table_name("docs", "docs_body");
+    // Simulate a legacy index missing entries from an ON CONFLICT insert.
+    let mut write = db.begin_write().unwrap();
+    write.table_truncate(&index).unwrap();
+    write.commit().unwrap();
+    let sql = "body @@ to_tsquery('cat')";
+    assert_eq!(found(&db, sql).0, ids(&[1, 2]));
+    assert_eq!(
+        found(&db, "body @@ phraseto_tsquery('cat run')").0,
+        ids(&[2])
+    );
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("REINDEX INDEX docs_body").unwrap();
+    let (rows, scanned) = found(&db, sql);
+    assert_eq!(rows, ids(&[1, 2]));
+    assert!(scanned < 3 + FILLERS as u64);
+}
+
+#[test]
+fn weighted_tsvectors_keep_their_positions_in_phrase_order() {
+    let db = docs("english");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE articles (id INTEGER PRIMARY KEY, body TSVECTOR)")
+        .unwrap();
+    // Citadel unions positions when combining vectors. The stop word leaves
+    // mat at 2, between cat at 1 (weight A) and cat at 3 (weight D).
+    conn.execute(
+        "INSERT INTO articles VALUES \
+        (1, setweight(to_tsvector('cat'), 'A') || to_tsvector('the mat cat'))",
+    )
+    .unwrap();
+    let sql = "SELECT id FROM articles WHERE body @@ phraseto_tsquery('cat mat')";
+    assert_eq!(conn.query(sql).unwrap().rows, ids(&[1]));
+    conn.execute("CREATE INDEX article_words ON articles USING fts(body)")
+        .unwrap();
+    assert_eq!(conn.query(sql).unwrap().rows, ids(&[1]));
+}

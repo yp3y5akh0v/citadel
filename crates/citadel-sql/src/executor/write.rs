@@ -2375,8 +2375,7 @@ fn try_truncate_delete(
             .map_err(SqlError::Storage)?;
         for index in &table.indices {
             let index_table = TableSchema::index_table_name(&table.name, &index.name);
-            wtx.table_truncate(&index_table)
-                .map_err(SqlError::Storage)?;
+            super::helpers::truncate_index(wtx, &index_table, index)?;
         }
         count
     };

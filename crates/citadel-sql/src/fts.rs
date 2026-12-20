@@ -114,6 +114,10 @@ impl TsVectorBuilder {
         Ok(())
     }
 
+    pub(crate) fn into_terms(self) -> (std::collections::BTreeMap<Vec<u8>, Vec<u16>>, bool) {
+        (self.by_lex, self.overflowed)
+    }
+
     pub fn build(self) -> Arc<[u8]> {
         let mut buf = Vec::with_capacity(8 + self.by_lex.len() * 16);
         let flags = if self.overflowed {
@@ -2421,6 +2425,17 @@ pub(crate) fn fn_to_tsvector_with_cancel(
     text: &str,
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<crate::types::Value> {
+    let b = document_terms(kind, text, cancel)?;
+    Ok(crate::types::Value::TsVector(b.build_with_cancel(cancel)?))
+}
+
+/// Scalar search and full-text indexes share the limits on positions
+/// and the treatment of stop words.
+pub(crate) fn document_terms(
+    kind: TokenizerKind,
+    text: &str,
+    cancel: Option<&citadel::CancelToken>,
+) -> Result<TsVectorBuilder> {
     let tokens = tokenize_with_cancel(kind, text, cancel)?;
     let mut b = TsVectorBuilder::new();
     for (work, t) in tokens.into_iter().enumerate() {
@@ -2431,7 +2446,7 @@ pub(crate) fn fn_to_tsvector_with_cancel(
         b.push(t.lexeme.as_bytes(), t.position, Weight::D)?;
     }
     check_cancel(cancel)?;
-    Ok(crate::types::Value::TsVector(b.build_with_cancel(cancel)?))
+    Ok(b)
 }
 
 pub fn fn_to_tsvector(text: &str) -> Result<crate::types::Value> {

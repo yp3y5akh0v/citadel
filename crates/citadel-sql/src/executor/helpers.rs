@@ -2638,32 +2638,102 @@ pub(crate) fn build_inverted_key(entry_bytes: &[u8], row_pk_encoded: &[u8]) -> V
     k
 }
 
-pub(crate) fn extract_inverted_entries_with_cancel(
+/// Every posting key contains 0x1f. This key cannot be a posting, even for
+/// a lexeme containing zero bytes. Its value counts documents with the
+/// TSVECTOR overflow flag, including documents with no searchable words.
+/// An older index has no count. Only a full build can certify it.
+pub(super) const FTS_OVERFLOWS: &[u8] = &[0];
+
+pub(super) fn truncate_index(
+    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
+    table: &[u8],
+    index: &IndexDef,
+) -> Result<()> {
+    wtx.table_truncate(table).map_err(SqlError::Storage)?;
+    if matches!(index.kind, IndexKind::Inverted(InvertedKind::Fts { .. })) {
+        wtx.table_insert(table, FTS_OVERFLOWS, &0_u64.to_le_bytes())
+            .map_err(SqlError::Storage)?;
+    }
+    Ok(())
+}
+
+fn adjust_fts_overflows(
+    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
+    table: &[u8],
+    insert: bool,
+) -> Result<()> {
+    let Some(count) = wtx
+        .table_get(table, FTS_OVERFLOWS)
+        .map_err(SqlError::Storage)?
+    else {
+        return Ok(());
+    };
+    let change = |n: u64| {
+        if insert {
+            n.checked_add(1)
+        } else {
+            n.checked_sub(1)
+        }
+    };
+    let next = count
+        .as_slice()
+        .try_into()
+        .ok()
+        .map(u64::from_le_bytes)
+        .and_then(change);
+    if let Some(next) = next {
+        wtx.table_insert(table, FTS_OVERFLOWS, &next.to_le_bytes())
+            .map_err(SqlError::Storage)?;
+    } else {
+        // An inconsistent count cannot justify any position-only answers.
+        wtx.table_delete(table, FTS_OVERFLOWS)
+            .map_err(SqlError::Storage)?;
+    }
+    Ok(())
+}
+
+pub(super) struct Postings<T> {
+    pub(super) entries: Vec<T>,
+    pub(super) overflowed: bool,
+}
+
+impl<T> Postings<T> {
+    fn plain(entries: Vec<T>) -> Self {
+        Self {
+            entries,
+            overflowed: false,
+        }
+    }
+}
+
+fn extract_inverted_entries_with_cancel(
     value: &Value,
     kind: crate::types::InvertedKind,
     cancel: Option<&citadel::CancelToken>,
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<Postings<Vec<u8>>> {
     match kind {
         crate::types::InvertedKind::Gin(ops) => {
-            crate::json::extract_gin_entries_with_cancel(value, ops, cancel)
+            crate::json::extract_gin_entries_with_cancel(value, ops, cancel).map(Postings::plain)
         }
         crate::types::InvertedKind::Fts { config_id } => {
             extract_fts_lexemes(value, config_id, cancel)
         }
-        crate::types::InvertedKind::Ann { .. } => Ok(Vec::new()),
+        crate::types::InvertedKind::Ann { .. } => Ok(Postings::plain(Vec::new())),
     }
 }
 
-pub(crate) fn extract_inverted_entries_with_values_and_cancel(
+pub(super) fn extract_inverted_entries_with_values_and_cancel(
     value: &Value,
     kind: crate::types::InvertedKind,
     cancel: Option<&citadel::CancelToken>,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+) -> Result<Postings<(Vec<u8>, Vec<u8>)>> {
     match kind {
         crate::types::InvertedKind::Gin(ops) => {
             let keys = crate::json::extract_gin_entries_with_cancel(value, ops, cancel)?;
             if cancel.is_none() {
-                return Ok(keys.into_iter().map(|key| (key, Vec::new())).collect());
+                return Ok(Postings::plain(
+                    keys.into_iter().map(|key| (key, Vec::new())).collect(),
+                ));
             }
             let mut entries = Vec::with_capacity(keys.len());
             for (work, key) in keys.into_iter().enumerate() {
@@ -2671,12 +2741,12 @@ pub(crate) fn extract_inverted_entries_with_values_and_cancel(
                 entries.push((key, Vec::new()));
             }
             check_cancel(cancel)?;
-            Ok(entries)
+            Ok(Postings::plain(entries))
         }
         crate::types::InvertedKind::Fts { config_id } => {
             extract_fts_lexemes_with_positions(value, config_id, cancel)
         }
-        crate::types::InvertedKind::Ann { .. } => Ok(Vec::new()),
+        crate::types::InvertedKind::Ann { .. } => Ok(Postings::plain(Vec::new())),
     }
 }
 
@@ -2684,13 +2754,15 @@ fn extract_fts_lexemes(
     value: &Value,
     config_id: u8,
     cancel: Option<&citadel::CancelToken>,
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<Postings<Vec<u8>>> {
     check_cancel(cancel)?;
     let kind = crate::fts::TokenizerKind::from_config_id(config_id)?;
     let mut lexemes: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+    let mut overflowed = false;
     match value {
-        Value::Null => return Ok(Vec::new()),
+        Value::Null => return Ok(Postings::plain(Vec::new())),
         Value::TsVector(bytes) => {
+            overflowed = crate::fts::tsvector_overflowed(bytes);
             let (_flags, reader) = crate::fts::TsVectorReader::open(bytes)?;
             for (work, item) in reader.enumerate() {
                 check_cancel_at(cancel, work)?;
@@ -2704,9 +2776,11 @@ fn extract_fts_lexemes(
                 .enumerate()
             {
                 check_cancel_at(cancel, work)?;
-                if tok.stopped || tok.lexeme.is_empty() {
+                if tok.stopped {
                     continue;
                 }
+                overflowed |= tok.position == 0 || tok.position > crate::fts::MAX_POSITION;
+                // Delete even the out-of-range keys an older index used to write.
                 lexemes.insert(tok.lexeme.into_bytes());
             }
         }
@@ -2724,56 +2798,44 @@ fn extract_fts_lexemes(
         out.push(lexeme);
     }
     check_cancel(cancel)?;
-    Ok(out)
+    Ok(Postings {
+        entries: out,
+        overflowed,
+    })
 }
 
 fn extract_fts_lexemes_with_positions(
     value: &Value,
     config_id: u8,
     cancel: Option<&citadel::CancelToken>,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+) -> Result<Postings<(Vec<u8>, Vec<u8>)>> {
     check_cancel(cancel)?;
     let kind = crate::fts::TokenizerKind::from_config_id(config_id)?;
-    let mut by_lex: std::collections::BTreeMap<Vec<u8>, Vec<u16>> =
-        std::collections::BTreeMap::new();
-    match value {
-        Value::Null => return Ok(Vec::new()),
+    let (by_lex, overflowed) = match value {
+        Value::Null => return Ok(Postings::plain(Vec::new())),
         Value::TsVector(bytes) => {
-            let (_flags, reader) = crate::fts::TsVectorReader::open(bytes)?;
+            let (_, reader) = crate::fts::TsVectorReader::open(bytes)?;
+            let mut by_lex = std::collections::BTreeMap::new();
             for (work, item) in reader.enumerate() {
                 check_cancel_at(cancel, work)?;
                 let (lex, positions) = item?;
-                by_lex.entry(lex.to_vec()).or_default().extend(positions);
+                by_lex.insert(lex.to_vec(), positions);
             }
+            (by_lex, crate::fts::tsvector_overflowed(bytes))
         }
-        Value::Text(s) => {
-            for (work, tok) in crate::fts::tokenize_with_cancel(kind, s, cancel)?
-                .into_iter()
-                .enumerate()
-            {
-                check_cancel_at(cancel, work)?;
-                if tok.stopped || tok.lexeme.is_empty() {
-                    continue;
-                }
-                let packed = crate::fts::pack_position(tok.position, crate::fts::Weight::D);
-                by_lex
-                    .entry(tok.lexeme.into_bytes())
-                    .or_default()
-                    .push(packed);
-            }
-        }
+        Value::Text(s) => crate::fts::document_terms(kind, s, cancel)?.into_terms(),
         other => {
             return Err(SqlError::Unsupported(format!(
                 "FTS index requires TEXT or TSVECTOR, got {}",
                 other.data_type()
             )));
         }
-    }
+    };
     let mut out = Vec::with_capacity(by_lex.len());
-    for (work, (lex, mut positions)) in by_lex.into_iter().enumerate() {
+    for (work, (lex, positions)) in by_lex.into_iter().enumerate() {
         check_cancel_at(cancel, work)?;
-        positions.sort_unstable();
-        positions.dedup();
+        // The vector orders positions before weights. Sorting the packed words
+        // would put the weight first and break phrase matching.
         let mut value_bytes = Vec::with_capacity(positions.len() * 2);
         for p in positions {
             value_bytes.extend_from_slice(&p.to_le_bytes());
@@ -2781,7 +2843,10 @@ fn extract_fts_lexemes_with_positions(
         out.push((lex, value_bytes));
     }
     check_cancel(cancel)?;
-    Ok(out)
+    Ok(Postings {
+        entries: out,
+        overflowed,
+    })
 }
 
 fn insert_inverted_entries(
@@ -2802,7 +2867,10 @@ fn insert_inverted_entries(
     let cancel = wtx.cancel_token().cloned();
     let entries = extract_inverted_entries_with_values_and_cancel(value, kind, cancel.as_ref())?;
     let pk_encoded = crate::encoding::encode_composite_key(pk_values);
-    for (entry, val_bytes) in entries {
+    if entries.overflowed {
+        adjust_fts_overflows(wtx, idx_table, true)?;
+    }
+    for (entry, val_bytes) in entries.entries {
         let full_key = build_inverted_key(&entry, &pk_encoded);
         wtx.table_insert(idx_table, &full_key, &val_bytes)
             .map_err(SqlError::Storage)?;
@@ -2987,7 +3055,10 @@ fn delete_inverted_entries(
     let cancel = wtx.cancel_token().cloned();
     let entries = extract_inverted_entries_with_cancel(value, kind, cancel.as_ref())?;
     let pk_encoded = crate::encoding::encode_composite_key(pk_values);
-    for entry in entries {
+    if entries.overflowed {
+        adjust_fts_overflows(wtx, idx_table, false)?;
+    }
+    for entry in entries.entries {
         let full_key = build_inverted_key(&entry, &pk_encoded);
         wtx.table_delete(idx_table, &full_key)
             .map_err(SqlError::Storage)?;
