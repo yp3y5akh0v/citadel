@@ -21,6 +21,23 @@ fn setup() -> (tempfile::TempDir, Arc<Database>, MemoryEngine) {
     (dir, db, engine)
 }
 
+fn erase_keys(db: &Database, ids: &[i64]) {
+    let conn = Connection::open(db).unwrap();
+    for &id in ids {
+        let rows = conn
+            .query(&format!(
+                "SELECT key_slot, key_gen FROM {TABLE} WHERE id = {id}"
+            ))
+            .unwrap()
+            .rows;
+        let (Value::Integer(slot), Value::Integer(generation)) = (&rows[0][0], &rows[0][1]) else {
+            panic!("key binding")
+        };
+        db.atom_store_tombstone(*slot as u32, id as u64, *generation as u64)
+            .unwrap();
+    }
+}
+
 fn region(engine: &MemoryEngine, name: &str) {
     engine
         .create_encrypted_region(name, Arc::new(MockEmbedder::new(16)))
@@ -91,20 +108,7 @@ fn interleaved_cursors_keep_filters_and_skip_dead_keys() {
             .remember("b", AtomInput::new("other", format!("b {i}")))
             .unwrap();
     }
-    let conn = Connection::open(&db).unwrap();
-    for id in dead {
-        let rows = conn
-            .query(&format!(
-                "SELECT key_slot, key_gen FROM {TABLE} WHERE id = {id}"
-            ))
-            .unwrap()
-            .rows;
-        let (Value::Integer(slot), Value::Integer(generation)) = (&rows[0][0], &rows[0][1]) else {
-            panic!("key binding")
-        };
-        db.atom_store_tombstone(*slot as u32, id as u64, *generation as u64)
-            .unwrap();
-    }
+    erase_keys(&db, &dead);
     let mut query = FetchQuery::new(1).with_payload_filter(json!({"keep": true}));
     let mut observed = Vec::new();
     loop {
@@ -231,20 +235,7 @@ fn newest_fetch_batches_a_dead_key_tail_before_selecting_the_live_window() {
                 .collect(),
         )
         .unwrap();
-    let conn = Connection::open(&db).unwrap();
-    for id in &ids[16..] {
-        let rows = conn
-            .query(&format!(
-                "SELECT key_slot, key_gen FROM {TABLE} WHERE id = {id}"
-            ))
-            .unwrap()
-            .rows;
-        let (Value::Integer(slot), Value::Integer(generation)) = (&rows[0][0], &rows[0][1]) else {
-            panic!("key binding")
-        };
-        db.atom_store_tombstone(*slot as u32, *id as u64, *generation as u64)
-            .unwrap();
-    }
+    erase_keys(&db, &ids[16..]);
     let mut query = FetchQuery::new(1);
     query.newest = true;
     let measured = db.measure_scans();
@@ -262,4 +253,86 @@ fn newest_fetch_batches_a_dead_key_tail_before_selecting_the_live_window() {
         "newest tail scanned {} rows",
         measured.rows_scanned()
     );
+    drop(measured);
+    erase_keys(&db, &ids[..16]);
+    assert!(engine.fetch_last("tail", "turn").unwrap().is_none());
+}
+
+#[test]
+fn a_small_live_window_reads_only_the_entries_it_needs() {
+    let (_dir, db, engine) = setup();
+    region(&engine, "window");
+    let ids = engine
+        .remember_batch(
+            "window",
+            (0..512)
+                .map(|i| {
+                    AtomInput::new("turn", format!("turn {i}"))
+                        .with_payload(json!({"keep": i != 0 && i != 511}))
+                })
+                .collect(),
+        )
+        .unwrap();
+    // Opening the connection and verifying the region also visit rows.
+    // Isolate that fixed cost with an empty seek on the same live region.
+    let measured = db.measure_scans();
+    let empty = FetchQuery::new(5).with_after_id(ids[511]);
+    assert!(engine.fetch_range("window", &empty).unwrap().is_empty());
+    let fixed = measured.rows_scanned();
+    drop(measured);
+    assert!(fixed < 16, "empty seek visited {fixed}");
+    for (query, expected, entries) in [
+        (FetchQuery::new(5).newest(), &ids[507..], 5),
+        (FetchQuery::new(5), &ids[..5], 5),
+        (
+            FetchQuery::new(5)
+                .newest()
+                .with_payload_filter(json!({"keep":true})),
+            &ids[506..511],
+            6,
+        ),
+        (
+            FetchQuery::new(5).with_payload_filter(json!({"keep":true})),
+            &ids[1..6],
+            6,
+        ),
+    ] {
+        let measured = db.measure_scans();
+        let hits = engine.fetch_range("window", &query).unwrap();
+        assert_eq!(hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), expected);
+        // Each filtered page rejects exactly one row at its starting end.
+        assert_eq!(measured.rows_scanned(), fixed + entries, "{query:?}");
+    }
+}
+
+#[test]
+fn fetch_last_seeks_past_expired_and_erased_rows_of_its_kind() {
+    let (_dir, db, engine) = setup();
+    region(&engine, "last");
+    let ids = engine
+        .remember_batch(
+            "last",
+            (0..256)
+                .map(|i| AtomInput::new("turn", format!("turn {i}")))
+                .collect(),
+        )
+        .unwrap();
+    engine
+        .remember("last", AtomInput::new("turn", "expired").with_expires_at(1))
+        .unwrap();
+    engine
+        .remember("last", AtomInput::new("other", "another kind"))
+        .unwrap();
+    let measured = db.measure_scans();
+    let hit = engine.fetch_last("last", "turn").unwrap().unwrap();
+    assert_eq!(hit.id, ids[255]);
+    let visited = measured.rows_scanned();
+    assert!(visited < 64, "fetch_last visited {visited}");
+    drop(measured);
+    erase_keys(&db, &ids[247..]);
+    assert_eq!(
+        engine.fetch_last("last", "turn").unwrap().unwrap().id,
+        ids[246]
+    );
+    assert!(engine.fetch_last("last", "missing").unwrap().is_none());
 }

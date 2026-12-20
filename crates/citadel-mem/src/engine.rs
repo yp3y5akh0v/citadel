@@ -6109,37 +6109,8 @@ impl MemoryEngine {
 
     /// Most recent atom of `kind` in `region` (highest id), or `None`.
     pub fn fetch_last(&self, region: &str, kind: &str) -> Result<Option<AtomHit>> {
-        let cancel = check_db_cancel(&self.db)?;
-        let key = region.to_ascii_lowercase();
-        let h = self.region_handle(&key)?;
-        if h.atom_wrap.is_some() {
-            let mut hit = self.with_live_sealed_read(&key, &h, |conn, atom_wrap, _kl| {
-                self.fetch_last_sealed(&h, kind, conn, atom_wrap, cancel.as_ref())
-            })?;
-            check_cancel(cancel.as_ref())?;
-            charge_returned_hit(&mut hit)?;
-            return Ok(hit);
-        }
-        let mut hit = self.with_live_plain_access(&key, &h, |conn| {
-            let qr = conn.query_params(
-                &format!(
-                    "SELECT id, kind, CAST(payload AS TEXT), text_content, score, confidence, \
-                     immutable, created_at, expires_at \
-                     FROM {table} WHERE region_id = $1 AND kind = $2 \
-                     AND (expires_at IS NULL OR expires_at > $3) ORDER BY id DESC LIMIT 1",
-                    table = h.table
-                ),
-                &[
-                    Value::Integer(h.id),
-                    Value::Text(kind.into()),
-                    Value::Timestamp(now_micros()),
-                ],
-            )?;
-            qr.rows.first().map(|row| parse_fetched(row)).transpose()
-        })?;
-        check_cancel(cancel.as_ref())?;
-        charge_returned_hit(&mut hit)?;
-        Ok(hit)
+        let query = FetchQuery::new(1).with_kind(kind).newest();
+        Ok(self.fetch_range(region, &query)?.pop())
     }
 
     /// Read raw global edge storage without checking endpoint ownership.
@@ -9440,22 +9411,21 @@ impl MemoryEngine {
         } else {
             q.after_id.unwrap_or(i64::MIN)
         };
+        // A healthy region should read just the requested window. Only
+        // erased keys and a post-decryption filter require a refill.
+        let mut page_limit = q.limit.min(EXACT_SCAN_LIMIT);
+        params.extend([Value::Integer(0), Value::Integer(0)]);
         'pages: loop {
             check_cancel(cancel)?;
-            let page_limit = if q.payload_filter.is_some() || q.newest {
-                EXACT_SCAN_LIMIT
-            } else {
-                (q.limit - out.len()).min(EXACT_SCAN_LIMIT)
-            };
-            let mut page_params = params.clone();
-            page_params.push(Value::Integer(last_id));
-            page_params.push(Value::Integer(page_limit as i64));
-            let qr = conn.query_params(&sql, &page_params)?;
+            params[page_param - 1] = Value::Integer(last_id);
+            params[limit_param - 1] = Value::Integer(page_limit as i64);
+            let qr = conn.query_params(&sql, &params)?;
             if qr.rows.is_empty() {
                 break;
             }
             let wrapped = exact_live_atom_wrapped_rows(&self.db, &qr.rows, 0, 8, 9)?;
             let batch = qr.rows.len();
+            let before = out.len();
             for (row, wrapped) in qr.rows.iter().zip(wrapped) {
                 check_cancel(cancel)?;
                 let id = as_int(&row[0])?;
@@ -9494,6 +9464,14 @@ impl MemoryEngine {
             if batch < page_limit {
                 break;
             }
+            // Round the yield estimate down to avoid fetching a speculative
+            // extra row. Both factors are capped even for an unbounded limit.
+            let kept = out.len() - before;
+            let remaining = (q.limit - out.len()).min(EXACT_SCAN_LIMIT);
+            page_limit = (remaining * batch)
+                .checked_div(kept)
+                .unwrap_or(batch * 2)
+                .min(EXACT_SCAN_LIMIT);
         }
         // The window was taken from the end; callers still read oldest first.
         if q.newest {
@@ -9549,58 +9527,6 @@ impl MemoryEngine {
             expires_at: opt_ts(&row[7])?,
             immutable: as_bool(&row[5])?,
         }))
-    }
-
-    fn fetch_last_sealed(
-        &self,
-        h: &RegionHandle,
-        kind: &str,
-        conn: &Connection<'_>,
-        atom_wrap: &AtomWrapKey,
-        cancel: Option<&citadel_core::CancelToken>,
-    ) -> Result<Option<AtomHit>> {
-        // Skip erased/recycled residue so it cannot mask the genuine latest atom.
-        let qr = conn.query_params(
-            &format!(
-                "SELECT id, kind, sealed, score, confidence, immutable, created_at, expires_at, \
-                 key_slot, key_gen \
-                 FROM {table} WHERE region_id = $1 AND kind = $2 \
-                 AND (expires_at IS NULL OR expires_at > $3) ORDER BY id DESC",
-                table = h.table
-            ),
-            &[
-                Value::Integer(h.id),
-                Value::Text(kind.into()),
-                Value::Timestamp(now_micros()),
-            ],
-        )?;
-        let wrapped = exact_live_atom_wrapped_rows(&self.db, &qr.rows, 0, 8, 9)?;
-        for (row, wrapped) in qr.rows.iter().zip(wrapped) {
-            check_cancel(cancel)?;
-            let id = as_int(&row[0])?;
-            let Some(wrapped) = wrapped else {
-                continue;
-            };
-            let (mut text, mut payload) =
-                open_atom_content(atom_wrap, &wrapped, id, as_blob(&row[2])?)?;
-            let kind = as_text(&row[1])?.to_string();
-            charge_owned_atom_content(&kind, &mut text, &mut payload)?;
-            return Ok(Some(AtomHit {
-                id,
-                kind,
-                payload,
-                text,
-                importance: as_f32(&row[3])?,
-                confidence: as_f32(&row[4])?,
-                relevance: None,
-                distance: None,
-                graph_depth: None,
-                created_at: as_ts(&row[6])?,
-                expires_at: opt_ts(&row[7])?,
-                immutable: as_bool(&row[5])?,
-            }));
-        }
-        Ok(None)
     }
 
     /// Validate and prepare a sealed payload rewrite before segment retirement.
