@@ -1,35 +1,49 @@
 # citadeldb-cli
 
-Interactive SQL shell for the [Citadel](https://github.com/yp3y5akh0v/citadel) encrypted embedded database engine.
+Interactive SQL shell for [Citadel](https://github.com/yp3y5akh0v/citadel).
 
 ## Install
+
+[Download a prebuilt archive](https://citadeldb.dev/download/) or install
+with Rust 1.98 or later.
 
 ```sh
 cargo install --locked citadeldb-cli
 ```
 
-Building from source requires Rust 1.98 or later. Prebuilt CLI archives are listed on
-the [downloads page](https://citadeldb.dev/download/).
+## Open a vault
 
-## Usage
+Create a new vault and enter the passphrase when prompted.
 
-```bash
-# Create and open a database
+```sh
 citadel --create my.db
-
-# Run SQL
-citadel> CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
-citadel> INSERT INTO users (id, name) VALUES (1, 'Alice'), (2, 'Bob');
-citadel> SELECT * FROM users;
 ```
 
-The interactive shell prompts for the passphrase when it is omitted. Use `.help` to list the
-27 dot-commands, including `.backup`, `.verify`, `.audit`, `.rekey`, `.stats`, and `.sync`.
-It supports tab completion, syntax highlighting, and box, table, CSV, JSON, and line
-output modes.
+Run SQL inside the shell. Use `citadel my.db` to reopen the file later.
 
-`.upgrade` migrates legacy commit slots to the authenticated format. This is a one-way
-operation; make a backup first.
+```sql
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+INSERT INTO users (id, name) VALUES (1, 'Alice'), (2, 'Bob');
+SELECT id, name FROM users ORDER BY id;
+```
+
+## Shell commands
+
+| Command | Purpose |
+| --- | --- |
+| `.help` | List commands and arguments |
+| `.stats` | Inspect database statistics |
+| `.verify` | Check database integrity |
+| `.audit` | Inspect the audit log |
+| `.backup mydb.bak` | Create a hot backup |
+| `.rekey` | Change the passphrase |
+| `.sync` | Synchronize with a peer |
+| `.upgrade` | Migrate legacy commit slots to the authenticated format |
+
+Back up the vault before `.upgrade`. The migration is one-way.
+
+The shell supports tab completion, syntax highlighting and box, table, CSV,
+JSON and line output.
 
 ## License
 
