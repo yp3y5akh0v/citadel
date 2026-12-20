@@ -135,6 +135,20 @@ fn toolbar(
             out.push(Action::Find(crate::state::find::Intent::Open));
         }
         right -= 44.;
+        let width = if right - bar.left() >= 380. { 88. } else { 36. };
+        let rect = Rect::from_center_size(Pos2::new(right - width / 2., y), egui::vec2(width, 34.));
+        let mut btn = ui::Btn::new("Links", ui::ButtonKind::Outlined)
+            .icon(crate::glyph::Glyph::Atlas)
+            .keyed("memory-atlas");
+        btn = if state.can_open_memory_atlas() {
+            btn.tip("Explore stored links in Atlas among up to 500 loaded memories near this row")
+        } else {
+            btn.unavailable("Select a loaded memory when the current operation finishes")
+        };
+        if ui::button(ui, rect, btn, p).clicked() {
+            out.push(Action::OpenMemoryAtlas);
+        }
+        right = rect.left() - 6.;
     }
 
     let views = Rect::from_min_size(

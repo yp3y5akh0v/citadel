@@ -1,6 +1,6 @@
 //! Bounded one-hop view. Large fan-outs are navigated through the virtual list.
 use super::*;
-use crate::atlas::{Graph, Link};
+use crate::atlas::{Graph, Link, Source};
 use egui::{Shape, Stroke};
 
 pub(super) fn show(ui: &mut Ui, rect: Rect, view: &Explore, p: &Palette, out: &mut Vec<Action>) {
@@ -35,13 +35,34 @@ pub(super) fn show(ui: &mut Ui, rect: Rect, view: &Explore, p: &Palette, out: &m
     if ui::button(ui, pin, btn, p).clicked() {
         out.push(Action::Explore(Intent::Pin));
     }
+    let mut limit = pin.left();
+    if let Some(row) = view.graph.nodes[view.current].source_row {
+        let reveal = Rect::from_min_size(pos2(limit - 138., pin.top()), vec2(130., pin.height()));
+        if reveal.left() >= x {
+            if ui::button(
+                ui,
+                reveal,
+                Btn::new("Show memory", ButtonKind::Outlined)
+                    .keyed("atlas-show-row")
+                    .tip("Return to this memory in the grid"),
+                p,
+            )
+            .clicked()
+            {
+                out.extend([
+                    Action::CloseAtlas,
+                    Action::SetGridTab(crate::state::GridTab::Data),
+                    Action::SelectRow(row),
+                    Action::ScrollTo(row.saturating_sub(2)),
+                ]);
+            }
+            limit = reveal.left();
+        }
+    }
     if let Some(i) = view.pinned {
         label(
             ui,
-            Rect::from_min_max(
-                pos2(x + 12., top.top()),
-                pos2(pin.left() - 8., top.bottom()),
-            ),
+            Rect::from_min_max(pos2(x + 12., top.top()), pos2(limit - 8., top.bottom())),
             &format!("From {}", view.graph.nodes[i].name),
             role::chrome_strong(),
             p.accent,
@@ -71,17 +92,39 @@ fn draw_map(ui: &mut Ui, r: Rect, v: &Explore, p: &Palette, out: &mut Vec<Action
         }
     }
     let tight = r.height() < 310.;
+    let multiline = v.graph.source == Source::Memories && !tight;
     let title_h = if tight { 34. } else { 48. };
     let middle = r.center() + vec2(0., title_h * 0.32);
     let centre = Rect::from_center_size(
         middle,
-        vec2((r.width() * 0.282).min(290.), if tight { 60. } else { 84. }),
+        vec2(
+            (r.width() * 0.282).min(290.),
+            if tight {
+                60.
+            } else if multiline {
+                118.
+            } else {
+                84.
+            },
+        ),
     );
     let margin = (r.width() * 0.03).clamp(12., 42.);
     let width = (r.width() * 0.245).min(290.);
-    let spacing = if tight { 53. } else { 74. };
+    let spacing = if tight {
+        53.
+    } else if multiline {
+        104.
+    } else {
+        74.
+    };
     let cap = (((r.height() - title_h - 8.) / spacing) as usize).clamp(1, 8);
-    let h = if tight { 44. } else { 60. };
+    let h = if tight {
+        44.
+    } else if multiline {
+        88.
+    } else {
+        60.
+    };
     for (incoming, links, filter, x) in [
         (true, &node.incoming, Filter::Incoming, r.left() + margin),
         (
@@ -131,11 +174,13 @@ fn draw_map(ui: &mut Ui, r: Rect, v: &Explore, p: &Palette, out: &mut Vec<Action
             } else {
                 item.left_center()
             };
-            let response = ui.interact(
-                item,
-                Id::new(("atlas-node", incoming, link.node)),
-                Sense::click(),
-            );
+            let key = Id::new(("atlas-node", incoming, link.node));
+            let key = if links[..index].iter().any(|other| other.node == link.node) {
+                key.with(link.kind)
+            } else {
+                key
+            };
+            let response = ui.interact(item, key, Sense::click());
             let active = response.hovered() || response.has_focus();
             curve(
                 ui,
@@ -169,13 +214,24 @@ fn draw_map(ui: &mut Ui, r: Rect, v: &Explore, p: &Palette, out: &mut Vec<Action
     paint.rect_filled(centre.expand(5.), 16., Palette::tint(p.accent, 22));
     paint.rect_filled(centre, 12., p.accent_solid);
     let base = centre.shrink2(vec2(14., 0.));
-    label(
-        ui,
-        base.translate(vec2(0., -11.)),
-        node.short_name(),
-        role::display(17.),
-        p.on_accent,
-    );
+    if multiline {
+        caption(
+            ui,
+            base,
+            node.short_name(),
+            role::display(17.),
+            3,
+            p.on_accent,
+        );
+    } else {
+        label(
+            ui,
+            base.translate(vec2(0., -11.)),
+            node.short_name(),
+            role::display(17.),
+            p.on_accent,
+        );
+    }
     let summary = format!(
         "{} in   ·   {} out",
         node.incoming.len(),
@@ -183,7 +239,7 @@ fn draw_map(ui: &mut Ui, r: Rect, v: &Explore, p: &Palette, out: &mut Vec<Action
     );
     label(
         ui,
-        base.translate(vec2(0., 12.)),
+        base.translate(vec2(0., if multiline { 36. } else { 12. })),
         &summary,
         role::meta(),
         p.on_accent,
@@ -191,12 +247,26 @@ fn draw_map(ui: &mut Ui, r: Rect, v: &Explore, p: &Palette, out: &mut Vec<Action
     w::semantic_status(ui, centre, "current_node", &node.name, false);
 }
 
+/// Keep previews readable without letting a long memory enlarge the graph.
+fn caption(ui: &Ui, area: Rect, text: &str, font: egui::FontId, rows: usize, color: egui::Color32) {
+    let mut job =
+        egui::text::LayoutJob::simple(w::preview(text), font, color, area.width().max(1.));
+    job.wrap.max_rows = rows;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.painter().layout_job(job);
+    ui.painter().with_clip_rect(area).galley(
+        pos2(area.left(), area.center().y - 12. - galley.size().y / 2.),
+        galley,
+        color,
+    );
+}
+
 fn link_tile(ui: &Ui, r: Rect, g: &Graph, link: Link, active: bool, p: &Palette) {
     let node = &g.nodes[link.node];
-    let accent = if link.kind == "type reference" {
-        p.syntax_function
-    } else {
-        p.accent
+    let accent = match link.kind {
+        "type reference" | "refines" => p.syntax_function,
+        "contradicts" => p.tampered,
+        _ => p.accent,
     };
     let fill = if active { p.select } else { p.ground1 };
     w::surface(
@@ -207,14 +277,26 @@ fn link_tile(ui: &Ui, r: Rect, g: &Graph, link: Link, active: bool, p: &Palette)
         10,
     );
     let row = r.shrink2(vec2(12., 0.));
-    label(
-        ui,
-        row.translate(vec2(0., -9.)),
-        node.short_name(),
-        role::chrome_strong(),
-        p.text1,
-    );
-    let bottom = row.translate(vec2(0., 10.));
+    let multiline = r.height() > 75.;
+    if multiline {
+        caption(
+            ui,
+            row,
+            node.short_name(),
+            role::chrome_strong(),
+            2,
+            p.text1,
+        );
+    } else {
+        label(
+            ui,
+            row.translate(vec2(0., -9.)),
+            node.short_name(),
+            role::chrome_strong(),
+            p.text1,
+        );
+    }
+    let bottom = row.translate(vec2(0., if multiline { 23. } else { 10. }));
     ui.painter()
         .circle_filled(pos2(bottom.left() + 3., bottom.center().y), 3., accent);
     label(
@@ -247,8 +329,11 @@ fn curve(ui: &Ui, a: Pos2, b: Pos2, ink: egui::Color32) {
 fn detail(ui: &mut Ui, r: Rect, v: &Explore, p: &Palette) {
     let n = &v.graph.nodes[v.current];
     let active = !n.detail.is_empty();
+    let memory = v.graph.source == Source::Memories;
     let copy = Rect::from_min_size(pos2(r.right() - 146., r.top() + 11.), vec2(126., 32.));
-    let name = if active {
+    let name = if active && n.source_row.is_some() {
+        "Copy preview"
+    } else if active {
         "Copy signature"
     } else {
         "Copy name"
@@ -264,7 +349,13 @@ fn detail(ui: &mut Ui, r: Rect, v: &Explore, p: &Palette) {
         r.min + vec2(22., 10.),
         pos2(copy.left() - 12., r.top() + 44.),
     );
-    label(ui, title, &n.name, role::display(18.), p.text1);
+    label(
+        ui,
+        title,
+        if memory { &n.scope } else { &n.name },
+        role::display(18.),
+        p.text1,
+    );
     if ui
         .interact(title, Id::new("atlas-copy-name"), Sense::click())
         .on_hover_text(format!("{}\nClick to copy name", n.name))
@@ -278,12 +369,14 @@ fn detail(ui: &mut Ui, r: Rect, v: &Explore, p: &Palette) {
     egui::ScrollArea::vertical()
         .id_salt(("node-detail", v.current))
         .show(&mut child, |ui| {
-            let meta = [&n.scope, &n.origin]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join("   /   ");
+            let meta = [
+                if memory { "" } else { n.scope.as_str() },
+                n.origin.as_str(),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("   /   ");
             if !meta.is_empty() {
                 ui.label(
                     egui::RichText::new(meta)
@@ -295,7 +388,7 @@ fn detail(ui: &mut Ui, r: Rect, v: &Explore, p: &Palette) {
             if active {
                 ui.label(
                     egui::RichText::new(&n.detail)
-                        .font(role::cell())
+                        .font(if memory { role::body() } else { role::cell() })
                         .color(p.text2),
                 );
             } else {

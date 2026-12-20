@@ -9,6 +9,7 @@ pub enum View {
     #[default]
     Closed,
     Loading(String),
+    Empty(String),
     Failed(String),
     Open(Box<Explore>),
 }

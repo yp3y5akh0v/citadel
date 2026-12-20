@@ -113,6 +113,13 @@ pub fn commands(s: &State) -> Vec<Command> {
                 Action::Find(find::Intent::Open),
             );
         }
+        if s.can_open_memory_atlas() {
+            add(
+                "Explore memory links",
+                "Atlas".into(),
+                Action::OpenMemoryAtlas,
+            );
+        }
         if s.verify_rows_blocker().is_none() {
             add(
                 "Check visible memories for changes",

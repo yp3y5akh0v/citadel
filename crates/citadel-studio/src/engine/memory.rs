@@ -11,6 +11,16 @@ use super::session::Session;
 /// Atoms per page, sized above the largest visible grid window.
 pub const PAGE: usize = 500;
 
+pub(super) fn links(
+    session: &mut Session,
+    window: &crate::atlas::MemoryWindow,
+) -> Result<Vec<citadel_mem::EdgeCursor>, StudioError> {
+    session
+        .memory_maintenance()?
+        .fetch_edge_keys_between_atoms(&window.region, &window.ids, crate::atlas::LINK_LIMIT + 1)
+        .map_err(IntoStudioError::into_studio)
+}
+
 /// Region identity and current inventory.
 #[derive(Clone, Debug)]
 pub struct RegionFacts {

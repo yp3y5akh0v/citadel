@@ -38,6 +38,7 @@ pub struct Btn<'a> {
     /// Why a disabled control is unavailable.
     pub enabled: bool,
     pub tooltip: Option<&'a str>,
+    icon: Option<Glyph>,
 }
 
 impl<'a> Btn<'a> {
@@ -49,7 +50,13 @@ impl<'a> Btn<'a> {
             on: None,
             enabled: true,
             tooltip: None,
+            icon: None,
         }
+    }
+
+    pub(crate) fn icon(mut self, icon: Glyph) -> Self {
+        self.icon = Some(icon);
+        self
     }
 
     /// Pin the identity for a button whose label changes when it is pressed.
@@ -104,6 +111,7 @@ pub fn button(ui: &mut Ui, rect: Rect, btn: Btn<'_>, p: &Palette) -> Response {
         on,
         enabled,
         tooltip,
+        icon,
     } = btn;
 
     let font = if rect.height() >= 38. || matches!(kind, ButtonKind::Primary) {
@@ -127,6 +135,27 @@ pub fn button(ui: &mut Ui, rect: Rect, btn: Btn<'_>, p: &Palette) -> Response {
         response
     };
     let painter = ui.painter();
+    let caption = |color| {
+        let mut center = rect.center();
+        if let Some(icon) = icon {
+            let width = painter
+                .layout_no_wrap(label.to_owned(), font.clone(), color)
+                .size()
+                .x;
+            if width + 36. > rect.width() {
+                icon.paint(painter, center, 18., color);
+                return;
+            }
+            icon.paint(
+                painter,
+                center - Vec2::new(0.5 * width + 3., 0.),
+                17.,
+                color,
+            );
+            center.x += 12.;
+        }
+        painter.text(center, Align2::CENTER_CENTER, label, font.clone(), color);
+    };
 
     if !enabled {
         if matches!(kind, ButtonKind::Primary) {
@@ -143,7 +172,7 @@ pub fn button(ui: &mut Ui, rect: Rect, btn: Btn<'_>, p: &Palette) -> Response {
                 egui::StrokeKind::Inside,
             );
         }
-        painter.text(rect.center(), Align2::CENTER_CENTER, label, font, p.text4);
+        caption(p.text4);
         let name = label.to_owned();
         response.widget_info(|| button_info(on, false, &name));
         describe_button(&response, tooltip);
@@ -196,7 +225,7 @@ pub fn button(ui: &mut Ui, rect: Rect, btn: Btn<'_>, p: &Palette) -> Response {
             egui::StrokeKind::Inside,
         );
     }
-    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, text);
+    caption(text);
     if response.has_focus() {
         focus_ring(ui, rect, p, radius::CONTROL);
     }

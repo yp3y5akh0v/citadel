@@ -4639,6 +4639,58 @@ fn example_atlas() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[test]
+fn stored_memory_links_use_real_edges_and_go_back_to_the_exact_row() {
+    use citadel_studio::atlas::{Source, View};
+    use egui::Id;
+    let mut d = workspace(|s| s.selected_row = 8);
+    let follow_up = d.state().visible_atoms().unwrap()[22].text.clone();
+    d.click_id(Id::new(("btn", "memory-atlas")))
+        .until("stored links", |s| matches!(&s.atlas, View::Open(_)))
+        .settle();
+    let View::Open(view) = &d.state().atlas else {
+        panic!()
+    };
+    assert_eq!(view.graph.source, Source::Memories);
+    assert_eq!(view.graph.edges, 28);
+    let selected = &view.graph.nodes[view.current];
+    assert_eq!(selected.source_row, Some(8));
+    let other = selected
+        .incoming
+        .iter()
+        .find(|l| l.kind == "depends on")
+        .unwrap()
+        .node;
+    assert_eq!(view.graph.nodes[other].source_row, Some(22));
+    d.shot("79-memory-graph");
+    d.click_id(Id::new(("atlas-node", true, other)));
+    assert_eq!(
+        d.click_for_copy(Id::new(("btn", "Copy preview"))),
+        follow_up
+    );
+    d.click_id(Id::new(("btn", "atlas-show-row")));
+    assert_eq!(d.state().route, Route::Workspace);
+    assert_eq!(d.state().selected_row, 22);
+    assert_eq!(
+        d.state().visible_atoms().unwrap()[d.state().selected_row].text,
+        follow_up
+    );
+    assert!(matches!(d.state().atlas, View::Closed));
+    d.apply(Action::OpenDoc(Doc::Region("scratch".into())))
+        .apply(Action::OpenDoc(Doc::Region("episodic".into())));
+    // A reply for a closed graph may arrive while a new graph is loading.
+    d.harness.state_mut().perform(Action::OpenMemoryAtlas);
+    d.harness.state_mut().perform(Action::CloseAtlas);
+    d.harness
+        .state_mut()
+        .perform(Action::OpenDoc(Doc::Region("scratch".into())));
+    d.apply(Action::OpenMemoryAtlas);
+    assert!(matches!(d.state().atlas, View::Empty(_)));
+    d.shot("80-memory-no-links");
+    d.apply(Action::CloseAtlas);
+    assert_eq!(d.state().visible_region().unwrap().name(), "scratch");
+}
+
+#[test]
 fn atlas_screen() {
     use citadel_studio::atlas::{Intent, View};
     use egui::Id;
@@ -4910,6 +4962,16 @@ fn a_failed_check_hides_the_payload_in_both_grids_copy_and_find() {
     let find = d.state().find.as_ref().unwrap();
     assert_eq!(find.text, contents);
     assert!(find.hits.is_empty());
+    d.apply(Action::OpenMemoryAtlas);
+    let citadel_studio::atlas::View::Open(view) = &d.state().atlas else {
+        panic!()
+    };
+    assert!(view
+        .graph
+        .nodes
+        .iter()
+        .all(|n| n.source_row != Some(0) && !n.detail.contains(&contents)));
+    assert_eq!(view.graph.edges, 27);
 }
 
 #[test]

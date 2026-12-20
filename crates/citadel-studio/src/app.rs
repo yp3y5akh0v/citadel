@@ -267,6 +267,9 @@ impl Studio {
                     sample,
                 }
             }
+            Reply::MemoryLinks { request, links } => {
+                Action::AtlasLoaded(request.resolve(&self.state, *links)?)
+            }
             Reply::Atoms { region, page } => {
                 if self.loading.take()? != self.state.vault_revision {
                     return None;
@@ -535,6 +538,13 @@ impl Studio {
                 state::apply(&mut self.state, Action::PromptDiscardQuery(destination));
                 return;
             }
+        }
+        if matches!(action, Action::OpenMemoryAtlas) {
+            if let Some(window) = crate::atlas::MemoryWindow::capture(&self.state) {
+                state::apply(&mut self.state, Action::AtlasLoading(window.region.clone()));
+                self.background(Command::MemoryLinks(Box::new(window)));
+            }
+            return;
         }
         if matches!(action, Action::ChooseAtlas) && !self.state.can_open_atlas() {
             return;

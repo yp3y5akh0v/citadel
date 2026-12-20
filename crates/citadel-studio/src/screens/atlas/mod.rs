@@ -1,4 +1,4 @@
-//! Atlas file explorer. The canvas and the searchable list share one selection.
+//! Atlas explorer. The canvas and the searchable list share one selection.
 
 mod network;
 
@@ -35,7 +35,7 @@ pub fn atlas(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
     let available = Rect::from_min_max(toolbar.left_bottom(), rect.max);
     let title = match &state.atlas {
         View::Open(view) => view.graph.title.as_str(),
-        View::Loading(file) => file.as_str(),
+        View::Loading(file) | View::Empty(file) => file.as_str(),
         _ => "Atlas",
     };
     let open = Rect::from_min_size(pos2(rect.right() - 130., centre - 16.), vec2(114., 32.));
@@ -73,6 +73,9 @@ pub fn atlas(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
             String::new()
         };
         let mut left = vec![graph.source.label(), &count, &links];
+        if graph.truncated {
+            left.push("First 4,096 links only");
+        }
         if !external.is_empty() {
             left.push(&external);
         }
@@ -92,12 +95,13 @@ pub fn atlas(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
     } else {
         art::garden(ui.painter(), available, p, art::Garden::Entry);
         let (heading, message, alert) = match &state.atlas {
-            View::Failed(reason) => ("Couldn’t open this graph", reason.as_str(), true),
-            _ => (
-                "Opening Atlas…",
-                "Reading the local graph and indexing connections.",
+            View::Empty(_) => (
+                "No stored links here",
+                "There are no links between the loaded memories in this selection.",
                 false,
             ),
+            View::Failed(reason) => ("Couldn’t open this graph", reason.as_str(), true),
+            _ => ("Opening Atlas…", "Reading local connections.", false),
         };
         let c = available.center();
         Glyph::Atlas.paint(
@@ -184,7 +188,10 @@ fn sidebar(ui: &mut Ui, rect: Rect, state: &State, view: &Explore, out: &mut Vec
         }
         x += width + 3.;
     }
-    let count = format!("{} matches", w::thousands(view.matches.len() as u64));
+    let count = match view.matches.len() {
+        1 => "1 match".into(),
+        n => format!("{} matches", w::thousands(n as u64)),
+    };
     w::text_left(
         ui.painter(),
         pos2(inner.left() + 4., search.bottom() + 63.),
@@ -263,7 +270,9 @@ fn sidebar(ui: &mut Ui, rect: Rect, state: &State, view: &Explore, out: &mut Vec
                 role::chrome_strong(),
                 if active { p.accent } else { p.text1 },
             );
-            let hint = if !node.scope.is_empty() {
+            let hint = if view.graph.source == crate::atlas::Source::Memories {
+                &node.origin
+            } else if !node.scope.is_empty() {
                 &node.scope
             } else {
                 &node.origin

@@ -64,6 +64,7 @@ pub enum Command {
         total: u64,
         axes: [u16; 2],
     },
+    MemoryLinks(Box<crate::atlas::MemoryWindow>),
     Atoms {
         region: String,
         after: Option<citadel_mem::AtomId>,
@@ -108,6 +109,10 @@ pub enum Reply {
         table: String,
         column: String,
         sample: Box<Result<VectorFacts, StudioError>>,
+    },
+    MemoryLinks {
+        request: Box<crate::atlas::MemoryWindow>,
+        links: Box<Result<Vec<citadel_mem::EdgeCursor>, StudioError>>,
     },
     Atoms {
         region: String,

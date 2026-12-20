@@ -3,6 +3,9 @@
 //! traversal never infer a link from a label, position or embedding.
 
 mod json;
+mod memory;
+pub use memory::MemoryWindow;
+pub(crate) use memory::LINK_LIMIT;
 mod navigation;
 
 pub use json::read;
@@ -13,6 +16,7 @@ use std::fmt;
 pub enum Source {
     Atlas,
     Receipt,
+    Memories,
 }
 
 impl Source {
@@ -20,6 +24,7 @@ impl Source {
         match self {
             Self::Atlas => "Atlas file",
             Self::Receipt => "Readback file",
+            Self::Memories => "Stored memory links",
         }
     }
 }
@@ -35,6 +40,7 @@ pub struct Node {
     pub origin: String,
     pub scope: String,
     pub detail: String,
+    pub source_row: Option<usize>,
     pub incoming: Vec<Link>,
     pub outgoing: Vec<Link>,
     searchable: String,
@@ -48,6 +54,7 @@ impl Node {
             origin,
             scope,
             detail,
+            source_row: None,
             searchable,
             incoming: Vec::new(),
             outgoing: Vec::new(),
@@ -55,6 +62,9 @@ impl Node {
     }
 
     pub fn short_name(&self) -> &str {
+        if self.source_row.is_some() {
+            return &self.name;
+        }
         self.name
             .rsplit('.')
             .next()
@@ -70,6 +80,7 @@ pub struct Graph {
     pub edges: usize,
     /// References to names outside a single readback file are counted separately.
     pub external: usize,
+    pub truncated: bool,
     order: Vec<usize>,
 }
 
@@ -92,6 +103,7 @@ impl Graph {
             nodes,
             edges: 0,
             external: 0,
+            truncated: false,
             order: Vec::new(),
         }
     }
@@ -100,6 +112,12 @@ impl Graph {
         self.nodes[from].outgoing.push(Link { node: to, kind });
         self.nodes[to].incoming.push(Link { node: from, kind });
         self.edges += 1;
+    }
+
+    fn start_at(&mut self, id: usize) {
+        if let Some(i) = self.order.iter().position(|&n| n == id) {
+            self.order[..=i].rotate_right(1);
+        }
     }
 
     /// Lead with useful intermediate results. Name order breaks ties consistently.

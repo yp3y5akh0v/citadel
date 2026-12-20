@@ -128,6 +128,16 @@ fn serve(session: &mut Option<Session>, command: Command, token: &citadel::Cance
                 sample: Box::new(sample),
             }
         }
+        Command::MemoryLinks(request) => {
+            let links = match session.as_mut() {
+                Some(session) => super::memory::links(session, &request),
+                None => Err(no_vault("read memory links")),
+            };
+            Reply::MemoryLinks {
+                request,
+                links: Box::new(links),
+            }
+        }
         Command::Atoms { region, after } => {
             let page = match session.as_mut() {
                 Some(session) => super::memory::atoms(session, &region, after),

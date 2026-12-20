@@ -174,9 +174,30 @@ fn regions(session: &mut Session) -> Result<(), StudioError> {
                     .with_created_at(1_760_000_000_000_000i64 + (i as i64) * 3_600_000_000)
             })
             .collect();
-        engine
+        let ids = engine
             .remember_batch(region, atoms)
             .map_err(super::error::IntoStudioError::into_studio)?;
+        if region == "episodic" {
+            use citadel_mem::EdgeKind::{DependsOn, Precedes, Refines};
+            // Consecutive turns follow their stored timestamps. The other links
+            // are explicit replies to earlier messages in this demo conversation.
+            for pair in ids.windows(2) {
+                engine
+                    .link_in_region(region, pair[0], pair[1], Precedes, 1.)
+                    .map_err(super::error::IntoStudioError::into_studio)?;
+            }
+            for (from, to, relation) in [
+                (12, 11, Refines),
+                (14, 13, Refines),
+                (16, 15, Refines),
+                (18, 17, Refines),
+                (22, 8, DependsOn),
+            ] {
+                engine
+                    .link_in_region(region, ids[from], ids[to], relation, 1.)
+                    .map_err(super::error::IntoStudioError::into_studio)?;
+            }
+        }
     }
     Ok(())
 }

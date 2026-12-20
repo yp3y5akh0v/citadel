@@ -616,6 +616,7 @@ pub enum GridTab {
 #[derive(Clone, Debug)]
 pub enum Action {
     ChooseAtlas,
+    OpenMemoryAtlas,
     AtlasLoading(String),
     AtlasFailedToStart(String),
     AtlasLoaded(Result<std::sync::Arc<crate::atlas::Graph>, String>),
@@ -1439,6 +1440,14 @@ impl State {
         }
     }
 
+    pub fn can_open_memory_atlas(&self) -> bool {
+        self.route == Route::Workspace
+            && self.can_open_atlas()
+            && self
+                .visible_region()
+                .is_some_and(|r| self.selected_row < r.atoms.len())
+    }
+
     pub fn can_open_atlas(&self) -> bool {
         matches!(self.route, Route::Home | Route::Workspace | Route::Atlas)
             && !self.query_composing
@@ -1643,6 +1652,7 @@ pub fn apply(state: &mut State, action: Action) {
         | Action::CancelImportRun
         | Action::CancelQuery
         | Action::SubmitRotate
+        | Action::OpenMemoryAtlas
         | Action::RunQuery
         | Action::ExplainQuery
         | Action::AnalyzeQuery
@@ -1669,6 +1679,9 @@ pub fn apply(state: &mut State, action: Action) {
         Action::AtlasLoaded(result) => {
             if matches!(state.atlas, crate::atlas::View::Loading(_)) {
                 state.atlas = match result {
+                    Ok(graph) if graph.nodes.is_empty() => {
+                        crate::atlas::View::Empty(graph.title.clone())
+                    }
                     Ok(graph) => {
                         crate::atlas::View::Open(Box::new(crate::atlas::Explore::new(graph)))
                     }
