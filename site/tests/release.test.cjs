@@ -187,6 +187,9 @@ for (const [tag, studio] of [['v2.1.0', false], ['v2.2.0', true]]) {
       const homepage = readFileSync(join(directory, 'public/index.html'), 'utf8');
       assert.ok(homepage.includes('/benchmarks/'));
       assert.ok(!homepage.includes('sqlBenchmarks'));
+      const shareTag = homepage.match(/<meta\b[^>]*\bproperty="?og:description"?[^>]*>/)?.[0];
+      const shareText = shareTag?.match(/\bcontent="([^"]+)"/)?.[1];
+      assert.ok(shareText && shareText.length <= 80, 'Keep the homepage summary short for link previews');
       const benchmarks = readFileSync(join(directory, 'public/benchmarks/index.html'), 'utf8');
       const benchmarkScripts = [...benchmarks.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)]
         .filter(match => /\bid=(?:"sqlBenchmarks"|sqlBenchmarks)(?=\s|$)/.test(match[1]));

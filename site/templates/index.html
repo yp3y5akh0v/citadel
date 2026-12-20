@@ -1,6 +1,9 @@
 {% extends "base.html" %}
 {% import "macros/ui.html" as ui %}
 
+{# Link cards use the short homepage summary. Search keeps the full site description. #}
+{% block description %}{{ config.description }}{% endblock %}
+
 {% block head %}
 <link rel="stylesheet" href="{{ get_url(path='css/home.css', cachebust=true) }}">
 {% endblock %}

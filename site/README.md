@@ -54,6 +54,9 @@ README banner, its alt text and the social preview. Match the site description
 to the opening sentence of the README. Keep the banner URL absolute
 because the Rust package shares that README.
 
+Use the [homepage summary](content/_index.md) for short link previews. Keep
+it to one brief sentence so it fits beside a thumbnail.
+
 | Use | Files and sizes in pixels |
 | --- | --- |
 | Citadel logo | [SVG](static/citadel.svg) · [128 PNG](static/logo.png) · [400 PNG](../.github/logo-400.png) |
@@ -62,7 +65,7 @@ because the Rust package shares that README.
 | Claude plugin | [512 PNG](../plugin/.claude-plugin/icon.png), same file as Android 512 |
 | Studio | [SVG](static/studio/icon.svg) · [256 PNG](../crates/citadel-studio/assets/icon-256.png) · [1024 PNG](../crates/citadel-studio/assets/icon.png) · [Windows ICO](../crates/citadel-studio/assets/icon.ico) |
 | README and crates.io | [1280 × 408 banner](../.github/banner.png) |
-| Website and GitHub links | [1280 × 640 social preview](static/social-preview.png), under 1 MB |
+| Website and GitHub links | [1280 × 640 social preview](static/social-preview.png), under [WhatsApp's 600 KB limit](https://developers.facebook.com/documentation/business-messaging/whatsapp/link-previews) |
 
 The website reads the social preview at build time. After replacing it, upload
 the same PNG in [repository settings](https://github.com/yp3y5akh0v/citadel/settings)

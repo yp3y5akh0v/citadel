@@ -50,10 +50,11 @@ test('Studio installers use the same summary as the About screen', () => {
   assert.ok(read('packaging/windows/studio.wxs').includes('Description="' + studio + '"'));
 });
 
-test('the sharing image fits the GitHub repository preview', () => {
+test('the shared image fits GitHub and WhatsApp link previews', () => {
   const preview = asset('social-preview.png');
   assert.equal(size(preview), '1280x640');
-  assert.ok(preview.length < 1_000_000, 'GitHub requires a preview under 1 MB');
+  // WhatsApp has a tighter size limit than GitHub for the same file.
+  assert.ok(preview.length < 600_000, 'Keep the shared image under 600 KB');
 });
 
 test('the icon files match their advertised sizes', () => {

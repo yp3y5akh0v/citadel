@@ -28,7 +28,7 @@
   {% set summary = config.description %}
 {% else %}
   {% set meta_title = brand_title %}
-  {% set summary = config.description %}
+  {% set summary = section.description | default(value=config.description) %}
 {% endif %}
 <!doctype html>
 <html lang="en">
