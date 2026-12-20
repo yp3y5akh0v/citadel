@@ -4,8 +4,8 @@ use citadel_txn::read_txn::ReadView;
 use citadel_txn::write_txn::WriteTxn;
 
 use crate::encoding::{
-    components_end, decode_composite_key, decode_key_value, decode_stored_column_raw,
-    encode_composite_key, encode_key_value, RawColumn, TAG_NULL,
+    decode_composite_key, decode_key_value, decode_stored_column_raw, encode_composite_key,
+    RawColumn,
 };
 use crate::error::{Result, SqlError};
 use crate::eval::{
@@ -18,7 +18,9 @@ use crate::types::*;
 
 use super::helpers::*;
 
+mod bounds;
 mod index;
+pub(super) use bounds::KeyRanges;
 pub(super) use index::{covered_index_components, covered_index_count, covered_index_rows};
 use index::{IndexEntries, IndexKeyBatch};
 
@@ -540,18 +542,24 @@ impl<K: FnMut(&[u8], &[u8]) -> Result<bool>> Kept<K> {
         &mut self,
         txn: &mut impl TableRead,
         table: &[u8],
-        range: &KeyRange,
+        ranges: &KeyRanges,
         order: ReadOrder,
     ) -> Result<()> {
-        let (first, end) = (range.first.as_slice(), range.end.as_deref());
-        match order {
-            ReadOrder::Forward => {
-                txn.scan_range(table, first, end, |key, value| self.offer(key, value))
+        for range in ranges.iter(order) {
+            let (first, end) = (range.first.as_slice(), range.end.as_deref());
+            match order {
+                ReadOrder::Forward => {
+                    txn.scan_range(table, first, end, |key, value| self.offer(key, value))?
+                }
+                ReadOrder::Backward => {
+                    txn.scan_back(table, first, end, |key, value| self.offer(key, value))?
+                }
             }
-            ReadOrder::Backward => {
-                txn.scan_back(table, first, end, |key, value| self.offer(key, value))
+            if self.left == Some(0) {
+                break;
             }
         }
+        Ok(())
     }
 
     /// Offers the rows `table` stores under `keys`, in their order; whether the read takes
@@ -571,53 +579,6 @@ impl<K: FnMut(&[u8], &[u8]) -> Result<bool>> Kept<K> {
             }
         }
         Ok(true)
-    }
-}
-
-/// The stored keys of a table that begin with the components of a key prefix and go on
-/// with one that passes every bound of a range: those from `first` on that sort before
-/// `end`, or on to the table's last key where the range has no end. Keys sort as their
-/// values compare, so the range is one of key bytes and no key is decoded.
-pub(super) struct KeyRange {
-    pub(super) first: Vec<u8>,
-    pub(super) end: Option<Vec<u8>>,
-}
-
-impl KeyRange {
-    /// The keys under `prefix` whose next component passes every bound of `range_conds`.
-    /// The keys that hold a bound's own value end at `components_end`, so `>` starts there
-    /// and `<=` ends there. Under no prefix only an upper bound ends the range.
-    pub(super) fn new(prefix: &[u8], range_conds: &[(BinOp, Value)]) -> Self {
-        let mut first = prefix.to_vec();
-        let mut end = (!prefix.is_empty()).then(|| components_end(prefix));
-        for (op, bound) in range_conds {
-            let key = [prefix, encode_key_value(bound).as_slice()].concat();
-            match op {
-                BinOp::GtEq => first = first.max(key),
-                BinOp::Gt => first = first.max(components_end(&key)),
-                BinOp::Lt => end = end.into_iter().chain([key]).min(),
-                BinOp::LtEq => end = end.into_iter().chain([components_end(&key)]).min(),
-                _ => {}
-            }
-        }
-        Self { first, end }
-    }
-
-    /// An upper bound alone still excludes NULL. A scan of the entire
-    /// equality prefix, with no bound on the next column, includes it.
-    fn for_index(prefix: &[u8], range_conds: &[(BinOp, Value)]) -> Self {
-        let mut range = Self::new(prefix, range_conds);
-        if !range_conds.is_empty() && range.first.len() == prefix.len() {
-            range.first.push(TAG_NULL);
-            range.first = components_end(&range.first);
-        }
-        range
-    }
-
-    /// Whether the range goes on to `key`, a key at or after `first`.
-    #[cfg(test)]
-    pub(super) fn reaches(&self, key: &[u8]) -> bool {
-        self.end.as_deref().is_none_or(|end| key < end)
     }
 }
 
@@ -664,10 +625,10 @@ pub(super) fn visit_planned_rows(
             },
             order,
         ) => {
-            rows.offer_range(txn, table, &KeyRange::new(prefix, range_conds), order)?;
+            rows.offer_range(txn, table, &KeyRanges::new(prefix, range_conds), order)?;
         }
         (ScanPlan::PkRangeScan { range_conds, .. }, order) => {
-            rows.offer_range(txn, table, &KeyRange::new(&[], range_conds), order)?;
+            rows.offer_range(txn, table, &KeyRanges::new(&[], range_conds), order)?;
         }
         (ScanPlan::IndexScan { .. }, order) => {
             let mut entries = IndexEntries::new(schema, plan);

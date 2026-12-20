@@ -5168,12 +5168,7 @@ impl SimpleScanPlan {
         }
         // The filter can be exact even when the output needs the base row.
         // Project that row directly, just as for an exact primary-key range.
-        // Keep the comparison on REAL ranges: a NaN at either end of the
-        // physical order can still fail the predicate.
-        if where_for_scan.is_none()
-            && matches!(&plan, ScanPlan::IndexScan { range_conds, .. }
-                if !range_conds.iter().any(|(_, v)| matches!(v, Value::Real(_))))
-        {
+        if where_for_scan.is_none() && matches!(plan, ScanPlan::IndexScan { .. }) {
             return self.project_plan_rows(rtx, &plan, cancel);
         }
         let decoder = self

@@ -4,7 +4,7 @@
 
 use rustc_hash::FxHashMap;
 
-use super::{KeyRange, ReadOrder, ScanLimit, TableRead, INDEX_KEY_MIN_BATCH_SIZE};
+use super::{KeyRanges, ReadOrder, ScanLimit, TableRead, INDEX_KEY_MIN_BATCH_SIZE};
 use crate::encoding::{decode_key_value, skip_key_value};
 use crate::error::Result;
 use crate::eval::{eval_expr, is_truthy, EvalCtx};
@@ -16,7 +16,8 @@ pub(super) struct IndexEntries<'a> {
     table: &'a [u8],
     unique: bool,
     columns: usize,
-    range: KeyRange,
+    ranges: KeyRanges,
+    resume: Option<Vec<u8>>,
 }
 
 fn index_def<'s>(schema: &'s TableSchema, plan: &ScanPlan) -> Option<&'s IndexDef> {
@@ -46,7 +47,8 @@ impl<'a> IndexEntries<'a> {
             table: idx_table,
             unique: *is_unique,
             columns: index_def(schema, plan).map_or(index_columns.len(), |index| index.keys.len()),
-            range: KeyRange::for_index(prefix, range_conds),
+            ranges: KeyRanges::new(prefix, range_conds),
+            resume: None,
         }
     }
 
@@ -54,15 +56,39 @@ impl<'a> IndexEntries<'a> {
         &self,
         txn: &mut impl TableRead,
         order: ReadOrder,
-        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let start = self.range.first.as_slice();
-        let end = self.range.end.as_deref();
-        match order {
-            ReadOrder::Forward if end.is_none() => txn.scan_index_from(self.table, start, visit),
-            ReadOrder::Forward => txn.scan_range(self.table, start, end, visit),
-            ReadOrder::Backward => txn.scan_back(self.table, start, end, visit),
+        for range in self.ranges.iter(order) {
+            let mut start = range.first.as_slice();
+            let mut end = range.end.as_deref();
+            if let Some(resume) = self.resume.as_deref() {
+                match order {
+                    ReadOrder::Forward => start = start.max(resume),
+                    ReadOrder::Backward => {
+                        end = Some(end.map_or(resume, |upper| upper.min(resume)))
+                    }
+                }
+                if end.is_some_and(|upper| start >= upper) {
+                    continue;
+                }
+            }
+            let mut more = true;
+            let step = |key: &[u8], value: &[u8]| {
+                more = visit(key, value)?;
+                Ok(more)
+            };
+            match order {
+                ReadOrder::Forward if end.is_none() => {
+                    txn.scan_index_from(self.table, start, step)?
+                }
+                ReadOrder::Forward => txn.scan_range(self.table, start, end, step)?,
+                ReadOrder::Backward => txn.scan_back(self.table, start, end, step)?,
+            }
+            if !more {
+                break;
+            }
         }
+        Ok(())
     }
 
     /// Fill the same buffers on each pass. Tighten the range before the next
@@ -97,10 +123,7 @@ impl<'a> IndexEntries<'a> {
         let Some(next) = next else {
             return Ok(false);
         };
-        match order {
-            ReadOrder::Forward => self.range.first = next,
-            ReadOrder::Backward => self.range.end = Some(next),
-        }
+        self.resume = Some(next);
         Ok(true)
     }
 

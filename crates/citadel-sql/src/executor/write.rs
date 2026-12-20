@@ -1068,18 +1068,19 @@ fn exec_pk_range_delete(
     range_conds: &[(BinOp, Value)],
     bufs: &mut UpdateBufs,
 ) -> Result<ExecutionResult> {
-    let range = KeyRange::new(&[], range_conds);
     bufs.kv_pairs.clear();
-    wtx.table_scan_range(
-        table_name_lower.as_bytes(),
-        &range.first,
-        range.end.as_deref(),
-        |key, _value| {
-            bufs.kv_pairs.push((key.to_vec(), Vec::new()));
-            Ok(true)
-        },
-    )
-    .map_err(SqlError::Storage)?;
+    for range in KeyRanges::new(&[], range_conds).iter(ReadOrder::Forward) {
+        wtx.table_scan_range(
+            table_name_lower.as_bytes(),
+            &range.first,
+            range.end.as_deref(),
+            |key, _value| {
+                bufs.kv_pairs.push((key.to_vec(), Vec::new()));
+                Ok(true)
+            },
+        )
+        .map_err(SqlError::Storage)?;
+    }
 
     let mut count = 0u64;
     for (key, _) in &bufs.kv_pairs {
@@ -1243,6 +1244,21 @@ fn compile_update_impl(schema: &SchemaManager, stmt: &UpdateStmt) -> Result<Comp
     })
 }
 
+/// Both update paths must patch exactly the key intervals a SELECT reads.
+fn patch_key_ranges(
+    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
+    table: &[u8],
+    bounds: &[(BinOp, Value)],
+    mut patch: impl FnMut(&[u8], &mut [u8]) -> Result<Option<bool>>,
+) -> Result<u64> {
+    let mut updated = 0;
+    for range in KeyRanges::new(&[], bounds).iter(ReadOrder::Forward) {
+        updated +=
+            wtx.table_update_key_range(table, &range.first, range.end.as_deref(), &mut patch)?;
+    }
+    Ok(updated)
+}
+
 fn exec_compiled_range_update(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     schema: &TableSchema,
@@ -1252,51 +1268,45 @@ fn exec_compiled_range_update(
 ) -> Result<ExecutionResult> {
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
-    let range = KeyRange::new(&[], range_conds);
     bufs.patched.clear();
 
-    let count = wtx.table_update_key_range::<_, SqlError>(
-        schema.name.as_bytes(),
-        &range.first,
-        range.end.as_deref(),
-        |key, value| {
-            if fast.single_int_pk {
-                bufs.partial_row[fast.pk_idx_cache[0]] = Value::Integer(decode_pk_integer(key)?);
-            } else {
-                let pk_vals = decode_composite_key(key, fast.num_pk_cols)?;
-                for (i, &pi) in fast.pk_idx_cache.iter().enumerate() {
-                    bufs.partial_row[pi] = pk_vals[i].clone();
-                }
+    let count = patch_key_ranges(wtx, schema.name.as_bytes(), range_conds, |key, value| {
+        if fast.single_int_pk {
+            bufs.partial_row[fast.pk_idx_cache[0]] = Value::Integer(decode_pk_integer(key)?);
+        } else {
+            let pk_vals = decode_composite_key(key, fast.num_pk_cols)?;
+            for (i, &pi) in fast.pk_idx_cache.iter().enumerate() {
+                bufs.partial_row[pi] = pk_vals[i].clone();
             }
-            let mut expanded = bufs.materializer.expand(schema, key, value, cancel)?;
-            let mut value = UpdateValue::for_range(
-                value,
-                &mut expanded,
-                &mut bufs.row_layout,
-                fast.targets
-                    .iter()
-                    .map(|target| (target.phys_idx, &target.col))
-                    .chain(
-                        fast.gen_targets
-                            .iter()
-                            .map(|target| (target.phys_idx, &target.col)),
-                    ),
-            )?;
-            patch_compiled_update_value(
-                &mut value,
-                fast,
-                &mut bufs.partial_row,
-                cancel,
-                &mut bufs.patch_buf,
-            )?;
-            if let Some(expanded) = expanded {
-                bufs.patched.push((key.to_vec(), expanded));
-                Ok(Some(false))
-            } else {
-                Ok(Some(true))
-            }
-        },
-    )?;
+        }
+        let mut expanded = bufs.materializer.expand(schema, key, value, cancel)?;
+        let mut value = UpdateValue::for_range(
+            value,
+            &mut expanded,
+            &mut bufs.row_layout,
+            fast.targets
+                .iter()
+                .map(|target| (target.phys_idx, &target.col))
+                .chain(
+                    fast.gen_targets
+                        .iter()
+                        .map(|target| (target.phys_idx, &target.col)),
+                ),
+        )?;
+        patch_compiled_update_value(
+            &mut value,
+            fast,
+            &mut bufs.partial_row,
+            cancel,
+            &mut bufs.patch_buf,
+        )?;
+        if let Some(expanded) = expanded {
+            bufs.patched.push((key.to_vec(), expanded));
+            Ok(Some(false))
+        } else {
+            Ok(Some(true))
+        }
+    })?;
 
     let expanded_count = apply_updated_rows(wtx, &schema.name, &bufs.patched)?;
     Ok(ExecutionResult::RowsAffected(count + expanded_count))
@@ -2034,72 +2044,66 @@ fn try_fast_update_in_txn(
         },
     ) = (patch_safe, &plan)
     {
-        let range = KeyRange::new(&[], range_conds);
         let mut partial_row = vec![Value::Null; table_schema.columns.len()];
         let mut patch_buf: Vec<u8> = Vec::with_capacity(256);
         let mut row_layout = RowLayout::default();
         let mut materializer = UpdateRowMaterializer::default();
         let mut expanded_rows = Vec::new();
 
-        let count = wtx.table_update_key_range::<_, SqlError>(
-            lower_name.as_bytes(),
-            &range.first,
-            range.end.as_deref(),
-            |key, value| {
-                if single_int_pk {
-                    partial_row[pk_idx_cache[0]] = Value::Integer(decode_pk_integer(key)?);
-                } else {
-                    let pk_vals = decode_composite_key(key, num_pk_cols)?;
-                    for (i, &pi) in pk_idx_cache.iter().enumerate() {
-                        partial_row[pi] = pk_vals[i].clone();
-                    }
+        let count = patch_key_ranges(wtx, lower_name.as_bytes(), range_conds, |key, value| {
+            if single_int_pk {
+                partial_row[pk_idx_cache[0]] = Value::Integer(decode_pk_integer(key)?);
+            } else {
+                let pk_vals = decode_composite_key(key, num_pk_cols)?;
+                for (i, &pi) in pk_idx_cache.iter().enumerate() {
+                    partial_row[pi] = pk_vals[i].clone();
                 }
-                let mut expanded = materializer.expand(table_schema, key, value, cancel)?;
-                let mut value = UpdateValue::for_range(
-                    value,
-                    &mut expanded,
-                    &mut row_layout,
-                    targets
-                        .iter()
-                        .map(|target| (target.phys_idx, &target.col))
-                        .chain(
-                            gen_targets
-                                .iter()
-                                .map(|target| (target.phys_idx, &target.col)),
-                        ),
+            }
+            let mut expanded = materializer.expand(table_schema, key, value, cancel)?;
+            let mut value = UpdateValue::for_range(
+                value,
+                &mut expanded,
+                &mut row_layout,
+                targets
+                    .iter()
+                    .map(|target| (target.phys_idx, &target.col))
+                    .chain(
+                        gen_targets
+                            .iter()
+                            .map(|target| (target.phys_idx, &target.col)),
+                    ),
+            )?;
+            for target in &targets {
+                partial_row[target.schema_idx] = value.decode_column(target.phys_idx)?;
+            }
+            value.decode_columns(&rhs_extra_cols, &mut partial_row)?;
+            for target in &targets {
+                let new_val = eval_expr(
+                    &target.expr,
+                    &EvalCtx::new(col_map, &partial_row).with_cancel(cancel),
                 )?;
-                for target in &targets {
-                    partial_row[target.schema_idx] = value.decode_column(target.phys_idx)?;
+                let coerced = coerce_update_value(new_val, &target.col, strict)?;
+                value.patch(target.phys_idx, &coerced, &mut patch_buf)?;
+                if targets.len() == 1 {
+                    partial_row[target.schema_idx] = coerced;
                 }
-                value.decode_columns(&rhs_extra_cols, &mut partial_row)?;
-                for target in &targets {
-                    let new_val = eval_expr(
-                        &target.expr,
-                        &EvalCtx::new(col_map, &partial_row).with_cancel(cancel),
-                    )?;
-                    let coerced = coerce_update_value(new_val, &target.col, strict)?;
-                    value.patch(target.phys_idx, &coerced, &mut patch_buf)?;
-                    if targets.len() == 1 {
-                        partial_row[target.schema_idx] = coerced;
-                    }
-                }
-                apply_gen_col_patches(
-                    &mut value,
-                    &mut partial_row,
-                    &gen_targets,
-                    &gen_extra_cols,
-                    col_map,
-                    cancel,
-                    &mut patch_buf,
-                )?;
-                if let Some(expanded) = expanded {
-                    expanded_rows.push((key.to_vec(), expanded));
-                    Ok(Some(false))
-                } else {
-                    Ok(Some(true))
-                }
-            },
-        )?;
+            }
+            apply_gen_col_patches(
+                &mut value,
+                &mut partial_row,
+                &gen_targets,
+                &gen_extra_cols,
+                col_map,
+                cancel,
+                &mut patch_buf,
+            )?;
+            if let Some(expanded) = expanded {
+                expanded_rows.push((key.to_vec(), expanded));
+                Ok(Some(false))
+            } else {
+                Ok(Some(true))
+            }
+        })?;
         let expanded_count = apply_updated_rows(wtx, &lower_name, &expanded_rows)?;
         return Ok(Some(ExecutionResult::RowsAffected(count + expanded_count)));
     }

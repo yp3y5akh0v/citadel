@@ -487,6 +487,58 @@ fn a_key_range_write_reaches_the_numbers_under_its_bound_past_a_nan_key() {
 }
 
 #[test]
+fn real_key_writes_touch_the_same_rows_as_the_comparison() {
+    let db = DatabaseBuilder::new("")
+        .passphrase(b"real-key-writes")
+        .argon2_profile(Argon2Profile::Iot)
+        .create_in_memory()
+        .unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE levels (level REAL PRIMARY KEY, id INTEGER, marker INTEGER)")
+        .unwrap();
+    for (id, level) in [-f64::NAN, -1.0, 0.0, 1.0, f64::NAN]
+        .into_iter()
+        .enumerate()
+    {
+        conn.execute_params(
+            "INSERT INTO levels VALUES ($1, $2, 0)",
+            &[Value::Real(level), Value::Integer(id as i64)],
+        )
+        .unwrap();
+    }
+    for prepared in [false, true] {
+        for (predicate, expected) in [
+            ("level < 0", vec![1]),
+            ("level > 0", vec![3]),
+            ("level >= 0 AND level <= 0", vec![0, 2, 4]),
+        ] {
+            let selected: Vec<_> = expected
+                .iter()
+                .map(|&id| vec![Value::Integer(id)])
+                .collect();
+            conn.execute("BEGIN").unwrap();
+            for (operation, remaining) in [
+                ("UPDATE levels SET marker = 1", selected.as_slice()),
+                ("DELETE FROM levels", &[][..]),
+            ] {
+                let sql = format!("{operation} WHERE {predicate}");
+                assert_eq!(
+                    execute(&conn, &sql, prepared),
+                    selected.len() as u64,
+                    "{sql}"
+                );
+                let marked = conn
+                    .query("SELECT id FROM levels WHERE marker = 1 ORDER BY id")
+                    .unwrap()
+                    .rows;
+                assert_eq!(marked, remaining, "{sql}");
+            }
+            conn.execute("ROLLBACK").unwrap();
+        }
+    }
+}
+
+#[test]
 fn primary_key_update_and_delete_seek_tightly_and_preserve_rollback() {
     for prepared in [false, true] {
         for operation in ["UPDATE items SET marker = 1", "DELETE FROM items"] {

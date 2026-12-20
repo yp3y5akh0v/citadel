@@ -156,6 +156,57 @@ fn an_index_range_finds_the_numbers_under_its_bound_past_a_nan() {
 }
 
 #[test]
+fn real_index_queries_match_the_filter_on_both_signs_of_nan() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    let stored = [
+        Some(-f64::NAN),
+        Some(f64::NEG_INFINITY),
+        Some(-1.0),
+        Some(0.0),
+        Some(1.0),
+        Some(f64::INFINITY),
+        Some(f64::NAN),
+        None,
+    ];
+    for index in [
+        "CREATE INDEX by_note ON readings(note)",
+        "CREATE INDEX by_level ON readings(level)",
+        "CREATE UNIQUE INDEX by_level ON readings(level)",
+    ] {
+        readings(&conn, index, &stored);
+        // SQL's existing numeric order ties NaNs with any number. A strict
+        // comparison rejects either sign. An inclusive one accepts both.
+        for (predicate, expected) in [
+            ("level < 0", vec![1, 2]),
+            ("level > 0", vec![4, 5]),
+            ("level <= 0", vec![0, 1, 2, 3, 6]),
+            ("level >= 0", vec![0, 3, 4, 5, 6]),
+            ("level BETWEEN -1.0 AND 1.0", vec![0, 2, 3, 4, 6]),
+            ("level >= 1 AND level <= -1", vec![0, 6]),
+            ("level > -1 AND level <= 1", vec![3, 4]),
+        ] {
+            assert_eq!(ids(&conn, predicate), expected, "{index}: {predicate}");
+            let sql = format!("SELECT id FROM readings WHERE {predicate}");
+            let mut rows = conn.prepare(&sql).unwrap().query_collect(&[]).unwrap().rows;
+            rows.sort();
+            let wanted: Vec<_> = expected
+                .iter()
+                .map(|&id| vec![Value::Integer(id)])
+                .collect();
+            assert_eq!(rows, wanted, "{index}: {sql}");
+            let count = format!("SELECT COUNT(*) FROM readings WHERE {predicate}");
+            assert_eq!(
+                conn.query(&count).unwrap().rows,
+                vec![vec![Value::Integer(expected.len() as i64)]],
+                "{index}: {count}"
+            );
+        }
+        conn.execute("DROP TABLE readings").unwrap();
+    }
+}
+
+#[test]
 fn an_index_range_with_an_upper_bound_gives_no_row_whose_column_is_null() {
     let db = database();
     let conn = Connection::open(&db).unwrap();

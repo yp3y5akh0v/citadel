@@ -1,6 +1,7 @@
+use super::bounds::KeyRange;
 use super::index::row_key;
 use super::*;
-use crate::encoding::{decode_columns, RawColumn};
+use crate::encoding::{components_end, decode_columns, encode_key_value, RawColumn};
 use crate::parser::{BinOp, Expr};
 use crate::types::{Collation, ColumnDef, DataType, TableSchema, Value};
 
@@ -43,13 +44,15 @@ fn in_key_range(
     conds: &[(BinOp, Value)],
     values: &[Value],
 ) -> Vec<Value> {
-    let range = KeyRange::new(&encode_composite_key(prefix), conds);
+    let ranges = KeyRanges::new(&encode_composite_key(prefix), conds);
     values
         .iter()
         .filter(|value| {
             let components = [prefix, std::slice::from_ref(*value), later].concat();
             let key = encode_composite_key(&components);
-            key >= range.first && range.reaches(&key)
+            ranges
+                .iter(ReadOrder::Forward)
+                .any(|range| key >= range.first && range.reaches(&key))
         })
         .cloned()
         .collect()
@@ -60,7 +63,7 @@ fn in_key_range(
 /// of the range, as a scan offers them.
 fn in_index_range(prefix: &[Value], conds: &[(BinOp, Value)], values: &[Value]) -> Vec<Value> {
     let prefix_key = encode_composite_key(prefix);
-    let range = KeyRange::for_index(&prefix_key, conds);
+    let ranges = KeyRanges::new(&prefix_key, conds);
     let mut entries: Vec<(Vec<u8>, &Value)> = values
         .iter()
         .enumerate()
@@ -73,7 +76,11 @@ fn in_index_range(prefix: &[Value], conds: &[(BinOp, Value)], values: &[Value]) 
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     entries
         .into_iter()
-        .filter(|(key, _)| *key >= range.first && range.reaches(key))
+        .filter(|(key, _)| {
+            ranges
+                .iter(ReadOrder::Forward)
+                .any(|range| *key >= range.first && range.reaches(key))
+        })
         .map(|(_, value)| value.clone())
         .collect()
 }
@@ -213,24 +220,57 @@ fn an_index_range_reads_only_the_entries_that_hold_its_prefix() {
 }
 
 #[test]
-fn an_index_range_reads_the_numbers_under_its_bound_past_a_nan_that_sorts_first() {
-    // Arithmetic gives the NaN with the sign bit set, whose key sorts before every number.
-    let stored: Vec<Value> = [-f64::NAN, -1.5, 0.5, 2.5, f64::NAN]
-        .map(Value::Real)
-        .into();
-    let numbers = |conds: &[(BinOp, Value)]| -> Vec<f64> {
-        in_index_range(&[], conds, &stored)
-            .iter()
-            .filter_map(|value| match value {
-                Value::Real(real) if !real.is_nan() => Some(*real),
-                _ => None,
-            })
-            .collect()
-    };
-    assert_eq!(numbers(&[(BinOp::Lt, Value::Real(1.0))]), [-1.5, 0.5]);
-    assert_eq!(numbers(&[(BinOp::LtEq, Value::Real(0.5))]), [-1.5, 0.5]);
-    assert_eq!(numbers(&[(BinOp::Gt, Value::Real(-1.5))]), [0.5, 2.5]);
-    assert_eq!(numbers(&[(BinOp::GtEq, Value::Real(0.5))]), [0.5, 2.5]);
+fn real_key_intervals_give_each_matching_key_exactly_once_in_either_direction() {
+    let prefix = encode_composite_key(&[Value::Text("x\0y".into())]);
+    let numbers = [f64::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f64::INFINITY];
+    let keys: Vec<_> = [f64::from_bits(u64::MAX), -f64::NAN]
+        .into_iter()
+        .chain(numbers)
+        .chain([f64::NAN, f64::from_bits(i64::MAX as u64)])
+        .map(|n| {
+            let v = Value::Real(n);
+            let key = [&prefix[..], &encode_composite_key(&[v.clone(), i(7)])].concat();
+            (v, key)
+        })
+        .collect();
+    for lo in numbers {
+        for hi in numbers {
+            for lower in [BinOp::GtEq, BinOp::Gt] {
+                for upper in [BinOp::LtEq, BinOp::Lt] {
+                    let conditions = [(lower, Value::Real(lo)), (upper, Value::Real(hi))];
+                    let bounds = conditions.each_ref().map(|(op, value)| {
+                        planner::key_predicate(DataType::Real, *op, value).unwrap()
+                    });
+                    let ranges = KeyRanges::new(&prefix, &bounds);
+                    let mut wanted: Vec<_> = keys
+                        .iter()
+                        .filter(|(v, _)| {
+                            conditions
+                                .iter()
+                                .all(|(op, limit)| raw_matches_op_value(v, *op, limit))
+                        })
+                        .map(|(_, key)| key)
+                        .collect();
+                    for order in [ReadOrder::Forward, ReadOrder::Backward] {
+                        let mut actual = Vec::new();
+                        for range in ranges.iter(order) {
+                            let mut part: Vec<_> = keys
+                                .iter()
+                                .map(|(_, key)| key)
+                                .filter(|key| **key >= range.first && range.reaches(key))
+                                .collect();
+                            if order == ReadOrder::Backward {
+                                part.reverse();
+                            }
+                            actual.extend(part);
+                        }
+                        assert_eq!(actual, wanted, "{conditions:?} {order:?}");
+                        wanted.reverse();
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
