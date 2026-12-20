@@ -1052,10 +1052,15 @@ pub(super) fn visit_planned_rows(
     Ok(())
 }
 
-/// A row fetched by its key costs an aggregate less than reading this many rows in a scan.
-/// An aggregate fetches the rows an index names while the table holds at least that many
-/// times more rows.
+/// A row fetched by its key costs less than reading this many rows in a scan. A read
+/// fetches the rows an index names while the table holds at least that many times more
+/// rows.
 const KEYED_ROW_COST_IN_SCANNED_ROWS: u64 = 20;
+
+/// How many rows fetched by key cost no more than a read of a table of `table_rows` rows.
+fn most_keyed_rows(table_rows: u64) -> usize {
+    usize::try_from(table_rows / KEYED_ROW_COST_IN_SCANNED_ROWS).unwrap_or(usize::MAX)
+}
 
 /// The keys of the rows an index scan names, in key order, when they are few enough to
 /// fetch one by one.
@@ -1064,8 +1069,7 @@ fn few_row_keys(
     schema: &TableSchema,
     plan: &ScanPlan,
 ) -> Result<Option<Vec<Vec<u8>>>> {
-    let most = txn.row_count(schema.name.as_bytes())? / KEYED_ROW_COST_IN_SCANNED_ROWS;
-    let most = usize::try_from(most).unwrap_or(usize::MAX);
+    let most = most_keyed_rows(txn.row_count(schema.name.as_bytes())?);
     let named = index_key_batch(
         txn,
         schema,
@@ -1178,6 +1182,37 @@ fn reads_forward(limit: Option<&ScanLimit>) -> bool {
     limit.is_none_or(|limit| limit.order == ReadOrder::Forward)
 }
 
+/// The scan of an index that reads the page of `stmt` in its order, for a statement with
+/// no condition whose order the table does not give. An index whose entries hold the
+/// page's columns serves it alone. Through any other each row of the page is fetched by
+/// its key, which costs less than a read of the table while the page is short enough
+/// (`most_keyed_rows`); `table_rows` is asked for the table's size only then.
+pub(super) fn order_scan(
+    schema: &TableSchema,
+    stmt: &SelectStmt,
+    limit: Option<&ScanLimit>,
+    table_rows: impl FnOnce() -> Result<u64>,
+) -> Result<Option<ScanPlan>> {
+    if stmt.where_clause.is_some() {
+        return Ok(None);
+    }
+    let Some(limit) = limit.filter(|limit| !limit.fits(schema, &ScanPlan::SeqScan)) else {
+        return Ok(None);
+    };
+    let needed = select_columns(schema, stmt);
+    let mut fetching = None;
+    for scan in planner::order_index_scans(schema, &limit.columns) {
+        if covered_index_components(schema, &scan, &needed).is_some() {
+            return Ok(Some(scan));
+        }
+        fetching.get_or_insert(scan);
+    }
+    let Some(scan) = fetching else {
+        return Ok(None);
+    };
+    Ok((limit.rows <= most_keyed_rows(table_rows()?)).then_some(scan))
+}
+
 /// The rows `plan` reads that pass `where_clause`, decoded. A `limit` is one that fits the
 /// plan.
 fn collect_planned_rows(
@@ -1275,13 +1310,13 @@ pub(super) fn collect_select_rows_with_read(
     table_schema: &TableSchema,
     stmt: &SelectStmt,
     limit: Option<&ScanLimit>,
+    plan: ScanPlan,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
     let cancel = rtx.cancel_token().cloned();
     let decode_plan = SelectScanDecodePlan::new(table_schema, stmt, cancel.as_ref())?;
     let projection = decode_plan
         .as_ref()
         .map(|plan| plan.bind(table_schema, stmt.where_clause.as_ref()));
-    let plan = planner::plan_select_inverted(table_schema, &stmt.where_clause);
     if let Some(rows) = covered_page_rows(rtx, table_schema, stmt, limit, &plan)? {
         return Ok((rows, true));
     }
@@ -1507,13 +1542,13 @@ pub(super) fn collect_select_rows_write(
     table_schema: &TableSchema,
     stmt: &SelectStmt,
     limit: Option<&ScanLimit>,
+    plan: ScanPlan,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
     let cancel = wtx.cancel_token().cloned();
     let decode_plan = SelectScanDecodePlan::new(table_schema, stmt, cancel.as_ref())?;
     let projection = decode_plan
         .as_ref()
         .map(|plan| plan.bind(table_schema, stmt.where_clause.as_ref()));
-    let plan = planner::plan_select(table_schema, &stmt.where_clause);
     if let Some(rows) = covered_page_rows(wtx, table_schema, stmt, limit, &plan)? {
         return Ok((rows, true));
     }

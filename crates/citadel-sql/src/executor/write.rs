@@ -1549,31 +1549,40 @@ pub(super) fn exec_select_in_txn(
         return plan.execute(wtx, table_schema, stmt);
     }
 
-    if let Some(plan) = TopKScanPlan::try_new(stmt, table_schema)? {
-        let lower = lower_name.clone();
-        return plan.execute_scan(table_schema, stmt, cancel, |order, cb| match order {
-            ReadOrder::Forward => {
-                wtx.table_scan_from(lower.as_bytes(), b"", |key, value| Ok(cb(key, value)))
-            }
-            ReadOrder::Backward => {
-                wtx.table_scan_back_from(lower.as_bytes(), b"", None, |key, value| {
-                    Ok(cb(key, value))
-                })
-            }
-        });
-    }
-
-    if let Some(result) =
-        super::select::try_plain_projection_scan(stmt, table_schema, cancel, |cb| {
-            wtx.table_scan_from(lower_name.as_bytes(), b"", |key, value| Ok(cb(key, value)))
-        })
-    {
-        return result;
-    }
-
     let scan_limit = compute_scan_limit(stmt, table_schema);
+    let ordered = order_scan(table_schema, stmt, scan_limit.as_ref(), || {
+        wtx.table_entry_count(lower_name.as_bytes())
+            .map_err(SqlError::Storage)
+    })?;
+    // An index that gives a page its order reads fewer rows than the whole table.
+    let plan = match ordered {
+        Some(scan) => scan,
+        None => {
+            if let Some(plan) = TopKScanPlan::try_new(stmt, table_schema)? {
+                let lower = lower_name.clone();
+                return plan.execute_scan(table_schema, stmt, cancel, |order, cb| match order {
+                    ReadOrder::Forward => {
+                        wtx.table_scan_from(lower.as_bytes(), b"", |key, value| Ok(cb(key, value)))
+                    }
+                    ReadOrder::Backward => {
+                        wtx.table_scan_back_from(lower.as_bytes(), b"", None, |key, value| {
+                            Ok(cb(key, value))
+                        })
+                    }
+                });
+            }
+            if let Some(result) =
+                super::select::try_plain_projection_scan(stmt, table_schema, cancel, |cb| {
+                    wtx.table_scan_from(lower_name.as_bytes(), b"", |key, value| Ok(cb(key, value)))
+                })
+            {
+                return result;
+            }
+            plan_select(table_schema, &stmt.where_clause)
+        }
+    };
     let (rows, predicate_applied) =
-        collect_select_rows_write(wtx, table_schema, stmt, scan_limit.as_ref())?;
+        collect_select_rows_write(wtx, table_schema, stmt, scan_limit.as_ref(), plan)?;
     super::process_select(
         rows,
         super::SelectCtx::new(&table_schema.columns, stmt, cancel)

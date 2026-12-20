@@ -1089,6 +1089,33 @@ pub(crate) fn plan_sorts_by(schema: &TableSchema, plan: &ScanPlan, columns: &[u1
     })
 }
 
+/// The scans of a whole index whose entries come sorted by `columns` in turn, in the order
+/// the indexes were made: each reads the table in an order no condition leads to. An index
+/// of some rows only gives the order of no read, and one that does not begin with the
+/// first of `columns` cannot give theirs.
+pub(crate) fn order_index_scans<'a>(
+    schema: &'a TableSchema,
+    columns: &'a [u16],
+) -> impl Iterator<Item = ScanPlan> + 'a {
+    schema
+        .indices
+        .iter()
+        .filter(move |index| {
+            index.predicate_expr.is_none()
+                && index.column_positions_iter().next() == columns.first().copied()
+        })
+        .map(move |index| ScanPlan::IndexScan {
+            index_name: index.name.clone(),
+            idx_table: TableSchema::index_table_name(&schema.name, &index.name),
+            prefix: Vec::new(),
+            num_prefix_cols: 0,
+            range_conds: Vec::new(),
+            is_unique: index.unique,
+            index_columns: index.columns_vec(),
+        })
+        .filter(move |plan| plan_sorts_by(schema, plan, columns))
+}
+
 /// Proven non-NULL result types whose equality probes use typed key encoding.
 /// SUBSTR of a BLOB is a BLOB: its key never equals a TEXT probe, just as the
 /// row's value never equals the TEXT operand, so the index and a scan agree.

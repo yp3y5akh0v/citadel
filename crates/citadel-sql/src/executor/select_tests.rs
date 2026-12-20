@@ -288,13 +288,29 @@ mod strategy {
         s
     }
 
+    /// The strategy of `stmt` on a table of `schema` that holds `rows` rows.
+    fn chosen(stmt: &SelectStmt, schema: &TableSchema, rows: u64) -> Strategy {
+        choose_strategy(stmt, schema, || Ok(rows)).unwrap()
+    }
+
+    /// The first ten rows of `t` in the order of `x`, ascending or descending.
+    fn first_ten_by_x(descending: bool) -> SelectStmt {
+        let mut s = empty_select("t");
+        s.limit = Some(Expr::Literal(i(10)));
+        s.order_by = vec![OrderByItem {
+            expr: Expr::Column("x".into()),
+            output_name: None,
+            output_ordinal: None,
+            descending,
+            nulls_first: None,
+        }];
+        s
+    }
+
     #[test]
     fn a_bare_count_star_takes_the_catalog_shortcut() {
         let s = count_star_stmt();
-        assert!(matches!(
-            choose_strategy(&s, &schema()).unwrap(),
-            Strategy::CountStar
-        ));
+        assert!(matches!(chosen(&s, &schema(), 0), Strategy::CountStar));
     }
 
     /// The same query with a WHERE clause cannot use the catalog count, so it
@@ -303,18 +319,18 @@ mod strategy {
     fn a_filtered_count_star_does_not() {
         let mut s = count_star_stmt();
         s.where_clause = Some(Expr::Column("x".into()));
-        assert!(!matches!(
-            choose_strategy(&s, &schema()).unwrap(),
-            Strategy::CountStar
-        ));
+        assert!(!matches!(chosen(&s, &schema(), 0), Strategy::CountStar));
     }
 
     #[test]
     fn a_plain_select_scans() {
         let s = empty_select("t");
         assert!(matches!(
-            choose_strategy(&s, &schema()).unwrap(),
-            Strategy::Scan { limit: None }
+            chosen(&s, &schema(), 0),
+            Strategy::Scan {
+                limit: None,
+                order: None
+            }
         ));
     }
 
@@ -324,7 +340,7 @@ mod strategy {
     fn a_limited_select_carries_its_limit() {
         let mut s = empty_select("t");
         s.limit = Some(Expr::Literal(i(10)));
-        let Strategy::Scan { limit } = choose_strategy(&s, &schema()).unwrap() else {
+        let Strategy::Scan { limit, order: None } = chosen(&s, &schema(), 0) else {
             panic!("a limited select scans its rows");
         };
         assert_eq!(limit, forward(10));
@@ -334,17 +350,46 @@ mod strategy {
     /// k rows are kept, so it is one fused node rather than scan-then-sort.
     #[test]
     fn order_by_with_a_limit_is_top_k() {
-        let mut s = empty_select("t");
-        s.limit = Some(Expr::Literal(i(10)));
-        s.order_by = vec![OrderByItem {
-            expr: Expr::Column("x".into()),
-            output_name: None,
-            output_ordinal: None,
-            descending: true,
-            nulls_first: None,
-        }];
+        let s = first_ten_by_x(true);
+        assert!(matches!(chosen(&s, &schema(), 0), Strategy::TopKScan(_)));
+    }
+
+    /// An index on the ORDER BY column gives the page its order. Where its entries hold
+    /// every column the page reads, it serves the page alone; else each row is fetched by
+    /// key, which beats a read of the table while a twentieth of its rows fill the page.
+    #[test]
+    fn a_page_in_the_order_of_an_index_scans_that_index_while_its_rows_cost_less() {
+        let by_x = || {
+            vec![IndexDef::from_column_lists(
+                "by_x".into(),
+                vec![1],
+                vec![],
+                false,
+                None,
+                None,
+                IndexKind::default(),
+            )]
+        };
+        let ordered = |schema: &TableSchema, rows: u64| {
+            [false, true].map(|descending| {
+                let strategy = chosen(&first_ten_by_x(descending), schema, rows);
+                matches!(strategy, Strategy::Scan { order: Some(_), .. })
+            })
+        };
+        let mut held = schema();
+        held.indices = by_x();
+        assert_eq!(ordered(&held, 0), [true, true]);
+
+        let columns = cols(&[
+            ("id", DataType::Integer),
+            ("x", DataType::Integer),
+            ("y", DataType::Integer),
+        ]);
+        let wide = TableSchema::new("t".into(), columns, vec![0], by_x(), vec![], vec![]);
+        assert_eq!(ordered(&wide, 200), [true, true]);
+        assert_eq!(ordered(&wide, 199), [false, false]);
         assert!(matches!(
-            choose_strategy(&s, &schema()).unwrap(),
+            chosen(&first_ten_by_x(false), &wide, 199),
             Strategy::TopKScan(_)
         ));
     }
@@ -353,10 +398,10 @@ mod strategy {
     /// plain scan does not, because its plan lines describe it already.
     #[test]
     fn only_the_fused_strategies_claim_an_explain_label() {
-        let plain = choose_strategy(&empty_select("t"), &schema()).unwrap();
+        let plain = chosen(&empty_select("t"), &schema(), 0);
         assert_eq!(plain.label(), None);
 
-        let fused = choose_strategy(&count_star_stmt(), &schema()).unwrap();
+        let fused = chosen(&count_star_stmt(), &schema(), 0);
         let label = fused.label().expect("a fused strategy must name itself");
         assert!(!label.is_empty());
     }

@@ -339,11 +339,21 @@ pub(super) fn explain_select_cte(
         // The same decision the executor acts on. Without this, a query that
         // runs a fused streaming aggregate was described here as an ordinary
         // scan plus an aggregate step - a plan that never runs.
-        let strategy = super::select::choose_strategy(stmt, from_schema)?;
-        let plan = planner::plan_select(from_schema, &stmt.where_clause);
         let n = ctx.row_count(&from_schema.name)?;
-        let mut line = format_scan_line(&lower_from, &stmt.from_alias, &plan, from_schema, n);
-        if reads_index_alone(schema, from_schema, stmt, &strategy, &plan) {
+        let strategy =
+            super::select::choose_strategy(stmt, from_schema, || Ok(n.unwrap_or_default()))?;
+        let planned;
+        let plan = match &strategy {
+            Strategy::Scan {
+                order: Some(scan), ..
+            } => scan.as_ref(),
+            _ => {
+                planned = planner::plan_select(from_schema, &stmt.where_clause);
+                &planned
+            }
+        };
+        let mut line = format_scan_line(&lower_from, &stmt.from_alias, plan, from_schema, n);
+        if reads_index_alone(schema, from_schema, stmt, &strategy, plan) {
             line.push_str(" COVERING");
         }
         match strategy.label() {
@@ -515,7 +525,7 @@ fn reads_index_alone(
         return false;
     }
     let limit = match strategy {
-        Strategy::Scan { limit } => limit.as_ref(),
+        Strategy::Scan { limit, .. } => limit.as_ref(),
         _ => None,
     };
     page_is_covered(table, stmt, limit, plan) || select_would_cover(schema, stmt)

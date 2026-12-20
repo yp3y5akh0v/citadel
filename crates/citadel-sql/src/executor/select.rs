@@ -45,12 +45,15 @@ pub(super) enum Strategy {
     AnnTopK(Box<super::ann_topk::AnnTopKPlan>),
     VectorTopK(Box<super::ann_topk::VectorTopKPlan>),
     TopKScan(Box<TopKScanPlan>),
-    /// A row scan, reading at most `limit` rows when the shape allows one.
+    /// A row scan, reading at most `limit` rows when the shape allows one, through the
+    /// index `order` scans when that gives a page the order no condition of its
+    /// statement leads to.
     /// Streaming DISTINCT and the two inverted-index lanes may still claim this
     /// query; their eligibility is interleaved with execution, so it is not
     /// decided here and `Strategy::label` says so.
     Scan {
         limit: Option<ScanLimit>,
+        order: Option<Box<ScanPlan>>,
     },
 }
 
@@ -71,16 +74,22 @@ impl Strategy {
 
 /// Pick the strategy for a single-table SELECT.
 ///
-/// Pure over `(stmt, table_schema)`: no transaction, no rows read. That is what
-/// lets EXPLAIN report the same answer the executor acts on.
-pub(super) fn choose_strategy(stmt: &SelectStmt, table_schema: &TableSchema) -> Result<Strategy> {
-    choose_strategy_with_cancel(stmt, table_schema, None)
+/// Pure over `(stmt, table_schema)` and the table's row count, which `table_rows`
+/// reads from the catalog when a page's order asks for it: no transaction, no rows
+/// read. That is what lets EXPLAIN report the same answer the executor acts on.
+pub(super) fn choose_strategy(
+    stmt: &SelectStmt,
+    table_schema: &TableSchema,
+    table_rows: impl FnOnce() -> Result<u64>,
+) -> Result<Strategy> {
+    choose_strategy_with_cancel(stmt, table_schema, None, table_rows)
 }
 
 fn choose_strategy_with_cancel(
     stmt: &SelectStmt,
     table_schema: &TableSchema,
     cancel: Option<&CancelToken>,
+    table_rows: impl FnOnce() -> Result<u64>,
 ) -> Result<Strategy> {
     if stmt.order_by.iter().any(order_by_uses_projected_output) {
         let output_columns = build_output_columns(&stmt.columns, &table_schema.columns);
@@ -105,11 +114,17 @@ fn choose_strategy_with_cancel(
     if let Some(p) = super::ann_topk::VectorTopKPlan::try_new(stmt, table_schema)? {
         return Ok(Strategy::VectorTopK(Box::new(p)));
     }
-    if let Some(p) = TopKScanPlan::try_new(stmt, table_schema)? {
-        return Ok(Strategy::TopKScan(Box::new(p)));
+    let limit = compute_scan_limit(stmt, table_schema);
+    let order = order_scan(table_schema, stmt, limit.as_ref(), table_rows)?;
+    // An index that gives a page its order reads fewer rows than the whole table.
+    if order.is_none() {
+        if let Some(p) = TopKScanPlan::try_new(stmt, table_schema)? {
+            return Ok(Strategy::TopKScan(Box::new(p)));
+        }
     }
     Ok(Strategy::Scan {
-        limit: compute_scan_limit(stmt, table_schema),
+        limit,
+        order: order.map(Box::new),
     })
 }
 
@@ -263,9 +278,12 @@ pub(super) fn exec_select_with_read(
 
     // One decision, shared with EXPLAIN. The arms below consume what it picked
     // rather than re-deciding, so the two cannot drift apart.
-    let strategy = choose_strategy_with_cancel(stmt, table_schema, cancel)?;
+    let strategy = choose_strategy_with_cancel(stmt, table_schema, cancel, || {
+        rtx.table_entry_count(lower_name.as_bytes())
+            .map_err(SqlError::Storage)
+    })?;
 
-    let scan_limit = match strategy {
+    let (scan_limit, order) = match strategy {
         Strategy::CountStar => {
             return try_count_star_shortcut(stmt, || {
                 rtx.table_entry_count(lower_name.as_bytes())
@@ -293,7 +311,7 @@ pub(super) fn exec_select_with_read(
             if let Some(plan) = super::ann_topk::VectorTopKPlan::try_new(stmt, table_schema)? {
                 return plan.execute(rtx, table_schema, stmt);
             }
-            None
+            (None, None)
         }
         Strategy::VectorTopK(plan) => return plan.execute(rtx, table_schema, stmt),
         Strategy::TopKScan(plan) => {
@@ -309,7 +327,7 @@ pub(super) fn exec_select_with_read(
                 }
             });
         }
-        Strategy::Scan { limit } => limit,
+        Strategy::Scan { limit, order } => (limit, order),
     };
 
     if let Some(result) = try_streaming_distinct_with_read(rtx, stmt, table_schema, cancel)? {
@@ -324,8 +342,12 @@ pub(super) fn exec_select_with_read(
         return Ok(result);
     }
 
+    let plan = match order {
+        Some(scan) => *scan,
+        None => plan_select_inverted(table_schema, &stmt.where_clause),
+    };
     let (rows, predicate_applied) =
-        collect_select_rows_with_read(rtx, table_schema, stmt, scan_limit.as_ref())?;
+        collect_select_rows_with_read(rtx, table_schema, stmt, scan_limit.as_ref(), plan)?;
     process_select(
         rows,
         SelectCtx::new(&table_schema.columns, stmt, cancel).predicate_applied(predicate_applied),
