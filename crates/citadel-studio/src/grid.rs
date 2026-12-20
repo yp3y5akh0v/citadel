@@ -77,8 +77,8 @@ impl Column {
 pub struct Cell {
     pub text: String,
     pub colour: Option<Color32>,
-    /// Downsampled vector components in -1..=1 for the magnitude strip.
-    pub strip: Option<Vec<f32>>,
+    /// Share the engine allocation and downsample only while painting.
+    pub strip: Option<std::sync::Arc<[f32]>>,
     prose: bool,
 }
 
@@ -101,14 +101,14 @@ impl Cell {
     }
     pub fn prose(text: &str, colour: Option<Color32>) -> Self {
         Self {
-            text: text.to_owned(),
+            text: widgets::preview(text),
             colour,
             strip: None,
             prose: true,
         }
     }
 
-    pub fn vector(s: impl Into<String>, strip: Vec<f32>) -> Self {
+    pub fn vector(s: impl Into<String>, strip: std::sync::Arc<[f32]>) -> Self {
         Self {
             text: s.into(),
             colour: None,

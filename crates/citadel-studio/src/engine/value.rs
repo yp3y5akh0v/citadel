@@ -19,12 +19,33 @@ pub fn cell(value: &Value) -> Cell {
             elided: None,
         };
     }
-    let full = value.to_string();
+    let owned;
+    let full: &str = match value {
+        Value::Text(s) | Value::Json(s) => s.as_str(),
+        Value::Blob(bytes) if bytes.len() > (MAX - 3) / 2 => {
+            // The engine renders X'…' with two uppercase hex digits per byte.
+            // Encoding the rest would allocate twice the entire payload per row.
+            use std::fmt::Write;
+            let mut text = String::with_capacity(MAX);
+            text.push_str("X'");
+            for byte in &bytes[..(MAX - 2) / 2] {
+                write!(&mut text, "{byte:02X}").unwrap();
+            }
+            return Cell {
+                text,
+                elided: Some(3 + bytes.len() * 2),
+            };
+        }
+        _ => {
+            owned = value.to_string();
+            &owned
+        }
+    };
     // Character boundaries keep truncation valid for non-ASCII text.
     let count = full.chars().count();
     if count <= MAX {
         return Cell {
-            text: full,
+            text: full.to_owned(),
             elided: None,
         };
     }
@@ -143,6 +164,17 @@ mod tests {
         let out = cell(&Value::Text(wide.as_str().into()));
         assert_eq!(out.text.chars().count(), MAX);
         assert_eq!(out.elided, Some(300));
+    }
+
+    #[test]
+    fn bounded_blob_previews_equal_the_engine_prefix_at_the_cutoff() {
+        for len in [0, 1, 45, 46, 47, 48, 1000] {
+            let value = Value::Blob(vec![0xd3; len]);
+            let rendered = cell(&value);
+            let full = value.to_string();
+            assert_eq!(rendered.text, &full[..MAX.min(full.len())]);
+            assert_eq!(rendered.elided, (full.len() > MAX).then_some(full.len()));
+        }
     }
 
     #[test]

@@ -174,7 +174,7 @@ fn paint_maintenance_notice(
         (rect.width() - 28.0).max(0.0),
         p.text2,
     );
-    let elided = galley.text() != message;
+    let elided = galley.elided || galley.text() != message;
     ui.painter().galley(
         Pos2::new(rect.left() + 12.0, rect.center().y - galley.size().y * 0.5),
         galley,

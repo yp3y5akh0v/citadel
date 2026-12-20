@@ -755,7 +755,7 @@ pub(super) fn sql_rows(
 fn cell(value: &citadel_sql::Value) -> Cell {
     match value {
         // The magnitude strip makes vectors visually comparable.
-        citadel_sql::Value::Vector(v) => Cell::vector(summarise(v), v.to_vec()),
+        citadel_sql::Value::Vector(v) => Cell::vector(summarise(v), v.clone()),
         other => {
             let rendered = crate::engine::value::cell(other);
             match rendered.hover() {

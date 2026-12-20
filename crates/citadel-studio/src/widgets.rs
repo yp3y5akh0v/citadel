@@ -73,8 +73,19 @@ pub fn text_right(painter: &Painter, pos: Pos2, s: &str, font: FontId, colour: C
     painter.text(pos, Align2::RIGHT_CENTER, s, font, colour);
 }
 
-/// Lays out one elided line. Bisection over character boundaries bounds repeated text
-/// layouts on grid hot paths.
+/// Keep single-line controls and grid rows independent of the size and line
+/// breaks of the source value. Clipboard and detail views use the original.
+pub(crate) fn preview(text: &str) -> String {
+    const LIMIT: usize = 2048;
+    let end = text.floor_char_boundary(LIMIT);
+    let mut line = text[..end].replace(['\t', '\n', '\r'], " ");
+    if end < text.len() {
+        line.push('…');
+    }
+    line
+}
+
+/// Let the shaper truncate once, without creating a new layout for each prefix.
 pub fn elide_galley(
     painter: &Painter,
     text: &str,
@@ -82,35 +93,15 @@ pub fn elide_galley(
     max_w: f32,
     colour: Color32,
 ) -> std::sync::Arc<egui::Galley> {
-    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), colour);
-    if full.size().x <= max_w {
-        return full;
+    let mut job = egui::text::LayoutJob::simple_singleline(preview(text), font.clone(), colour);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(0.0));
+    let galley = painter.layout_job(job);
+    if galley.size().x <= max_w {
+        galley
+    } else {
+        // Even the overflow character did not fit.
+        painter.layout_no_wrap(String::new(), font, colour)
     }
-
-    // Byte index after each of the first k characters, so slicing never splits a char.
-    let cuts: Vec<usize> = text
-        .char_indices()
-        .map(|(i, _)| i)
-        .chain(std::iter::once(text.len()))
-        .collect();
-    let layout = |chars: usize| {
-        painter.layout_no_wrap(format!("{}...", &text[..cuts[chars]]), font.clone(), colour)
-    };
-    if layout(0).size().x > max_w {
-        return painter.layout_no_wrap(String::new(), font, colour);
-    }
-
-    // Largest character count whose elided form still fits. `lo` always fits.
-    let (mut lo, mut hi) = (0usize, cuts.len() - 1);
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if layout(mid).size().x <= max_w {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    layout(lo)
 }
 
 /// Distance from a galley's top to its first baseline, used to align mixed faces/sizes.
@@ -345,12 +336,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn previews_stay_on_one_line_and_end_on_character_boundaries() {
+        assert_eq!(preview("hi\tworld\nnext\rrow"), "hi world next row");
+        let huge = format!("x{}", "🧭".repeat(80_000));
+        let clipped = preview(&huge);
+        assert!(clipped.ends_with("🧭…"));
+        assert!(clipped.len() <= 2051);
+        let mut harness = egui_kittest::Harness::new_ui(|ui| {
+            let font = egui::FontId::monospace(12.0);
+            let g = elide_galley(ui.painter(), &huge, font, 120., Color32::WHITE);
+            assert!(g.elided);
+            assert!(g.size().x <= 120.);
+            assert_eq!(g.rows.len(), 1);
+        });
+        harness.run();
+    }
+
+    #[test]
     fn elision_paints_nothing_when_even_the_ellipsis_cannot_fit() {
         let mut harness = egui_kittest::Harness::new_ui(|ui| {
             let font = egui::FontId::monospace(12.0);
             let dots = ui
                 .painter()
-                .layout_no_wrap("...".to_owned(), font.clone(), Color32::WHITE);
+                .layout_no_wrap("…".to_owned(), font.clone(), Color32::WHITE);
             let fitted = elide_galley(
                 ui.painter(),
                 "a value that needs elision",

@@ -290,7 +290,7 @@ pub fn tab(
             p.accent,
         );
     }
-    let elided = galley.text() != label;
+    let elided = galley.elided || galley.text() != label;
     painter.galley(
         egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y * 0.5),
         galley,
@@ -404,7 +404,7 @@ pub fn tree_row(
         label_room,
         colour,
     );
-    let elided = galley.text() != label;
+    let elided = galley.elided || galley.text() != label;
     painter.galley(
         egui::pos2(rect.left() + 47.0, rect.center().y - galley.size().y * 0.5),
         galley,
