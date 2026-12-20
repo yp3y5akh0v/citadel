@@ -17,6 +17,8 @@ pub(crate) enum Glyph {
     Shield,
     Query,
     Search,
+    Up,
+    Down,
     Sun,
     Moon,
     Rows,
@@ -161,6 +163,8 @@ impl Glyph {
                 path(&[(3., 5.), (10., 12.), (3., 19.)]);
                 path(&[(12., 19.), (22., 19.)]);
             }
+            Self::Up => path(&[(5., 15.), (12., 8.), (19., 15.)]),
+            Self::Down => path(&[(5., 9.), (12., 16.), (19., 9.)]),
             Self::Search => {
                 ring(10., 10., 7.);
                 path(&[(15., 15.), (21., 21.)]);

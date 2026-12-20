@@ -27,59 +27,12 @@ pub(super) fn region_pane(
 
     let bar = Rect::from_min_size(centre.min, Vec2::new(centre.width(), 56.));
     paint_toolbar(ui.painter(), bar, p);
-    let y = bar.center().y;
-    let mut right = bar.right() - 14.;
-    if show_forget_fallback {
-        let forget = Rect::from_center_size(Pos2::new(right - 57., y), Vec2::new(114., 34.));
-        super::details::forget_button(ui, forget, state, region.facts.plaintext, out);
-        right = forget.left() - 8.;
-    }
-    let verify = Rect::from_center_size(Pos2::new(right - 55., y), Vec2::new(110., 34.));
-    let label = if state.maintenance == Maintenance::Verifying {
-        "Verifying…"
+    let verify_requested = if let Some(find) = &state.find {
+        super::find::bar(ui, bar, state, find, out);
+        false
     } else {
-        "Verify rows"
+        toolbar(ui, bar, state, region, show_forget_fallback, out)
     };
-    let mut btn = ui::Btn::new(label, ui::ButtonKind::Outlined).keyed("Verify visible rows");
-    btn = if let Some(why) = state.verify_rows_blocker() {
-        btn.unavailable(why)
-    } else {
-        btn.tip("Check the bytes and origin of every visible memory row")
-    };
-    let verify_requested = ui::button(ui, verify, btn, p).clicked();
-    let active = match state.grid_tab {
-        GridTab::Data => 0,
-        GridTab::Structure => 1,
-        GridTab::Attestation => 2,
-    };
-    let width = (verify.left() - bar.left() - 26.).clamp(0., 317.);
-    let views = Rect::from_min_size(bar.min + egui::vec2(8., 0.), Vec2::new(width, bar.height()));
-    if let Some(i) = ui::view_tabs(
-        ui,
-        views,
-        "grid_tab",
-        &["Data", "Structure", "Attestation"],
-        active,
-        p,
-    ) {
-        out.push(Action::SetGridTab(
-            [GridTab::Data, GridTab::Structure, GridTab::Attestation][i],
-        ));
-    }
-    let read = w::thousands(region.atoms.len() as u64);
-    let count = match region.facts.total {
-        Some(total) if total as usize == region.atoms.len() => format!("{read} atoms"),
-        Some(total) => format!("{read} of {} loaded", w::thousands(total)),
-        None => format!("{read} loaded"),
-    };
-    let g = ui.painter().layout_no_wrap(count, role::body(), p.text3);
-    if verify.left() - views.right() > g.size().x + 27. {
-        ui.painter().galley(
-            Pos2::new(verify.left() - 18. - g.size().x, y - g.size().y * 0.5),
-            g,
-            p.text3,
-        );
-    }
     let notice = maintenance_notice(state, name);
     // Progress and results use the fixed application status area. A transient
     // row here would change the very viewport whose ids we just verified.
@@ -130,6 +83,103 @@ pub(super) fn region_pane(
     }
 }
 
+fn toolbar(
+    ui: &mut Ui,
+    bar: Rect,
+    state: &State,
+    region: &crate::model::Region,
+    no_details: bool,
+    out: &mut Vec<Action>,
+) -> bool {
+    let p = &state.palette;
+    let y = bar.center().y;
+    let mut right = bar.right() - 14.;
+    let active = match state.grid_tab {
+        GridTab::Data => 0,
+        GridTab::Structure => 1,
+        GridTab::Attestation => 2,
+    };
+    let integrity = state.grid_tab == GridTab::Attestation;
+    let mut verify = false;
+    if integrity && !region.plaintext() {
+        let rect = Rect::from_center_size(Pos2::new(right - 82., y), egui::vec2(164., 35.));
+        let label = if state.maintenance == Maintenance::Verifying {
+            "Checking…"
+        } else {
+            "Check for changes"
+        };
+        let mut btn = ui::Btn::new(label, ui::ButtonKind::Primary).keyed("check-memories");
+        btn = if let Some(why) = state.verify_rows_blocker() {
+            btn.unavailable(why)
+        } else {
+            btn.tip("Check each visible memory against its authentication code. Older records may cover content only.")
+        };
+        verify = ui::button(ui, rect, btn, p).clicked();
+        right = rect.left() - 10.;
+    } else if state.grid_tab == GridTab::Data {
+        if no_details {
+            let rect = Rect::from_center_size(Pos2::new(right - 68., y), egui::vec2(136., 34.));
+            super::details::forget_button(ui, rect, state, region.plaintext(), out);
+            right = rect.left() - 8.;
+        }
+        if ui::icon_button(
+            ui,
+            Rect::from_center_size(Pos2::new(right - 18., y), Vec2::splat(36.)),
+            "find-memory",
+            "Find in loaded memories (Ctrl+F)",
+            crate::glyph::Glyph::Search,
+            p,
+        )
+        .clicked()
+        {
+            out.push(Action::Find(crate::state::find::Intent::Open));
+        }
+        right -= 44.;
+    }
+
+    let views = Rect::from_min_size(
+        bar.min + egui::vec2(8., 0.),
+        egui::vec2((right - bar.left() - 16.).clamp(0., 276.), bar.height()),
+    );
+    if let Some(i) = ui::view_tabs(
+        ui,
+        views,
+        "grid_tab",
+        &["Data", "Structure", "Integrity"],
+        active,
+        p,
+    ) {
+        out.push(Action::SetGridTab(
+            [GridTab::Data, GridTab::Structure, GridTab::Attestation][i],
+        ));
+    }
+    let n = region.atoms.len();
+    let read = w::thousands(n as u64);
+    let count = if integrity {
+        format!(
+            "{} visible",
+            n.saturating_sub(state.scroll_row).min(state.visible_rows)
+        )
+    } else {
+        match region.facts.total {
+            Some(total) if total as usize == n => {
+                format!("{read} {}", if n == 1 { "memory" } else { "memories" })
+            }
+            Some(total) => format!("{read} of {} loaded", w::thousands(total)),
+            None => format!("{read} loaded"),
+        }
+    };
+    let g = ui.painter().layout_no_wrap(count, role::body(), p.text3);
+    if right - views.right() > g.size().x + 16. {
+        ui.painter().galley(
+            Pos2::new(right - 8. - g.size().x, y - g.size().y * 0.5),
+            g,
+            p.text3,
+        );
+    }
+    verify
+}
+
 fn maintenance_notice(state: &State, region: &str) -> Option<(String, egui::Color32)> {
     let p = &state.palette;
     let owns_feedback = state.maintenance_region.as_deref() == Some(region);
@@ -144,8 +194,7 @@ fn maintenance_notice(state: &State, region: &str) -> Option<(String, egui::Colo
         .is_some_and(|visible| visible.facts.plaintext)
     {
         return Some((
-            "Plaintext region. Rows cannot be verified. Forget atom permanently deletes the row."
-                .to_owned(),
+            "Plaintext storage. Individual memories have no authentication code.".to_owned(),
             p.text3,
         ));
     }
@@ -195,10 +244,10 @@ fn paint_maintenance_notice(
 fn data_columns(tab: GridTab) -> Vec<Column> {
     match tab {
         GridTab::Attestation => vec![
-            Column::fixed("Atom ID", 93., Align::Left),
-            Column::fixed("Verdict", 132., Align::Left),
-            Column::fixed("Key slot", 122., Align::Left),
-            Column::flex("Scope", Align::Left),
+            Column::fixed("ID", 64., Align::Left),
+            Column::flex("Memory", Align::Left),
+            Column::fixed("Status", 125., Align::Left),
+            Column::fixed("Covers", 150., Align::Left),
         ],
         _ => vec![
             Column::flex("Content", Align::Left),
@@ -215,16 +264,28 @@ fn cells_for(a: &AtomView, tab: GridTab, p: &crate::theme::Palette) -> Vec<Cell>
         Evidence::Tampered => Some(p.tampered),
         _ => None,
     };
+    let text = match evidence {
+        Evidence::Tampered => "Memory failed its integrity check",
+        Evidence::Erased => "Memory key erased",
+        Evidence::Missing => "Memory missing",
+        _ => &a.text,
+    };
     match tab {
         GridTab::Attestation => vec![
             Cell::new(a.id.to_string()),
+            Cell::prose(text, tone),
             Cell::prose(evidence.label(), evidence.colour(p)),
-            Cell::prose(&a.key_label(), Some(p.text2)),
-            Cell::prose(a.scope(), Some(p.text3)),
+            Cell::prose(
+                match evidence {
+                    Evidence::Verified if a.aad_bound => "Content and origin",
+                    Evidence::Verified => "Content only",
+                    _ => "—",
+                },
+                Some(p.text3),
+            ),
         ],
-        // Expose only columns returned by `AtomHit`.
         _ => vec![
-            Cell::prose(&a.text, tone),
+            Cell::prose(text, tone),
             Cell::prose(&a.kind, Some(p.text3)),
             Cell::prose(&a.created(), Some(p.text3)),
         ],
@@ -286,9 +347,9 @@ pub(super) fn forget_confirmation(ui: &mut Ui, bounds: Rect, state: &State, out:
     let p = &state.palette;
     let width = (bounds.width() - 32.0).clamp(260.0, 460.0);
     let warning = if prompt.plaintext {
-        "This permanently deletes the row. Plaintext regions have no per-atom key to destroy."
+        "Citadel will permanently delete this memory. Plaintext memories have no key to destroy."
     } else {
-        "This permanently destroys the atom key. Its ciphertext remains, but the content cannot be recovered."
+        "Citadel will destroy the key for this memory. The encrypted bytes will remain unreadable."
     };
     let modal = Modal::new(Id::new("forget_confirmation"))
         .frame(
@@ -300,19 +361,19 @@ pub(super) fn forget_confirmation(ui: &mut Ui, bounds: Rect, state: &State, out:
         )
         .backdrop_color(crate::theme::Palette::tint(p.ground0, 232))
         .show(ui.ctx(), |ui| {
-            ui.set_width(width - 40.0);
+            ui.set_width(width - 40.);
             ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
                 node.set_role(egui::accesskit::Role::Dialog);
-                node.set_label(format!("Confirm forgetting atom {}", prompt.atom_id));
+                node.set_label(format!("Confirm forgetting memory {}", prompt.atom_id));
             });
             ui.label(
-                RichText::new(format!("Forget atom {}?", prompt.atom_id))
-                    .font(role::section())
+                RichText::new(format!("Forget memory #{}?", prompt.atom_id))
+                    .font(role::display(21.))
                     .color(p.text1),
             );
             ui.add_space(8.0);
             ui.add(
-                egui::Label::new(RichText::new(warning).font(role::cell()).color(p.text2)).wrap(),
+                egui::Label::new(RichText::new(warning).font(role::body()).color(p.text2)).wrap(),
             );
             ui.add_space(18.0);
             ui.label(
@@ -322,14 +383,14 @@ pub(super) fn forget_confirmation(ui: &mut Ui, bounds: Rect, state: &State, out:
             );
             ui.add_space(14.0);
 
-            let (_, row) = ui.allocate_space(Vec2::new(ui.available_width(), 32.0));
+            let (_, row) = ui.allocate_space(Vec2::new(ui.available_width(), 38.0));
             let confirm = Rect::from_min_size(
                 Pos2::new(row.right() - 116.0, row.top()),
-                Vec2::new(116.0, 32.0),
+                Vec2::new(116.0, 38.0),
             );
             let cancel = Rect::from_min_size(
                 Pos2::new(confirm.left() - 108.0, row.top()),
-                Vec2::new(96.0, 32.0),
+                Vec2::new(96.0, 38.0),
             );
             let cancel = ui::button(ui, cancel, ui::Btn::new("Cancel", ui::ButtonKind::Ghost), p);
             let confirm = ui::button(

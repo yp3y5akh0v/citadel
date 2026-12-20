@@ -1,6 +1,8 @@
 //! Application state and the actions that change it. Screens READ it and push `Action`s;
 //! `apply` is the only place it changes.
 
+pub mod find;
+
 use crate::grid::{self, Density};
 use crate::model::{Receipt, Vault};
 use crate::theme::Palette;
@@ -678,6 +680,7 @@ pub enum Action {
         visible: usize,
         total: usize,
     },
+    Find(find::Intent),
     VerifyPage,
     BeginForgetSelected,
     CancelForget,
@@ -854,9 +857,9 @@ pub fn commands(state: &State) -> Vec<Command> {
         );
         if state.verify_rows_blocker().is_none() {
             push(
-                "Verify visible rows".into(),
+                "Check visible memories for changes".into(),
                 Group::Proof,
-                "authenticates only what is on screen".into(),
+                "check stored content and origin".into(),
                 Action::VerifyPage,
             );
         }
@@ -870,7 +873,7 @@ pub fn commands(state: &State) -> Vec<Command> {
                 "destroys its key, issues a receipt"
             };
             push(
-                "Forget the selected atom".into(),
+                "Forget the selected memory".into(),
                 Group::Proof,
                 hint.into(),
                 Action::BeginForgetSelected,
@@ -1005,6 +1008,7 @@ pub struct State {
     pub selected_row: usize,
     pub scroll_row: usize,
     pub grid_tab: GridTab,
+    pub find: Option<find::Find>,
     pub page_checked: PageCheck,
     pub next_receipt: u32,
     pub palette_open: bool,
@@ -1261,6 +1265,7 @@ impl Default for State {
             selected_row: 1,
             scroll_row: 0,
             grid_tab: GridTab::Data,
+            find: None,
             page_checked: PageCheck::default(),
             next_receipt: 42,
             palette_open: false,
@@ -1687,6 +1692,8 @@ impl State {
 
     /// The reported viewport and point index belong to the document that painted them.
     fn reset_document_view(&mut self) {
+        self.find = None;
+        self.grid_tab = GridTab::Data;
         self.table_structure = false;
         self.selected_row = 0;
         self.scroll_row = 0;
@@ -1808,6 +1815,12 @@ pub fn apply(state: &mut State, action: Action) {
                 state.rotate = RotateState::Working;
             }
             Busy::Verifying(region) => {
+                // Show the check when requested. A late reply must never
+                // reopen Integrity after the user leaves that view.
+                if state.visible_region().is_some_and(|r| r.name() == region) {
+                    state.find = None;
+                    state.grid_tab = GridTab::Attestation;
+                }
                 state.maintenance_error = None;
                 state.maintenance = Maintenance::Verifying;
                 state.maintenance_region = Some(region);
@@ -2274,8 +2287,10 @@ pub fn apply(state: &mut State, action: Action) {
                     }
                     target.next_after_id = page.next_after_id;
                     target.exhausted = page.next_after_id.is_none();
+                    let first = target.atoms.len();
                     target.atoms.extend(page.atoms);
                     target.facts.unreadable = None;
+                    state.update_find(&region, first);
                 }
                 Err(error) => {
                     target.next_after_id = None;
@@ -2330,6 +2345,7 @@ pub fn apply(state: &mut State, action: Action) {
                     citadel_mem::AttestVerdict::PlaintextUnattested => unattestable += 1,
                 }
             }
+            state.update_find(&region, 0);
             state.page_checked = PageCheck {
                 authentic,
                 tampered,
@@ -2340,7 +2356,6 @@ pub fn apply(state: &mut State, action: Action) {
                 region: Some(region),
                 atom_ids: asked,
             };
-            state.grid_tab = GridTab::Attestation;
         }
         Action::Forgotten {
             region,
@@ -2406,7 +2421,13 @@ pub fn apply(state: &mut State, action: Action) {
                 },
             );
         }
-        Action::SetGridTab(tab) => state.grid_tab = tab,
+        Action::Find(action) => state.find_action(action),
+        Action::SetGridTab(tab) => {
+            if tab != GridTab::Data {
+                state.find = None;
+            }
+            state.grid_tab = tab;
+        }
         Action::ShowTableStructure(on) => {
             if matches!(state.active_doc(), Some(Doc::Table(_))) {
                 state.table_structure = on;
@@ -3332,6 +3353,10 @@ mod reducer_tests {
             },
         );
         state.visible_rows = 5;
+        apply(
+            &mut state,
+            Action::EngineBusy(Busy::Verifying("notes".into())),
+        );
         let verdicts = [
             AttestVerdict::Authentic,
             AttestVerdict::Tampered,
@@ -3369,6 +3394,27 @@ mod reducer_tests {
             "1 authentic · 1 tampered · 1 missing · 1 key erased · 1 not attestable"
         );
         assert_eq!(state.grid_tab, GridTab::Attestation);
+    }
+
+    #[test]
+    fn a_late_memory_check_never_switches_the_readers_tab() {
+        let mut state = State::default();
+        open(&mut state, "verdicts", true);
+        apply(
+            &mut state,
+            Action::EngineBusy(Busy::Verifying("notes".into())),
+        );
+        assert_eq!(state.grid_tab, GridTab::Attestation);
+        apply(&mut state, Action::SetGridTab(GridTab::Data));
+        apply(
+            &mut state,
+            Action::PageVerified {
+                region: "notes".into(),
+                asked: vec![1],
+                verdicts: Box::new(Ok(Vec::new())),
+            },
+        );
+        assert_eq!(state.grid_tab, GridTab::Data);
     }
 
     #[test]

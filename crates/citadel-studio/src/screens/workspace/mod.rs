@@ -1,6 +1,7 @@
 //! Shared workspace chrome around the focused document.
 
 mod details;
+mod find;
 mod objects;
 mod region;
 mod table;
@@ -267,7 +268,6 @@ fn vector_inspector_pane(painter: &egui::Painter, insp: Rect, state: &State) {
 fn status(ui: &mut Ui, rect: Rect, state: &State) {
     let p = &state.palette;
     let vault = state.vault();
-    let c = vault.counts();
     let path = if vault.is_demo {
         "Disposable demo · changes reset when closed".to_owned()
     } else {
@@ -278,12 +278,6 @@ fn status(ui: &mut Ui, rect: Rect, state: &State) {
     };
     let cipher = crate::model::cipher_label(&vault.facts.key_file);
     let left = [path.as_str(), cipher.as_str()];
-    // Evidence counts cover only data read by this session.
-    let vault_line = format!(
-        "{} of {} loaded atoms verified",
-        w::thousands(c.verified as u64),
-        w::thousands(c.total() as u64)
-    );
     // Preserve the audit log's distinction between broken and truncated histories.
     let audit = match &vault.facts.audit {
         Some(a) if !a.chain_links() => format!(
@@ -305,11 +299,14 @@ fn status(ui: &mut Ui, rect: Rect, state: &State) {
         if state.maintenance_region.as_ref() == Some(name) {
             feedback = match state.maintenance {
                 state::Maintenance::Verifying => Some("Authenticating visible rows…".to_owned()),
-                state::Maintenance::Forgetting => Some("Forgetting the selected atom…".to_owned()),
+                state::Maintenance::Forgetting => {
+                    Some("Forgetting the selected memory…".to_owned())
+                }
                 state::Maintenance::Idle => None,
             };
         }
         if feedback.is_none()
+            && state.grid_tab == state::GridTab::Attestation
             && state.page_checked.scope > 0
             && state.page_check_belongs_to_visible_window()
         {
@@ -318,8 +315,12 @@ fn status(ui: &mut Ui, rect: Rect, state: &State) {
     }
     if let Some(info) = &feedback {
         right.push(info);
-    } else if c.total() > 0 {
-        right.push(vault_line.as_str());
+    } else if matches!(state.active_doc(), Some(Doc::Region(_)))
+        && state.grid_tab == state::GridTab::Attestation
+    {
+        right.push("Checks cover only the memories on screen");
+    } else if state.find.is_some() {
+        right.push("Enter for next   ·   Shift+Enter for previous   ·   Esc to close");
     }
     if !audit.is_empty() {
         right.push(&audit);

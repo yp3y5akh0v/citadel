@@ -32,7 +32,7 @@ pub(super) fn atom_inspector(ui: &mut Ui, insp: Rect, state: &State, out: &mut V
         return;
     };
     let head = Rect::from_min_size(insp.min, vec2(insp.width(), 56.));
-    let title = format!("Atom {}", atom.id);
+    let title = format!("Memory #{}", atom.id);
     w::text_left(
         ui.painter(),
         head.left_center() + vec2(22., 0.),
@@ -57,7 +57,7 @@ pub(super) fn atom_inspector(ui: &mut Ui, insp: Rect, state: &State, out: &mut V
         );
     }
     w::hairline_bottom(ui.painter(), head, p.hairline);
-    let forget = Rect::from_min_size(insp.left_bottom() + vec2(22., -52.), vec2(122., 36.));
+    let forget = Rect::from_min_size(insp.left_bottom() + vec2(22., -52.), vec2(136., 36.));
     let foot = Rect::from_min_max(pos2(insp.left(), forget.top() - 15.), insp.max);
     w::hairline_top(ui.painter(), foot, p.hairline_quiet);
     forget_button(ui, forget, state, region.facts.plaintext, out);
@@ -104,16 +104,16 @@ pub(super) fn atom_inspector(ui: &mut Ui, insp: Rect, state: &State, out: &mut V
         }
         ui.add_space(17.);
         rule(ui, p);
-        fact(ui, "Kind", &atom.kind, p);
+        fact(ui, "Type", &atom.kind, p);
         fact(ui, "Created", &atom.created(), p);
-        fact(
-            ui,
-            "Immutable",
-            if atom.immutable { "Yes" } else { "No" },
-            p,
-        );
+        if atom.immutable {
+            fact(ui, "Read-only", "Yes", p);
+        }
         ui.add_space(7.);
         rule(ui, p);
+        if status == Evidence::Unverified && state.grid_tab != crate::state::GridTab::Attestation {
+            return;
+        }
         if !matches!(
             status,
             Evidence::Tampered | Evidence::Missing | Evidence::Erased
@@ -136,7 +136,7 @@ pub(super) fn atom_inspector(ui: &mut Ui, insp: Rect, state: &State, out: &mut V
         }
         ui.add_space(9.);
         let (_, row) = ui.allocate_space(vec2(ui.available_width(), 40.));
-        ui::disclosure(ui, row, "evidence-key", "Evidence key", "", p);
+        ui::disclosure(ui, row, "evidence-key", "Integrity guide", "", p);
         if ui::expanded(ui, "evidence-key") {
             legend(ui, p, state.ppp);
         }
@@ -154,15 +154,15 @@ pub(super) fn forget_button(
     let title = if s.maintenance == Maintenance::Forgetting {
         "Forgetting…"
     } else {
-        "Forget atom"
+        "Forget memory"
     };
-    let mut btn = Btn::new(title, ButtonKind::Danger).keyed("Forget atom");
+    let mut btn = Btn::new(title, ButtonKind::Danger).keyed("forget-memory");
     btn = if let Some(reason) = s.forget_row_blocker() {
         btn.unavailable(reason)
     } else if plaintext {
         btn.tip("Permanently delete the selected row. There is no key to erase.")
     } else {
-        btn.tip("Permanently destroy the selected atom’s key.")
+        btn.tip("Permanently destroy the selected memory’s key.")
     };
     if ui::button(ui, r, btn, &s.palette).clicked() {
         out.push(Action::BeginForgetSelected);
@@ -191,7 +191,7 @@ pub(super) fn fact(ui: &mut Ui, title: &str, value: &str, p: &Palette) {
         width - left - 12.,
         p.text1,
     );
-    let elided = g.text() != value;
+    let elided = g.elided || g.text() != value;
     let origin = row.right_center() - vec2(g.size().x, g.size().y / 2.);
     ui.painter().galley(origin, g, p.text1);
     let text = format!("{title}  {value}");
@@ -222,7 +222,9 @@ fn evidence(ui: &mut Ui, atom: &AtomView, p: &Palette) {
         Evidence::Verified => {
             "Citadel authenticated the content. This format does not bind its origin."
         }
-        Evidence::Unverified => "Use Verify rows to authenticate the visible memories.",
+        Evidence::Unverified => {
+            "Check visible memories to see if their contents still match the stored authentication codes."
+        }
         Evidence::Erased => "The key has been destroyed. Its ciphertext can no longer be read.",
         Evidence::Tampered => "Authentication failed. The stored content cannot be trusted.",
         Evidence::Missing => "The index points to a missing atom.",

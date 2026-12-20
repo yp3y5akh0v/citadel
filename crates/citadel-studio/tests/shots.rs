@@ -608,7 +608,11 @@ fn demo_reel() {
         .tap(&mut d)
         .rest(&mut d, 24);
 
-    reel.glide(&mut d, btn("Verify visible rows"), 18)
+    reel.glide(&mut d, egui::Id::new(("seg", "grid_tab", "Integrity")), 14)
+        .rest(&mut d, 4)
+        .tap(&mut d)
+        .rest(&mut d, 12);
+    reel.glide(&mut d, btn("check-memories"), 18)
         .rest(&mut d, 4)
         .tap(&mut d)
         .rest(&mut d, 34);
@@ -1557,15 +1561,12 @@ fn structure_tab() {
     });
     d.shot("34-structure");
 
-    let verify = d
+    assert!(d
         .harness
         .ctx
-        .read_response(egui::Id::new(("btn", "Verify visible rows")))
-        .expect("the button is still drawn");
-    assert!(
-        !verify.sense.senses_click(),
-        "Verify rows is still clickable on a tab that reports no rows"
-    );
+        .read_response(egui::Id::new(("btn", "check-memories")))
+        .is_none());
+    assert!(d.state().verify_rows_blocker().is_some());
 }
 
 /// Plaintext regions expose no attestable atoms.
@@ -1766,7 +1767,10 @@ fn verification_only_claims_visible_rows() {
         "nothing has been checked yet, so every row starts unverified"
     );
 
-    d.apply(Action::VerifyPage);
+    let button = egui::Id::new(("btn", "check-memories"));
+    assert!(d.harness.ctx.read_response(button).is_none());
+    d.click_id(egui::Id::new(("seg", "grid_tab", "Integrity")));
+    d.click_id(button);
     d.until("the verdicts to arrive", |s| s.page_checked.scope > 0);
     d.shot("19-after-verify");
 
@@ -1900,15 +1904,13 @@ fn plaintext_rows_cannot_start_verification() {
         .expect("scratch is focused")
         .plaintext());
 
-    let verify = d
+    d.click_id(egui::Id::new(("seg", "grid_tab", "Integrity")));
+    assert!(d
         .harness
         .ctx
-        .read_response(egui::Id::new(("btn", "Verify visible rows")))
-        .expect("the disabled verification control is still discoverable");
-    assert!(
-        !verify.sense.senses_click(),
-        "plaintext rows have no proof, so verification must not be dispatched"
-    );
+        .read_response(egui::Id::new(("btn", "check-memories")))
+        .is_none());
+    assert!(d.state().verify_rows_blocker().is_some());
     d.shot("30-verify-plaintext");
 
     // The same precondition guards direct actions and the command palette, not just the
@@ -1918,7 +1920,7 @@ fn plaintext_rows_cannot_start_verification() {
     assert!(
         commands
             .iter()
-            .all(|command| command.title != "Verify visible rows"),
+            .all(|command| command.title != "Check visible memories for changes"),
         "the command palette bypassed the plaintext verification guard"
     );
 
@@ -1942,13 +1944,13 @@ fn command_palette_cannot_bypass_hidden_region_action_guards() {
     assert!(
         commands
             .iter()
-            .all(|command| command.title != "Verify visible rows"),
+            .all(|command| command.title != "Check visible memories for changes"),
         "the palette offered row verification while Structure hid every row"
     );
     assert!(
         commands
             .iter()
-            .all(|command| command.title != "Forget the selected atom"),
+            .all(|command| command.title != "Forget the selected memory"),
         "the palette offered erasure for a row hidden by Structure"
     );
     d.apply(Action::BeginForgetSelected);
@@ -1964,10 +1966,10 @@ fn command_palette_cannot_bypass_hidden_region_action_guards() {
     assert!(
         commands
             .iter()
-            .all(|command| command.title != "Verify visible rows")
+            .all(|command| command.title != "Check visible memories for changes")
             && commands
                 .iter()
-                .all(|command| command.title != "Forget the selected atom"),
+                .all(|command| command.title != "Forget the selected memory"),
         "region-only actions leaked onto a table document"
     );
 }
@@ -1981,7 +1983,7 @@ fn forget_issues_a_receipt() {
     let doomed = d.state().visible_atoms().unwrap()[0].id;
     let before = d.state().visible_region().unwrap().facts.total.unwrap();
 
-    d.click_id(egui::Id::new(("btn", "Forget atom")));
+    d.click_id(egui::Id::new(("btn", "forget-memory")));
     assert!(d.state().forget_prompt.is_some());
     assert!(
         d.state().vault().receipts.is_empty(),
@@ -2013,7 +2015,7 @@ fn forget_issues_a_receipt() {
 fn escape_cancels_forget_confirmation_without_touching_the_row() {
     let mut d = workspace(|s| s.selected_row = 0);
     let before = d.state().visible_atoms().unwrap()[0].id;
-    d.click_id(egui::Id::new(("btn", "Forget atom")));
+    d.click_id(egui::Id::new(("btn", "forget-memory")));
     assert!(d.state().forget_prompt.is_some());
 
     d.key(egui::Key::Escape);
@@ -2025,7 +2027,7 @@ fn escape_cancels_forget_confirmation_without_touching_the_row() {
 #[test]
 fn forget_confirmation_traps_keyboard_focus_inside_the_modal() {
     let mut d = workspace(|s| s.selected_row = 0);
-    d.click_id(egui::Id::new(("btn", "Forget atom")));
+    d.click_id(egui::Id::new(("btn", "forget-memory")));
 
     let cancel = egui::Id::new(("btn", "Cancel"));
     let confirm = egui::Id::new(("btn", "Confirm forget"));
@@ -2582,11 +2584,11 @@ fn controls_are_named_in_the_accessibility_tree() {
     d.harness.run();
 
     for label in [
-        "Verify rows",
-        "Forget atom",
+        "Find in loaded memories (Ctrl+F)",
+        "Forget memory",
         "Close region: episodic",
         "Data",
-        "Attestation",
+        "Integrity",
     ] {
         assert!(
             d.harness.query_by_label(label).is_some(),
@@ -2599,6 +2601,7 @@ fn controls_are_named_in_the_accessibility_tree() {
             "obsolete duplicate action {duplicate:?} is still exposed"
         );
     }
+    d.apply(Action::SetGridTab(GridTab::Attestation));
     let key = egui::Id::new(("disclosure", "evidence-key"));
     assert!(d.harness.query_by_label_contains("[+] Authentic").is_none());
     d.click_id(key);
@@ -2642,7 +2645,7 @@ fn a_narrow_region_keeps_one_forget_action_when_the_inspector_is_hidden() {
 
     let d = sized_workspace(900.0, 540.0, |state| state.selected_row = 0);
     assert!(
-        d.harness.query_by_label("Forget atom").is_some(),
+        d.harness.query_by_label("Forget memory").is_some(),
         "the toolbar fallback disappeared with the responsive inspector"
     );
     assert!(
@@ -2658,7 +2661,7 @@ fn a_short_region_hides_the_inspector_before_it_can_overlap_the_status_bar() {
 
     let d = sized_workspace(1100.0, 540.0, |state| state.selected_row = 0);
     assert!(
-        d.harness.query_by_label("Forget atom").is_some(),
+        d.harness.query_by_label("Forget memory").is_some(),
         "the toolbar fallback disappeared with the short inspector"
     );
     assert!(
@@ -2776,7 +2779,8 @@ fn grid_rows_read_as_whole_sentences() {
 #[test]
 fn tab_reaches_controls_and_space_presses_them() {
     let mut d = workspace(|s| s.selected_row = 0);
-    let verify = egui::Id::new(("btn", "Verify visible rows"));
+    d.apply(Action::SetGridTab(GridTab::Attestation));
+    let verify = egui::Id::new(("btn", "check-memories"));
 
     // Stop after one focus cycle rather than relying on a fixed control count.
     let mut seen = std::collections::HashSet::new();
@@ -4714,8 +4718,10 @@ fn memory_text_and_evidence_are_usable_without_losing_selection() {
     let text = d.state().visible_atoms().unwrap()[1].text.clone();
     let id = |name: &str| egui::Id::new(("btn", name));
     assert_eq!(d.click_for_copy(id("copy-memory")), text);
+    d.apply(Action::SetGridTab(GridTab::Attestation));
     d.click_id(egui::Id::new(("disclosure", "evidence-key")));
     d.shot("63-evidence");
+    d.apply(Action::SetGridTab(GridTab::Data));
     d.click_id(id("toggle-explorer"));
     d.click_id(id("toggle-inspector"));
     assert!(d.harness.ctx.read_response(id("copy-memory")).is_none());
@@ -4777,4 +4783,78 @@ fn query_shortcut_does_not_run_through_a_dialog() {
     d.apply(Action::ShowAbout);
     d.key_mod(egui::Key::Enter, egui::Modifiers::COMMAND);
     assert!(d.state().result.request().is_none());
+}
+
+#[test]
+fn find_in_loaded_memories_wraps_and_resets_on_navigation() {
+    use egui::{Id, Key, Modifiers};
+    let mut d = sized_workspace(1100., 700., |s| {
+        citadel_studio::state::apply(s, Action::ToggleTheme)
+    });
+    let matches: Vec<_> = d
+        .state()
+        .visible_atoms()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| a.text.to_lowercase().contains("the").then_some(i))
+        .collect();
+    assert!(matches.len() >= 2);
+    d.key_mod(Key::F, Modifiers::COMMAND).type_text("The");
+    assert_eq!(d.state().find.as_ref().unwrap().hits, matches);
+    assert_eq!(d.state().selected_row, matches[0]);
+    d.key(Key::Enter);
+    assert_eq!(d.state().selected_row, matches[1]);
+    d.key_mod(Key::Enter, Modifiers::SHIFT);
+    assert_eq!(d.state().selected_row, matches[0]);
+    d.click_id(Id::new(("btn", "Previous match")));
+    let last = *matches.last().unwrap();
+    assert_eq!(d.state().selected_row, last);
+    assert!(d.state().scroll_row <= last && last < d.state().scroll_row + d.state().visible_rows);
+    d.shot("67-find");
+    d.key(Key::Escape);
+    assert!(d.state().find.is_none());
+    assert_eq!(d.state().selected_row, last);
+    let id = d.state().visible_atoms().unwrap()[2].id;
+    d.click_id(Id::new(("btn", "find-memory")))
+        .type_text(&format!("#{id}"));
+    assert_eq!(d.state().selected_row, 2);
+    d.apply(Action::OpenDoc(Doc::Region("scratch".into())));
+    assert!(d.state().find.is_none());
+}
+
+#[test]
+fn a_failed_check_hides_the_payload_in_both_grids_copy_and_find() {
+    use egui::{Id, Key, Modifiers};
+    use egui_kittest::kittest::Queryable;
+    let mut d = workspace(|s| s.selected_row = 0);
+    let a = &d.state().visible_atoms().unwrap()[0];
+    let id = a.id;
+    let contents = a.text.clone();
+    assert!(!contents.is_empty());
+    d.apply(Action::PageVerified {
+        region: "episodic".into(),
+        asked: vec![id],
+        verdicts: Box::new(Ok(vec![citadel_mem::AtomAttestation {
+            atom_id: id,
+            verdict: citadel_mem::AttestVerdict::Tampered,
+            aad_bound: false,
+            key_slot: None,
+            key_gen: None,
+        }])),
+    });
+    for tab in [GridTab::Attestation, GridTab::Data] {
+        d.apply(Action::SetGridTab(tab));
+        assert!(d.harness.query_by_label_contains(&contents).is_none());
+        assert!(d.harness.query_by_label("Tampered").is_some());
+        assert!(d
+            .harness
+            .ctx
+            .read_response(Id::new(("btn", "copy-memory")))
+            .is_none());
+    }
+    d.key_mod(Key::F, Modifiers::COMMAND).type_text(&contents);
+    let find = d.state().find.as_ref().unwrap();
+    assert_eq!(find.text, contents);
+    assert!(find.hits.is_empty());
 }

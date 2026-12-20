@@ -10,7 +10,7 @@ use crate::state::{Action, State};
 use crate::theme::{radius, Palette};
 use crate::ui::{self, Btn, ButtonKind};
 use crate::widgets as w;
-use egui::{pos2, vec2, Align, Align2, Frame, Id, Margin, Pos2, Rect, Sense, TextEdit, Ui};
+use egui::{pos2, vec2, Align2, Id, Pos2, Rect, Sense, Ui};
 
 pub fn atlas(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
     let p = &state.palette;
@@ -141,50 +141,21 @@ fn sidebar(ui: &mut Ui, rect: Rect, state: &State, view: &Explore, out: &mut Vec
     let inner = rect.shrink(14.);
     let search = Rect::from_min_size(inner.min, vec2(inner.width(), 38.));
     let id = Id::new(("atlas-search", state.atlas_revision));
-    w::surface(
-        ui.painter(),
-        search,
-        p.ground1,
-        Some(p.hairline_strong),
-        radius::CONTROL,
-    );
-    Glyph::Search.paint(
-        ui.painter(),
-        pos2(search.left() + 18., search.center().y),
-        17.,
-        p.text3,
-    );
     let mut query = view.search.clone();
-    let field = Rect::from_min_max(search.min + vec2(33., 0.), search.max - vec2(8., 0.));
-    let response = ui.put(
-        field,
-        TextEdit::singleline(&mut query)
-            .id(id)
-            .hint_text(
-                egui::RichText::new("Find a node")
-                    .font(role::chrome())
-                    .color(p.text4),
-            )
-            .char_limit(256)
-            .font(role::chrome())
-            .text_color(p.text1)
-            .frame(Frame::NONE)
-            .margin(Margin::ZERO)
-            .min_size(field.size())
-            .vertical_align(Align::Center),
+    let response = ui::search_field(
+        ui,
+        search,
+        id,
+        &mut query,
+        "Find an Atlas node",
+        "Find a node",
+        p,
     );
-    response.ctx.accesskit_node_builder(id, |n| {
-        n.set_role(egui::accesskit::Role::SearchInput);
-        n.set_label("Find an Atlas node");
-    });
     if !state.palette_open
         && !state.about_open
         && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F))
     {
         response.request_focus();
-    }
-    if response.has_focus() {
-        ui::focus_ring(ui, search, p, radius::CONTROL);
     }
     if query != view.search {
         out.push(Action::Explore(Intent::Search(query)));

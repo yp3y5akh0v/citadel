@@ -1103,6 +1103,60 @@ pub(crate) fn icon_button(
         .on_hover_text(name)
 }
 
+/// Shared single-line search field for the workspace, commands and Atlas.
+pub(crate) fn search_field(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    value: &mut String,
+    label: &str,
+    hint: &str,
+    p: &Palette,
+) -> Response {
+    w::surface(
+        ui.painter(),
+        rect,
+        p.ground1,
+        Some(p.hairline_strong),
+        radius::CONTROL,
+    );
+    Glyph::Search.paint(
+        ui.painter(),
+        rect.left_center() + egui::vec2(19., 0.),
+        18.,
+        p.text3,
+    );
+    let field = Rect::from_min_max(
+        rect.min + egui::vec2(36., 0.),
+        rect.max - egui::vec2(10., 0.),
+    );
+    let response = ui.put(
+        field,
+        egui::TextEdit::singleline(value)
+            .id(id)
+            .hint_text(
+                egui::RichText::new(hint)
+                    .font(role::chrome())
+                    .color(p.text4),
+            )
+            .char_limit(256)
+            .font(role::chrome())
+            .text_color(p.text1)
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::ZERO)
+            .min_size(field.size())
+            .vertical_align(egui::Align::Center),
+    );
+    response.ctx.accesskit_node_builder(id, |n| {
+        n.set_role(egui::accesskit::Role::SearchInput);
+        n.set_label(label);
+    });
+    if response.has_focus() {
+        focus_ring(ui, rect, p, radius::CONTROL);
+    }
+    response
+}
+
 /// A subdued, accessible copy target. Store the feedback deadline only.
 pub(crate) fn copy(
     ui: &mut Ui,

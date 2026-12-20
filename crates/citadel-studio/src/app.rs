@@ -812,7 +812,15 @@ impl Studio {
                 return;
             }
 
-            if !editor_owns_navigation {
+            if chord(Key::F) && self.state.visible_region().is_some() {
+                out.push(Action::Find(state::find::Intent::Open));
+                return;
+            }
+            if self.state.find.is_some() && i.key_pressed(Key::Escape) && !ime_event_this_frame {
+                out.push(Action::Find(state::find::Intent::Close));
+                return;
+            }
+            if !editor_owns_navigation && self.state.find.is_none() {
                 if i.key_pressed(Key::ArrowDown) {
                     out.push(Action::MoveSelection(1));
                 }
