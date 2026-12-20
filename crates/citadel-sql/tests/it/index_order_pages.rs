@@ -2,7 +2,7 @@
 //! in that order and stops at its limit.
 
 use citadel::{Argon2Profile, DatabaseBuilder};
-use citadel_sql::{Connection, Value};
+use citadel_sql::{Connection, ReadBudget, Value};
 
 /// How many rows `items` holds.
 const ROWS: i64 = 600;
@@ -89,6 +89,44 @@ fn assert_page(
 }
 
 #[test]
+fn a_bounded_page_fetches_no_more_unique_entries_than_the_page_can_need() {
+    let db = database("CREATE UNIQUE INDEX by_rank ON items (rank)", false);
+    let conn = Connection::open(&db).unwrap();
+    for begin in [None, Some("BEGIN READ ONLY"), Some("BEGIN")] {
+        if let Some(begin) = begin {
+            conn.execute(begin).unwrap();
+        }
+        for (direction, wider) in [("ASC", "rank >= 20"), ("DESC", "rank <= 22")] {
+            // Both ranges start with the same three entries. The unique
+            // index stores each row key as a value, and grp needs the row.
+            let page = |condition: &str| {
+                format!(
+                "SELECT id, grp FROM items WHERE {condition} ORDER BY rank {direction} LIMIT 2 OFFSET 1"
+            )
+            };
+            let budget = ReadBudget::new(1024, 1024);
+            let expected = conn
+                .query_params_bounded(&page("rank BETWEEN 20 AND 22"), &[], &budget)
+                .unwrap();
+            assert_eq!(expected.rows.len(), 2);
+            let used = 1024 - budget.remaining();
+            let exact = ReadBudget::new(1024, used);
+            let rows = conn
+                .query_params_bounded(&page(wider), &[], &exact)
+                .unwrap();
+            assert_eq!(rows.rows, expected.rows, "{begin:?} {direction}");
+            assert_eq!(exact.remaining(), 0);
+            assert!(conn
+                .query_params_bounded(&page(wider), &[], &ReadBudget::new(1024, used - 1))
+                .is_err());
+        }
+        if begin.is_some() {
+            conn.execute("ROLLBACK").unwrap();
+        }
+    }
+}
+
+#[test]
 fn a_range_larger_than_two_batches_visits_each_entry_once_in_both_directions() {
     let db = database("CREATE UNIQUE INDEX items_rank ON items (rank)", false);
     // The row key changes width inside this range and is kept in the value
@@ -120,32 +158,32 @@ fn a_page_in_the_order_of_an_index_range_reads_one_batch_of_its_entries() {
         &db,
         "rank >= 100 AND spare IS NULL ORDER BY rank LIMIT 8",
         100..108,
-        32,
+        8,
     );
     assert_page(
         &db,
         "rank < 500 AND spare IS NULL ORDER BY rank DESC LIMIT 8",
         (492..500).rev(),
-        32,
+        8,
     );
-    // A range of ten entries is read whole, excluding its strict lower bound.
+    // The offset counts toward the page. Five entries of the ten suffice.
     assert_page(
         &db,
         "rank > 100 AND rank <= 110 AND spare IS NULL ORDER BY rank DESC LIMIT 3 OFFSET 2",
         (106..=108).rev(),
-        10,
+        5,
     );
     // The rest of a condition is tested on the rows the entries name, in their order.
     assert_page(
         &db,
         "rank >= 100 AND grp = 1 ORDER BY rank LIMIT 8",
         (100..122).step_by(3),
-        32,
+        22,
     );
 }
 
-/// A page its first batch of entries does not fill takes the next batch from where that one
-/// ended: a row in three passes here, so 32 entries give 11 of the 12 rows.
+/// Four of the first twelve rows pass. The next batch takes 24 entries
+/// to supply the remaining eight, without repeating an entry.
 #[test]
 fn a_page_its_first_batch_does_not_fill_reads_on_from_where_the_batch_ended() {
     let db = database("CREATE INDEX items_rank ON items (rank)", false);
@@ -154,14 +192,14 @@ fn a_page_its_first_batch_does_not_fill_reads_on_from_where_the_batch_ended() {
         &db,
         "rank >= 100 AND grp = 1 ORDER BY rank LIMIT 12",
         (100..134).step_by(3),
-        64,
+        36,
     );
     // Backward, it ends before that entry.
     assert_page(
         &db,
         "rank < 500 AND grp = 1 ORDER BY rank DESC LIMIT 12",
         (466..=499).rev().step_by(3),
-        64,
+        36,
     );
 }
 
@@ -172,13 +210,13 @@ fn a_page_in_the_order_of_the_column_after_an_index_equality_reads_one_batch() {
         &db,
         "grp = 1 AND spare IS NULL ORDER BY rank LIMIT 8",
         (1..23).step_by(3),
-        32,
+        8,
     );
     assert_page(
         &db,
         "grp = 1 AND rank > 100 AND spare IS NULL ORDER BY rank DESC LIMIT 8",
         (577..=598).rev().step_by(3),
-        32,
+        8,
     );
 }
 

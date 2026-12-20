@@ -129,14 +129,13 @@ fn the_ends_of_the_rows_a_condition_names_are_read_in_key_order() {
                 vec![int(102)],
                 2,
             ),
-            // An index names the rows of a group in key order; a read takes one batch of
-            // its entries.
+            // Only the first or last entry of the group is needed.
             (
                 "SELECT MAX(id) FROM items WHERE grp = 1",
                 vec![int(1_021)],
-                32,
+                1,
             ),
-            ("SELECT MIN(id) FROM items WHERE grp = 2", vec![int(2)], 32),
+            ("SELECT MIN(id) FROM items WHERE grp = 2", vec![int(2)], 1),
             // Under one value of a key's first column its rows come in the order of the
             // second.
             ("SELECT MAX(b) FROM pairs WHERE a = 3", vec![int(9)], 1),

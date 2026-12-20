@@ -193,7 +193,7 @@ fn a_page_in_the_order_of_an_index_column_and_then_the_key_reads_only_its_own_en
         (
             "rank >= 10 AND spare IS NULL ORDER BY rank, id LIMIT 8",
             &next,
-            32,
+            8,
         ),
         ("rank < 90 ORDER BY rank DESC, id DESC LIMIT 8", &last, 8),
         // The entries of one rank come in the order of the key.

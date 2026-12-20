@@ -317,7 +317,7 @@ fn a_page_with_a_column_outside_its_order_index_fetches_its_rows_while_they_are_
     // A row fetched by its key costs what twenty cost a read of the table: a page of up to
     // a twentieth of the 600 rows takes them through the index, in one batch of entries.
     let few = "SELECT rank, spare FROM items ORDER BY rank LIMIT 30";
-    assert_eq!(read(&db, few), (ranks_without_spare(30), 32));
+    assert_eq!(read(&db, few), (ranks_without_spare(30), 30));
     // A longer page is cut from a read of the whole table.
     let many = "SELECT rank, spare FROM items ORDER BY rank LIMIT 31";
     assert_eq!(read(&db, many), (ranks_without_spare(31), 600));

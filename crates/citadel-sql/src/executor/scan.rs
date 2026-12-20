@@ -288,9 +288,22 @@ pub(super) enum ReadOrder {
     Backward,
 }
 
-// Amortize seeks when a small LIMIT has a selective residual predicate.
+// Amortize seeks after a filter rejected a whole batch.
 const INDEX_KEY_MIN_BATCH_SIZE: usize = 32;
 const INDEX_KEY_BATCH_SIZE: usize = 256;
+
+/// Start with exactly the outstanding page. Only a residual predicate
+/// can make it worthwhile to prefetch more keys than that. Use the last
+/// batch's yield, doubling after a miss rather than seeking for every row.
+fn next_index_batch(left: usize, visited: usize, matched: usize) -> usize {
+    if matched == 0 {
+        return (2 * visited).clamp(INDEX_KEY_MIN_BATCH_SIZE, INDEX_KEY_BATCH_SIZE);
+    }
+    // Both factors fit in a batch, even for a LIMIT near usize::MAX.
+    (left.min(INDEX_KEY_BATCH_SIZE) * visited)
+        .div_ceil(matched)
+        .min(INDEX_KEY_BATCH_SIZE)
+}
 
 /// Keep variable-width keys together. A row key is often just a few bytes.
 struct IndexKeyBatch {
@@ -990,15 +1003,25 @@ pub(super) fn visit_planned_rows(
         }
         (ScanPlan::IndexScan { .. }, order) => {
             let mut resume = None;
+            let budgeted = txn.has_read_budget();
+            let mut size = limit
+                .unwrap_or(INDEX_KEY_BATCH_SIZE)
+                .min(INDEX_KEY_BATCH_SIZE);
             loop {
-                let size = rows
-                    .left
-                    .unwrap_or(INDEX_KEY_BATCH_SIZE)
-                    .clamp(INDEX_KEY_MIN_BATCH_SIZE, INDEX_KEY_BATCH_SIZE);
+                let before = rows.left;
                 let batch = index_key_batch(txn, schema, plan, order, resume.as_deref(), size)?;
                 txn.visit_keys(table, batch.keys(), |key, value| rows.offer(key, value))?;
                 if rows.left == Some(0) || batch.resume.is_none() {
                     break;
+                }
+                if let (Some(wanted), Some(left)) = (before, rows.left) {
+                    // Unique entries store row keys as values. Even one
+                    // surplus entry can exhaust the caller's byte budget.
+                    size = if budgeted {
+                        left.min(INDEX_KEY_BATCH_SIZE)
+                    } else {
+                        next_index_batch(left, size, wanted - left)
+                    };
                 }
                 resume = batch.resume;
             }
