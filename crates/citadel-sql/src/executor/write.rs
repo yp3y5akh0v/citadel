@@ -1559,17 +1559,7 @@ pub(super) fn exec_select_in_txn(
         Some(scan) => scan,
         None => {
             if let Some(plan) = TopKScanPlan::try_new(stmt, table_schema)? {
-                let lower = lower_name.clone();
-                return plan.execute_scan(table_schema, stmt, cancel, |order, cb| match order {
-                    ReadOrder::Forward => {
-                        wtx.table_scan_from(lower.as_bytes(), b"", |key, value| Ok(cb(key, value)))
-                    }
-                    ReadOrder::Backward => {
-                        wtx.table_scan_back_from(lower.as_bytes(), b"", None, |key, value| {
-                            Ok(cb(key, value))
-                        })
-                    }
-                });
+                return plan.execute(wtx, table_schema, stmt, cancel);
             }
             if let Some(result) =
                 super::select::try_plain_projection_scan(stmt, table_schema, cancel, |cb| {

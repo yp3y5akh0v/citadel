@@ -739,7 +739,7 @@ mod post_scan_cancellation {
         let err = plan
             .execute_scan(&schema, &stmt, Some(&token), |_, visit| {
                 for (key, value) in &records {
-                    assert!(visit(key, value));
+                    assert!(visit(key, value)?);
                 }
                 // Arm only after the heap has been built, so the cancellation
                 // is caused by the final user-sized winner sort itself.

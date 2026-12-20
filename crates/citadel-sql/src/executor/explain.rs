@@ -342,6 +342,15 @@ pub(super) fn explain_select_cte(
         let n = ctx.row_count(&from_schema.name)?;
         let strategy =
             super::select::choose_strategy(stmt, from_schema, || Ok(n.unwrap_or_default()))?;
+        if let Strategy::TopKScan(topk) = &strategy {
+            if let Some(probe) = topk.order_probe(from_schema, || Ok(n.unwrap_or_default()))? {
+                lines.push(format!(
+                    "TRY FIRST {} ENTRIES {}, ELSE",
+                    probe.entries,
+                    planner::describe_plan(&probe.plan, from_schema)
+                ));
+            }
+        }
         let planned;
         let plan = match &strategy {
             Strategy::Scan {

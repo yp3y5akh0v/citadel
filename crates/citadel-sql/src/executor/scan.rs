@@ -26,6 +26,9 @@ pub(super) trait TableRead {
     /// How many rows `table` holds.
     fn row_count(&mut self, table: &[u8]) -> Result<u64>;
 
+    /// A read charged for materialized bytes must never spend them on a speculative pass.
+    fn has_read_budget(&self) -> bool;
+
     /// The value `table` stores under `key`.
     fn stored_value(&mut self, table: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>>;
 
@@ -100,6 +103,10 @@ impl<V: FnMut(&[u8], &[u8]) -> Result<bool>> ScanVisitor<V> {
 }
 
 impl TableRead for ReadView<'_, '_> {
+    fn has_read_budget(&self) -> bool {
+        self.read_budget().is_some()
+    }
+
     fn row_count(&mut self, table: &[u8]) -> Result<u64> {
         self.table_entry_count(table).map_err(SqlError::Storage)
     }
@@ -172,6 +179,10 @@ impl TableRead for ReadView<'_, '_> {
 }
 
 impl TableRead for WriteTxn<'_> {
+    fn has_read_budget(&self) -> bool {
+        self.read_budget().is_some()
+    }
+
     fn row_count(&mut self, table: &[u8]) -> Result<u64> {
         self.table_entry_count(table).map_err(SqlError::Storage)
     }
@@ -979,6 +990,40 @@ fn most_keyed_rows(table_rows: u64) -> usize {
     usize::try_from(table_rows / KEYED_ROW_COST_IN_SCANNED_ROWS).unwrap_or(usize::MAX)
 }
 
+/// A short prefix in output order. Even a filter that matches nothing spends
+/// at most one batch of lookups before going back to the table scan.
+pub(super) struct OrderProbe {
+    pub(super) plan: ScanPlan,
+    pub(super) entries: usize,
+}
+
+impl OrderProbe {
+    pub(super) fn for_column(
+        schema: &TableSchema,
+        column: u16,
+        keep: usize,
+        table_rows: impl FnOnce() -> Result<u64>,
+    ) -> Result<Option<Self>> {
+        if keep == 0 || keep > INDEX_KEY_BATCH_SIZE {
+            return Ok(None);
+        }
+        let Some(plan) = planner::order_index_scans(schema, &[column]).next() else {
+            return Ok(None);
+        };
+        let entries = most_keyed_rows(table_rows()?).min(INDEX_KEY_BATCH_SIZE);
+        Ok((keep <= entries).then_some(Self { plan, entries }))
+    }
+
+    pub(super) fn keys(
+        &self,
+        txn: &mut impl TableRead,
+        schema: &TableSchema,
+        order: ReadOrder,
+    ) -> Result<Vec<Vec<u8>>> {
+        Ok(index_key_batch(txn, schema, &self.plan, order, None, Some(self.entries))?.keys)
+    }
+}
+
 /// The keys of the rows an index scan names, in key order, when they are few enough to
 /// fetch one by one.
 fn few_row_keys(
@@ -1099,30 +1144,43 @@ fn reads_forward(limit: Option<&ScanLimit>) -> bool {
     limit.is_none_or(|limit| limit.order == ReadOrder::Forward)
 }
 
-/// The scan of an index that reads the page of `stmt` in its order, for a statement with
-/// no condition whose order the table does not give. An index whose entries hold the
-/// page's columns serves it alone. Through any other each row of the page is fetched by
-/// its key, which costs less than a read of the table while the page is short enough
-/// (`most_keyed_rows`); `table_rows` is asked for the table's size only then.
+/// An index that supplies the order of a page the table cannot give. A covering
+/// index can test a plain filter itself. With no filter a short page also pays
+/// for a fetch per entry. A filtered page may need many more fetches than
+/// matches, so only a bounded probe in the top-k scan can take that route.
 pub(super) fn order_scan(
     schema: &TableSchema,
     stmt: &SelectStmt,
     limit: Option<&ScanLimit>,
     table_rows: impl FnOnce() -> Result<u64>,
 ) -> Result<Option<ScanPlan>> {
-    if stmt.where_clause.is_some() {
-        return Ok(None);
-    }
     let Some(limit) = limit.filter(|limit| !limit.fits(schema, &ScanPlan::SeqScan)) else {
         return Ok(None);
     };
+    let mut scans = planner::order_index_scans(schema, &limit.columns).peekable();
+    if scans.peek().is_none() {
+        return Ok(None);
+    }
+    if let Some(expr) = &stmt.where_clause {
+        // Keep any plan that can look the condition up directly.
+        if !FastPredicate::try_new(expr, schema).is_some_and(|p| p.can_stop_early())
+            || !matches!(
+                planner::plan_select_inverted(schema, &stmt.where_clause),
+                ScanPlan::SeqScan
+            )
+        {
+            return Ok(None);
+        }
+    }
     let needed = select_columns(schema, stmt);
     let mut fetching = None;
-    for scan in planner::order_index_scans(schema, &limit.columns) {
+    for scan in scans {
         if covered_index_components(schema, &scan, &needed).is_some() {
             return Ok(Some(scan));
         }
-        fetching.get_or_insert(scan);
+        if stmt.where_clause.is_none() {
+            fetching.get_or_insert(scan);
+        }
     }
     let Some(scan) = fetching else {
         return Ok(None);
@@ -1763,6 +1821,11 @@ pub(super) enum FastPredicate {
 }
 
 impl FastPredicate {
+    /// Skipping the tail must not suppress an overflow in the filter.
+    pub(super) fn can_stop_early(&self) -> bool {
+        !matches!(self, Self::Simple(p) if p.arithmetic.is_some())
+    }
+
     pub(super) fn try_new(expr: &Expr, schema: &TableSchema) -> Option<Self> {
         try_simple_predicate(expr, schema)
             .map(Self::Simple)

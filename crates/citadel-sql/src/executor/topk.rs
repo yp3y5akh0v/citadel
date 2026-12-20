@@ -4,13 +4,13 @@ use crate::encoding::{
     decode_composite_key, decode_pk_integer, decode_stored_column_raw, keys_sort_in_sql_order,
     RawColumn,
 };
-use crate::error::{Result, SqlError};
+use crate::error::Result;
 use crate::eval::ColumnMap;
 use crate::parser::*;
 use crate::types::*;
 
 use super::helpers::*;
-use super::scan::{FastPredicate, ReadOrder};
+use super::scan::{FastPredicate, OrderProbe, ReadOrder, TableRead};
 use super::select::resolve_simple_col;
 use super::window::has_any_window_function;
 
@@ -329,11 +329,96 @@ impl TopKScanPlan {
     fn tree_order(&self, schema: &TableSchema) -> Option<ReadOrder> {
         let kept = matches!(self.sort_target, SortTarget::Primary(0))
             && keys_sort_in_sql_order(schema.columns[self.sort_column].data_type, self.collation);
-        kept.then_some(if self.descending {
+        kept.then_some(self.read_order())
+    }
+
+    fn read_order(&self) -> ReadOrder {
+        if self.descending {
             ReadOrder::Backward
         } else {
             ReadOrder::Forward
+        }
+    }
+
+    /// Only attempt a plain filter without a usable lookup plan. The index
+    /// must place NULLs and non-NULLs in the requested order.
+    pub(super) fn order_probe(
+        &self,
+        schema: &TableSchema,
+        table_rows: impl FnOnce() -> Result<u64>,
+    ) -> Result<Option<OrderProbe>> {
+        let column = &schema.columns[self.sort_column];
+        if !self
+            .fast_pred
+            .as_ref()
+            .is_some_and(FastPredicate::can_stop_early)
+            || self.tree_order(schema).is_some()
+            || !keys_sort_in_sql_order(column.data_type, self.collation)
+            || (column.nullable && self.nulls_first == self.descending)
+        {
+            return Ok(None);
+        }
+        OrderProbe::for_column(schema, self.sort_column as u16, self.keep, table_rows)
+    }
+
+    pub(super) fn execute(
+        &self,
+        txn: &mut impl TableRead,
+        schema: &TableSchema,
+        stmt: &SelectStmt,
+        cancel: Option<&CancelToken>,
+    ) -> Result<ExecutionResult> {
+        check_cancel(cancel)?;
+        let table = schema.name.as_bytes();
+        if !txn.has_read_budget() {
+            if let Some(probe) = self.order_probe(schema, || txn.row_count(table))? {
+                if let Some(rows) = self.probe_page(txn, schema, stmt, cancel, probe)? {
+                    return finish_topk(schema, stmt, rows, cancel);
+                }
+            }
+        }
+        self.execute_scan(schema, stmt, cancel, |order, visit| match order {
+            ReadOrder::Forward => txn.scan(table, visit),
+            ReadOrder::Backward => txn.scan_back(table, b"", None, visit),
         })
+    }
+
+    /// Defer decoding and projection until the whole prefix (including the
+    /// offset) is known. A short prefix contributes nothing to the fallback.
+    fn probe_page(
+        &self,
+        txn: &mut impl TableRead,
+        schema: &TableSchema,
+        stmt: &SelectStmt,
+        cancel: Option<&CancelToken>,
+        probe: OrderProbe,
+    ) -> Result<Option<Vec<Vec<Value>>>> {
+        let Some(predicate) = &self.fast_pred else {
+            return Ok(None);
+        };
+        let mut hits = Vec::with_capacity(self.keep);
+        for key in probe.keys(txn, schema, self.read_order())? {
+            check_cancel(cancel)?;
+            let Some(value) = txn.stored_value(schema.name.as_bytes(), &key)? else {
+                continue;
+            };
+            if predicate.matches_raw(&key, &value)? {
+                hits.push((key, value));
+                if hits.len() == self.keep {
+                    break;
+                }
+            }
+        }
+        if hits.len() < self.keep {
+            return Ok(None);
+        }
+        let decoder = SelectRowDecoder::new(schema, stmt, cancel)?;
+        let mut rows = Vec::with_capacity(self.keep);
+        for (key, value) in hits {
+            check_cancel(cancel)?;
+            rows.push(decoder.decode(&key, &value, cancel)?);
+        }
+        Ok(Some(rows))
     }
 
     /// Runs the plan over the table, which `scan` reads in the order it is asked for.
@@ -342,10 +427,7 @@ impl TopKScanPlan {
         schema: &TableSchema,
         stmt: &SelectStmt,
         cancel: Option<&CancelToken>,
-        scan: impl FnOnce(
-            ReadOrder,
-            &mut dyn FnMut(&[u8], &[u8]) -> bool,
-        ) -> std::result::Result<(), citadel::Error>,
+        scan: impl FnOnce(ReadOrder, &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>) -> Result<()>,
     ) -> Result<ExecutionResult> {
         check_cancel(cancel)?;
         let order = SortOrder {
@@ -370,23 +452,12 @@ impl TopKScanPlan {
         // heap.
         if let Some(tree_order) = self.tree_order(schema) {
             let mut firsts = Vec::new();
-            let mut scan_err = None;
             scan(tree_order, &mut |key, value| {
-                match accepts(key, value) {
-                    Ok(true) => {}
-                    Ok(false) => return true,
-                    Err(error) => {
-                        scan_err = Some(error);
-                        return false;
-                    }
+                if accepts(key, value)? {
+                    firsts.push((key.to_vec(), value.to_vec()));
                 }
-                firsts.push((key.to_vec(), value.to_vec()));
-                firsts.len() < k
-            })
-            .map_err(SqlError::Storage)?;
-            if let Some(error) = scan_err {
-                return Err(error);
-            }
+                Ok(firsts.len() < k)
+            })?;
             let mut rows: Vec<Vec<Value>> = Vec::with_capacity(firsts.len());
             for (row_idx, (key, value)) in firsts.iter().enumerate() {
                 check_cancel_at(cancel, row_idx)?;
@@ -395,7 +466,6 @@ impl TopKScanPlan {
             return finish_topk(schema, stmt, rows, cancel);
         }
         let mut heap = std::collections::BinaryHeap::<Candidate>::new();
-        let mut scan_err: Option<SqlError> = None;
 
         let mut visit = |key: &[u8], value: &[u8]| -> Result<bool> {
             if !accepts(key, value)? {
@@ -422,21 +492,7 @@ impl TopKScanPlan {
             }
             Ok(true)
         };
-        scan(
-            ReadOrder::Forward,
-            &mut |key, value| match visit(key, value) {
-                Ok(keep_going) => keep_going,
-                Err(error) => {
-                    scan_err = Some(error);
-                    false
-                }
-            },
-        )
-        .map_err(SqlError::Storage)?;
-
-        if let Some(e) = scan_err {
-            return Err(e);
-        }
+        scan(ReadOrder::Forward, &mut visit)?;
 
         let winners = sort_vec_by(heap.into_vec(), cancel, |a, b| a.cmp(b))?;
 

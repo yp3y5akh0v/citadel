@@ -314,19 +314,7 @@ pub(super) fn exec_select_with_read(
             (None, None)
         }
         Strategy::VectorTopK(plan) => return plan.execute(rtx, table_schema, stmt),
-        Strategy::TopKScan(plan) => {
-            let lower = lower_name.clone();
-            return plan.execute_scan(table_schema, stmt, cancel, |order, cb| match order {
-                ReadOrder::Forward => {
-                    rtx.table_scan_raw(lower.as_bytes(), |key, value| cb(key, value))
-                }
-                ReadOrder::Backward => {
-                    rtx.table_scan_back_from(lower.as_bytes(), b"", None, |key, value| {
-                        Ok(cb(key, value))
-                    })
-                }
-            });
-        }
+        Strategy::TopKScan(plan) => return plan.execute(rtx, table_schema, stmt, cancel),
         Strategy::Scan { limit, order } => (limit, order),
     };
 
