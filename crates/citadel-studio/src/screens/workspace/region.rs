@@ -59,21 +59,33 @@ pub(super) fn region_pane(
     match state.grid_tab {
         GridTab::Data | GridTab::Attestation => {
             let columns = data_columns(state.grid_tab);
-            let event =
-                grid::show(
-                    ui,
-                    body,
-                    &columns,
-                    region.atoms.len(),
-                    |i| {
-                        let a = &region.atoms[i];
-                        Row::new(a.evidence(), cells_for(a, state.grid_tab, p)).tooltip(
-                            rail::tooltip(a.evidence(), a.verified_at.as_deref(), a.scope()),
+            let event = grid::show(
+                ui,
+                body,
+                &columns,
+                region.atoms.len(),
+                |i| {
+                    let a = &region.atoms[i];
+                    let mut row = Row::new(a.evidence(), cells_for(a, state.grid_tab, p));
+                    if state.grid_tab == GridTab::Attestation
+                        || matches!(
+                            a.evidence(),
+                            Evidence::Erased | Evidence::Tampered | Evidence::Missing
                         )
-                    },
-                    state.scroll(),
-                    p,
-                );
+                    {
+                        row.tooltip(rail::tooltip(
+                            a.evidence(),
+                            a.verified_at.as_deref(),
+                            a.scope(),
+                        ))
+                    } else {
+                        row.show_rail = a.evidence() == Evidence::Verified;
+                        row
+                    }
+                },
+                state.scroll(),
+                p,
+            );
             report_grid(event, out);
             if verify_requested {
                 out.push(Action::VerifyPage);
@@ -159,7 +171,7 @@ fn toolbar(
         ui,
         views,
         "grid_tab",
-        &["Data", "Structure", "Integrity"],
+        &["Memories", "Region", "Integrity"],
         active,
         p,
     ) {
@@ -336,7 +348,7 @@ fn structure_pane(ui: &mut Ui, rect: Rect, region: &crate::model::Region, p: &Pa
                 ("Dimensions", region.facts.dim.to_string()),
                 ("Distance metric", region.facts.metric_label().to_owned()),
                 ("Model", region.facts.model.clone()),
-                ("Stored atoms", total),
+                ("Stored memories", total),
                 ("Loaded", w::thousands(region.atoms.len() as u64)),
                 (
                     "Storage",

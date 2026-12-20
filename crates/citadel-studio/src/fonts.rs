@@ -150,6 +150,9 @@ fn build_definitions() -> FontDefinitions {
         .collect();
     let with_fallbacks = |name: &str| {
         std::iter::once(name.to_owned())
+            // The compact display face has a Latin subset. Inter covers the
+            // directional arrows, math symbols and additional scripts in titles.
+            .chain((name == DISPLAY).then(|| UI_STRONG.to_owned()))
             .chain(FALLBACKS.iter().map(|f| (*f).to_owned()))
             // CJK fallbacks stay behind the Latin primary face.
             .chain(system.iter().cloned())
@@ -250,6 +253,24 @@ mod tests {
 
     fn sha256(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn atlas_titles_have_bundled_directional_arrows() {
+        let defs = definitions();
+        let faces = &defs.families[&FontFamily::Name(DISPLAY.into())];
+        for c in ['→', '←', '·', '…'] {
+            assert!(
+                faces.iter().any(|name| {
+                    let data = &defs.font_data[name];
+                    ttf_parser::Face::parse(&data.font, data.index)
+                        .ok()
+                        .and_then(|f| f.glyph_index(c))
+                        .is_some()
+                }),
+                "missing {c}"
+            );
+        }
     }
 
     #[test]

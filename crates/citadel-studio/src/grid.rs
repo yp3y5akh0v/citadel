@@ -121,6 +121,7 @@ impl Cell {
 /// One data row; selection and hover remain view state.
 pub struct Row {
     pub evidence: Evidence,
+    pub(crate) show_rail: bool,
     pub cells: Vec<Cell>,
     /// Shown on hover when the cells cannot hold the whole value. Empty for no tooltip.
     pub tooltip: String,
@@ -130,6 +131,7 @@ impl Row {
     pub fn new(evidence: Evidence, cells: Vec<Cell>) -> Self {
         Self {
             evidence,
+            show_rail: true,
             cells,
             tooltip: String::new(),
         }
@@ -307,7 +309,9 @@ fn paint(painter: &Painter, rect: Rect, columns: &[Column], rows: &[Row], view: 
         widgets::hairline_bottom(painter, r, p.hairline_quiet);
 
         // Keep the evidence rail in the sticky gutter.
-        rail::paint(painter, r, row.evidence, p, ppp);
+        if row.show_rail {
+            rail::paint(painter, r, row.evidence, p, ppp);
+        }
         let n = (first_index + index + 1).to_string();
         painter.text(
             Pos2::new(rect.left() + metrics::GUTTER_W - 8.0, r.center().y),

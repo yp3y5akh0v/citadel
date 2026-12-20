@@ -84,9 +84,9 @@ pub fn tooltip(ev: Evidence, checked: Option<&str>, scope: &str) -> String {
     let verdict = match (ev, checked) {
         (Evidence::Verified, Some(at)) => format!("{}, checked {at}", ev.label()),
         (Evidence::Verified, None) => format!("{} as stored, not checked this session", ev.label()),
-        (Evidence::Unverified, _) => "No proof computed".to_owned(),
-        (Evidence::Erased, _) => "Key destroyed; content is unrecoverable".to_owned(),
-        (Evidence::Tampered, _) => "Authentication FAILED".to_owned(),
+        (Evidence::Unverified, _) => "Not checked yet".to_owned(),
+        (Evidence::Erased, _) => "The key was destroyed. Content is unrecoverable.".to_owned(),
+        (Evidence::Tampered, _) => "Authentication failed".to_owned(),
         (Evidence::Missing, _) => "Referenced object not found".to_owned(),
         (Evidence::NotAttestable, _) => ev.label().to_owned(),
     };

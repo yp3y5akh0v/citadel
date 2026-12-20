@@ -1609,6 +1609,19 @@ fn plaintext_region() {
     let mut d = workspace(|s| {
         citadel_studio::state::apply(s, Action::OpenDoc(Doc::Region("scratch".into())));
     });
+    assert!(d
+        .harness
+        .query_by_label_contains(
+            "Plaintext storage. Individual memories have no authentication code."
+        )
+        .is_some());
+    d.shot("18-plaintext-region");
+    d.click_id(egui::Id::new(("seg", "grid_tab", "Integrity")));
+    assert!(d
+        .harness
+        .ctx
+        .read_response(egui::Id::new(("btn", "check-memories")))
+        .is_none());
     assert!(
         d.harness
             .query_by_label_contains("Not attestable — plaintext region")
@@ -1625,7 +1638,7 @@ fn plaintext_region() {
                 && atom.key_slot.is_none()),
         "plaintext policy was presented as a verification event"
     );
-    d.shot("18-plaintext-region");
+    d.shot("87-plaintext-integrity");
 }
 
 #[test]
@@ -2629,7 +2642,8 @@ fn controls_are_named_in_the_accessibility_tree() {
         "Find in loaded memories (Ctrl+F)",
         "Forget memory",
         "Close region: episodic",
-        "Data",
+        "Memories",
+        "Region",
         "Integrity",
     ] {
         assert!(
@@ -4360,6 +4374,7 @@ fn text_outside_the_vendored_faces_still_renders() {
 
     let d = Driver::new(|_| {});
     let ctx = &d.harness.ctx;
+    assert!(ctx.fonts_mut(|f| f.has_glyphs(&role::display(19.), "source → target")));
     // Cyrillic, Greek, maths, and currency symbols reach Ubuntu Light.
     for sample in ["Привет", "Ελλάδα", "√±≤≥", "€£¥"] {
         for (family, font) in [("mono", role::cell()), ("ui", role::chrome())] {

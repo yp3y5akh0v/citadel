@@ -22,11 +22,11 @@ pub(super) fn atom_inspector(ui: &mut Ui, insp: Rect, state: &State, out: &mut V
     }
     let Some(atom) = region.atoms.get(state.selected_row) else {
         let why = if region.facts.total == Some(0) {
-            "This region holds no atoms."
+            "This region has no memories."
         } else if region.atoms.is_empty() {
-            "Loading rows…"
+            "Loading memories…"
         } else {
-            "Select a row to read its contents."
+            "Select a memory to read it."
         };
         inspector_empty(ui.painter(), insp, "Memory", why, p);
         return;
@@ -111,7 +111,7 @@ pub(super) fn atom_inspector(ui: &mut Ui, insp: Rect, state: &State, out: &mut V
         }
         ui.add_space(7.);
         rule(ui, p);
-        if status == Evidence::Unverified && state.grid_tab != crate::state::GridTab::Attestation {
+        if state.grid_tab != crate::state::GridTab::Attestation {
             return;
         }
         if !matches!(
@@ -217,7 +217,7 @@ fn evidence(ui: &mut Ui, atom: &AtomView, p: &Palette) {
     );
     let detail = match ev {
         Evidence::Verified if atom.aad_bound => {
-            "Citadel authenticated the content and origin against the atom’s key slot."
+            "The content and origin match the stored authentication code."
         }
         Evidence::Verified => {
             "Citadel authenticated the content. This format does not bind its origin."
@@ -227,8 +227,8 @@ fn evidence(ui: &mut Ui, atom: &AtomView, p: &Palette) {
         }
         Evidence::Erased => "The key has been destroyed. Its ciphertext can no longer be read.",
         Evidence::Tampered => "Authentication failed. The stored content cannot be trusted.",
-        Evidence::Missing => "The index points to a missing atom.",
-        Evidence::NotAttestable => "This plaintext region has no per-atom authentication code.",
+        Evidence::Missing => "The index points to a missing memory.",
+        Evidence::NotAttestable => "This plaintext region has no authentication codes for individual memories.",
     };
     let description = if ev == Evidence::NotAttestable {
         "Not attestable — plaintext region"
@@ -253,12 +253,12 @@ fn legend(ui: &mut Ui, p: &Palette, ppp: f32) {
         let swatch = Rect::from_min_size(row.min + vec2(4., 5.), vec2(4., 20.));
         rail::paint(ui.painter(), swatch, ev, p, ppp);
         let context = match ev {
-            Evidence::Verified => "verified",
-            Evidence::Unverified => "not verified",
-            Evidence::Erased => "unrecoverable",
-            Evidence::Tampered => "failed check",
-            Evidence::Missing => "absent",
-            Evidence::NotAttestable => "plaintext",
+            Evidence::Verified => "Matches stored check",
+            Evidence::Unverified => "No check this session",
+            Evidence::Erased => "Cannot decrypt",
+            Evidence::Tampered => "Check failed",
+            Evidence::Missing => "Record unavailable",
+            Evidence::NotAttestable => "Plaintext region",
         };
         w::text_left(
             ui.painter(),

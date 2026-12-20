@@ -206,12 +206,14 @@ impl Evidence {
     /// checked, so no surface prints one without this.
     pub fn scope(self) -> &'static str {
         match self {
-            Self::Verified => "bytes and origin of this atom, checked against its key slot",
+            Self::Verified => "Checked against the stored authentication code.",
             Self::Tampered => "authentication failed against the stored MAC",
-            Self::Erased => "key destroyed; ciphertext retained but unrecoverable",
+            Self::Erased => "Encrypted content is retained without a usable key.",
             Self::Missing => "referenced by the index, absent from the store",
-            Self::NotAttestable => "plaintext region: no per-atom MAC exists",
-            Self::Unverified => "no proof computed in this session",
+            Self::NotAttestable => {
+                "Plaintext regions have no authentication codes for individual memories."
+            }
+            Self::Unverified => "Run an integrity check on the visible memories.",
         }
     }
 }
