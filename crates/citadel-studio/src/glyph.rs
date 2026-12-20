@@ -23,6 +23,7 @@ pub(crate) enum Glyph {
     Close,
     Vault,
     History,
+    Atlas,
 }
 
 impl Glyph {
@@ -196,6 +197,15 @@ impl Glyph {
                 ring(11., 12., 4.);
                 dot(11., 12., 1.2);
                 path(&[(17.5, 9.), (17.5, 15.)]);
+            }
+            Self::Atlas => {
+                path(&[(6., 6.), (12., 12.), (18., 5.)]);
+                path(&[(12., 12.), (6., 19.)]);
+                path(&[(12., 12.), (19., 17.)]);
+                for (x, y) in [(5., 5.), (19., 4.), (5., 20.), (20., 18.)] {
+                    ring(x, y, 2.5);
+                }
+                dot(12., 12., 3.);
             }
             Self::History => {
                 let arc = (0..=32).map(|i| {

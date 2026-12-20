@@ -2,6 +2,7 @@
 
 mod about;
 mod art;
+mod atlas;
 mod chrome;
 mod create;
 mod home;
@@ -14,6 +15,7 @@ pub mod vector;
 mod workspace;
 
 pub use about::about;
+pub use atlas::atlas;
 pub use create::create;
 pub use home::home;
 pub use import::import;

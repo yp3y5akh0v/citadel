@@ -115,6 +115,7 @@ impl eframe::App for Studio {
 
         match self.state.route {
             Route::Home => screens::home(ui, rect, &self.state, &mut out),
+            Route::Atlas => screens::atlas(ui, rect, &self.state, &mut out),
             Route::Unlock => screens::unlock(ui, rect, &self.state, &mut out),
             Route::Create => screens::create(ui, rect, &self.state, &mut out),
             Route::Import => screens::import(ui, rect, &self.state, &mut out),
@@ -153,9 +154,11 @@ impl eframe::App for Studio {
                 break;
             }
         }
-        self.fetch_pages();
-        self.fetch_browse();
-        self.fetch_vector();
+        if self.state.route == Route::Workspace {
+            self.fetch_pages();
+            self.fetch_browse();
+            self.fetch_vector();
+        }
         // Worker channels have no UI wake-up.
         if self.engine_busy() {
             ui.ctx().request_repaint();
@@ -504,6 +507,9 @@ impl Studio {
                 return;
             }
         }
+        if matches!(action, Action::ChooseAtlas) && !self.state.can_open_atlas() {
+            return;
+        }
         let Some(action) = self.effects.run(action) else {
             return;
         };
@@ -699,6 +705,12 @@ impl Studio {
                 out.push(Action::CloseVault);
                 return;
             }
+            if self.state.route == Route::Atlas {
+                if i.key_pressed(Key::Escape) || chord(Key::W) {
+                    out.push(Action::CloseAtlas);
+                }
+                return;
+            }
             if self.state.route == Route::Unlock {
                 if self.state.unlock == state::UnlockStage::Deriving {
                     return;
@@ -752,8 +764,14 @@ impl Studio {
             }
 
             if self.state.route == Route::Home {
+                if self.state.session.busy() {
+                    return;
+                }
                 if chord(Key::D) {
                     out.push(Action::OpenDemoVault);
+                }
+                if chord(Key::G) && self.state.can_open_atlas() {
+                    out.push(Action::ChooseAtlas);
                 }
                 if chord(Key::I) {
                     out.push(Action::BeginImport);

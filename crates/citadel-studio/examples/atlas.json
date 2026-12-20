@@ -1,0 +1,76 @@
+{
+  "nodes": {
+    "Analysis.Cauchy–Schwarz": {
+      "scope": "Inner products",
+      "signature": "|⟨u, v⟩|² ≤ ⟨u, u⟩ ⟨v, v⟩",
+      "to": [
+        "Geometry.Orthogonal projection",
+        "Analysis.Positive definiteness",
+        "Algebra.Bilinearity",
+        "Algebra.Symmetry"
+      ]
+    },
+    "Analysis.Triangle inequality": {
+      "scope": "Norms",
+      "to": [
+        "Analysis.Cauchy–Schwarz"
+      ]
+    },
+    "Analysis.Hölder at p = 2": {
+      "scope": "Integrals",
+      "to": [
+        "Analysis.Cauchy–Schwarz"
+      ]
+    },
+    "Geometry.Angle between vectors": {
+      "scope": "Euclidean geometry",
+      "to": [
+        "Analysis.Cauchy–Schwarz"
+      ]
+    },
+    "Statistics.Correlation bound": {
+      "scope": "Statistics",
+      "to": [
+        "Analysis.Cauchy–Schwarz"
+      ]
+    },
+    "Geometry.Orthogonal projection": {
+      "scope": "Euclidean geometry",
+      "signature": "v = projᵤ v + (v − projᵤ v)",
+      "to": [
+        "Analysis.Positive definiteness",
+        "Algebra.Bilinearity"
+      ]
+    },
+    "Analysis.Positive definiteness": {
+      "scope": "Inner products",
+      "to": [
+        "Algebra.Real order"
+      ]
+    },
+    "Algebra.Bilinearity": {
+      "scope": "Algebra",
+      "to": [
+        "Algebra.Linearity"
+      ]
+    },
+    "Algebra.Symmetry": {
+      "scope": "Algebra",
+      "to": []
+    },
+    "Algebra.Real order": {
+      "scope": "Algebra",
+      "to": []
+    },
+    "Algebra.Linearity": {
+      "scope": "Algebra",
+      "to": []
+    },
+    "Analysis.Reverse triangle inequality": {
+      "scope": "Norms",
+      "to": [
+        "Analysis.Triangle inequality"
+      ]
+    }
+  }
+}

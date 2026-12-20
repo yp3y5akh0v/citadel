@@ -4,6 +4,7 @@
 //! off the UI thread, while `state::apply` remains the sole state-mutation boundary.
 
 pub mod app;
+pub mod atlas;
 pub mod cloud;
 pub mod effects;
 pub mod engine;

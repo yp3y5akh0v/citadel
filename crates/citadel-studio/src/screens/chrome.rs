@@ -217,6 +217,13 @@ fn application_menu(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action
         ui.menu_button(label("File"), |ui| {
             menu_item(ui, "Open vault…", can_enter, Action::ChooseVaultToOpen, out);
             menu_item(ui, "Create vault…", can_enter, Action::BeginCreate, out);
+            menu_item(
+                ui,
+                "Open Atlas from JSON…",
+                state.can_open_atlas(),
+                Action::ChooseAtlas,
+                out,
+            );
             let import_label = if can_enter {
                 format!("Import SQLite schema…\t{}", state::shortcut("I"))
             } else {

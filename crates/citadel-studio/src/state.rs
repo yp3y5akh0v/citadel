@@ -20,6 +20,7 @@ LIMIT 20;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Route {
     Home,
+    Atlas,
     Unlock,
     Create,
     Import,
@@ -612,6 +613,12 @@ pub enum GridTab {
 
 #[derive(Clone, Debug)]
 pub enum Action {
+    ChooseAtlas,
+    AtlasLoading(String),
+    AtlasFailedToStart(String),
+    AtlasLoaded(Result<std::sync::Arc<crate::atlas::Graph>, String>),
+    Explore(crate::atlas::Intent),
+    CloseAtlas,
     OpenDemoVault,
     /// Header facts read before passphrase entry.
     BeginUnlock(Target, Preview),
@@ -893,6 +900,21 @@ pub fn commands(state: &State) -> Vec<Command> {
             Action::BeginCreate,
         );
     }
+    if state.route == Route::Atlas {
+        push(
+            "Close Atlas".into(),
+            Group::View,
+            "Esc".into(),
+            Action::CloseAtlas,
+        );
+    } else if state.can_open_atlas() {
+        push(
+            "Open Atlas from JSON".into(),
+            Group::View,
+            "local file".into(),
+            Action::ChooseAtlas,
+        );
+    }
     push(
         "Toggle theme".into(),
         Group::View,
@@ -929,6 +951,8 @@ pub struct State {
     pub light: bool,
     pub density: Density,
     pub route: Route,
+    pub atlas: crate::atlas::View,
+    pub atlas_revision: u64,
     pub vault: Option<Vault>,
     /// Session-local integrity result.
     pub integrity: IntegrityState,
@@ -1197,6 +1221,8 @@ impl Default for State {
             light: false,
             density: Density::Default,
             route: Route::Home,
+            atlas: crate::atlas::View::Closed,
+            atlas_revision: 0,
             vault: None,
             integrity: IntegrityState::None,
             rotate: RotateState::Closed,
@@ -1364,6 +1390,7 @@ impl State {
     }
 
     fn clear_vault_scope(&mut self) {
+        self.atlas = crate::atlas::View::Closed;
         self.vault = None;
         self.vault_revision = self.vault_revision.wrapping_add(1);
         self.query_editor_revision = self.query_editor_revision.wrapping_add(1);
@@ -1511,6 +1538,14 @@ impl State {
                 Maintenance::Idle => None,
             }
         }
+    }
+
+    pub fn can_open_atlas(&self) -> bool {
+        matches!(self.route, Route::Home | Route::Workspace | Route::Atlas)
+            && !self.query_composing
+            && self.query_discard.is_none()
+            && self.foreground_blocker().is_none()
+            && !matches!(self.atlas, crate::atlas::View::Loading(_))
     }
 
     /// Whether opening a vault document can leave no transient workflow behind.
@@ -1679,6 +1714,7 @@ pub fn apply(state: &mut State, action: Action) {
     match action {
         // Effects must resolve these intents before the pure reducer.
         Action::ChooseVaultToOpen
+        | Action::ChooseAtlas
         | Action::ChooseVaultDestination
         | Action::ChooseImportSource
         | Action::OpenRecent(_)
@@ -1708,6 +1744,40 @@ pub fn apply(state: &mut State, action: Action) {
                 false,
                 "an engine intent reached apply; the dispatcher must consume it"
             );
+        }
+        Action::AtlasFailedToStart(error) => {
+            state.atlas = crate::atlas::View::Failed(error);
+            state.route = Route::Atlas;
+        }
+        Action::AtlasLoading(title) => {
+            state.atlas_revision = state.atlas_revision.wrapping_add(1);
+            state.atlas = crate::atlas::View::Loading(title);
+            state.route = Route::Atlas;
+        }
+        Action::AtlasLoaded(result) => {
+            if matches!(state.atlas, crate::atlas::View::Loading(_)) {
+                state.atlas = match result {
+                    Ok(graph) => {
+                        crate::atlas::View::Open(Box::new(crate::atlas::Explore::new(graph)))
+                    }
+                    Err(error) => crate::atlas::View::Failed(error),
+                };
+            }
+        }
+        Action::Explore(intent) => {
+            if let crate::atlas::View::Open(view) = &mut state.atlas {
+                view.apply(intent);
+            }
+        }
+        Action::CloseAtlas => {
+            if state.route == Route::Atlas {
+                state.atlas = crate::atlas::View::Closed;
+                state.route = if state.docs.is_empty() {
+                    Route::Home
+                } else {
+                    Route::Workspace
+                };
+            }
         }
         Action::EngineBusy(what) => match what {
             Busy::Opening => {
@@ -1960,6 +2030,7 @@ pub fn apply(state: &mut State, action: Action) {
             state.route = Route::Home;
         }
         Action::PromptDiscardQuery(destination) => {
+            state.atlas = crate::atlas::View::Closed;
             state.about_open = false;
             state.query_discard = Some(destination);
             state.open_or_focus(Doc::Query);

@@ -57,6 +57,7 @@ tempfile = "3"
 
 rusqlite = { workspace = true, features = ["hooks"] }
 serde = { workspace = true }
+serde_json = { workspace = true }
 
 # Decodes the window icon into raw RGBA at build time.
 [build-dependencies]

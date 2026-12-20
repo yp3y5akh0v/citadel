@@ -145,6 +145,13 @@ pub fn home(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
             Glyph::Import,
             Action::BeginImport,
         ),
+        (
+            "atlas",
+            "Open Atlas from JSON",
+            "G",
+            Glyph::Atlas,
+            Action::ChooseAtlas,
+        ),
     ] {
         let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, row_h));
         let response = ui.interact(
@@ -179,7 +186,10 @@ pub fn home(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
         if response.clicked() && !busy {
             out.push(action);
         }
-        if id == "demo" {
+        if id == "atlas" {
+            response
+                .on_hover_text("Explore an Atlas graph or declaration readback on this computer.");
+        } else if id == "demo" {
             response.on_hover_text(
                 "Try a working copy with sample data. Changes reset when you close it.",
             );

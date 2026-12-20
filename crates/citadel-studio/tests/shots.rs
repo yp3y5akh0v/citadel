@@ -4541,3 +4541,113 @@ fn rails_survive_greyscale() {
         }
     }
 }
+
+fn example_atlas() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Inner products.json");
+    std::fs::write(&file, include_bytes!("../examples/atlas.json")).unwrap();
+    (dir, file)
+}
+
+#[test]
+fn atlas_screen() {
+    use citadel_studio::atlas::{Intent, View};
+    use egui::Id;
+    let (_dir, file) = example_atlas();
+    let mut d = Driver::picking(move |ask| {
+        assert_eq!(ask, Ask::Atlas);
+        Some(file.clone())
+    });
+    d.apply(Action::ToggleTheme);
+    d.click_id(Id::new(("home_row", "atlas")))
+        .until("Atlas", |s| matches!(s.atlas, View::Open(_)))
+        .settle();
+    let View::Open(view) = &d.state().atlas else {
+        panic!()
+    };
+    let id = view.current;
+    let graph = view.graph.clone();
+    let index = |name: &str| {
+        graph
+            .nodes
+            .iter()
+            .position(|n| n.short_name() == name)
+            .unwrap()
+    };
+    assert_eq!(id, index("Cauchy–Schwarz"));
+    d.shot("61-atlas");
+    assert_eq!(
+        d.click_for_copy(Id::new(("btn", "Copy signature"))),
+        graph.nodes[id].detail
+    );
+    d.click_id(Id::new(("btn", "atlas-pin")));
+    d.click_id(Id::new(("atlas-node", false, index("Bilinearity"))));
+    d.click_id(Id::new(("atlas-node", false, index("Linearity"))));
+    d.shot("62-atlas-path");
+    assert_eq!(
+        d.click_for_copy(Id::new(("btn", "Copy path"))),
+        "Analysis.Cauchy–Schwarz → Algebra.Bilinearity → Algebra.Linearity"
+    );
+    d.click_id(Id::new(("btn", "Back")));
+    d.click_id(Id::new(("btn", "Forward")));
+    d.apply(Action::Explore(Intent::Focus(index("Correlation bound"))));
+    assert_eq!(
+        d.click_for_copy(Id::new(("btn", "Copy path"))),
+        "Analysis.Cauchy–Schwarz ← Statistics.Correlation bound"
+    );
+    d.click_id(Id::new(("btn", "atlas-pin")));
+    d.click_id(Id::new(("btn", "atlas-out")));
+    let View::Open(view) = &d.state().atlas else {
+        panic!()
+    };
+    assert_eq!(view.matches, [id]);
+    d.click_id(Id::new(("atlas-result", id)));
+    let search = Id::new(("atlas-search", d.state().atlas_revision));
+    d.click_id(search).type_text("positive def");
+    let View::Open(view) = &d.state().atlas else {
+        panic!()
+    };
+    assert_eq!(view.matches, [index("Positive definiteness")]);
+    d.key(egui::Key::Enter);
+    let View::Open(view) = &d.state().atlas else {
+        panic!()
+    };
+    assert_eq!(view.current, index("Positive definiteness"));
+    d.key(egui::Key::Escape);
+    assert_eq!(d.state().route, Route::Home);
+    assert!(matches!(d.state().atlas, View::Closed));
+}
+
+#[test]
+fn atlas_over_a_vault_preserves_the_sql_draft() {
+    use citadel_studio::atlas::View;
+    let (_dir, file) = example_atlas();
+    let mut d = Driver::picking(move |_| Some(file.clone()));
+    let draft = "select 42 as my_answer";
+    d.open_demo()
+        .apply(Action::OpenDoc(Doc::Query))
+        .apply(Action::EditQuery(draft.to_owned()));
+    d.apply(Action::ChooseAtlas)
+        .until("read graph", |s| matches!(s.atlas, View::Open(_)));
+    d.click_id(egui::Id::new(("btn", "Close Atlas")));
+    assert_eq!(d.state().route, Route::Workspace);
+    assert_eq!(d.state().active_doc(), Some(&Doc::Query));
+    assert!(d.state().query_dirty);
+    assert_eq!(d.state().query, draft);
+}
+
+#[test]
+fn atlas_handles_dismissed_dialogs_and_invalid_files() {
+    use citadel_studio::atlas::View;
+    let mut cancelled = Driver::picking(|_| None);
+    cancelled.apply(Action::ChooseAtlas);
+    assert_eq!(cancelled.state().route, Route::Home);
+    let (_dir, file) = example_atlas();
+    std::fs::write(&file, b"{}").unwrap();
+    let mut d = Driver::picking(move |_| Some(file.clone()));
+    d.apply(Action::ChooseAtlas)
+        .until("invalid graph", |s| matches!(s.atlas, View::Failed(_)));
+    d.apply(Action::CloseAtlas);
+    d.apply(Action::AtlasLoaded(Err("obsolete".into())));
+    assert!(matches!(d.state().atlas, View::Closed));
+}
