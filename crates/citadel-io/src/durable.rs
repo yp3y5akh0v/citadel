@@ -295,7 +295,11 @@ fn write_synced(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// creation/rename (no-op on non-Unix, where directory handles can't be
 /// fsynced and the platforms persist directory metadata themselves).
 pub fn fsync_directory(file_path: &Path) -> std::io::Result<()> {
-    let dir = file_path.parent().unwrap_or(Path::new("."));
+    // A bare file name has an empty parent, which cannot be opened for sync.
+    let dir = file_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
 
     #[cfg(unix)]
     {

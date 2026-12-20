@@ -191,6 +191,21 @@ fn fsync_directory_succeeds_for_new_file() {
     fsync_directory(&path).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn fsync_directory_accepts_a_bare_file_name() {
+    fsync_directory(Path::new("vault.cdl")).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn fsync_directory_reports_a_missing_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing/vault.cdl");
+    let error = fsync_directory(&path).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+}
+
 #[test]
 fn atomic_write_empty_data() {
     let dir = tempfile::tempdir().unwrap();
