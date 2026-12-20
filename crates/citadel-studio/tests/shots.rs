@@ -704,6 +704,25 @@ fn the_integrity_check_is_asked_for_and_reports_what_it_found() {
         other => panic!("the check did not finish: {other:?}"),
     }
     d.shot("38-security-checked");
+    let expected = d
+        .state()
+        .vault()
+        .facts
+        .stats
+        .merkle_root
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert_eq!(
+        d.click_for_copy(egui::Id::new(("btn", "copy-root"))),
+        expected
+    );
+    d.apply(Action::ToggleTheme);
+    d.shot("74-security-light");
+    d.click_id(egui::Id::new(("btn", "review-memories")));
+    assert_eq!(d.state().grid_tab, GridTab::Attestation);
+    assert_eq!(d.state().visible_region().unwrap().name(), "episodic");
+    assert!(matches!(d.state().integrity, IntegrityState::Checked(_)));
 }
 
 /// Explain renders the returned plan.
@@ -1105,6 +1124,18 @@ fn changing_the_passphrase_changes_which_secret_opens_the_vault() {
         "the button did not open the form"
     );
 
+    d.shot("75-passphrase");
+    d.apply(Action::SetSecret(
+        SecretField::RotateCurrent,
+        "transient secret".to_owned().into(),
+    ))
+    .apply(Action::ToggleReveal(SecretField::RotateCurrent))
+    .apply(Action::OpenDoc(Doc::Query))
+    .apply(Action::OpenDoc(Doc::Security));
+    assert!(d.state().rotate.form().is_none() && d.state().revealed.is_none());
+    d.apply(Action::BeginRotate).key(egui::Key::Escape);
+    assert!(d.state().rotate.form().is_none());
+    d.click_id(egui::Id::new(("btn", "Change passphrase")));
     for (field, value) in [
         (SecretField::RotateCurrent, spec.passphrase.as_str()),
         (SecretField::RotateNext, "the-second-passphrase"),
@@ -2009,6 +2040,17 @@ fn forget_issues_a_receipt() {
     // The deleted row leaves the visible window.
     assert!(s.visible_atoms().unwrap().iter().all(|a| a.id != doomed));
     assert_eq!(s.visible_region().unwrap().facts.total, Some(before - 1));
+    let keys = &s.vault().facts.keys;
+    assert_eq!(keys.region.unwrap().tombstoned, 0);
+    assert_eq!(keys.atom.unwrap().tombstoned, 1);
+    d.apply(Action::OpenDoc(Doc::Security));
+    use egui_kittest::kittest::Queryable;
+    assert!(d
+        .harness
+        .query_by_label_contains("1 memory key slot is marked erased")
+        .is_some());
+    let receipt = d.click_for_copy(egui::Id::new(("btn", "copy-receipt-0")));
+    assert!(receipt.contains("1 memory") && receipt.contains("Readback confirmed"));
 }
 
 #[test]

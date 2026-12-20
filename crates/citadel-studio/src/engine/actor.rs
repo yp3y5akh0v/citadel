@@ -141,7 +141,7 @@ fn serve(session: &mut Option<Session>, command: Command, token: &citadel::Cance
         Command::Verify { region, ids } => {
             let verdicts = match session.as_mut() {
                 Some(session) => super::memory::verify(session, &region, &ids),
-                None => Err(no_vault("verify visible rows")),
+                None => Err(no_vault("check visible memories")),
             };
             Reply::Verified {
                 region,

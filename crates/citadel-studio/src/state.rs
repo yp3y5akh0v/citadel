@@ -1580,8 +1580,8 @@ impl State {
             Some("Wait for the passphrase change to finish")
         } else {
             match self.maintenance {
-                Maintenance::Verifying => Some("Wait for visible-row verification to finish"),
-                Maintenance::Forgetting => Some("Wait for atom erasure to finish"),
+                Maintenance::Verifying => Some("Wait for the memory check to finish"),
+                Maintenance::Forgetting => Some("Wait for memory erasure to finish"),
                 Maintenance::Idle => None,
             }
         }
@@ -1654,19 +1654,19 @@ impl State {
             return Some(reason);
         }
         if self.grid_tab == GridTab::Structure {
-            return Some("Structure shows no rows to verify");
+            return Some("Open Data or Integrity to check memories");
         }
         let Some(region) = self.visible_region() else {
-            return Some("Open a memory region to verify rows");
+            return Some("Open a memory region to check its contents");
         };
         if region.facts.plaintext {
-            return Some("Plaintext rows have no per-atom proof to verify");
+            return Some("Plaintext memories have no authentication code");
         }
         if self
             .visible_atom_ids()
             .is_none_or(|(_, ids)| ids.is_empty())
         {
-            return Some("No rows are visible to verify");
+            return Some("No memories are visible to check");
         }
         None
     }
@@ -1724,7 +1724,15 @@ impl State {
     }
 
     /// The reported viewport and point index belong to the document that painted them.
+    fn dismiss_rotation(&mut self) {
+        if self.rotate.form().is_some() {
+            self.revealed = None;
+            self.rotate = RotateState::Closed;
+        }
+    }
+
     fn reset_document_view(&mut self) {
+        self.dismiss_rotation();
         self.find = None;
         self.grid_tab = GridTab::Data;
         self.table_structure = false;
@@ -1796,10 +1804,12 @@ pub fn apply(state: &mut State, action: Action) {
             );
         }
         Action::AtlasFailedToStart(error) => {
+            state.dismiss_rotation();
             state.atlas = crate::atlas::View::Failed(error);
             state.route = Route::Atlas;
         }
         Action::AtlasLoading(title) => {
+            state.dismiss_rotation();
             state.atlas_revision = state.atlas_revision.wrapping_add(1);
             state.atlas = crate::atlas::View::Loading(title);
             state.route = Route::Atlas;
@@ -2035,14 +2045,16 @@ pub fn apply(state: &mut State, action: Action) {
             }
         }
         Action::BeginRotate => {
-            if state.vault.as_ref().is_some_and(|vault| !vault.is_demo) {
+            if state.vault.as_ref().is_some_and(|vault| !vault.is_demo)
+                && state.foreground_blocker().is_none()
+                && state.rotate.form().is_none()
+            {
+                state.pane_scroll = 0.;
+                state.revealed = None;
                 state.rotate = RotateState::Open(Box::default());
             }
         }
-        Action::CancelRotate => {
-            state.revealed = None;
-            state.rotate = RotateState::Closed;
-        }
+        Action::CancelRotate => state.dismiss_rotation(),
         Action::PassphraseChanged(mutation) => {
             let crate::engine::Mutation { outcome, refreshed } = *mutation;
             let changed = outcome.is_ok()
@@ -2164,6 +2176,7 @@ pub fn apply(state: &mut State, action: Action) {
             state.new_vault.path = Some(path);
         }
         Action::BeginImport => {
+            state.dismiss_rotation();
             state.route = Route::Import;
             state.source = Source::default();
             state.import_progress = ImportProgress::Idle;

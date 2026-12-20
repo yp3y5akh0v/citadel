@@ -824,6 +824,13 @@ impl Studio {
                 return;
             }
 
+            if i.key_pressed(Key::Escape)
+                && !ime_event_this_frame
+                && self.state.rotate.form().is_some()
+            {
+                out.push(Action::CancelRotate);
+                return;
+            }
             if chord(Key::F) && self.state.visible_region().is_some() {
                 out.push(Action::Find(state::find::Intent::Open));
                 return;
