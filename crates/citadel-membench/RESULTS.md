@@ -1,11 +1,14 @@
-# citadel-mem benchmarks
+# Historical memory benchmarks
 
-Historical results and an evaluation harness for citadel-mem on two long-term
-memory benchmarks: LoCoMo and LongMemEval_S (full-haystack). These scores describe
-the recorded configurations below; neither benchmark has been rerun for Citadel 2.3.
-The reported configurations used encrypted regions. The harness uses SHA-256-pinned
-datasets and writes local reports recording the reader and judge models, prompts,
-per-question audit, and limitations.
+| Benchmark | Recorded score | Scope |
+| --- | ---: | --- |
+| LoCoMo | 87.2% ± 0.3% | Three runs of 1,540 scored questions |
+| LongMemEval-S | 86.2% | 500 questions, full haystack |
+
+The scores apply to the encrypted configurations recorded below. The
+[model runtime comparison](#model-engine-speed-citadel-30-and-270) measures
+execution time separately. See the [runner](README.md) and
+[LongMemEval runbook](RUNBOOK.md) for current commands.
 
 ## Full 10-conversation LoCoMo (encrypted, reader and judge `gpt-4o-mini`)
 
