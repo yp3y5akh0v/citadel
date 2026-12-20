@@ -1,30 +1,36 @@
 # citadeldb-crewai
 
-[CrewAI](https://github.com/crewAIInc/crewAI) memory backed by [Citadel](https://citadeldb.dev).
-Encrypted at rest, embedded in your process, and deletes that destroy the record's key, not
-just its row.
+[CrewAI](https://github.com/crewAIInc/crewAI) memory for `Crew` and `Memory`
+using [Citadel](https://citadeldb.dev) encrypted storage.
 
-```
+## Install
+
+```sh
 pip install citadeldb-crewai
 ```
 
-Requires `citadeldb>=3.0,<4` and `crewai>=1.14.7,<2`.
+Requires Python 3.10 or later, `citadeldb>=3.0,<4` and `crewai>=1.14.7,<2`. Set
+`CITADEL_KEY` to the vault passphrase before running the examples.
 
-Provide a cancellation-aware embedder for the same model CrewAI uses. The
-[Python semantic-embedder example](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings) shows
-the required protocol. In the examples below, `my_embeddings` is your application
-module exporting that configured `embedder`; it is not part of this package.
+## Crew setup
 
-Route CrewAI's default memory backend through Citadel at startup:
+Use the same embedding model as CrewAI. Supply `my_embeddings.embedder` from your
+application using the
+[Python embedder protocol](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
+Call `use_citadel` before constructing crews that use the default backend.
 
 ```python
+import os
+
 from citadeldb_crewai import use_citadel
 from my_embeddings import embedder
 
-use_citadel("crew_memory.cdl", key="your-passphrase", embedder=embedder)
+key = os.environ["CITADEL_KEY"]
+
+use_citadel("crew_memory.cdl", key=key, embedder=embedder)
 ```
 
-Enable memory on the crew:
+Enable memory on the crew.
 
 ```python
 from crewai import Crew
@@ -35,15 +41,14 @@ crew = Crew(agents=[...], tasks=[...], memory=True)
 `use_citadel` handles CrewAI's default storage, `storage="lancedb"`, and
 `storage="citadel"`. Other backend names and LanceDB paths are left unchanged.
 
-To route one crew instead of the whole process, hand the backend over directly and skip the
-startup call:
+To configure one crew, pass the backend directly and skip `use_citadel`.
 
 ```python
 from crewai import Crew
 from crewai.memory.unified_memory import Memory
 from citadeldb_crewai import CitadelBackend
 
-backend = CitadelBackend("crew_memory.cdl", key="your-passphrase", embedder=embedder)
+backend = CitadelBackend("crew_memory.cdl", key=key, embedder=embedder)
 crew = Crew(agents=[...], tasks=[...], memory=Memory(storage=backend))
 ```
 
@@ -53,7 +58,7 @@ crew = Crew(agents=[...], tasks=[...], memory=Memory(storage=backend))
 from citadeldb_crewai import CitadelBackend
 from crewai.memory.storage.backend import MemoryRecord
 
-backend = CitadelBackend("crew_memory.cdl", key="your-passphrase", embedder=embedder)
+backend = CitadelBackend("crew_memory.cdl", key=key, embedder=embedder)
 
 backend.save(
     [
@@ -74,11 +79,10 @@ for record, score in hits:
     print(f"{score:.3f}  {record.content}")
 ```
 
-## Deletes destroy the key
+## Erasure
 
-Every record is sealed under its own key. Deleting destroys that key, so the bytes on disk
-stay unreadable. A backup taken before the delete carries its own copy of the wrapped key
-and is out of scope.
+Deleting a record destroys its key in the live vault. Earlier backups, snapshots
+with keys and exported plaintext remain outside that operation.
 
 ```python
 from datetime import datetime, timedelta, timezone
@@ -96,29 +100,29 @@ backend.reset("/users/alice")  # a whole subtree
 ## Importance
 
 `MemoryRecord.importance` is retained in the record. Backend `search` returns
-vector similarity; CrewAI applies its composite
-scoring, including importance, after the storage call.
+vector similarity. CrewAI applies its composite scoring, including importance,
+after the storage call.
 
-## Notes
+## Storage and embeddings
 
-CrewAI embeds queries itself and hands the backend a vector, so `search` runs vector recall
-plus the scope, category, and metadata predicates the protocol defines.
+CrewAI embeds queries itself and hands the backend a vector, so `search` runs
+vector recall plus the scope, category, and metadata predicates the protocol
+defines.
 
-Citadel is embedded and one process owns the file. A path already open on this thread,
-under the same passphrase, is shared, so this can sit on the same database as another
-Citadel adapter; construct them on the same thread.
+One process owns the database file. Create adapters on the same thread with the
+same path and passphrase to share it. Give different adapters separate regions.
 
 Supplied vectors are stored as-is. Records without a vector are embedded by the
 configured model. An update without a supplied vector preserves the stored vector
 when the text is unchanged.
 
 The embedder must expose `dim`, `metric`, and `model_id`, plus
-`embed_with_cancel(list[str], cancel_token) -> list[list[float]]`; asymmetric models may
-also provide `embed_queries_with_cancel`. Accept `None` as the token; otherwise poll
-`cancel_token.check()` between bounded batches. Pass the same model to CrewAI and Citadel so supplied
-and generated vectors share one space.
-A cosine metric is required. Regions persist the model identity and dimension;
-switching models requires re-embedding or a new region.
+`embed_with_cancel(list[str], cancel_token) -> list[list[float]]`. Asymmetric
+models may also provide `embed_queries_with_cancel`. Accept `None` as the token.
+Otherwise poll `cancel_token.check()` between bounded batches. Pass the same model
+to CrewAI and Citadel so supplied and generated vectors share one space. A cosine
+metric is required. Regions persist the model identity and dimension. Switching
+models requires re-embedding or a new region.
 
 ## License
 

@@ -1,15 +1,20 @@
 # citadeldb-haystack
 
-A [Haystack](https://github.com/deepset-ai/haystack) `DocumentStore` backed by
-[Citadel](https://citadeldb.dev). Encrypted at rest, embedded in your process, and deletes
-that destroy the key, not just the row.
+[Haystack](https://github.com/deepset-ai/haystack) implementation of
+`DocumentStore` backed by [Citadel](https://citadeldb.dev) encrypted storage.
 
-```
+## Install
+
+```sh
 pip install citadeldb-haystack sentence-transformers
 ```
 
-Requires `citadeldb>=3.0,<4` and `haystack-ai>=2.9,<4`. Set `CITADEL_KEY` before
-running the example. The embedding model downloads on first use and runs locally.
+Requires Python 3.10 or later, `citadeldb>=3.0,<4` and `haystack-ai>=2.9,<4`.
+
+## Document store
+
+Set `CITADEL_KEY` to the vault passphrase. The embedding model downloads on first
+use and runs locally.
 
 ```python
 from haystack import Document
@@ -34,44 +39,33 @@ store.filter_documents({"field": "meta.chapter", "operator": "==", "value": "int
 
 `dim` defaults to 768 and must match your embedding model.
 `embedding_similarity_function` is `"cosine"` or `"dot_product"` and is persisted
-with the store. It defaults to Haystack's `"dot_product"`; choose `"cosine"`
-explicitly when that is what produced the supplied vectors.
-Embedders exposing `model_id`, `model`, or `model_name` record that identity automatically,
-in that order. For a custom component without any of those attributes, pass a stable
-`model_id=` explicitly; Citadel refuses to guess from the Python class name.
+with the store. It defaults to Haystack's `"dot_product"`. Choose `"cosine"`
+explicitly when that is what produced the supplied vectors. Embedders exposing
+`model_id`, `model`, or `model_name` record that identity automatically, in that
+order. For a custom component without any of those attributes, pass a stable
+`model_id=` explicitly. Citadel refuses to guess from the Python class name.
 
 ## Pipeline serialization
 
-Use a Haystack environment-variable `Secret` for pipeline serialization. Literal
-passphrases cannot be serialized:
+`Secret.from_env_var` serializes the variable name so a saved pipeline can load
+the key from its environment. A literal passphrase cannot be serialized.
 
 ```python
-CitadelDocumentStore(
-    "literal.cdl", "literal-passphrase", embedder=embedder, dim=768
-).to_dict()
-# ValueError: Cannot serialize token-based secret.
-
-CitadelDocumentStore(
-    "corpus.cdl", Secret.from_env_var("CITADEL_KEY"), embedder=embedder, dim=768,
-    embedding_similarity_function="cosine",
-).to_dict()
-# {... "key": {"type": "env_var", "env_vars": ["CITADEL_KEY"], ...}}
+settings = store.to_dict()
 ```
 
-Use `Secret.from_env_var` for any store that goes into a saved pipeline.
+## Erasure
 
-## Deletes destroy the key
-
-Every document is sealed under its own key. Deleting destroys that key and removes the
-row. Pre-erasure backups or snapshots containing keys, and exported plaintext, are outside
-that erasure.
+Every document is sealed under its own key. Deleting destroys that key and removes
+the row. Pre-erasure backups or snapshots containing keys, and exported plaintext,
+are outside that erasure.
 
 ```python
 store.delete_documents(["d1"])
 store.delete_all()  # returns the number erased
 ```
 
-`DuplicatePolicy.NONE` is treated as `FAIL`: duplicate ids are rejected.
+`DuplicatePolicy.NONE` maps to `FAIL` and rejects duplicate IDs.
 
 ## Retrieval
 
@@ -88,22 +82,21 @@ store.embedding_retrieval(
 )
 ```
 
-Filters use Haystack's evaluator.
-Top-level `AND` string equalities, including nested paths such as `meta.person.name`,
-are passed to Citadel as payload filters. Other predicates filter ranked candidates; the
-search window expands until `top_k` matches survive or the region is exhausted.
+Filters use Haystack's evaluator. Top-level `AND` string equalities, including
+nested paths such as `meta.person.name`, are passed to Citadel as payload filters.
+Other predicates filter ranked candidates. The search window expands until `top_k`
+matches survive or the region is exhausted.
 
-## Notes
+## Storage and embeddings
 
-The store requires a Haystack text embedder. Documents that arrive without a vector are
-embedded with it, while vectors already supplied by the pipeline are stored as-is. Pass the
-same model to the pipeline and store so both paths remain in one vector space. The store warms
-the embedder lazily before its first model call and includes its configuration in pipeline
-serialization.
+The store requires a Haystack text embedder. Documents that arrive without a
+vector are embedded with it, while vectors already supplied by the pipeline are
+stored as-is. Pass the same model to the pipeline and store so both paths remain
+in one vector space. The store warms the embedder lazily before its first model
+call and includes its configuration in pipeline serialization.
 
-Citadel is embedded and one process owns the file. A path already open on this thread,
-under the same passphrase, is shared, so this can sit on the same database as another
-Citadel adapter; construct them on the same thread.
+One process owns the database file. Create adapters on the same thread with the
+same path and passphrase to share it. Give different adapters separate regions.
 
 ## License
 

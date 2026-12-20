@@ -1,27 +1,37 @@
 # citadeldb-google-adk
 
-A [Google ADK](https://github.com/google/adk-python) `BaseMemoryService` backed by
-[Citadel](https://citadeldb.dev). Encrypted at rest, embedded in your process, and deletes
-that destroy the key, not just the row.
+[Google ADK](https://github.com/google/adk-python) implementation of
+`BaseMemoryService` backed by [Citadel](https://citadeldb.dev) encrypted storage.
 
-```
+## Install
+
+```sh
 pip install citadeldb-google-adk
 ```
 
-Requires `citadeldb>=3.0,<4` and `google-adk>=2.0,<3`.
+Requires Python 3.10 or later, `citadeldb>=3.0,<4` and `google-adk>=2.0,<3`. Set
+`CITADEL_KEY` to the vault passphrase before running the examples. Run the `await`
+calls in an async function or notebook.
+
+## Memory service
 
 The semantic example uses local e5-large and needs the
 [KodamaEmbed model files](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed).
-Any other embedder works through the [embedder protocol](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
+Custom models must implement the
+[embedder protocol](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
 
 ```python
+import os
+
 import citadeldb
 from google.adk.runners import Runner
 from citadeldb_google_adk import CitadelMemoryService
 
+key = os.environ["CITADEL_KEY"]
+
 memory = CitadelMemoryService(
     "adk_memory.cdl",
-    key="your-passphrase",
+    key=key,
     embedder=citadeldb.KodamaEmbedder("/path/to/e5-large", preset="e5-large"),
 )
 
@@ -35,7 +45,7 @@ runner = Runner(
 
 ## Search
 
-Search combines vector similarity, keyword rank, recency, and importance:
+Search combines vector similarity, keyword rank, recency, and importance.
 
 ```python
 await memory.add_session_to_memory(session)  # a Session your Runner already ran
@@ -46,11 +56,10 @@ result = await memory.search_memory(
 print(result)
 ```
 
-## Deletes destroy the key
+## Erasure
 
-Every event is sealed under its own key. Erasing destroys those keys, so the bytes on disk
-stay unreadable. A backup taken before the delete carries its own copy of the wrapped key
-and is out of scope.
+Deleting a event destroys its key in the live vault. Earlier backups, snapshots
+with keys and exported plaintext remain outside that operation.
 
 ```python
 memory.forget_user("my_app", "alice")  # returns the number erased
@@ -59,7 +68,7 @@ memory.forget_session("my_app", "alice", "s-42")
 
 ## Direct writes
 
-`add_memory` writes memories without a session:
+`add_memory` writes memories without a session.
 
 ```python
 from google.adk.memory.memory_entry import MemoryEntry
@@ -69,22 +78,22 @@ entry = MemoryEntry(content=types.Content(parts=[types.Part(text="prefers dark m
 await memory.add_memory(app_name="my_app", user_id="alice", memories=[entry])
 ```
 
-`add_events_to_memory` stores text-bearing events without requiring a whole session.
-An event with an existing id replaces that event; anonymous events are always appended.
+`add_events_to_memory` stores text-bearing events without requiring a whole
+session. An event with an existing id replaces that event. Anonymous events are
+always appended.
 
-## Notes
+## Storage and embeddings
 
 `add_session_to_memory` replaces the session's stored text-bearing events.
 `add_events_to_memory` adds new ids and replaces existing ids.
 
-Citadel is embedded and one process owns the file. A path already open on this thread,
-under the same passphrase, is shared, so this can sit on the same database as another
-Citadel adapter; construct them on the same thread.
+One process owns the database file. Create adapters on the same thread with the
+same path and passphrase to share it. Give different adapters separate regions.
 
-`embedder=` is required. A bring-your-own object exposes `dim`,
-`metric`, `model_id`, and `embed_with_cancel(texts, cancel_token)`; asymmetric models
-may also provide `embed_queries_with_cancel`. Accept `None` as the cancellation token; otherwise poll
-`cancel_token.check()` between bounded batches.
+`embedder=` is required. A custom embedder exposes `dim`, `metric`, `model_id`,
+and `embed_with_cancel(texts, cancel_token)`. Asymmetric models may also provide
+`embed_queries_with_cancel`. Accept `None` as the cancellation token. Otherwise
+poll `cancel_token.check()` between bounded batches.
 
 ## License
 

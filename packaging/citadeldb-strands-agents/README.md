@@ -1,27 +1,38 @@
 # citadeldb-strands-agents
 
-A [Strands Agents](https://strandsagents.com/) session manager backed by
-[Citadel](https://citadeldb.dev). Encrypted at rest and embedded in your process.
+[Strands Agents](https://strandsagents.com/) session manager and repository backed
+by [Citadel](https://citadeldb.dev) encrypted storage.
 
-```
+## Install
+
+```sh
 pip install citadeldb-strands-agents
 ```
 
-Requires `citadeldb>=3.0,<4` and `strands-agents>=1.15,<2`.
+Requires Python 3.10 or later, `citadeldb>=3.0,<4` and `strands-agents>=1.15,<2`.
+Set `CITADEL_KEY` to the vault passphrase before running the examples.
 
-The manager reads sessions by key; it has no semantic-recall method. This example
-uses local e5-large and needs the [KodamaEmbed model files](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed).
-Any other embedder works through the [embedder protocol](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
+## Session manager
+
+The manager reads sessions by key. It has no semantic-recall method. This example
+uses local e5-large and needs the
+[KodamaEmbed model files](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#local-embedding-with-kodamaembed).
+Custom models must implement the
+[embedder protocol](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
 
 ```python
+import os
+
 import citadeldb
 from strands import Agent
 from citadeldb_strands_agents import CitadelSessionManager
 
+key = os.environ["CITADEL_KEY"]
+
 sessions = CitadelSessionManager(
     "user-123",
     "sessions.cdl",
-    key="your-passphrase",
+    key=key,
     embedder=citadeldb.KodamaEmbedder("/path/to/e5-large", preset="e5-large"),
 )
 agent = Agent(session_manager=sessions)
@@ -31,11 +42,11 @@ Implements `SessionRepository` and inherits `RepositorySessionManager`.
 
 ## Redaction
 
-For a valid `redact_message`, the adapter destroys the original record's key
-and stores the redaction as the replacement message. Ordinary updates store the
+For a valid `redact_message`, the adapter destroys the original record's key and
+stores the redaction as the replacement message. Ordinary updates store the
 supplied message.
 
-Redactions must include `role` and `content`; `{}` is not a valid message.
+Redactions must include `role` and `content`. `{}` is not a valid message.
 
 ## Erasure
 
@@ -43,23 +54,21 @@ Redactions must include `role` and `content`; `{}` is not a valid message.
 sessions.forget_session("user-123")  # returns the number of records erased
 ```
 
-Strands has no delete in its repository protocol. This destroys the session, its agents
-and every message key.
-Pre-erasure backups or snapshots containing keys, and exported plaintext, are outside
-that erasure.
+Strands has no delete in its repository protocol. This destroys the session, its
+agents and every message key. Pre-erasure backups or snapshots containing keys,
+and exported plaintext, are outside that erasure.
 
-## Notes
+## Storage and embeddings
 
-Messages are ordered by their conversation index rather than write time, so editing an
-earlier turn does not move it to the end of the history.
+Messages keep their conversation index when edited, so an earlier turn
+stays in its original position.
 
-Citadel is embedded and one process owns the file. A path already open on this thread,
-under the same passphrase, is shared, so many sessions and other Citadel adapters can share
-one database; construct them on the same thread.
+One process owns the database file. Create adapters on the same thread with the
+same path and passphrase to share it. Give different adapters separate regions.
 
 `embedder=` is required. Custom embedders expose `dim`, `metric`, `model_id`, and
-`embed_with_cancel(texts, cancel_token)`. Accept `None` as the token; otherwise poll
-`cancel_token.check()` between bounded batches.
+`embed_with_cancel(texts, cancel_token)`. Accept `None` as the token. Otherwise
+poll `cancel_token.check()` between bounded batches.
 
 ## License
 

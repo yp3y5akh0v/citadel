@@ -1,19 +1,17 @@
-# Packages
-
-Python framework adapters, the MCP server, and desktop installers for Citadel.
-
-Every adapter requires `citadeldb>=3.0,<4`. Framework-specific version
-requirements are listed in each package's README and manifest.
+# Citadel packages
 
 ## Agent framework adapters
 
-Each implements a framework storage interface and stores records in encrypted regions.
-Deletes destroy the selected records' keys; pre-erasure backups, snapshots, and exported
-plaintext remain outside that erasure. Text-query adapters use hybrid recall; vector-store
-adapters rank on the embeddings supplied by their framework.
+All adapters require Python 3.10 or later and `citadeldb>=3.0,<4`. Each
+package guide lists its framework dependencies and examples. Text queries
+use hybrid recall where supported. Vector stores use embeddings from the
+configured framework.
+
+Deleting a record destroys its key in the live encrypted region. Copies
+of keys in backups or snapshots and exported plaintext are unaffected.
 
 | Framework | Package | Implements | Source |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | [LangGraph](https://github.com/langchain-ai/langgraph) | [`citadeldb-langgraph`](https://pypi.org/project/citadeldb-langgraph/) | `langgraph.store.base.BaseStore` | [`citadeldb-langgraph/`](citadeldb-langgraph) |
 | [CrewAI](https://github.com/crewAIInc/crewAI) | [`citadeldb-crewai`](https://pypi.org/project/citadeldb-crewai/) | `crewai.memory.storage.backend.StorageBackend` | [`citadeldb-crewai/`](citadeldb-crewai) |
 | [OpenAI Agents SDK](https://github.com/openai/openai-agents-python) | [`citadeldb-openai-agents`](https://pypi.org/project/citadeldb-openai-agents/) | `agents.memory.session.Session` | [`citadeldb-openai-agents/`](citadeldb-openai-agents) |
@@ -24,51 +22,25 @@ adapters rank on the embeddings supplied by their framework.
 | [Microsoft Agent Framework](https://github.com/microsoft/agent-framework) | [`citadeldb-ms-agent-framework`](https://pypi.org/project/citadeldb-ms-agent-framework/) | `agent_framework.HistoryProvider`, `agent_framework.ContextProvider` | [`citadeldb-ms-agent-framework/`](citadeldb-ms-agent-framework) |
 | [Strands Agents](https://github.com/strands-agents/harness-sdk) | [`citadeldb-strands-agents`](https://pypi.org/project/citadeldb-strands-agents/) | `strands.session.SessionRepository` | [`citadeldb-strands-agents/`](citadeldb-strands-agents) |
 
-Each package's README contains setup, supported operations, and limitations.
+## MCP server
 
-## Server
-
-| Package | What it is | Source |
-|---|---|---|
-| [`citadeldb-mcp`](https://pypi.org/project/citadeldb-mcp/) | MCP server, registered as `dev.citadeldb/mcp` | [`../crates/citadel-mcp`](../crates/citadel-mcp) |
-
-## Desktop installers
-
-Citadel Studio is packaged for Linux, macOS, and Windows.
-[Download Citadel Studio](https://citadeldb.dev/download/#studio) for the current release.
-
-| Platform | Installer | Architecture |
-|---|---|---|
-| Linux | `.AppImage` | x86_64 |
-| macOS | `.dmg` | Apple Silicon or Intel |
-| Windows | `.msi` | x86_64 |
-
-The macOS app is ad-hoc signed, not Developer ID signed or notarized; the DMG is unsigned.
-Gatekeeper may require **Open Anyway** in **System Settings > Privacy & Security**.
-The Windows installer and executable are unsigned; SmartScreen may warn or block
-installation. Organization security policies may also prevent installation.
-
-The release workflow produces `.sha256` checksum files and GitHub build-provenance attestations.
-These do not replace OS publisher signing or suppress its warnings. Verify provenance with:
-
-```console
-gh attestation verify <installer> --repo yp3y5akh0v/citadel
-```
-
-Installers include the project licence and applicable third-party notices.
-See [third-party licences](licenses/THIRD_PARTY_LICENSES.html).
+[`citadeldb-mcp`](https://pypi.org/project/citadeldb-mcp/) is registered as
+`dev.citadeldb/mcp`. See [client setup](../llms-install.md) and the
+[tool reference](../crates/citadel-mcp/README.md#tools).
 
 ## Sharing one database
 
 Adapters constructed on the same thread can share one encrypted database through
-`citadeldb.connect`. Use the same passphrase and distinct region names:
+`citadeldb.connect`. Set `CITADEL_KEY` to the shared passphrase. Use a separate region for each adapter.
 
 ```python
+import os
+
 import citadeldb
 from citadeldb_langgraph import CitadelStore
 from citadeldb_openai_agents import CitadelSession
 
-PATH, KEY = "agent.cdl", "your-passphrase"
+PATH, KEY = "agent.cdl", os.environ["CITADEL_KEY"]
 EMB = citadeldb.KodamaEmbedder("/path/to/e5-large", preset="e5-large")
 
 store = CitadelStore(PATH, key=KEY, embedder=EMB)
@@ -82,19 +54,45 @@ Any other embedder works through the [embedder protocol](../python/README.md#sem
 Use the same model identity and encoding settings each time a region is reopened.
 
 The default regions above are `store` and `sessions`. Regions belong to one adapter
-family; record schemas are not interchangeable. Closing one handle leaves other
+family. Record schemas are not interchangeable. Closing one handle leaves other
 holders usable. The file lock is released after the last handle and engine are dropped.
 
-Connection-sharing rules:
+### Connection sharing
 
 | Second open | Result |
-|---|---|
-| Same thread, same terms | another handle onto it |
+| --- | --- |
+| Same thread, same terms | Another handle to the same database |
 | Wrong passphrase | `EncryptionError`, as on a first open |
 | Different `region_keys`, any `options`, or `create=True` | `ProgrammingError` |
 | Another thread, while a handle is still open | `ProgrammingError` |
-| Another thread, once every handle has closed | it takes the file over |
+| Another thread, once every handle has closed | The new thread can open the file |
 | Another OS process | `OperationalError` |
 
 Connections belong to their opening thread. The shared `Memory` engine can be passed
 to worker threads.
+
+## Desktop installers
+
+Citadel Studio is packaged for Linux, macOS, and Windows.
+[Download Citadel Studio](https://citadeldb.dev/download/#studio) for the current release.
+
+| Platform | Installer | Architecture |
+| --- | --- | --- |
+| Linux | `.AppImage` | x86_64 |
+| macOS | `.dmg` | Apple Silicon or Intel |
+| Windows | `.msi` | x86_64 |
+
+The macOS app has an ad hoc signature and lacks Developer ID signing and notarization. The DMG is unsigned.
+Gatekeeper may require **Open Anyway** in **System Settings > Privacy & Security**.
+The Windows installer and executable are unsigned. SmartScreen may warn or block
+installation. Organization security policies may also prevent installation.
+
+The release workflow produces `.sha256` checksum files and GitHub build-provenance attestations.
+These do not replace OS publisher signing or suppress its warnings. Replace the sample filename with the downloaded installer.
+
+```sh
+gh attestation verify installer.msi --repo yp3y5akh0v/citadel
+```
+
+Installers include the project license and applicable third-party notices.
+See [third-party licenses](licenses/THIRD_PARTY_LICENSES.html).
