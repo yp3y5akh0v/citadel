@@ -31,6 +31,8 @@ struct Uniforms {
     viewport: vec4<f32>,
     // Inset projection origin and size. The outer canvas catches splats at normalized edges.
     plot: vec4<f32>,
+    // Inclusive source coordinates from the counter and hit-test camera.
+    bounds: vec4<f32>,
     // Centre, zoom, density curve.
     camera: vec4<f32>,
     // Point count, bin grid width and height, splat radius.
@@ -58,7 +60,11 @@ fn bin_points(@builtin(global_invocation_id) gid: vec3<u32>) {
     if i >= u.grid.x {
         return;
     }
-    let at = to_pixels(points[i].pos) - origin();
+    let pos = points[i].pos;
+    if any(pos < u.bounds.xy) || any(pos > u.bounds.zw) {
+        return;
+    }
+    let at = to_pixels(pos) - origin();
     // Culled here rather than on the way in, so zooming costs less, not more.
     if at.x < 0.0 || at.y < 0.0 || at.x >= extent().x || at.y >= extent().y {
         return;

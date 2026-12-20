@@ -120,8 +120,9 @@ fn paint_cpu(painter: &Painter, canvas: Rect, plot: Rect, state: &State, points:
     for evidence in CPU_EVIDENCE_ORDER {
         let colour = params::ink(evidence, &state.palette).gamma_multiply(0.765);
         for point in points.iter().filter(|point| point.evidence == evidence) {
-            let position = state.camera.to_screen(plot, egui::vec2(point.x, point.y));
-            if canvas.contains(position) {
+            let xy = egui::vec2(point.x, point.y);
+            if state.camera.contains(xy) {
+                let position = state.camera.to_screen(plot, xy);
                 painter.circle_filled(position, radius, colour);
             }
         }

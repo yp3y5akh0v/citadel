@@ -882,6 +882,18 @@ impl Camera {
     pub const MIN_ZOOM: f32 = 1.0;
     pub const MAX_ZOOM: f32 = 64.0;
 
+    /// Inclusive projection-space limits. The raster margin is for the glyphs of
+    /// points on these edges, never for a second, larger selection.
+    pub(crate) fn bounds(self) -> (egui::Vec2, egui::Vec2) {
+        let half = egui::Vec2::splat(0.5 / self.zoom);
+        (self.centre - half, self.centre + half)
+    }
+
+    pub(crate) fn contains(self, p: egui::Vec2) -> bool {
+        let (lo, hi) = self.bounds();
+        p.x >= lo.x && p.y >= lo.y && p.x <= hi.x && p.y <= hi.y
+    }
+
     pub fn to_screen(&self, rect: egui::Rect, p: egui::Vec2) -> egui::Pos2 {
         let span = rect.size() * self.zoom;
         rect.center() + (p - self.centre) * span

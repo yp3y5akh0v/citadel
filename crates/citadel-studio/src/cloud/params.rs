@@ -74,6 +74,7 @@ pub struct Uniforms {
     viewport: [f32; 4],
     /// Projection origin and size, inset far enough that edge splats remain visible.
     plot: [f32; 4],
+    bounds: [f32; 4],
     /// Centre, zoom, density curve.
     camera: [f32; 4],
     /// Point count, bin grid width and height, packed display flags.
@@ -114,8 +115,10 @@ impl Uniforms {
                 f32::from(c.a()) / 255.0,
             ];
         }
+        let (lo, hi) = camera.bounds();
         Self {
             colours,
+            bounds: [lo.x, lo.y, hi.x, hi.y],
             viewport: [origin[0], origin[1], size[0], size[1]],
             plot,
             camera: [camera.centre.x, camera.centre.y, camera.zoom, DENSITY],
@@ -198,7 +201,7 @@ mod tests {
     /// Pins the host block size to the shader layout.
     #[test]
     fn the_uniform_block_needs_no_padding() {
-        assert_eq!(std::mem::size_of::<Uniforms>(), 160);
+        assert_eq!(std::mem::size_of::<Uniforms>(), 176);
         assert_eq!(std::mem::size_of::<Uniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<GpuPoint>(), 16);
     }

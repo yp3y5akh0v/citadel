@@ -4975,6 +4975,67 @@ fn a_failed_check_hides_the_payload_in_both_grids_copy_and_find() {
 }
 
 #[test]
+fn the_vector_canvas_hides_offscreen_centres_but_keeps_both_extrema() {
+    use citadel_studio::model::{Projected, VectorColumn};
+    use citadel_studio::state::Camera;
+    let mut d = workspace(|s| {
+        citadel_studio::state::apply(
+            s,
+            Action::OpenDoc(Doc::Vector("documents.embedding".into())),
+        )
+    });
+    let plot = d.rect_of(egui::Id::new("vector_canvas")).shrink(7.);
+    let camera = Camera {
+        zoom: 2.,
+        ..Default::default()
+    };
+    for backend in [d.state().vector_renderer, Default::default()] {
+        let outside = camera
+            .to_projection(plot, plot.left_center() - egui::vec2(5., 0.))
+            .x;
+        d.with_state(|s| {
+            s.vector_renderer = backend;
+            s.camera = camera;
+            let points = vec![
+                Projected {
+                    x: outside,
+                    y: 0.5,
+                    evidence: Evidence::Tampered,
+                },
+                Projected {
+                    x: 0.25,
+                    y: 0.5,
+                    evidence: Evidence::Verified,
+                },
+                Projected {
+                    x: 0.75,
+                    y: 0.5,
+                    evidence: Evidence::Verified,
+                },
+            ];
+            s.vault.as_mut().unwrap().vectors[0] =
+                VectorColumn::new("documents", "embedding", 2, 3, points);
+        });
+        let image = d.harness.render().unwrap();
+        let at = |x: f32| image.get_pixel(x.floor() as u32, plot.center().y.floor() as u32);
+        let off = at(plot.left() - 5.);
+        assert!(
+            i16::from(off[0]) - i16::from(off[1]) < 25,
+            "outside centre rendered {off:?} on {backend:?}"
+        );
+        for x in [plot.left(), plot.right()] {
+            let edge = at(x);
+            assert!(
+                i16::from(edge[1]) - i16::from(edge[0]) > 25,
+                "lost boundary {edge:?} on {backend:?}"
+            );
+        }
+        d.click(plot.left() - 5., plot.center().y);
+        assert_ne!(d.state().selected_point, Some(0));
+    }
+}
+
+#[test]
 fn overlapping_samples_respect_evidence_on_both_renderers_and_refresh_in_place() {
     use citadel_studio::model::{Projected, VectorColumn};
     let mut d = workspace(|s| {

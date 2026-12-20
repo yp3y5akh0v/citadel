@@ -50,13 +50,10 @@ pub(super) fn pane(ui: &mut Ui, rect: Rect, state: &State, compact: bool, out: &
     camera_controls(ui, plot, state, c, out);
     let foot = Rect::from_min_max(canvas.left_bottom(), rect.max);
     w::hairline_top(ui.painter(), foot, p.hairline_quiet);
-    let half = Vec2::splat(0.5 / state.camera.zoom);
-    let upper = state.camera.centre + half;
-    let shown = c.index.count(
-        &c.points,
-        state.camera.centre - half,
-        vec2(upper.x.next_up(), upper.y.next_up()),
-    );
+    let (lower, upper) = state.camera.bounds();
+    let shown = c
+        .index
+        .count(&c.points, lower, vec2(upper.x.next_up(), upper.y.next_up()));
     let total = w::thousands(c.points.len() as u64);
     let summary = if c.sampled() {
         format!(
@@ -371,7 +368,7 @@ const PICK_RADIUS: f32 = 7.0;
 fn marker(painter: &Painter, plot: Rect, state: &State, point: &crate::model::Projected) {
     let p = &state.palette;
     let at = state.camera.to_screen(plot, egui::vec2(point.x, point.y));
-    if !plot.contains(at) {
+    if !state.camera.contains(vec2(point.x, point.y)) {
         return;
     }
     painter.circle_stroke(at, 13.0, egui::Stroke::new(1.4, p.accent));
@@ -395,7 +392,7 @@ fn nearest(
         let point = column.points[i];
         let screen = camera.to_screen(plot, egui::vec2(point.x, point.y));
         let d = screen.distance_sq(at);
-        if plot.contains(screen)
+        if camera.contains(vec2(point.x, point.y))
             && d <= PICK_RADIUS * PICK_RADIUS
             && best.is_none_or(|(j, b)| d < b || (d == b && i < j))
         {
