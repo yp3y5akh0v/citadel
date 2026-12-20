@@ -42,7 +42,7 @@
   {% else %}
   {% set preview = get_url(path="social-preview.png", cachebust=true) %}
   {% set preview_size = get_image_metadata(path="static/social-preview.png") %}
-  {% set preview_alt = "Citadel — The local-first data ecosystem." %}
+  {% set preview_alt = "Citadel — The local-first data ecosystem" %}
   <link rel="canonical" href="{{ current_url | default(value=home) | safe }}">
   <meta property="og:type" content="{% if page %}article{% else %}website{% endif %}">
   <meta property="og:site_name" content="Citadel">
