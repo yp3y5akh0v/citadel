@@ -1252,42 +1252,17 @@ fn exec_compiled_range_update(
 ) -> Result<ExecutionResult> {
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
-    let range_bounds_i64: Option<Vec<(BinOp, i64)>> = if fast.single_int_pk {
-        range_conds
-            .iter()
-            .map(|(op, value)| match value {
-                Value::Integer(value) => Some((*op, *value)),
-                _ => None,
-            })
-            .collect()
-    } else {
-        None
-    };
     let range = KeyRange::new(&[], range_conds);
     bufs.patched.clear();
 
-    let count = wtx.table_update_range::<_, SqlError>(
+    let count = wtx.table_update_key_range::<_, SqlError>(
         schema.name.as_bytes(),
         &range.first,
+        range.end.as_deref(),
         |key, value| {
-            // An INTEGER key is decoded for the patch, so its bounds are compared as numbers
-            // and the row costs no comparison of key bytes.
-            if let Some(ref bounds) = range_bounds_i64 {
-                let pk = decode_pk_integer(key)?;
-                for &(op, bound) in bounds {
-                    match op {
-                        BinOp::Lt if pk >= bound => return Ok(None),
-                        BinOp::LtEq if pk > bound => return Ok(None),
-                        BinOp::Gt if pk <= bound => return Ok(Some(false)),
-                        BinOp::GtEq if pk < bound => return Ok(Some(false)),
-                        _ => {}
-                    }
-                }
-                bufs.partial_row[fast.pk_idx_cache[0]] = Value::Integer(pk);
+            if fast.single_int_pk {
+                bufs.partial_row[fast.pk_idx_cache[0]] = Value::Integer(decode_pk_integer(key)?);
             } else {
-                if !range.reaches(key) {
-                    return Ok(None);
-                }
                 let pk_vals = decode_composite_key(key, fast.num_pk_cols)?;
                 for (i, &pi) in fast.pk_idx_cache.iter().enumerate() {
                     bufs.partial_row[pi] = pk_vals[i].clone();
@@ -2066,13 +2041,11 @@ fn try_fast_update_in_txn(
         let mut materializer = UpdateRowMaterializer::default();
         let mut expanded_rows = Vec::new();
 
-        let count = wtx.table_update_range::<_, SqlError>(
+        let count = wtx.table_update_key_range::<_, SqlError>(
             lower_name.as_bytes(),
             &range.first,
+            range.end.as_deref(),
             |key, value| {
-                if !range.reaches(key) {
-                    return Ok(None);
-                }
                 if single_int_pk {
                     partial_row[pk_idx_cache[0]] = Value::Integer(decode_pk_integer(key)?);
                 } else {

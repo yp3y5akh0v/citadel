@@ -22,6 +22,39 @@ fn seed_inline_rows() -> TxnManager {
 }
 
 #[test]
+fn an_exclusive_update_end_precedes_copying_the_leaf_and_charging_the_value() {
+    let manager = create_test_manager();
+    let mut seed = manager.begin_write().unwrap();
+    seed.create_table(TABLE).unwrap();
+    for (k, size) in [(b"a", 8), (b"b", 8), (b"c", 12_000), (b"d", 8)] {
+        seed.table_insert(TABLE, k, &vec![0; size]).unwrap();
+    }
+    seed.commit().unwrap();
+
+    for (end, rows) in [(b"a", 0), (b"b", 1), (b"c", 2)] {
+        let mut writer = manager.begin_write().unwrap();
+        let budget = ReadBudget::new(8, rows * 8);
+        writer.set_read_budget(Some(budget.clone()));
+        let before = manager.rows_scanned();
+        let count = writer
+            .table_update_key_range::<_, Error>(TABLE, b"a", Some(end), |_, value| {
+                value.fill(1);
+                Ok(Some(true))
+            })
+            .unwrap();
+        assert_eq!(count, rows as u64);
+        assert_eq!(manager.rows_scanned() - before, count);
+        assert_eq!(budget.remaining(), 0);
+        writer.set_read_budget(None);
+        assert_eq!(writer.table_get(TABLE, end).unwrap().unwrap()[0], 0);
+        writer.commit().unwrap();
+    }
+    let mut read = manager.begin_read();
+    assert_eq!(read.table_get(TABLE, b"b").unwrap(), Some(vec![1; 8]));
+    assert_eq!(read.table_get(TABLE, b"c").unwrap(), Some(vec![0; 12_000]));
+}
+
+#[test]
 fn mixed_leaf_runs_preserve_stop_skip_and_scan_counts() {
     // Stop once on an overflow value and once on an inline value, after
     // crossing several leaves and switching between both storage kinds.

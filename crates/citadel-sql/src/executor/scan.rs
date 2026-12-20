@@ -948,6 +948,7 @@ impl KeyRange {
     }
 
     /// Whether the range goes on to `key`, a key at or after `first`.
+    #[cfg(test)]
     pub(super) fn reaches(&self, key: &[u8]) -> bool {
         self.end.as_deref().is_none_or(|end| key < end)
     }

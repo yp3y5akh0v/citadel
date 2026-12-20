@@ -1738,6 +1738,22 @@ impl<'db> WriteTxn<'db> {
         &mut self,
         table: &[u8],
         start_key: &[u8],
+        f: F,
+    ) -> std::result::Result<u64, E>
+    where
+        F: FnMut(&[u8], &mut [u8]) -> std::result::Result<Option<bool>, E>,
+        E: From<Error>,
+    {
+        self.table_update_key_range(table, start_key, None, f)
+    }
+
+    /// Like [`Self::table_update_range`], with an optional exclusive end.
+    /// Stop before materializing or charging a value at or beyond the end.
+    pub fn table_update_key_range<F, E>(
+        &mut self,
+        table: &[u8],
+        start_key: &[u8],
+        end: Option<&[u8]>,
         mut f: F,
     ) -> std::result::Result<u64, E>
     where
@@ -1788,7 +1804,11 @@ impl<'db> WriteTxn<'db> {
 
                 let val_type = {
                     let page = view.pages.get_page(&leaf_id).unwrap();
-                    citadel_page::leaf_node::read_cell(page, cursor.cell_index()).val_type
+                    let cell = citadel_page::leaf_node::read_cell(page, cursor.cell_index());
+                    if end.is_some_and(|limit| cell.key >= limit) {
+                        return Ok(count);
+                    }
+                    cell.val_type
                 };
                 if val_type == ValueType::Tombstone {
                     scanned.rows += 1;
@@ -1896,7 +1916,11 @@ impl<'db> WriteTxn<'db> {
                 let cells = page.num_cells();
                 while cursor.cell_index() < cells {
                     let ci = cursor.cell_index();
-                    let val_type = citadel_page::leaf_node::read_cell(page, ci).val_type;
+                    let cell = citadel_page::leaf_node::read_cell(page, ci);
+                    if end.is_some_and(|limit| cell.key >= limit) {
+                        return Ok(count);
+                    }
+                    let val_type = cell.val_type;
                     if val_type == ValueType::Overflow {
                         break;
                     }

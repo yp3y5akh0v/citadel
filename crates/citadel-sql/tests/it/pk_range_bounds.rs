@@ -489,11 +489,7 @@ fn a_key_range_write_reaches_the_numbers_under_its_bound_past_a_nan_key() {
 #[test]
 fn primary_key_update_and_delete_seek_tightly_and_preserve_rollback() {
     for prepared in [false, true] {
-        // A delete reads the four rows of its range. An update patches rows as it scans
-        // them, and that scan also reads the row that ends the range.
-        for (operation, expected_scans) in
-            [("UPDATE items SET marker = 1", 5), ("DELETE FROM items", 4)]
-        {
+        for operation in ["UPDATE items SET marker = 1", "DELETE FROM items"] {
             for predicate in [
                 "id >= 0 AND id > 900 AND id <= 904",
                 "id <= 904 AND id > 900 AND id >= 0",
@@ -513,7 +509,7 @@ fn primary_key_update_and_delete_seek_tightly_and_preserve_rollback() {
                 let sql = format!("{operation} WHERE {predicate}");
                 let measurement = db.measure_scans();
                 assert_eq!(execute(&conn, &sql, prepared), 4);
-                assert_eq!(measurement.rows_scanned(), expected_scans, "{sql}");
+                assert_eq!(measurement.rows_scanned(), 4, "{sql}");
                 drop(measurement);
 
                 let mut expected = before.rows.clone();
@@ -548,11 +544,7 @@ fn primary_key_update_and_delete_seek_tightly_and_preserve_rollback() {
                 );
                 let measurement = db.measure_scans();
                 assert_eq!(execute(&conn, &sql, prepared), 4);
-                assert_eq!(
-                    measurement.rows_scanned(),
-                    expected_scans,
-                    "autocommit {sql}"
-                );
+                assert_eq!(measurement.rows_scanned(), 4, "autocommit {sql}");
             }
         }
     }
