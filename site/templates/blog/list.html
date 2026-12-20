@@ -1,18 +1,12 @@
 {% extends "base.html" %}
 
-{% block title %}Blog - {{ config.title }}{% endblock %}
-
 {% block content %}
-<section class="page-wrap">
-    <h1>Blog</h1>
-    <ul class="post-list">
-    {% for page in section.pages %}
-        <li>
-            <a href="{{ page.permalink }}">{{ page.title }}</a>
-            <time>{{ page.date | date(format="%B %-d, %Y") }}</time>
-            {% if page.description %}<p class="post-summary">{{ page.description }}</p>{% endif %}
-        </li>
-    {% endfor %}
-    </ul>
-</section>
+<div class="shell">
+  <header class="page-head">
+    <h1>Citadel blog</h1>
+    <p>Engineering notes and project updates. <a href="{{ get_url(path='rss.xml') }}">Subscribe via RSS</a>.</p>
+  </header>
+  {% set entries = section.pages %}
+  {% include "partials/posts.html" %}
+</div>
 {% endblock %}

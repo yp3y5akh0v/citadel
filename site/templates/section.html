@@ -1,10 +1,10 @@
 {% extends "base.html" %}
 
-{% block title %}{{ section.title | default(value=config.title) }}{% endblock %}
-
 {% block content %}
-<section class="page-wrap">
-    {% if section.title %}<h1>{{ section.title }}</h1>{% endif %}
-    <div class="prose">{{ section.content | safe }}</div>
-</section>
+<div class="shell">
+  <header class="page-head">
+    <h1>{{ section.title | default(value=config.title) }}</h1>
+  </header>
+  <div class="block prose">{{ section.content | safe }}</div>
+</div>
 {% endblock %}

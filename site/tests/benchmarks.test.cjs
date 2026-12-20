@@ -5,7 +5,7 @@ const { test } = require('node:test');
 const vm = require('node:vm');
 
 const SITE = join(__dirname, '..');
-const HOME_SOURCE = readFileSync(join(SITE, 'static/js/home.js'), 'utf8');
+const BENCHMARK_SCRIPT = readFileSync(join(SITE, 'static/js/benchmarks.js'), 'utf8');
 const DATA_TEXT = readFileSync(join(SITE, 'data/sql-benchmarks.json'), 'utf8');
 const DATA = JSON.parse(DATA_TEXT);
 const INVENTORY = {
@@ -36,7 +36,7 @@ const approximately = (actual, expected) =>
 
 function element(fragment = false) {
   return {
-    fragment, children: [], className: '', innerHTML: '',
+    fragment, children: [], innerHTML: '',
     appendChild(child) {
       this.children.push(...(child.fragment ? child.children : [child]));
       return child;
@@ -49,19 +49,15 @@ function render(data = DATA) {
   const document = {
     getElementById: id => id === 'sqlBenchmarks'
       ? (data === null ? null : { textContent: JSON.stringify(data) }) : tables.get(id) || null,
-    querySelectorAll: () => [],
-    querySelector: () => null,
-    createElement: () => element(),
+    createElement: tagName => ({ ...element(), tagName }),
     createDocumentFragment: () => element(true),
   };
-  vm.runInNewContext(HOME_SOURCE, {
-    document,
-    window: { addEventListener() {} },
-    IntersectionObserver: class { observe() {} unobserve() {} },
-  }, { filename: 'home.js', timeout: 1000 });
+  vm.runInNewContext(BENCHMARK_SCRIPT, { document }, { filename: 'benchmarks.js', timeout: 1000 });
   return new Map([...tables].map(([id, table]) => {
     const rows = new Map(table.children.map(row => {
-      assert.equal(row.className, 'row');
+      assert.equal(row.tagName, 'tr');
+      assert.match(row.innerHTML, /<th scope="row"/);
+      assert.equal((row.innerHTML.match(/<td\b/g) || []).length, 4);
       assert.doesNotMatch(row.innerHTML, /NaN|Infinity/);
       const name = row.innerHTML.match(/class="name mono">([^<]+)</);
       assert.ok(name, 'rendered row has a benchmark name');

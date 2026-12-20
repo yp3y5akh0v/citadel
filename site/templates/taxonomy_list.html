@@ -1,14 +1,17 @@
 {% extends "base.html" %}
 
-{% block title %}Tags - {{ config.title }}{% endblock %}
+{% block title %}Blog tags · Citadel{% endblock %}
 
 {% block content %}
-<section class="page-wrap">
-    <h1>Tags</h1>
-    <div class="tags">
+<div class="shell">
+  <header class="page-head">
+    <a href="{{ blog }}">All posts</a>
+    <h1>Blog tags</h1>
+  </header>
+  <nav class="tags block" aria-label="Blog tags">
     {% for term in terms %}
-        <a class="tag" href="{{ term.permalink }}">{{ term.name }} ({{ term.pages | length }})</a>
+      <a class="tag" href="{{ term.permalink }}">{{ term.name }} ({{ term.pages | length }})</a>
     {% endfor %}
-    </div>
-</section>
+  </nav>
+</div>
 {% endblock %}

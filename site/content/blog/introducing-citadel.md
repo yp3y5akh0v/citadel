@@ -1,15 +1,15 @@
 +++
 title = "Introducing Citadel"
 date = 2026-06-07
-description = "An embedded database that encrypts every page, with a built-in memory engine."
+description = "SQL, vector search and agent memory share a local, encrypted storage layer."
 authors = ["Yuriy Peysakhov"]
 
 [taxonomies]
 tags = ["announcement"]
 +++
 
-Citadel is an embedded database for SQL, key-value storage and agent memory.
-It encrypts data pages before writing them to disk.
+Citadel embeds SQL, key-value storage, vector search and agent memory in
+one database. It encrypts data pages before writing them to disk.
 
 ## Why encryption first
 

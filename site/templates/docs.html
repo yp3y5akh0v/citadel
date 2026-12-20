@@ -1,0 +1,80 @@
+{% extends "base.html" %}
+{% import "macros/ui.html" as ui %}
+
+{% block content %}
+<div class="shell">
+  <header class="page-head">
+    <h1>Get started</h1>
+    <p>Run Citadel in your browser, open a local vault or embed the database in your app.</p>
+    <div class="actions">
+      <a class="btn" href="{{ demo }}#sql">{{ ui::icon(name="terminal") }}Try playground</a>
+      <a class="btn light" href="{{ download }}">Download Citadel</a>
+    </div>
+  </header>
+  <div class="manual">
+    <nav aria-label="Documentation">
+      <a href="#cli">SQL shell</a>
+      <a href="#sql">SQL and vectors</a>
+      <a href="#python">Python</a>
+      <a href="#memory">AI memory</a>
+      <a href="#rust">Rust</a>
+      <a href="#webassembly">WebAssembly</a>
+      <a href="#reference">API guides</a>
+    </nav>
+    <article class="prose">
+      <h2 id="cli">Open a local vault</h2>
+      <p>Use a <a href="{{ download }}#archives">prebuilt CLI</a> or install the SQL shell with Rust {{ config.extra.msrv }} or later.</p>
+      {{ ui::command(code="cargo install --locked citadeldb-cli") }}
+      <p>Choose a new file and enter a passphrase when prompted.</p>
+      {{ ui::command(code="citadel --create guides.cdl") }}
+      <p>To reopen the database, use <code>citadel guides.cdl</code>. Keep the companion <code>.citadel-keys</code> file with the vault. For a graphical interface, <a href="{{ download }}#studio">open it in Citadel Studio</a>.</p>
+
+      <h2 id="sql">Query rows and vectors</h2>
+      <p>Paste this into a fresh SQL shell. The <a href="{{ demo }}#sql">browser playground</a> already has these rows. The three-dimensional vectors are small examples you can inspect by hand.</p>
+      {{ ui::source(file="guides.sql") }}
+      <h3>Filter by topic</h3>
+      {{ ui::source(file="topics.sql") }}
+      <p>The two search guides come back in alphabetical order.</p>
+      <h3>Find similar vectors</h3>
+      <p>The <code>&lt;=&gt;</code> operator measures cosine distance. The smallest value is the closest match.</p>
+      {{ ui::source(file="vector.sql") }}
+      <p>“Rank by similarity” comes first, followed by “Find an exact phrase”. <a href="{{ demo }}#vector">Try changing the query vector</a>.</p>
+
+      <h2 id="python">Connect from Python</h2>
+      <p>Close the SQL shell and install the Python package with Python 3.10 or later. Set <code>CITADEL_KEY</code> to the passphrase in your environment before running the example.</p>
+      {{ ui::command(code="pip install citadeldb") }}
+      {{ ui::source(file="connect.py") }}
+      <p>This query expects the table created in the SQL shell above. If you skipped it, create the table before running the query.</p>
+
+      <h2 id="memory">Remember a team decision</h2>
+      <p>Continue in the same Python session. Download the local embedding model once. This call prints its snapshot directory.</p>
+      {{ ui::command(code='citadeldb.mcp.pull("e5-large")') }}
+      <p>Enter the printed directory when prompted.</p>
+      {{ ui::source(file="region.py") }}
+      <p>Store a fact, then ask about it in different words.</p>
+      {{ ui::source(file="memory.py") }}
+      <p>On the next run, use <code>mem.attach_existing_region("project", embedder)</code> in place of region creation. Keep the same model and settings. <a href="{{ github }}/tree/HEAD/python#memory">Read the memory guide</a>.</p>
+
+      <h2 id="rust">Embed Citadel in Rust</h2>
+      {{ ui::command(code="cargo add citadeldb citadeldb-sql") }}
+      <p>Close other connections to the vault and open it from your application. For a new vault, use a new path, replace <code>open()</code> with <code>create()</code> and <a href="#sql">create the guides table</a> before querying it.</p>
+      {{ ui::source(file="main.rs") }}
+
+      <h2 id="webassembly">Run in a browser</h2>
+      {{ ui::command(code="npm install @citadeldb/wasm") }}
+      <p>The WebAssembly package stores data in memory for the lifetime of the instance. Supply the passphrase from your app.</p>
+      {{ ui::source(file="browser.js") }}
+      <h2 id="reference">API guides</h2>
+      <ul>
+        <li><a href="{{ github }}/tree/HEAD/crates/citadel-sql">SQL reference</a> and <a href="{{ github }}/tree/HEAD/crates/citadel-vector">vector operators</a></li>
+        <li><a href="{{ github }}#sql-and-key-value">Rust SQL and key-value APIs</a></li>
+        <li><a href="{{ github }}/tree/HEAD/python">Python API</a> and <a href="{{ integrations }}">agent integrations</a></li>
+        <li><a href="{{ github }}#c--c">C and C++</a></li>
+        <li><a href="{{ github }}/tree/HEAD/crates/citadel-wasm">WebAssembly and Node.js</a></li>
+        <li><a href="{{ github }}/tree/HEAD/crates/citadel-studio">Studio desktop guide</a></li>
+        <li><a href="{{ github }}/tree/HEAD/crates/citadel-mcp">MCP server</a></li>
+      </ul>
+    </article>
+  </div>
+</div>
+{% endblock %}

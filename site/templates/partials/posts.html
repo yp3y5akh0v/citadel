@@ -1,0 +1,11 @@
+<ul class="post-list">
+  {% for entry in entries %}
+  <li>
+    <time datetime="{{ entry.date }}">{{ entry.date | date(format="%B %-d, %Y") }}</time>
+    <div>
+      <h2><a href="{{ entry.permalink }}">{{ entry.title }}</a></h2>
+      {% if entry.description %}<p>{{ entry.description }}</p>{% endif %}
+    </div>
+  </li>
+  {% endfor %}
+</ul>

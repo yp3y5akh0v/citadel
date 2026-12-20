@@ -1,0 +1,20 @@
+[[features]]
+key = "sql"
+title = "SQL database"
+description = "Query tables with SQL. Store JSON, search full text and read key-value pairs in the same vault."
+crate = "sql"
+file = "topics.sql"
+
+[[features]]
+key = "vector"
+title = "Vector search"
+description = "Rank embeddings by distance alongside SQL filters. Add a PRISM index for approximate search."
+crate = "vector"
+file = "vector.sql"
+
+[[features]]
+key = "memory"
+title = "AI memory"
+description = "Store facts and their relationships. Recall them by meaning and keyword, even after the agent restarts."
+crate = "mem"
+file = "memory.py"

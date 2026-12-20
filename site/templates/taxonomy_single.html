@@ -1,17 +1,12 @@
 {% extends "base.html" %}
 
-{% block title %}{{ term.name }} - {{ config.title }}{% endblock %}
-
 {% block content %}
-<section class="page-wrap">
-    <h1>Tagged: {{ term.name }}</h1>
-    <ul class="post-list">
-    {% for page in term.pages %}
-        <li>
-            <a href="{{ page.permalink }}">{{ page.title }}</a>
-            <time>{{ page.date | date(format="%B %-d, %Y") }}</time>
-        </li>
-    {% endfor %}
-    </ul>
-</section>
+<div class="shell">
+  <header class="page-head">
+    <a href="{{ get_url(path='tags', trailing_slash=true) }}">All tags</a>
+    <h1>{{ term.name }}</h1>
+  </header>
+  {% set entries = term.pages %}
+  {% include "partials/posts.html" %}
+</div>
 {% endblock %}

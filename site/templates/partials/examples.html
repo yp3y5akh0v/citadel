@@ -1,0 +1,38 @@
+{% import "macros/ui.html" as ui %}
+{% set examples = load_data(path="data/examples/features.toml") %}
+<section class="shell workspace block" id="features" aria-labelledby="examples-heading">
+  <div class="sec-head">
+    <h2 id="examples-heading">Inside the ecosystem</h2>
+    <p>Store a guide, find a related entry, or remember a team decision across sessions.</p>
+  </div>
+  <div class="examples" id="quickstart">
+    <nav class="choices" aria-label="Code examples">
+      {% for item in examples.features %}
+        <a href="#{{ item.key }}">
+          {{ ui::icon(name=item.key, size=25) }}
+          <div><h3>{{ item.title }}</h3><p>{{ item.description }}</p></div>
+        </a>
+      {% endfor %}
+    </nav>
+    <div class="examples-code">
+      {% for item in examples.features %}
+        <div id="{{ item.key }}" class="example">
+          <p class="example-description">{{ item.description }}</p>
+          <div class="sample">
+            {{ ui::source(file=item.file) }}
+            <div class="sample-info">
+              <a href="{{ github }}/tree/HEAD/crates/citadel-{{ item.crate }}">
+                citadeldb-{{ item.crate }} {{ ui::icon(name="external", size=14) }}
+              </a>
+              {% if item.key == "memory" %}
+                <a href="{{ docs }}#memory">Python setup {{ ui::icon(name="arrow", size=16) }}</a>
+              {% else %}
+                <a href="{{ demo }}#{{ item.key }}">Run in playground {{ ui::icon(name="arrow", size=16) }}</a>
+              {% endif %}
+            </div>
+          </div>
+        </div>
+      {% endfor %}
+    </div>
+  </div>
+</section>

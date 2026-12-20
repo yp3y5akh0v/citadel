@@ -185,7 +185,10 @@ for (const [tag, studio] of [['v2.1.0', false], ['v2.2.0', true]]) {
       writeManifest(f.manifest(), join(directory, 'data'));
       execFileSync('zola', ['--root', directory, 'build'], { encoding: 'utf8', timeout: 30_000 });
       const homepage = readFileSync(join(directory, 'public/index.html'), 'utf8');
-      const benchmarkScripts = [...homepage.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)]
+      assert.ok(homepage.includes('/benchmarks/'));
+      assert.ok(!homepage.includes('sqlBenchmarks'));
+      const benchmarks = readFileSync(join(directory, 'public/benchmarks/index.html'), 'utf8');
+      const benchmarkScripts = [...benchmarks.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)]
         .filter(match => /\bid=(?:"sqlBenchmarks"|sqlBenchmarks)(?=\s|$)/.test(match[1]));
       assert.equal(benchmarkScripts.length, 1);
       assert.match(benchmarkScripts[0][1], /\btype=(?:"application\/json"|application\/json)(?=\s|$)/);
@@ -230,7 +233,8 @@ for (const [tag, studio] of [['v2.1.0', false], ['v2.2.0', true]]) {
 }
 
 test('download link styles preserve the button foreground', () => {
-  const css = readFileSync(join(__dirname, '..', 'static/css/style.css'), 'utf8');
+  const css = ['style.css', 'content.css']
+    .map(name => readFileSync(join(__dirname, '..', 'static/css', name), 'utf8')).join('\n');
   assert.match(css, /\.btn\s*\{[^}]*color:\s*var\(--accent-ink\)/s);
   assert.match(css, /\.binding p a:not\(\.btn\)/);
   assert.match(css, /\.binding \.download-actions\s*\{[^}]*gap:\s*12px/s);

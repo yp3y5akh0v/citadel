@@ -1,0 +1,28 @@
+{% import "macros/ui.html" as ui %}
+<header class="mast">
+  <div class="shell mast-inner">
+    {{ ui::brand() }}
+    <button class="menu" type="button" aria-label="Menu" aria-controls="nav" aria-expanded="false" hidden>
+      <span></span><span></span>
+    </button>
+    <nav id="nav" aria-label="Main">
+      <details class="flyout">
+        <summary>Ecosystem {{ ui::icon(name="down", size=14) }}</summary>
+        <div class="flyout-body">
+          <a href="{{ home | safe }}#sql">{{ ui::icon(name="sql") }}SQL database</a>
+          <a href="{{ home | safe }}#vector">{{ ui::icon(name="vector") }}Vector search</a>
+          <a href="{{ home | safe }}#memory">{{ ui::icon(name="memory") }}AI memory</a>
+          <a href="{{ home | safe }}#studio">{{ ui::icon(name="studio") }}Citadel Studio</a>
+          <a href="{{ home | safe }}#sync">{{ ui::icon(name="sync") }}Peer sync</a>
+          <a href="{{ home | safe }}#security">{{ ui::icon(name="lock") }}Security</a>
+        </div>
+      </details>
+      <a href="{{ docs }}"{% if current_path == "/docs/" %} aria-current="page"{% endif %}>Docs</a>
+      <a href="{{ integrations }}"{% if current_path == "/integrations/" %} aria-current="page"{% endif %}>Integrations</a>
+      <a href="{{ benchmarks }}"{% if current_path == "/benchmarks/" %} aria-current="page"{% endif %}>Benchmarks</a>
+      <a href="{{ demo }}"{% if current_path == "/demo/" %} aria-current="page"{% endif %}>Playground</a>
+      <a class="repo" href="{{ github }}">{{ ui::platform(name="github", size=19) }}GitHub {{ ui::icon(name="external", size=13) }}</a>
+    </nav>
+    <a class="btn sm mast-action" href="{{ download }}"{% if current_path == "/download/" %} aria-current="page"{% endif %}>{{ ui::icon(name="download", size=16) }}Download</a>
+  </div>
+</header>

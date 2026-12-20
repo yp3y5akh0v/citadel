@@ -1,0 +1,42 @@
+{% import "macros/ui.html" as ui %}
+<footer class="foot">
+  <div class="shell">
+    <div class="foot-grid">
+      <div>
+        {{ ui::brand() }}
+        <p>Local-first data tools, built in Rust.</p>
+        <a class="version" href="{{ release.url }}">citadeldb / {{ release.tag }} {{ ui::icon(name="external", size=13) }}</a>
+      </div>
+      <div>
+        <h2>Products</h2>
+        <a href="{{ home | safe }}#sql">SQL database</a>
+        <a href="{{ home | safe }}#vector">Vector search</a>
+        <a href="{{ home | safe }}#memory">AI memory</a>
+        <a href="{{ download }}#studio">Citadel Studio</a>
+      </div>
+      <div>
+        <h2>Developers</h2>
+        <a href="{{ docs }}">Documentation</a>
+        <a href="{{ demo }}">Playground</a>
+        <a href="{{ integrations }}">Integrations</a>
+        <a href="{{ benchmarks }}">Benchmarks</a>
+        <a href="{{ download }}">Download</a>
+      </div>
+      <div>
+        <h2>Project</h2>
+        <a href="{{ about }}">About</a>
+        <a href="{{ blog }}">Blog</a>
+        <a href="{{ github }}">GitHub</a>
+        <a href="{{ github }}/blob/HEAD/SECURITY.md">Security policy</a>
+        <a href="{{ get_url(path='rss.xml') }}">RSS feed</a>
+      </div>
+    </div>
+    <div class="foot-bottom">
+      <span>© {{ now() | date(format="%Y") }} Citadel</span>
+      <a href="{{ github }}#license">Apache 2.0</a>
+      <a href="https://crates.io/crates/citadeldb">crates.io</a>
+      <a href="https://pypi.org/project/citadeldb/">PyPI</a>
+      <a href="https://www.npmjs.com/package/@citadeldb/wasm">npm</a>
+    </div>
+  </div>
+</footer>

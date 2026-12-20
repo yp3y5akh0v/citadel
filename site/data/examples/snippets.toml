@@ -1,0 +1,95 @@
+[[queries]]
+key = "point"
+label = "Point lookup"
+sql = '''
+SELECT id, name, age
+FROM users
+WHERE id = 50000;
+'''
+
+[[queries]]
+key = "window"
+label = "Window functions"
+sql = '''
+SELECT
+  id, name, age,
+  ROW_NUMBER() OVER (ORDER BY id) AS rn,
+  SUM(age) OVER (ORDER BY id ROWS 50 PRECEDING) AS rolling
+FROM users
+ORDER BY id;
+'''
+
+[[queries]]
+key = "cte"
+label = "Recursive CTE"
+sql = '''
+WITH RECURSIVE seq(x) AS (
+  SELECT 1
+  UNION ALL
+  SELECT x + 1 FROM seq WHERE x < 100
+)
+SELECT SUM(x) AS total FROM seq;
+'''
+
+[[queries]]
+key = "dates"
+label = "Dates by month"
+sql = '''
+SELECT DATE_TRUNC('month', ts) AS month,
+       COUNT(*) AS n
+FROM events
+GROUP BY 1
+ORDER BY 1;
+'''
+
+[[queries]]
+key = "groupby"
+label = "Grouped counts"
+sql = '''
+SELECT kind, COUNT(*) AS n
+FROM events
+GROUP BY kind
+ORDER BY n DESC, kind;
+'''
+
+[[queries]]
+key = "correlated"
+label = "Correlated subquery"
+sql = '''
+SELECT COUNT(*) AS matched
+FROM users u
+WHERE EXISTS (
+  SELECT 1 FROM ref_table r WHERE r.val = u.age
+);
+'''
+
+[[queries]]
+key = "json"
+label = "JSON fields"
+sql = '''
+SELECT id, title,
+       data->>'stars' AS stars,
+       data->'tags'   AS tags
+FROM docs
+ORDER BY id;
+'''
+
+[[queries]]
+key = "upsert"
+label = "Upsert and return"
+sql = '''
+INSERT INTO users (id, name, age)
+VALUES (50000, 'alice', 43)
+ON CONFLICT (id) DO UPDATE SET age = excluded.age
+RETURNING id, name, age;
+'''
+
+[[queries]]
+key = "explain"
+label = "Query plan"
+sql = '''
+EXPLAIN
+SELECT id, name
+FROM users
+WHERE id = 50000;
+'''

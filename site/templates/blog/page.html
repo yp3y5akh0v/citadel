@@ -1,21 +1,18 @@
 {% extends "base.html" %}
 
-{% block title %}{{ page.title }} - {{ config.title }}{% endblock %}
-{% block description %}{{ page.description | default(value=config.description) }}{% endblock %}
-
 {% block content %}
-<article class="page-wrap post">
-    <header class="post-head">
-        <a class="post-back" href="{{ get_url(path='@/blog/_index.md') }}">&larr; Blog</a>
-        {% if page.taxonomies.tags %}
-        <div class="post-kicker">{% for tag in page.taxonomies.tags %}{{ tag }}{% if not loop.last %} / {% endif %}{% endfor %}</div>
-        {% endif %}
-        <h1>{{ page.title }}</h1>
-        <div class="post-meta">
-            <time>{{ page.date | date(format="%B %-d, %Y") }}</time>
-            {% if page.authors %}<span class="sep">/</span><span>{{ page.authors | join(sep=", ") }}</span>{% endif %}
-        </div>
-    </header>
-    <div class="prose">{{ page.content | safe }}</div>
+<article class="page-wrap">
+  <header class="post-head">
+    <a href="{{ blog }}">All posts</a>
+    <h1>{{ page.title }}</h1>
+    <div class="post-meta">
+      <time datetime="{{ page.date }}">{{ page.date | date(format="%B %-d, %Y") }}</time>
+      {% if page.authors %}<span>{{ page.authors | join(sep=", ") }}</span>{% endif %}
+      {% if page.taxonomies.tags %}
+        {% for tag in page.taxonomies.tags %}<a class="tag" href="{{ get_taxonomy_url(kind='tags',name=tag) }}">{{ tag }}</a>{% endfor %}
+      {% endif %}
+    </div>
+  </header>
+  <div class="prose">{{ page.content | safe }}</div>
 </article>
 {% endblock %}

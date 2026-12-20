@@ -1,0 +1,12 @@
+{
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "release-data": "node scripts/release.cjs",
+    "test": "node --test",
+    "check": "zola check --skip-external-links",
+    "build": "zola build",
+    "dev": "zola serve"
+  }
+}

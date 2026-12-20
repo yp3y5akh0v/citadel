@@ -1,0 +1,34 @@
+.benchmarks { padding-block: clamp(42px, 5.5vw, 80px) var(--space); }
+.benchmarks > p { max-width: 70ch; font-size: 17px; }
+.bench-kpis { display: grid; grid-template-columns: repeat(4, 1fr); margin: 36px 0 16px; gap: 24px; }
+.kpi { border-top: 1px solid var(--line); padding-top: 18px; }
+.kpi .val { color: var(--accent); font-size: clamp(28px, 3vw, 42px); letter-spacing: -.05em; font-weight: 560; }
+.kpi em { font-style: normal; }
+.kpi .lab { color: var(--muted); font-size: .95rem; }
+.benchmarks > h2 { margin-block: 65px 24px; font-size: clamp(26px, 3vw, 37px); }
+.bench-note { margin-bottom: 24px; }
+.bench-table { overflow: auto; }
+.bench-table table {
+  min-width: 735px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.bench-table :is(td, th) { padding: 13px 14px; }
+.bench-table tr:hover { background: #eff6f27d; }
+.bench-table th:nth-child(2) { width: 33%; }
+.bench-table :is(td, th):nth-child(n+3) { text-align: right; }
+.bench-table .ratio { color: var(--accent); font-weight: 620; }
+.bench-table .name { font-size: 13px; }
+.bench-table .bar { height: 8px; border-radius: 5px; background: #e6f0eb; }
+.bench-table .bar i { height: 100%; border-radius: 5px; display: block; background: #299663; }
+.relative-neutral, .bench-table .ratio-neutral { color: #8c4d16; }
+.benchmarks .prose { margin-top: 62px; }
+#memory { border-top: 1px solid var(--line); }
+#memory .table-wrap { margin-bottom: 26px; }
+@media (max-width: 760px) {
+  .bench-kpis { grid-template-columns: 1fr 1fr; }
+  .bench-table table { font-size: 13px; min-width: 630px; }
+  .bench-table :is(td, th) { padding: 11px 9px; }
+  .bench-table .name { font-size: 12px; }
+}

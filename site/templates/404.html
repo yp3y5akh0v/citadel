@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="shell">
+  <header class="page-head">
+    <h1>Page not found</h1>
+    <p>Check the address or continue with one of these links.</p>
+    <div class="actions">
+      <a class="btn" href="{{ home | safe }}">Citadel home</a>
+      <a class="btn light" href="{{ docs }}">Documentation</a>
+    </div>
+  </header>
+</div>
+{% endblock %}
