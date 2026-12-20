@@ -1267,8 +1267,10 @@ fn try_index_scan(
     let mut equality_values: Vec<Value> = Vec::new();
     let mut range_conds: Vec<(BinOp, Value)> = Vec::new();
 
-    // Expression-key indexes go through `try_expr_index_scan`, not the column path.
-    if !idx.is_pure_column_index() {
+    // Only a B-tree is keyed by the values of its columns: an inverted index holds what
+    // they contain. Expression-key indexes go through `try_expr_index_scan`, not the
+    // column path.
+    if idx.kind != IndexKind::BTree || !idx.is_pure_column_index() {
         return None;
     }
     let idx_columns = idx.columns_vec();

@@ -81,6 +81,7 @@ mod insert_select;
 mod insert_select_torture;
 mod integration;
 mod interval_joins;
+mod inverted_comparisons;
 mod is_distinct_from;
 mod join_function_sources;
 mod join_reads;
