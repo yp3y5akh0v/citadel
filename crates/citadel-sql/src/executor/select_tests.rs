@@ -324,16 +324,10 @@ mod strategy {
     fn a_limited_select_carries_its_limit() {
         let mut s = empty_select("t");
         s.limit = Some(Expr::Literal(i(10)));
-        assert!(matches!(
-            choose_strategy(&s, &schema()).unwrap(),
-            Strategy::Scan {
-                limit: Some(ScanLimit {
-                    rows: 10,
-                    order: ReadOrder::Forward,
-                    column: None,
-                })
-            }
-        ));
+        let Strategy::Scan { limit } = choose_strategy(&s, &schema()).unwrap() else {
+            panic!("a limited select scans its rows");
+        };
+        assert_eq!(limit, forward(10));
     }
 
     /// ORDER BY plus LIMIT is the top-k shape: the whole table is read but only
@@ -1027,12 +1021,12 @@ mod materialized_row_clone_cancellation {
     }
 }
 
-/// A limit of `rows` rows on a read in key order.
+/// A limit of `rows` rows on a read in the order of the key of `scan_limit_schema`.
 fn forward(rows: usize) -> Option<ScanLimit> {
     Some(ScanLimit {
         rows,
         order: ReadOrder::Forward,
-        column: None,
+        columns: vec![0],
     })
 }
 
@@ -1124,7 +1118,7 @@ fn scan_limit_prediction_leaves_expression_errors_to_execution() {
 }
 
 #[test]
-fn compute_scan_limit_names_the_one_plain_column_a_select_orders_by() {
+fn compute_scan_limit_names_the_plain_columns_a_select_orders_by() {
     use crate::parser::OrderByItem;
     let by = |expr: Expr, descending: bool, nulls_first: Option<bool>| OrderByItem {
         expr,
@@ -1133,27 +1127,27 @@ fn compute_scan_limit_names_the_one_plain_column_a_select_orders_by() {
         descending,
         nulls_first,
     };
-    let x = || Expr::Column("x".into());
+    let (id, x) = (|| Expr::Column("id".into()), || Expr::Column("x".into()));
     let limit_of = |order_by: Vec<OrderByItem>| {
         let mut s = empty_select("t");
         s.limit = Some(Expr::Literal(i(10)));
         s.order_by = order_by;
         compute_scan_limit(&s, &scan_limit_schema())
     };
-    let counted = |order: ReadOrder| {
+    let counted = |order: ReadOrder, columns: &[u16]| {
         Some(ScanLimit {
             rows: 10,
             order,
-            column: Some(1),
+            columns: columns.to_vec(),
         })
     };
     // Keys put NULLs first: where an ascending order wants them and a descending one does
     // not, unless a NULLS clause says otherwise.
     let orders = [
-        (false, None, counted(ReadOrder::Forward)),
-        (false, Some(true), counted(ReadOrder::Forward)),
-        (true, None, counted(ReadOrder::Backward)),
-        (true, Some(false), counted(ReadOrder::Backward)),
+        (false, None, counted(ReadOrder::Forward, &[1])),
+        (false, Some(true), counted(ReadOrder::Forward, &[1])),
+        (true, None, counted(ReadOrder::Backward, &[1])),
+        (true, Some(false), counted(ReadOrder::Backward, &[1])),
         (false, Some(false), None),
         (true, Some(true), None),
     ];
@@ -1165,14 +1159,43 @@ fn compute_scan_limit_names_the_one_plain_column_a_select_orders_by() {
         );
     }
 
-    let sum = Expr::BinaryOp {
+    let sum = || Expr::BinaryOp {
         left: Box::new(x()),
         op: BinOp::Add,
         right: Box::new(Expr::Literal(i(1))),
     };
-    assert_eq!(limit_of(vec![by(sum, false, None)]), None);
-    let twice = vec![by(x(), false, None), by(x(), false, None)];
-    assert_eq!(limit_of(twice), None);
+    assert_eq!(limit_of(vec![by(sum(), false, None)]), None);
+
+    // Several columns count in turn while they all run one way.
+    let lists = [
+        (
+            vec![by(x(), false, None), by(id(), false, None)],
+            counted(ReadOrder::Forward, &[1, 0]),
+        ),
+        (
+            vec![by(x(), true, None), by(id(), true, None)],
+            counted(ReadOrder::Backward, &[1, 0]),
+        ),
+        (
+            vec![by(x(), false, None), by(x(), false, None)],
+            counted(ReadOrder::Forward, &[1, 1]),
+        ),
+        (vec![by(x(), false, None), by(id(), true, None)], None),
+        (vec![by(x(), false, None), by(sum(), false, None)], None),
+        // No two rows share a key: what follows the whole key decides nothing, whatever
+        // it is.
+        (
+            vec![by(id(), false, None), by(x(), true, Some(true))],
+            counted(ReadOrder::Forward, &[0]),
+        ),
+        (
+            vec![by(id(), true, None), by(sum(), false, None)],
+            counted(ReadOrder::Backward, &[0]),
+        ),
+    ];
+    for (order_by, expected) in lists {
+        assert_eq!(limit_of(order_by.clone()), expected, "{order_by:?}");
+    }
 }
 
 #[test]
@@ -1527,7 +1550,7 @@ fn compute_scan_limit_follows_the_pk_order_from_either_end() {
         Some(ScanLimit {
             rows: 15,
             order,
-            column: Some(0),
+            columns: vec![0],
         })
     };
     assert_eq!(

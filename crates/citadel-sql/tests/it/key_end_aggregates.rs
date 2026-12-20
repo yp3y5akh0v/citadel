@@ -215,6 +215,64 @@ fn an_aggregate_no_end_of_the_key_answers_folds_the_rows_it_did_before() {
     );
 }
 
+/// An index names its rows in key order once the columns before the key's in its entries
+/// are held to one value each: all of a unique index's, or those ahead of a key column.
+#[test]
+fn the_ends_of_the_rows_an_index_names_in_key_order_are_the_ends_of_the_key() {
+    let db = DatabaseBuilder::new("")
+        .passphrase(b"key-end-test")
+        .argon2_profile(Argon2Profile::Iot)
+        .create_in_memory()
+        .unwrap();
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE codes (id INTEGER PRIMARY KEY, code INTEGER NOT NULL)",
+        "CREATE UNIQUE INDEX codes_code ON codes (code)",
+        "CREATE TABLE cells (a INTEGER, b INTEGER, x INTEGER NOT NULL, PRIMARY KEY (a, b))",
+        "CREATE INDEX cells_x_a ON cells (x, a)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    // The code of id `n` is `100 - n`; the cell `(a, b)` has the `x` of `(a + b) % 2`.
+    for n in 0..20 {
+        conn.execute(&format!("INSERT INTO codes VALUES ({n}, {})", 100 - n))
+            .unwrap();
+        let (a, b) = (n / 4, n % 4);
+        conn.execute(&format!(
+            "INSERT INTO cells VALUES ({a}, {b}, {})",
+            (a + b) % 2
+        ))
+        .unwrap();
+    }
+    let int = Value::Integer;
+    for (sql, expected) in [
+        (
+            "SELECT MIN(id), MAX(id) FROM codes WHERE code = 93",
+            vec![int(7), int(7)],
+        ),
+        (
+            "SELECT MIN(id), MAX(id) FROM codes WHERE code = 7",
+            vec![Value::Null, Value::Null],
+        ),
+        // The cells of `x = 1` run from (0, 1) to (4, 3).
+        (
+            "SELECT MIN(a), MAX(a) FROM cells WHERE x = 1",
+            vec![int(0), int(4)],
+        ),
+    ] {
+        for begin in [None, Some("BEGIN READ ONLY"), Some("BEGIN")] {
+            if let Some(begin) = begin {
+                conn.execute(begin).unwrap();
+            }
+            let rows = conn.query(sql).unwrap().rows;
+            assert_eq!(rows, std::slice::from_ref(&expected), "{sql}, {begin:?}");
+            if begin.is_some() {
+                conn.execute("ROLLBACK").unwrap();
+            }
+        }
+    }
+}
+
 #[test]
 fn a_real_key_answers_as_its_fold_does_whatever_its_ends_hold() {
     let db = DatabaseBuilder::new("")

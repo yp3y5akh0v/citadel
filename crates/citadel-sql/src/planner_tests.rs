@@ -737,42 +737,70 @@ fn partial_index_skipped_when_unrelated_predicate() {
     );
 }
 
-/// Asserts the plan of each condition gives its rows in the order of the columns listed
-/// with it and of no other column of `schema`.
-fn assert_sorted_columns(schema: &TableSchema, cases: &[(&str, &[usize])]) {
-    for (condition, sorted) in cases {
+/// The lists of columns a plan must give its rows in the order of, and those it must not.
+type Orders<'a> = (&'a [&'a [u16]], &'a [&'a [u16]]);
+
+/// Asserts the plan of each condition gives its rows in the order of each list of columns
+/// named first with it and of none named second.
+fn assert_sorted_lists(schema: &TableSchema, cases: &[(&str, Orders<'_>)]) {
+    for (condition, (sorted, unsorted)) in cases {
         let where_clause =
             (!condition.is_empty()).then(|| crate::parser::parse_sql_expr(condition).unwrap());
         let plan = plan_select(schema, &where_clause);
-        for column in 0..schema.columns.len() {
-            assert_eq!(
-                plan_sorts_by(schema, &plan, column),
-                sorted.contains(&column),
-                "{condition:?} by {}: {plan:?}",
-                schema.columns[column].name
-            );
+        for (lists, expected) in [(sorted, true), (unsorted, false)] {
+            for columns in lists.iter() {
+                assert_eq!(
+                    plan_sorts_by(schema, &plan, columns),
+                    expected,
+                    "{condition:?} by {columns:?}: {plan:?}"
+                );
+            }
         }
     }
 }
 
 #[test]
-fn a_plan_gives_its_rows_in_the_order_of_the_column_it_reads_along() {
-    let (id, name, age) = (0, 1, 2);
-    assert_sorted_columns(
+fn a_plan_gives_its_rows_in_the_order_of_the_columns_it_reads_along() {
+    let (id, name, age, email) = (0, 1, 2, 3);
+    // The table comes in the order of its key, and no two rows share a key: whatever a
+    // list names after it decides nothing.
+    let key: Orders<'_> = (&[&[id], &[id, name]], &[&[name], &[name, id], &[email]]);
+    assert_sorted_lists(
         &test_schema(),
         &[
-            // The table comes in the order of its key.
-            ("", &[id]),
-            ("id > 5", &[id]),
-            ("id IN (3, 1, 2)", &[id]),
-            // An index range comes in the order of its column.
-            ("name > 'M'", &[name]),
-            // Held to one value, an index's first column leaves its second in order.
-            ("name = 'Alice' AND age > 25", &[age]),
+            ("", key),
+            ("id > 5", key),
+            ("id IN (3, 1, 2)", key),
+            // An index range comes in the order of its column, then of the key.
+            (
+                "name > 'M'",
+                (
+                    &[&[name], &[name, id], &[name, name, id]],
+                    &[&[id], &[age], &[name, age], &[id, name]],
+                ),
+            ),
+            // Held to one value, an index's first column sorts nothing and leaves its
+            // second in order.
+            (
+                "name = 'Alice' AND age > 25",
+                (
+                    &[&[age], &[age, id], &[name], &[name, age], &[age, name, id]],
+                    &[&[id], &[email], &[id, age]],
+                ),
+            ),
             // Held to one value each, every column of an index leaves the key's order.
-            ("name = 'Alice' AND age = 30", &[id]),
-            // A unique index names one row.
-            ("email = 'a@x'", &[]),
+            (
+                "name = 'Alice' AND age = 30",
+                (
+                    &[&[id], &[name], &[age, name, id], &[name, id, email]],
+                    &[&[email], &[email, id]],
+                ),
+            ),
+            // The entries of a unique index end with the key where they hold a NULL.
+            (
+                "email = 'a@x'",
+                (&[&[id], &[email], &[email, id, name]], &[&[name], &[age]]),
+            ),
         ],
     );
 
@@ -788,16 +816,41 @@ fn a_plan_gives_its_rows_in_the_order_of_the_column_it_reads_along() {
         vec![],
         vec![],
     );
-    let (a, b) = (0, 1);
-    // A key of two columns comes in the order of the first, and of the second once the
-    // first holds one value.
-    assert_sorted_columns(
+    let (a, b, n) = (0, 1, 2);
+    // A key of two columns comes in the order of the first and then of the second.
+    let whole: Orders<'_> = (
+        &[&[a], &[a, b], &[a, b, n]],
+        &[&[b], &[b, a], &[n], &[a, n]],
+    );
+    assert_sorted_lists(
         &pairs,
         &[
-            ("", &[a]),
-            ("n = 1", &[a]),
-            ("a = 3", &[a, b]),
-            ("a = 3 AND b = 4", &[a, b]),
+            ("", whole),
+            ("n = 1", whole),
+            // The first held to one value, the second sorts alone.
+            (
+                "a = 3",
+                (&[&[a], &[b], &[a, b], &[b, a], &[b, n]], &[&[n], &[n, b]]),
+            ),
+            // One row comes in every order.
+            ("a = 3 AND b = 4", (&[&[a], &[b], &[n], &[n, a]], &[])),
         ],
+    );
+
+    // The entries that share the first column of an index come in the order of its second
+    // as the index folds it: not in the column's own order nor, after it, in the key's.
+    let mut folded = test_schema();
+    folded.indices = vec![IndexDef::from_column_lists(
+        "idx_age_name".into(),
+        vec![age, name],
+        vec![Collation::Binary, Collation::NoCase],
+        false,
+        None,
+        None,
+        IndexKind::default(),
+    )];
+    assert_sorted_lists(
+        &folded,
+        &[("age = 30", (&[&[age]], &[&[name], &[id], &[name, id]]))],
     );
 }

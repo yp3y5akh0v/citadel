@@ -997,7 +997,7 @@ fn try_narrower_pk_index(
             continue;
         };
         if *num_prefix_cols == 0
-            || !index_scan_preserves_pk_order(schema, &plan)
+            || !plan_preserves_pk_order(schema, &plan)
             || range_conds != primary_bounds
         {
             continue;
@@ -1033,32 +1033,9 @@ fn column_index_scan<'a>(
     ))
 }
 
-/// Prove the index emits matching rows in physical primary-key order.
-pub(crate) fn index_scan_preserves_pk_order(schema: &TableSchema, plan: &ScanPlan) -> bool {
-    let Some((index, held, columns)) = column_index_scan(schema, plan) else {
-        return false;
-    };
-    // A nonunique index appends the physical PK to every key. Equality on all
-    // indexed columns leaves only that suffix to order the matching rows.
-    if !index.unique && held == index.keys.len() {
-        return true;
-    }
-    let [primary] = schema.primary_key_columns.as_slice() else {
-        return false;
-    };
-    columns.get(held) == Some(primary)
-        && schema.columns[*primary as usize].collation == Collation::Binary
-        && index.collation_at(held) == Collation::Binary
-}
-
-/// Whether the plan emits rows in physical primary-key order: a read of the table itself
-/// does, an index only when `index_scan_preserves_pk_order` proves it.
+/// Whether the plan's rows, read in its order, come in the order of the table's key.
 pub(crate) fn plan_preserves_pk_order(schema: &TableSchema, plan: &ScanPlan) -> bool {
-    match plan {
-        ScanPlan::IndexScan { .. } => index_scan_preserves_pk_order(schema, plan),
-        ScanPlan::InvertedScan { .. } => false,
-        _ => true,
-    }
+    plan_sorts_by(schema, plan, &schema.primary_key_columns)
 }
 
 /// How many leading key columns the plan holds to one value each. Its rows, read in key
@@ -1071,31 +1048,45 @@ pub(crate) fn key_columns_held(plan: &ScanPlan) -> usize {
     }
 }
 
-/// Whether the plan's rows, read in its order, come in the order of `column`. A read of
-/// the table gives its key's order: that of every key column up to the first one the plan
-/// leaves free. An index scan gives the order of the index column after those it holds to
-/// one value each, and the key's order once it holds them all.
-pub(crate) fn plan_sorts_by(schema: &TableSchema, plan: &ScanPlan, column: usize) -> bool {
-    let is_column = |&key: &u16| usize::from(key) == column;
-    match plan {
-        ScanPlan::InvertedScan { .. } => false,
+/// Whether the plan's rows, read in its order, come sorted by `columns` in turn. A read of
+/// the table gives the order of the key columns after those the plan holds to one value
+/// each. An index scan gives the order of its index's columns after those it holds, then
+/// that of the key's columns: an entry ends with its row's key. A column the plan holds
+/// sorts nothing, so it may stand anywhere among `columns`, as may one they name again;
+/// and no two rows share a key, so once every key column is held or named, whatever
+/// follows decides nothing.
+pub(crate) fn plan_sorts_by(schema: &TableSchema, plan: &ScanPlan, columns: &[u16]) -> bool {
+    let key = schema.primary_key_columns.as_slice();
+    let (held, first, then) = match plan {
+        ScanPlan::InvertedScan { .. } => return false,
         ScanPlan::IndexScan { .. } => {
-            let Some((index, held, columns)) = column_index_scan(schema, plan) else {
+            let Some((index, prefix, index_columns)) = column_index_scan(schema, plan) else {
                 return false;
             };
-            if !index.unique && held == index.keys.len() {
-                return schema.primary_key_columns.first().is_some_and(is_column);
-            }
-            columns.get(held).is_some_and(is_column)
-                && schema.columns[column].collation == Collation::Binary
-                && index.collation_at(held) == Collation::Binary
+            let (held, free) = index_columns.split_at(prefix);
+            let binary = (prefix..index_columns.len())
+                .take_while(|&at| {
+                    let column = &schema.columns[usize::from(index_columns[at])];
+                    column.collation == Collation::Binary
+                        && index.collation_at(at) == Collation::Binary
+                })
+                .count();
+            // Entries that agree up to a column the index folds come in no column's order.
+            let then = if binary == free.len() { key } else { &[] };
+            (held, &free[..binary], then)
         }
-        table => schema
-            .primary_key_columns
-            .iter()
-            .take(key_columns_held(table) + 1)
-            .any(is_column),
-    }
+        table => {
+            let (held, free) = key.split_at(key_columns_held(table));
+            (held, free, &[][..])
+        }
+    };
+    let mut sorted = first.iter().chain(then);
+    columns.iter().enumerate().all(|(at, column)| {
+        let settled = |other: &u16| held.contains(other) || columns[..at].contains(other);
+        key.iter().all(settled)
+            || settled(column)
+            || sorted.find(|&next| !settled(next)) == Some(column)
+    })
 }
 
 /// Proven non-NULL result types whose equality probes use typed key encoding.

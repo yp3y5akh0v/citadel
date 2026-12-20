@@ -1572,7 +1572,8 @@ pub(super) fn exec_select_in_txn(
     }
 
     let scan_limit = compute_scan_limit(stmt, table_schema);
-    let (rows, predicate_applied) = collect_select_rows_write(wtx, table_schema, stmt, scan_limit)?;
+    let (rows, predicate_applied) =
+        collect_select_rows_write(wtx, table_schema, stmt, scan_limit.as_ref())?;
     super::process_select(
         rows,
         super::SelectCtx::new(&table_schema.columns, stmt, cancel)

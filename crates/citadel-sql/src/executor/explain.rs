@@ -514,8 +514,11 @@ fn reads_index_alone(
     if stmt_has_subquery(stmt) {
         return false;
     }
-    matches!(strategy, Strategy::Scan { limit } if page_is_covered(table, stmt, *limit, plan))
-        || select_would_cover(schema, stmt)
+    let limit = match strategy {
+        Strategy::Scan { limit } => limit.as_ref(),
+        _ => None,
+    };
+    page_is_covered(table, stmt, limit, plan) || select_would_cover(schema, stmt)
 }
 
 pub(super) fn explain_subqueries(stmt: &SelectStmt, lines: &mut Vec<String>) {

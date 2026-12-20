@@ -325,7 +325,7 @@ pub(super) fn exec_select_with_read(
     }
 
     let (rows, predicate_applied) =
-        collect_select_rows_with_read(rtx, table_schema, stmt, scan_limit)?;
+        collect_select_rows_with_read(rtx, table_schema, stmt, scan_limit.as_ref())?;
     process_select(
         rows,
         SelectCtx::new(&table_schema.columns, stmt, cancel).predicate_applied(predicate_applied),
@@ -1685,9 +1685,6 @@ pub(super) fn compute_scan_limit(
     if !stmt.group_by.is_empty() || stmt.distinct || stmt.having.is_some() {
         return None;
     }
-    // A read that comes in the order of the ORDER BY column, from either end, meets the
-    // rows the statement wants first; a read in any other order ignores the limit.
-    let (column, order) = read_order(stmt, table_schema)?;
     if has_any_window_function(stmt) {
         return None;
     }
@@ -1705,6 +1702,9 @@ pub(super) fn compute_scan_limit(
         .as_ref()
         .and_then(|e| eval_row_count(e).ok())
         .unwrap_or(0);
+    // A read that comes in the order of the ORDER BY columns, from either end, meets the
+    // rows the statement wants first; a read in any other order ignores the limit.
+    let (columns, order) = read_order(stmt, table_schema)?;
     Some(ScanLimit {
         rows: if limit_val == 0 {
             0
@@ -1712,39 +1712,52 @@ pub(super) fn compute_scan_limit(
             limit_val.saturating_add(offset_val)
         },
         order,
-        column,
+        columns,
     })
 }
 
-/// The column whose order gives `stmt` its rows as it orders them, and the end to read
-/// that order from: none and the table's own for no ORDER BY, the one plain column of an
-/// ORDER BY whose keys sort as SQL compares its values, forward ascending and backward
-/// descending. Keys put NULLs first, so an order that wants them at its other end (by a
-/// NULLS clause against the default) is given by no read, nor is any other ORDER BY.
-fn read_order(stmt: &SelectStmt, table_schema: &TableSchema) -> Option<(Option<usize>, ReadOrder)> {
-    let [ob] = &stmt.order_by[..] else {
-        return stmt
-            .order_by
-            .is_empty()
-            .then_some((None, ReadOrder::Forward));
+/// The columns whose order gives `stmt` its rows as it orders them, and the end to read
+/// that order from: the key's, forward, for no ORDER BY; else the plain columns its ORDER
+/// BY names in turn, each with keys that sort as SQL compares its values, all ascending
+/// (forward) or all descending (backward). Keys put NULLs first, so an item that wants
+/// them at its other end (by a NULLS clause against the default) is given by no read, nor
+/// is any other ORDER BY. No two rows share a key, so the items after the one that
+/// completes the key decide nothing and are left out.
+fn read_order(stmt: &SelectStmt, table_schema: &TableSchema) -> Option<(Vec<u16>, ReadOrder)> {
+    let key = &table_schema.primary_key_columns;
+    let Some(first) = stmt.order_by.first() else {
+        return Some((key.clone(), ReadOrder::Forward));
     };
-    let Expr::Column(name) = &ob.expr else {
-        return None;
-    };
-    let idx = table_schema.column_index(name)?;
-    let column = &table_schema.columns[idx];
-    let nulls_first = ob.nulls_first.unwrap_or(!ob.descending);
-    if !keys_sort_in_sql_order(column.data_type, column.collation)
-        || (column.nullable && nulls_first == ob.descending)
-    {
-        return None;
+    let mut columns = Vec::with_capacity(stmt.order_by.len());
+    for (at, ob) in stmt.order_by.iter().enumerate() {
+        if key.iter().all(|key_column| columns.contains(key_column)) {
+            break;
+        }
+        let Expr::Column(name) = &ob.expr else {
+            return None;
+        };
+        let idx = table_schema.column_index(name)?;
+        let column = &table_schema.columns[idx];
+        // A REAL key puts -0.0 before +0.0. SQL ties them and lets the next
+        // item decide, even when this column completes the primary key.
+        if column.data_type == DataType::Real && at + 1 < stmt.order_by.len() {
+            return None;
+        }
+        let nulls_first = ob.nulls_first.unwrap_or(!ob.descending);
+        if ob.descending != first.descending
+            || !keys_sort_in_sql_order(column.data_type, column.collation)
+            || (column.nullable && nulls_first == ob.descending)
+        {
+            return None;
+        }
+        columns.push(idx as u16);
     }
-    let order = if ob.descending {
+    let order = if first.descending {
         ReadOrder::Backward
     } else {
         ReadOrder::Forward
     };
-    Some((Some(idx), order))
+    Some((columns, order))
 }
 
 /// The `SELECT COUNT(*)` shortcut's eligibility, with no counting done.

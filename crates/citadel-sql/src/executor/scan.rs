@@ -483,7 +483,7 @@ pub(super) fn covered_index_rows(
     plan: &ScanPlan,
     where_clause: &Option<Expr>,
     needed: &[usize],
-    limit: Option<ScanLimit>,
+    limit: Option<&ScanLimit>,
     emit_direct: Option<&[usize]>,
 ) -> Result<Option<Vec<Vec<Value>>>> {
     let cancel = txn.operation_token();
@@ -1156,28 +1156,25 @@ fn row_filter<'a>(plan: &'a ScanPlan, where_clause: &'a Option<Expr>) -> Option<
 }
 
 /// The rows a select may stop reading after: how many, counted in the order it returns them
-/// in, which is that of `column` or, with none, of the table's key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// in, which is that of `columns` in turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ScanLimit {
     pub(super) rows: usize,
     pub(super) order: ReadOrder,
-    pub(super) column: Option<usize>,
+    pub(super) columns: Vec<u16>,
 }
 
 impl ScanLimit {
     /// Whether `plan` reads its rows in the order the limit counts them in. Rows read in
     /// any other order are all collected before an ORDER BY cuts them.
     fn fits(&self, schema: &TableSchema, plan: &ScanPlan) -> bool {
-        match self.column {
-            Some(column) => planner::plan_sorts_by(schema, plan, column),
-            None => planner::plan_preserves_pk_order(schema, plan),
-        }
+        planner::plan_sorts_by(schema, plan, &self.columns)
     }
 }
 
 /// Whether a read under `limit` takes its rows in the plan's own order, as one under no
 /// limit does.
-fn reads_forward(limit: Option<ScanLimit>) -> bool {
+fn reads_forward(limit: Option<&ScanLimit>) -> bool {
     limit.is_none_or(|limit| limit.order == ReadOrder::Forward)
 }
 
@@ -1187,7 +1184,7 @@ fn collect_planned_rows(
     txn: &mut impl TableRead,
     schema: &TableSchema,
     where_clause: &Option<Expr>,
-    limit: Option<ScanLimit>,
+    limit: Option<&ScanLimit>,
     plan: &ScanPlan,
     projection: Option<&SelectScanDecoder<'_>>,
 ) -> Result<Vec<Vec<Value>>> {
@@ -1210,7 +1207,7 @@ pub(super) fn collect_rows_with_read(
     rtx: &mut ReadView<'_, '_>,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
-    limit: Option<ScanLimit>,
+    limit: Option<&ScanLimit>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
     let plan = planner::plan_select_inverted(table_schema, where_clause);
     collect_rows_with_read_planned(rtx, table_schema, where_clause, limit, plan)
@@ -1220,7 +1217,7 @@ pub(super) fn collect_rows_with_read_planned(
     rtx: &mut ReadView<'_, '_>,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
-    limit: Option<ScanLimit>,
+    limit: Option<&ScanLimit>,
     plan: ScanPlan,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
     collect_rows_with_read_decoded(rtx, table_schema, where_clause, limit, plan, None)
@@ -1228,12 +1225,12 @@ pub(super) fn collect_rows_with_read_planned(
 
 /// The limit of a page and the columns its statement reads, for a page an index may serve
 /// from its entries alone: one whose limit ends a read of an index plan.
-fn index_page(
+fn index_page<'l>(
     schema: &TableSchema,
     stmt: &SelectStmt,
-    limit: Option<ScanLimit>,
+    limit: Option<&'l ScanLimit>,
     plan: &ScanPlan,
-) -> Option<(ScanLimit, Vec<usize>)> {
+) -> Option<(&'l ScanLimit, Vec<usize>)> {
     let ScanPlan::IndexScan { .. } = plan else {
         return None;
     };
@@ -1246,7 +1243,7 @@ fn index_page(
 pub(super) fn page_is_covered(
     schema: &TableSchema,
     stmt: &SelectStmt,
-    limit: Option<ScanLimit>,
+    limit: Option<&ScanLimit>,
     plan: &ScanPlan,
 ) -> bool {
     index_page(schema, stmt, limit, plan)
@@ -1259,7 +1256,7 @@ fn covered_page_rows(
     txn: &mut impl TableRead,
     schema: &TableSchema,
     stmt: &SelectStmt,
-    limit: Option<ScanLimit>,
+    limit: Option<&ScanLimit>,
     plan: &ScanPlan,
 ) -> Result<Option<Vec<Vec<Value>>>> {
     let Some((limit, needed)) = index_page(schema, stmt, limit, plan) else {
@@ -1277,7 +1274,7 @@ pub(super) fn collect_select_rows_with_read(
     rtx: &mut ReadView<'_, '_>,
     table_schema: &TableSchema,
     stmt: &SelectStmt,
-    limit: Option<ScanLimit>,
+    limit: Option<&ScanLimit>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
     let cancel = rtx.cancel_token().cloned();
     let decode_plan = SelectScanDecodePlan::new(table_schema, stmt, cancel.as_ref())?;
@@ -1302,7 +1299,7 @@ pub(super) fn collect_rows_with_read_decoded(
     rtx: &mut ReadView<'_, '_>,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
-    limit: Option<ScanLimit>,
+    limit: Option<&ScanLimit>,
     plan: ScanPlan,
     projection: Option<&SelectScanDecoder<'_>>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
@@ -1499,7 +1496,7 @@ pub(super) fn collect_rows_write(
     wtx: &mut WriteTxn<'_>,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
-    limit: Option<ScanLimit>,
+    limit: Option<&ScanLimit>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
     let plan = planner::plan_select(table_schema, where_clause);
     collect_rows_write_decoded(wtx, table_schema, where_clause, limit, plan, None)
@@ -1509,7 +1506,7 @@ pub(super) fn collect_select_rows_write(
     wtx: &mut WriteTxn<'_>,
     table_schema: &TableSchema,
     stmt: &SelectStmt,
-    limit: Option<ScanLimit>,
+    limit: Option<&ScanLimit>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
     let cancel = wtx.cancel_token().cloned();
     let decode_plan = SelectScanDecodePlan::new(table_schema, stmt, cancel.as_ref())?;
@@ -1534,7 +1531,7 @@ pub(super) fn collect_rows_write_decoded(
     wtx: &mut WriteTxn<'_>,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
-    limit: Option<ScanLimit>,
+    limit: Option<&ScanLimit>,
     plan: ScanPlan,
     projection: Option<&SelectScanDecoder<'_>>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {

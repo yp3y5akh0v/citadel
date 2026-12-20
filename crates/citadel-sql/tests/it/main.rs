@@ -103,6 +103,7 @@ mod numeric_key_predicates;
 mod order_by_alias;
 mod order_by_distinct;
 mod order_by_ordinal;
+mod order_list_pages;
 mod overflow_rows;
 mod parallel_agg;
 mod parameter_scope;
