@@ -67,6 +67,12 @@ pub(super) fn region_pane(
                 |i| {
                     let a = &region.atoms[i];
                     let mut row = Row::new(a.evidence(), cells_for(a, state.grid_tab, p));
+                    if state.grid_tab == GridTab::Attestation {
+                        row.rail = grid::Rail::WithStatusColumn;
+                    } else if matches!(a.evidence(), Evidence::Unverified | Evidence::NotAttestable)
+                    {
+                        row.rail = grid::Rail::Hidden;
+                    }
                     if state.grid_tab == GridTab::Attestation
                         || matches!(
                             a.evidence(),
@@ -79,7 +85,6 @@ pub(super) fn region_pane(
                             a.scope(),
                         ))
                     } else {
-                        row.show_rail = a.evidence() == Evidence::Verified;
                         row
                     }
                 },

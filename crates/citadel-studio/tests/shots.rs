@@ -699,7 +699,7 @@ fn the_integrity_check_is_asked_for_and_reports_what_it_found() {
         "a vault nobody has checked must not read as checked"
     );
 
-    d.click_id(egui::Id::new(("btn", "Verify vault")));
+    d.click_id(egui::Id::new(("btn", "check-storage")));
 
     match &d.state().integrity {
         IntegrityState::Checked(facts) => {
@@ -1632,9 +1632,7 @@ fn plaintext_region() {
         .read_response(egui::Id::new(("btn", "check-memories")))
         .is_none());
     assert!(
-        d.harness
-            .query_by_label_contains("Not attestable — plaintext region")
-            .is_some(),
+        d.harness.query_by_label("Plaintext").is_some(),
         "the plaintext region is still presented as waiting for a proof it cannot have"
     );
     assert!(
@@ -1901,7 +1899,7 @@ fn a_page_check_is_not_claimed_over_another_region() {
         let s = d.state();
         let label = s.page_check_label();
         assert!(
-            label.ends_with("visible rows authentic"),
+            label.ends_with("visible memories passed"),
             "the region it ran on should report it, got {label:?}"
         );
         s.page_checked.clone()
@@ -1910,7 +1908,7 @@ fn a_page_check_is_not_claimed_over_another_region() {
     d.harness.state_mut().state.scroll_row = 1;
     assert_eq!(
         d.state().page_check_label(),
-        "no visible rows verified",
+        "No check for these memories",
         "a result for the previous atom ids was claimed over a different visible window"
     );
     d.harness.state_mut().state.scroll_row = 0;
@@ -1929,7 +1927,7 @@ fn a_page_check_is_not_claimed_over_another_region() {
     );
     assert_eq!(
         s.page_check_label(),
-        "no visible rows verified",
+        "No check for these memories",
         "a count from another region was reported over this one"
     );
 
@@ -1937,7 +1935,7 @@ fn a_page_check_is_not_claimed_over_another_region() {
     let s = d.state();
     assert_eq!(
         s.page_check_label(),
-        "no visible rows verified",
+        "No check for these memories",
         "a region's count was reported over the Security document"
     );
 }
@@ -2118,7 +2116,7 @@ fn verification_progress_and_failures_are_visible_in_the_region() {
     d.apply(Action::EngineBusy(Busy::Verifying("episodic".to_owned())));
     assert!(
         d.harness
-            .query_by_label_contains("Authenticating visible rows")
+            .query_by_label_contains("Checking visible memories")
             .is_some(),
         "verification entered the worker without a visible working state"
     );
@@ -2128,7 +2126,7 @@ fn verification_progress_and_failures_are_visible_in_the_region() {
     });
     assert!(
         d.harness
-            .query_by_label_contains("Authenticating visible rows")
+            .query_by_label_contains("Checking visible memories")
             .is_none(),
         "region A's progress banner leaked onto region B"
     );
@@ -2668,15 +2666,18 @@ fn controls_are_named_in_the_accessibility_tree() {
     }
     d.apply(Action::SetGridTab(GridTab::Attestation));
     let key = egui::Id::new(("disclosure", "evidence-key"));
-    assert!(d.harness.query_by_label_contains("[+] Authentic").is_none());
+    assert!(d
+        .harness
+        .query_by_label_contains("[+] Check passed")
+        .is_none());
     d.click_id(key);
     for evidence in [
-        "[+] Authentic",
+        "[+] Check passed",
         "[ ] Not checked",
         "[/] Key erased",
-        "[!] Tampered",
+        "[!] Check failed",
         "[?] Missing",
-        "[-] Not attestable",
+        "[-] Plaintext",
     ] {
         assert!(
             d.harness.query_by_label_contains(evidence).is_some(),
@@ -2684,7 +2685,7 @@ fn controls_are_named_in_the_accessibility_tree() {
         );
     }
 
-    // Build the accessible metadata name from engine facts and the shared separator.
+    // The accessible name supplies the unit omitted from the compact count.
     let region = d
         .state()
         .vault()
@@ -2693,15 +2694,18 @@ fn controls_are_named_in_the_accessibility_tree() {
         .facts
         .clone();
     let expected = format!(
-        "episodic, {}d{}{}",
-        region.dim,
-        citadel_studio::widgets::SEP,
+        "episodic, {} memories",
         region.total.expect("the demo region is readable")
     );
     assert!(
         d.harness.query_by_label(&expected).is_some(),
         "sidebar row lost its metadata in the accessible name, wanted {expected:?}"
     );
+    assert!(d
+        .harness
+        .query_by_label("documents.embedding, 32 dimensions")
+        .is_some());
+    assert!(d.harness.query_by_label("documents, 1,500 rows").is_some());
 }
 
 #[test]
@@ -2730,7 +2734,7 @@ fn a_short_region_hides_the_inspector_before_it_can_overlap_the_status_bar() {
         "the toolbar fallback disappeared with the short inspector"
     );
     assert!(
-        d.harness.query_by_label_contains("Authentic").is_none(),
+        d.harness.query_by_label_contains("Check passed").is_none(),
         "the short layout kept an evidence legend that cannot fit above the status bar"
     );
 }
@@ -2800,7 +2804,7 @@ fn representative_screens_have_no_anonymous_accessible_controls() {
     );
 }
 
-/// A grid row's accessible name carries its position, cells, and evidence.
+/// A grid row's accessible name follows the visible cells and any integrity marker.
 #[test]
 fn grid_rows_read_as_whole_sentences() {
     use egui_kittest::kittest::{NodeT, Queryable};
@@ -2833,11 +2837,17 @@ fn grid_rows_read_as_whole_sentences() {
         name.contains("Content,"),
         "row name lost its column headers: {name:?}"
     );
-    // The sentence ends with a lower-case rendering of the engine's actual verdict.
-    assert!(
-        name.trim_end().ends_with(&evidence.label().to_lowercase()),
-        "row name must end with the evidence state, got {name:?}"
-    );
+    assert_eq!(evidence, Evidence::Unverified);
+    assert!(!name.to_lowercase().contains("not checked"));
+
+    d.apply(Action::SetGridTab(GridTab::Attestation));
+    let node = d
+        .harness
+        .query_by_label_contains("staging credentials were rotated")
+        .unwrap();
+    let label = node.accesskit_node().label().unwrap();
+    assert!(label.contains("Status, Not checked"));
+    assert_eq!(label.to_lowercase().matches("not checked").count(), 1);
 }
 
 /// Tab reaches the controls and Space presses the focused one.
@@ -2865,7 +2875,7 @@ fn tab_reaches_controls_and_space_presses_them() {
     }
     assert!(
         reached,
-        "Tab cycled through {} controls without reaching Verify rows",
+        "Tab cycled through {} controls without reaching Check for changes",
         seen.len()
     );
 
@@ -3052,7 +3062,7 @@ fn a_fresh_vault_starts_with_no_proof_claimed() {
         citadel_studio::state::PageCheck::default(),
         "the new vault inherited a check that never ran on it"
     );
-    assert_eq!(s.page_check_label(), "no visible rows verified");
+    assert_eq!(s.page_check_label(), "No check for these memories");
 }
 
 #[test]
@@ -4726,6 +4736,12 @@ fn stored_memory_links_use_real_edges_and_go_back_to_the_exact_row() {
     assert_eq!(view.graph.edges, 28);
     let selected = &view.graph.nodes[view.current];
     assert_eq!(selected.source_row, Some(8));
+    assert_eq!(selected.scope, "Memory #9");
+    assert!(view
+        .graph
+        .nodes
+        .iter()
+        .all(|node| !node.scope.contains("Not checked")));
     let other = selected
         .incoming
         .iter()
@@ -5082,7 +5098,7 @@ fn a_failed_check_hides_the_payload_in_both_grids_copy_and_find() {
     for tab in [GridTab::Attestation, GridTab::Data] {
         d.apply(Action::SetGridTab(tab));
         assert!(d.harness.query_by_label_contains(&contents).is_none());
-        assert!(d.harness.query_by_label("Tampered").is_some());
+        assert!(d.harness.query_by_label("Check failed").is_some());
         assert!(d
             .harness
             .ctx

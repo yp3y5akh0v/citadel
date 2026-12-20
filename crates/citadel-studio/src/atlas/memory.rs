@@ -115,7 +115,11 @@ impl MemoryWindow {
             let mut node = Node::new(
                 name,
                 a.created(),
-                format!("Memory #{}   ·   {}", a.id, a.verdict_label()),
+                if a.evidence() == Evidence::Unverified {
+                    format!("Memory #{}", a.id)
+                } else {
+                    format!("Memory #{}   ·   {}", a.id, a.verdict_label())
+                },
                 detail,
             );
             node.source_row = Some(i);

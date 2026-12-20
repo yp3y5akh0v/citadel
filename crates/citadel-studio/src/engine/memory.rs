@@ -156,7 +156,8 @@ impl AtomView {
 
     pub fn verdict_label(&self) -> String {
         match (self.verdict, self.aad_bound) {
-            (Some(AttestVerdict::Authentic), true) => "Authentic · origin bound".to_owned(),
+            (Some(AttestVerdict::Authentic), true) => "Content and origin checked".to_owned(),
+            (Some(AttestVerdict::Authentic), false) => "Checked content only".to_owned(),
             _ => self.evidence().label().to_owned(),
         }
     }

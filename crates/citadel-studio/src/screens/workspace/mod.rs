@@ -276,7 +276,7 @@ fn status(ui: &mut Ui, rect: Rect, state: &State) {
     if let Some(Doc::Region(name)) = state.active_doc() {
         if state.maintenance_region.as_ref() == Some(name) {
             feedback = match state.maintenance {
-                state::Maintenance::Verifying => Some("Authenticating visible rows…".to_owned()),
+                state::Maintenance::Verifying => Some("Checking visible memories…".to_owned()),
                 state::Maintenance::Forgetting => {
                     Some("Forgetting the selected memory…".to_owned())
                 }

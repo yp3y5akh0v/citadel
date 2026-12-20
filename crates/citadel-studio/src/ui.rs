@@ -374,6 +374,21 @@ pub fn tab(
     (response, close)
 }
 
+/// Read out the unit that the icon and the sidebar section supply visually.
+pub(crate) fn tree_name(doc: &Doc, label: &str, meta: Option<&str>) -> String {
+    let Some(value) = meta else {
+        return label.to_owned();
+    };
+    let (count, singular, plural) = match doc {
+        Doc::Region(_) => (value, "memory", "memories"),
+        Doc::Table(_) => (value, "row", "rows"),
+        Doc::Vector(_) => (value.trim_end_matches('D'), "dimension", "dimensions"),
+        _ => return format!("{label}, {value}"),
+    };
+    let unit = if count == "1" { singular } else { plural };
+    format!("{label}, {count} {unit}")
+}
+
 /// A sidebar row. The hover and selection band spans the full pane width, not the row's
 /// content rect, so it reaches both pane edges.
 pub fn tree_row(
@@ -386,6 +401,20 @@ pub fn tree_row(
     p: &Palette,
 ) -> Response {
     let response = ui.interact(rect, Id::new(("tree", doc)), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            selected,
+            tree_name(doc, label, meta),
+        )
+    });
+    if response.has_focus() {
+        response.scroll_to_me(None);
+    }
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
     let painter = ui.painter();
 
     let fill = if selected {
@@ -450,18 +479,9 @@ pub fn tree_row(
     }
     if response.has_focus() {
         focus_ring(ui, rect.shrink2(Vec2::new(6.0, 0.0)), p, radius::PILL);
-        response.scroll_to_me(None);
     }
-    // Include trailing metadata in the accessible name.
-    let name = match meta {
-        Some(meta) => format!("{label}, {meta}"),
-        None => label.to_owned(),
-    };
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &name)
-    });
     if elided {
-        response.on_hover_text(label)
+        response.on_hover_text(tree_name(doc, label, meta))
     } else {
         response
     }

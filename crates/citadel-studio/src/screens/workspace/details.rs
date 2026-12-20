@@ -223,23 +223,18 @@ fn evidence(ui: &mut Ui, atom: &AtomView, p: &Palette) {
             "Citadel authenticated the content. This format does not bind its origin."
         }
         Evidence::Unverified => {
-            "Check visible memories to see if their contents still match the stored authentication codes."
+            "Choose Check for changes to compare each visible memory with its stored authentication code."
         }
         Evidence::Erased => "The key has been destroyed. Its ciphertext can no longer be read.",
         Evidence::Tampered => "Authentication failed. The stored content cannot be trusted.",
         Evidence::Missing => "The index points to a missing memory.",
         Evidence::NotAttestable => "This plaintext region has no authentication codes for individual memories.",
     };
-    let description = if ev == Evidence::NotAttestable {
-        "Not attestable — plaintext region"
-    } else {
-        ev.label()
-    };
     w::semantic_status(
         ui,
         row,
         "memory-evidence",
-        description,
+        ev.label(),
         matches!(ev, Evidence::Tampered | Evidence::Missing),
     );
     ui.add_space(4.);
@@ -253,12 +248,12 @@ fn legend(ui: &mut Ui, p: &Palette, ppp: f32) {
         let swatch = Rect::from_min_size(row.min + vec2(4., 5.), vec2(4., 20.));
         rail::paint(ui.painter(), swatch, ev, p, ppp);
         let context = match ev {
-            Evidence::Verified => "Matches stored check",
+            Evidence::Verified => "Data matches",
             Evidence::Unverified => "No check this session",
             Evidence::Erased => "Cannot decrypt",
-            Evidence::Tampered => "Check failed",
+            Evidence::Tampered => "Data mismatch",
             Evidence::Missing => "Record unavailable",
-            Evidence::NotAttestable => "Plaintext region",
+            Evidence::NotAttestable => "No code stored",
         };
         w::text_left(
             ui.painter(),

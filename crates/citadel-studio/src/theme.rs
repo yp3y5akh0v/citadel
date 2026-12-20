@@ -193,12 +193,12 @@ impl Evidence {
     /// Human-readable state label; [`Evidence::scope`] carries its precision.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Verified => "Authentic",
+            Self::Verified => "Check passed",
             Self::Unverified => "Not checked",
             Self::Erased => "Key erased",
-            Self::Tampered => "Tampered",
+            Self::Tampered => "Check failed",
             Self::Missing => "Missing",
-            Self::NotAttestable => "Not attestable",
+            Self::NotAttestable => "Plaintext",
         }
     }
 
@@ -207,13 +207,13 @@ impl Evidence {
     pub fn scope(self) -> &'static str {
         match self {
             Self::Verified => "Checked against the stored authentication code.",
-            Self::Tampered => "authentication failed against the stored MAC",
+            Self::Tampered => "Stored content failed authentication.",
             Self::Erased => "Encrypted content is retained without a usable key.",
-            Self::Missing => "referenced by the index, absent from the store",
+            Self::Missing => "The index references a missing record.",
             Self::NotAttestable => {
                 "Plaintext regions have no authentication codes for individual memories."
             }
-            Self::Unverified => "Run an integrity check on the visible memories.",
+            Self::Unverified => "Choose Check for changes to check the visible memories.",
         }
     }
 }

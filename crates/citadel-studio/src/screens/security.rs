@@ -170,7 +170,7 @@ fn column(ui: &mut Ui, state: &State, out: &mut Vec<Action>) {
 fn storage(ui: &mut Ui, state: &State, out: &mut Vec<Action>) {
     let p = &state.palette;
     let checking = matches!(state.integrity, IntegrityState::Checking);
-    let (key, action) = integrity_button(checking);
+    let (label, action) = integrity_button(&state.integrity);
     let (title, subtitle, ink) = match &state.integrity {
         IntegrityState::None => (
             "Storage integrity",
@@ -210,12 +210,11 @@ fn storage(ui: &mut Ui, state: &State, out: &mut Vec<Action>) {
             },
         ),
     };
-    let label = match state.integrity {
-        IntegrityState::Checking => "Cancel",
-        IntegrityState::None => "Check storage",
-        _ => "Check again",
-    };
-    let mut btn = Btn::new(label, ButtonKind::Outlined).keyed(key);
+    let mut btn = Btn::new(label, ButtonKind::Outlined).keyed(if checking {
+        "cancel-storage"
+    } else {
+        "check-storage"
+    });
     if !checking {
         if let Some(why) = state.foreground_blocker() {
             btn = btn.unavailable(why);
@@ -272,11 +271,13 @@ fn storage(ui: &mut Ui, state: &State, out: &mut Vec<Action>) {
     }
 }
 
-fn integrity_button(checking: bool) -> (&'static str, Action) {
-    if checking {
-        ("Cancel", Action::CancelQuery)
-    } else {
-        ("Verify vault", Action::CheckIntegrity)
+fn integrity_button(state: &IntegrityState) -> (&'static str, Action) {
+    match state {
+        IntegrityState::None => ("Check storage", Action::CheckIntegrity),
+        IntegrityState::Checking => ("Cancel", Action::CancelQuery),
+        IntegrityState::Checked(_) | IntegrityState::Failed(_) => {
+            ("Check again", Action::CheckIntegrity)
+        }
     }
 }
 
@@ -345,8 +346,8 @@ fn memory(ui: &mut Ui, vault: &Vault, p: &Palette, out: &mut Vec<Action>) {
         return;
     }
     let series = [
-        (Evidence::Verified, c.verified, "Authenticated"),
-        (Evidence::Unverified, c.unverified, "Unchecked"),
+        (Evidence::Verified, c.verified, "Passed"),
+        (Evidence::Unverified, c.unverified, "Not checked"),
         (Evidence::Tampered, c.tampered, "Failed"),
         (Evidence::Missing, c.missing, "Missing"),
         (Evidence::Erased, c.erased, "Key erased"),
@@ -608,11 +609,11 @@ mod tests {
 
     #[test]
     fn integrity_button_cancels_the_walk_only_while_it_is_running() {
-        let (label, action) = integrity_button(false);
-        assert_eq!(label, "Verify vault");
+        let (label, action) = integrity_button(&IntegrityState::None);
+        assert_eq!(label, "Check storage");
         assert!(matches!(action, Action::CheckIntegrity));
 
-        let (label, action) = integrity_button(true);
+        let (label, action) = integrity_button(&IntegrityState::Checking);
         assert_eq!(label, "Cancel");
         assert!(matches!(action, Action::CancelQuery));
     }

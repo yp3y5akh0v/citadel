@@ -35,15 +35,7 @@ pub(super) fn groups(vault: &Vault) -> Vec<Group> {
                 .map(|r| Entry {
                     label: r.name().to_owned(),
                     // Report the region's total size, not the loaded window.
-                    meta: Some(format!(
-                        "{}d{}{}",
-                        r.facts.dim,
-                        w::SEP,
-                        r.facts
-                            .total
-                            .map(|total| total.to_string())
-                            .unwrap_or_else(|| "unknown".to_owned())
-                    )),
+                    meta: r.facts.total.map(w::thousands),
                     doc: Doc::Region(r.name().to_owned()),
                 })
                 .collect(),
@@ -61,7 +53,7 @@ pub(super) fn groups(vault: &Vault) -> Vec<Group> {
                 .iter()
                 .map(|v| Entry {
                     label: v.qualified(),
-                    meta: Some(format!("{}d", v.dim)),
+                    meta: Some(format!("{}D", v.dim)),
                     doc: Doc::Vector(v.qualified()),
                 })
                 .collect(),
@@ -249,6 +241,10 @@ pub(super) fn collapsed_objects(ui: &mut Ui, rect: Rect, state: &State, out: &mu
                 .iter()
                 .filter(|g| !g.entries.is_empty())
             {
+                if !group.initially_open && !group.entries.iter().any(|entry| is_open(entry, state))
+                {
+                    continue;
+                }
                 if y > top + 12.0 {
                     ui.painter().rect_filled(
                         Rect::from_min_size(Pos2::new(rect.left() + 12.0, y), Vec2::new(24.0, 1.0)),
@@ -256,10 +252,6 @@ pub(super) fn collapsed_objects(ui: &mut Ui, rect: Rect, state: &State, out: &mu
                         p.hairline,
                     );
                     y += 9.0;
-                }
-                if !group.initially_open && !group.entries.iter().any(|entry| is_open(entry, state))
-                {
-                    continue;
                 }
                 for entry in &group.entries {
                     chip(
@@ -283,6 +275,16 @@ fn chip(ui: &mut Ui, r: Rect, entry: &Entry, state: &State, out: &mut Vec<Action
     let p = &state.palette;
     let on = is_open(entry, state);
     let response = ui.interact(r, egui::Id::new(("rail", &entry.doc)), egui::Sense::click());
+    let name = ui::tree_name(&entry.doc, &entry.label, entry.meta.as_deref());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, &name)
+    });
+    if response.has_focus() {
+        response.scroll_to_me(None);
+    }
+    if !ui.is_rect_visible(r) {
+        return;
+    }
     if on || response.hovered() {
         ui.painter().rect_filled(
             r,
@@ -300,14 +302,7 @@ fn chip(ui: &mut Ui, r: Rect, entry: &Entry, state: &State, out: &mut Vec<Action
         ui::focus_ring(ui, r, p, radius::CONTROL);
     }
 
-    let name = match &entry.meta {
-        Some(meta) => format!("{}  {meta}", entry.label),
-        None => entry.label.clone(),
-    };
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, &name)
-    });
-    if response.on_hover_text(&name).clicked() {
+    if response.on_hover_text(name).clicked() {
         out.push(Action::OpenDoc(entry.doc.clone()));
     }
 }

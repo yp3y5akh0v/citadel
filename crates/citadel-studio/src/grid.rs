@@ -118,10 +118,18 @@ impl Cell {
     }
 }
 
+/// Does the rail carry information that is absent from the row's text?
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rail {
+    Hidden,
+    Marker,
+    WithStatusColumn,
+}
+
 /// One data row; selection and hover remain view state.
 pub struct Row {
     pub evidence: Evidence,
-    pub(crate) show_rail: bool,
+    pub(crate) rail: Rail,
     pub cells: Vec<Cell>,
     /// Shown on hover when the cells cannot hold the whole value. Empty for no tooltip.
     pub tooltip: String,
@@ -131,7 +139,11 @@ impl Row {
     pub fn new(evidence: Evidence, cells: Vec<Cell>) -> Self {
         Self {
             evidence,
-            show_rail: true,
+            rail: if evidence == Evidence::NotAttestable {
+                Rail::Hidden
+            } else {
+                Rail::Marker
+            },
             cells,
             tooltip: String::new(),
         }
@@ -309,7 +321,7 @@ fn paint(painter: &Painter, rect: Rect, columns: &[Column], rows: &[Row], view: 
         widgets::hairline_bottom(painter, r, p.hairline_quiet);
 
         // Keep the evidence rail in the sticky gutter.
-        if row.show_rail {
+        if row.rail != Rail::Hidden {
             rail::paint(painter, r, row.evidence, p, ppp);
         }
         let n = (first_index + index + 1).to_string();
@@ -479,8 +491,7 @@ pub fn show(
     event
 }
 
-/// Compose one row into a sentence: position, then each column as "header, value", then
-/// the evidence state last so it is the thing most recently heard.
+/// Expose each visible field once. Only a standalone rail needs an extra spoken label.
 fn row_name(index: usize, total: usize, row: &Row, columns: &[Column]) -> String {
     let mut parts = vec![format!("Row {} of {}", index + 1, total)];
     for (col, cell) in columns.iter().zip(&row.cells) {
@@ -488,8 +499,9 @@ fn row_name(index: usize, total: usize, row: &Row, columns: &[Column]) -> String
             parts.push(format!("{}, {}", col.label, cell.text));
         }
     }
-    // Lowercase the verdict because it ends a sentence.
-    parts.push(row.evidence.label().to_lowercase());
+    if row.rail == Rail::Marker {
+        parts.push(row.evidence.label().to_lowercase());
+    }
     parts.join(". ")
 }
 
@@ -506,6 +518,29 @@ fn row_values(row: &Row, columns: &[Column]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speak_only_meaningful_checks_without_repeating_the_status_column() {
+        let columns = [Column::flex("Item", Align::Left)];
+        let sql = Row::new(Evidence::NotAttestable, vec![Cell::new("Report")]);
+        assert_eq!(row_name(0, 1, &sql, &columns), "Row 1 of 1. Item, Report");
+
+        let mut memory = Row::new(Evidence::Tampered, vec![Cell::new("Report")]);
+        assert_eq!(
+            row_name(0, 1, &memory, &columns),
+            "Row 1 of 1. Item, Report. check failed"
+        );
+        memory.rail = Rail::WithStatusColumn;
+        memory.cells.push(Cell::new(memory.evidence.label()));
+        let columns = [
+            Column::flex("Item", Align::Left),
+            Column::flex("Status", Align::Left),
+        ];
+        assert_eq!(
+            row_name(0, 1, &memory, &columns),
+            "Row 1 of 1. Item, Report. Status, Check failed"
+        );
+    }
 
     #[test]
     fn formats_only_rows_that_fit_and_never_counts_a_partial_row() {

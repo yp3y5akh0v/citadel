@@ -1042,10 +1042,13 @@ impl PageCheck {
     /// Compact session result for the status bar.
     pub fn label(&self, showing: Option<&Doc>, visible_ids: &[citadel_mem::AtomId]) -> String {
         if !self.belongs_to(showing, visible_ids) {
-            return "no visible rows verified".to_owned();
+            return "No check for these memories".to_owned();
         }
         if self.authentic == self.scope {
-            return format!("{} visible rows authentic", self.authentic);
+            return match self.authentic {
+                1 => "1 visible memory passed".to_owned(),
+                n => format!("{n} visible memories passed"),
+            };
         }
 
         let mut parts = Vec::new();
@@ -1054,11 +1057,11 @@ impl PageCheck {
                 parts.push(format!("{count} {label}"));
             }
         };
-        push(self.authentic, "authentic");
-        push(self.tampered, "tampered");
+        push(self.authentic, "passed");
+        push(self.tampered, "failed");
         push(self.missing, "missing");
         push(self.erased, "key erased");
-        push(self.unattestable, "not attestable");
+        push(self.unattestable, "plaintext");
         let reported =
             self.authentic + self.tampered + self.missing + self.erased + self.unattestable;
         push(self.scope.saturating_sub(reported), "without a result");
@@ -3391,7 +3394,7 @@ mod reducer_tests {
         assert_eq!(state.page_checked.scope, 5);
         assert_eq!(
             state.page_check_label(),
-            "1 authentic · 1 tampered · 1 missing · 1 key erased · 1 not attestable"
+            "1 passed · 1 failed · 1 missing · 1 key erased · 1 plaintext"
         );
         assert_eq!(state.grid_tab, GridTab::Attestation);
     }
