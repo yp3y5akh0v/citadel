@@ -1067,13 +1067,19 @@ impl OrderProbe {
     }
 }
 
-/// The keys of the rows an index scan names, when they are few enough to fetch.
-fn few_row_keys(
+/// Gather keys for a fold in primary-key order. A byte-limited read cannot
+/// switch to a table scan: it would materialize unrelated values, including
+/// possible overflow chains, against the caller's budget.
+fn candidate_keys(
     txn: &mut impl TableRead,
     schema: &TableSchema,
     plan: &ScanPlan,
 ) -> Result<Option<IndexKeyBatch>> {
-    let most = most_keyed_rows(txn.row_count(schema.name.as_bytes())?);
+    let most = if txn.has_read_budget() {
+        usize::MAX
+    } else {
+        most_keyed_rows(txn.row_count(schema.name.as_bytes())?)
+    };
     let named = index_key_batch(
         txn,
         schema,
@@ -1086,8 +1092,8 @@ fn few_row_keys(
 }
 
 /// Passes `visit` the stored rows that can satisfy the condition `plan` was made for, in
-/// primary-key order: the rows a key plan reads, the few rows an index names, or else
-/// every row of the table. `visit` applies the condition itself.
+/// primary-key order. `visit` applies the condition itself. Only an unbudgeted
+/// read can substitute a scan of the entire table for many point reads.
 pub(super) fn visit_candidate_rows(
     txn: &mut impl TableRead,
     schema: &TableSchema,
@@ -1099,12 +1105,15 @@ pub(super) fn visit_candidate_rows(
     let ScanPlan::IndexScan { .. } = plan else {
         return visit_planned_rows(txn, schema, plan, ReadOrder::Forward, None, keep);
     };
-    let Some(batch) = few_row_keys(txn, schema, plan)? else {
+    if txn.has_read_budget() && planner::plan_preserves_pk_order(schema, plan) {
+        return visit_planned_rows(txn, schema, plan, ReadOrder::Forward, None, keep);
+    }
+    let Some(batch) = candidate_keys(txn, schema, plan)? else {
         let table = ScanPlan::SeqScan;
         return visit_planned_rows(txn, schema, &table, ReadOrder::Forward, None, keep);
     };
-    let mut keys: Vec<_> = batch.keys().collect();
-    keys.sort_unstable();
+    let cancel = txn.operation_token();
+    let keys = sort_vec_unstable_by(batch.keys().collect(), cancel.as_ref(), Ord::cmp)?;
     txn.visit_keys(schema.name.as_bytes(), keys, keep)
 }
 

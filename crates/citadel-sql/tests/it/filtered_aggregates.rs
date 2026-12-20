@@ -2,7 +2,7 @@
 //! the whole table, and answers as the same aggregate over every row does.
 
 use citadel::DatabaseBuilder;
-use citadel_sql::{Connection, Value};
+use citadel_sql::{Connection, ReadBudget, Value};
 
 fn database() -> citadel::Database {
     DatabaseBuilder::new("")
@@ -203,6 +203,68 @@ fn a_filtered_aggregate_in_a_transaction_reads_the_rows_its_condition_names() {
         assert!(read <= 40, "{sql} read {read} rows");
     }
     conn.execute("ROLLBACK").unwrap();
+}
+
+#[test]
+fn a_byte_limited_aggregate_reads_only_index_matches_and_folds_in_key_order() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, grp INTEGER, pos INTEGER, weight REAL, body TEXT)",
+    )
+    .unwrap();
+    conn.execute("CREATE INDEX by_group ON t (grp)").unwrap();
+    conn.execute("CREATE INDEX by_pos ON t (pos)").unwrap();
+    conn.execute("BEGIN").unwrap();
+    for id in 0..100 {
+        // Ten hits exceed the usual five-fetch cutoff. A table scan would
+        // charge the large value of a row outside either index range.
+        let weight = match id {
+            0 => 1e16,
+            1 => -1e16,
+            2 => 1.0,
+            _ => 0.0,
+        };
+        let body = if id == 10 {
+            "x".repeat(16_384)
+        } else {
+            String::new()
+        };
+        let row = [
+            Value::Integer(id),
+            Value::Integer(id / 10),
+            Value::Integer(99 - id),
+            Value::Real(weight),
+            Value::Text(body.into()),
+        ];
+        conn.execute_params("INSERT INTO t VALUES ($1, $2, $3, $4, $5)", &row)
+            .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+    for begin in [None, Some("BEGIN READ ONLY"), Some("BEGIN")] {
+        let reader = Connection::open(&db).unwrap();
+        if let Some(begin) = begin {
+            reader.execute(begin).unwrap();
+        }
+        // The second index visits the terms of the sum in reverse. In that
+        // order the 1.0 would disappear before the two large terms cancel.
+        for condition in ["grp = 0", "pos >= 90"] {
+            let sql = format!("SELECT SUM(weight) FROM t WHERE {condition}");
+            let budget = ReadBudget::new(128, 4096);
+            let page = reader
+                .query_params_bounded(&sql, &[], &budget)
+                .unwrap_or_else(|err| panic!("{sql} {begin:?}: {err}"));
+            assert_eq!(page.rows, [vec![Value::Real(1.0)]], "{sql} {begin:?}");
+            let used = 4096 - budget.remaining();
+            assert!(used > 0);
+            assert!(reader
+                .query_params_bounded(&sql, &[], &ReadBudget::new(128, used - 1))
+                .is_err());
+        }
+        if begin.is_some() {
+            reader.execute("ROLLBACK").unwrap();
+        }
+    }
 }
 
 #[test]
