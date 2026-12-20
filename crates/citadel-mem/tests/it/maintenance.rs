@@ -57,6 +57,103 @@ fn corrupt_atom_key_slot(db: &Database, slot: u32) {
 }
 
 #[test]
+fn maintenance_reads_only_live_links_within_the_chosen_atoms_and_region() {
+    use citadel_mem::{EdgeCursor, EdgeKind};
+    let dir = tempfile::tempdir().unwrap();
+    let db = encrypted_database(dir.path());
+    let engine = MemoryEngine::open(Arc::clone(&db)).unwrap();
+    engine
+        .create_encrypted_region("private", Arc::new(MockEmbedder::new(DIM)))
+        .unwrap();
+    engine
+        .create_region("public", Arc::new(MockEmbedder::new(DIM)))
+        .unwrap();
+    engine
+        .create_region("other", Arc::new(MockEmbedder::new(DIM)))
+        .unwrap();
+    let reader = MemoryMaintenance::open(Arc::clone(&db)).unwrap();
+    for name in ["public", "private"] {
+        let ids = engine
+            .remember_batch(
+                name,
+                ["first", "second", "outside"]
+                    .into_iter()
+                    .map(|text| AtomInput::new("fact", text))
+                    .collect(),
+            )
+            .unwrap();
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        for (from, to, kind) in [
+            (a, b, EdgeKind::Precedes),
+            (a, b, EdgeKind::Causes),
+            (b, c, EdgeKind::Refines),
+        ] {
+            engine.link_in_region(name, from, to, kind, 1.0).unwrap();
+        }
+        let before = db.manager().commit_generation();
+        // "other" shares an atom table with "public", but never its links.
+        assert!(reader
+            .fetch_edge_keys_between_atoms("other", &ids, 8)
+            .unwrap()
+            .is_empty());
+        let expected = EdgeCursor {
+            src_id: a,
+            dst_id: b,
+            kind: EdgeKind::Causes,
+        };
+        let selected: Vec<_> = [b, a].into_iter().chain(100000..100498).collect();
+        assert_eq!(
+            reader
+                .fetch_edge_keys_between_atoms(name, &selected, 1)
+                .unwrap(),
+            [expected]
+        );
+        assert_eq!(
+            reader
+                .fetch_edge_keys_between_atoms(name, &[b, a], 12)
+                .unwrap(),
+            [
+                expected,
+                EdgeCursor {
+                    kind: EdgeKind::Precedes,
+                    ..expected
+                }
+            ]
+        );
+        assert!(reader
+            .fetch_edge_keys_between_atoms(name, &[a, b, a], 8)
+            .is_err());
+        assert!(reader
+            .fetch_edge_keys_between_atoms(name, &ids, 0)
+            .unwrap()
+            .is_empty());
+        assert!(reader
+            .fetch_edge_keys_between_atoms(name, &[a, c], 8)
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.manager().commit_generation(), before);
+        if name == "private" {
+            // Leave the edge and atom rows on disk. Only the endpoint's key is gone.
+            let slot = atom_key_slot(&db, b);
+            db.atom_store_tombstone(slot, b as u64, db.atom_store_slot(slot).unwrap().gen)
+                .unwrap();
+        } else {
+            Connection::open(&db)
+                .unwrap()
+                .execute_params(
+                    &format!("UPDATE memory_atoms_d{DIM}_cosine SET expires_at = $1 WHERE id = $2"),
+                    &[Value::Timestamp(1), Value::Integer(b)],
+                )
+                .unwrap();
+        }
+        assert!(reader
+            .fetch_edge_keys_between_atoms(name, &ids, 12)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
 fn maintenance_reads_attests_and_forgets_without_an_embedder() {
     let dir = tempfile::tempdir().unwrap();
     let db = encrypted_database(dir.path());

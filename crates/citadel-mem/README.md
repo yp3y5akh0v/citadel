@@ -10,6 +10,7 @@ Use `MemoryMaintenance` to inspect or erase stored records without a model.
 | --- | --- |
 | `fetch_range` | Up to `limit` live matches in ascending atom ID order |
 | `fetch_page` | A page of matches and an optional `next_after_id` |
+| `MemoryMaintenance::fetch_edge_keys_between_atoms` | Source, destination and kind for live links within selected IDs in one region, up to the supplied limit |
 | `MemoryEngine::fetch_last` | The atom with the highest live ID of a given kind, or `None` |
 | `MemoryEngine::recall` | Ranked matches using vectors, keywords, recency and importance, with optional reranking |
 | `MemoryEngine::recall_mmr` | Diverse results from stored candidate vectors in a cosine region |

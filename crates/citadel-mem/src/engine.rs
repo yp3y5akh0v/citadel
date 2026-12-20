@@ -1121,7 +1121,8 @@ INSERT INTO memory_meta (key, value) VALUES ('next_atom_id', 1) ON CONFLICT (key
 /// Model-free access for inventory, verification, and erasure tooling.
 ///
 /// Unlike [`MemoryEngine`], opening this capability never creates or reconciles schema.
-/// It has no embedding, recall, remember, edge, or vector-mutation surface. Each operation
+/// It can inspect link identities but cannot create links, embed, recall, remember, or
+/// modify vectors. Each operation
 /// reloads the stored region and holds the database key-lifecycle capability through the
 /// read or erasure, so a key cannot be destroyed or rebound underneath plaintext already
 /// returned by the operation.
@@ -1418,6 +1419,55 @@ impl MemoryMaintenance {
         let mut ordered = order_fetched_ids(ids, &mut found);
         charge_returned_optional_hits(&mut ordered)?;
         Ok(ordered)
+    }
+
+    /// Read up to `limit` directed link identities among distinct selected atoms.
+    ///
+    /// Both endpoints must be live in the requested region and in `ids`. The
+    /// result is ordered by source, destination and kind. It does not load atom
+    /// contents, vectors, weights, or edge evidence and is not an attestation.
+    pub fn fetch_edge_keys_between_atoms(
+        &self,
+        region: &str,
+        ids: &[AtomId],
+        limit: usize,
+    ) -> Result<Vec<EdgeCursor>> {
+        validate_fetch_ids(ids)?;
+        if ids.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_region_without_content_key(
+            region,
+            |conn, stored, table, _, cancel, _lifecycle| {
+                let scope = EdgeRegion {
+                    id: stored.id,
+                    table,
+                    encrypted: stored.encrypted,
+                };
+                let query = RegionEdgeQuery {
+                    src: EdgeEndpointFilter::AnyOf(ids),
+                    dst: EdgeEndpointFilter::AnyOf(ids),
+                    kind: None,
+                    after: None,
+                    limit,
+                };
+                query_region_edge_projection(
+                    &self.db,
+                    conn,
+                    scope,
+                    query,
+                    cancel,
+                    EDGE_KEYS,
+                    |row| {
+                        Ok(EdgeCursor {
+                            src_id: as_int(&row[0])?,
+                            dst_id: as_int(&row[1])?,
+                            kind: edge_kind_from_str(as_text(&row[2])?)?,
+                        })
+                    },
+                )
+            },
+        )
     }
 
     fn fetch_range_materialized(&self, region: &str, query: &FetchQuery) -> Result<Vec<AtomHit>> {
@@ -13907,6 +13957,29 @@ struct RegionEdgeProjection {
     key_column_offset: usize,
 }
 
+const EDGE_KEYS: RegionEdgeProjection = RegionEdgeProjection {
+    columns: "e.src_id, e.dst_id, e.kind",
+    key_column_offset: 3,
+};
+
+/// Only the storage identity is required to check that both endpoints are live.
+#[derive(Clone, Copy)]
+struct EdgeRegion<'a> {
+    id: RegionId,
+    table: &'a str,
+    encrypted: bool,
+}
+
+impl<'a> From<&'a RegionHandle> for EdgeRegion<'a> {
+    fn from(region: &'a RegionHandle) -> Self {
+        Self {
+            id: region.id,
+            table: &region.table,
+            encrypted: region.atom_wrap.is_some(),
+        }
+    }
+}
+
 fn append_edge_endpoint_filter(
     filter: EdgeEndpointFilter<'_>,
     column: &str,
@@ -13945,7 +14018,7 @@ fn query_region_edges(
     query_region_edge_projection(
         db,
         conn,
-        h,
+        h.into(),
         query,
         cancel,
         RegionEdgeProjection {
@@ -13963,24 +14036,15 @@ fn query_region_edge_endpoints(
     query: RegionEdgeQuery<'_>,
     cancel: Option<&citadel_core::CancelToken>,
 ) -> Result<Vec<(AtomId, AtomId)>> {
-    query_region_edge_projection(
-        db,
-        conn,
-        h,
-        query,
-        cancel,
-        RegionEdgeProjection {
-            columns: "e.src_id, e.dst_id, e.kind",
-            key_column_offset: 3,
-        },
-        |row| Ok((as_int(&row[0])?, as_int(&row[1])?)),
-    )
+    query_region_edge_projection(db, conn, h.into(), query, cancel, EDGE_KEYS, |row| {
+        Ok((as_int(&row[0])?, as_int(&row[1])?))
+    })
 }
 
 fn query_region_edge_projection<T>(
     db: &Database,
     conn: &Connection<'_>,
-    h: &RegionHandle,
+    h: EdgeRegion<'_>,
     query: RegionEdgeQuery<'_>,
     cancel: Option<&citadel_core::CancelToken>,
     projection: RegionEdgeProjection,
@@ -14007,7 +14071,7 @@ fn query_region_edge_projection<T>(
         params.push(Value::Text(kind.as_str().into()));
         clauses.push(format!("e.kind = ${}", params.len()));
     }
-    let page_size = if h.atom_wrap.is_some() {
+    let page_size = if h.encrypted {
         query.limit.max(64)
     } else {
         query.limit
@@ -14015,7 +14079,7 @@ fn query_region_edge_projection<T>(
     let page_limit = i64::try_from(page_size)
         .map_err(|_| MemError::Invalid("edge fetch limit out of range".into()))?;
 
-    let key_columns = if h.atom_wrap.is_some() {
+    let key_columns = if h.encrypted {
         ", s.id, s.key_slot, s.key_gen, d.id, d.key_slot, d.key_gen"
     } else {
         ""
@@ -14066,7 +14130,7 @@ fn query_region_edge_projection<T>(
             as_text(&last[2])?.to_owned(),
         ));
 
-        let live_bindings = if h.atom_wrap.is_some() {
+        let live_bindings = if h.encrypted {
             let mut bindings = Vec::with_capacity(rows.rows.len() * 2);
             for row in &rows.rows {
                 check_cancel(cancel)?;
