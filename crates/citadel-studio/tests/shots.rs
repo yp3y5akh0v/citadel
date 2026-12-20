@@ -596,43 +596,52 @@ fn demo_reel() {
 
     let mut d = Driver::hidpi(|_| {});
     let mut reel = Reel::new();
-    reel.rest(&mut d, 20);
+    let step = |reel: &mut Reel, d: &mut Driver, id, rest| {
+        reel.glide(d, id, 14).rest(d, 2).tap(d).rest(d, rest);
+    };
 
-    reel.glide(&mut d, egui::Id::new(("home_row", "demo")), 18)
-        .rest(&mut d, 5)
-        .tap(&mut d)
-        .rest(&mut d, 30);
-
-    reel.glide(&mut d, egui::Id::new(("row", 6usize)), 14)
-        .rest(&mut d, 4)
-        .tap(&mut d)
-        .rest(&mut d, 24);
-
-    reel.glide(&mut d, egui::Id::new(("seg", "grid_tab", "Integrity")), 14)
-        .rest(&mut d, 4)
-        .tap(&mut d)
-        .rest(&mut d, 12);
-    reel.glide(&mut d, btn("check-memories"), 18)
-        .rest(&mut d, 4)
-        .tap(&mut d)
-        .rest(&mut d, 34);
-
-    reel.glide(&mut d, tree(Doc::Query), 20)
-        .rest(&mut d, 4)
-        .tap(&mut d)
-        .rest(&mut d, 24);
-
-    reel.glide(&mut d, btn("Run"), 16)
-        .rest(&mut d, 4)
-        .tap(&mut d)
-        .rest(&mut d, 34);
-
-    reel.glide(&mut d, tree(Doc::Vector("documents.embedding".into())), 18)
-        .rest(&mut d, 4)
-        .tap(&mut d)
-        .rest(&mut d, 30);
-
-    reel.rest(&mut d, 30);
+    reel.rest(&mut d, 16);
+    step(&mut reel, &mut d, egui::Id::new(("home_row", "demo")), 20);
+    step(&mut reel, &mut d, egui::Id::new(("row", 8usize)), 12);
+    step(&mut reel, &mut d, btn("memory-atlas"), 22);
+    let follow_up = match &d.state().atlas {
+        citadel_studio::atlas::View::Open(view) => {
+            view.graph.nodes[view.current]
+                .incoming
+                .iter()
+                .find(|link| link.kind == "depends on")
+                .expect("stored follow-up link")
+                .node
+        }
+        _ => panic!("the demo memory graph must be open"),
+    };
+    step(
+        &mut reel,
+        &mut d,
+        egui::Id::new(("atlas-node", true, follow_up)),
+        14,
+    );
+    step(&mut reel, &mut d, btn("atlas-show-row"), 12);
+    assert_eq!(d.state().selected_row, 22);
+    step(
+        &mut reel,
+        &mut d,
+        egui::Id::new(("seg", "grid_tab", "Integrity")),
+        10,
+    );
+    step(&mut reel, &mut d, btn("check-memories"), 22);
+    assert!(d.state().page_checked.authentic > 0);
+    step(&mut reel, &mut d, tree(Doc::Query), 16);
+    step(&mut reel, &mut d, btn("Run"), 22);
+    assert!(d.state().result.done().unwrap().failed.is_none());
+    step(
+        &mut reel,
+        &mut d,
+        tree(Doc::Vector("documents.embedding".into())),
+        22,
+    );
+    step(&mut reel, &mut d, btn("vector-density"), 28);
+    assert!(d.state().vector_density);
 
     assert!(
         reel.frame >= 300,

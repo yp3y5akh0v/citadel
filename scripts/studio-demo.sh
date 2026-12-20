@@ -1,30 +1,30 @@
 #!/usr/bin/env bash
-# Maintainer tool: re-record the Studio screenshots and demo from the application.
-# Needs ffmpeg.
+# Regenerate the native Studio walkthrough and the stills used in the docs.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+command -v ffmpeg >/dev/null || { echo "ffmpeg is required to encode the demo" >&2; exit 1; }
 
-if ! command -v ffmpeg >/dev/null; then
-  echo "ffmpeg is required to encode the demo"
-  exit 1
-fi
+# Use the same database and UI paths as the application tests.
+cargo test --locked -p citadeldb-studio --test shots -- \
+  memory_screen_light \
+  stored_memory_links_use_real_edges_and_go_back_to_the_exact_row \
+  a_picked_vector_drafts_a_full_dimension_query_for_its_real_key \
+  density_view_counts_and_zooms_into_an_occupied_cell
+cargo test --locked -p citadeldb-studio --test shots -- --ignored --exact demo_reel
 
-# The stills are the same frames the headless UI tests verify.
-for test in memory_screen query_screen vector_screen; do
-  cargo test -p citadeldb-studio --test shots "$test" -- --exact
-done
-cp target/studio-shots/12-memory.png crates/citadel-studio/docs/memory.png
-cp target/studio-shots/14-query.png crates/citadel-studio/docs/query.png
-cp target/studio-shots/15-vector.png crates/citadel-studio/docs/vector.png
+shots=target/studio-shots
+frames=target/studio-demo
+docs=crates/citadel-studio/docs
+# Separate passes bound memory use for high-DPI captures. Keep both intermediate
+# files outside the source tree until the encoder has finished successfully.
+ffmpeg -loglevel error -y -framerate 12 -i "$frames/%04d.png" \
+  -vf 'scale=1600:-2:flags=area,palettegen=max_colors=224:stats_mode=diff' -frames:v 1 -update 1 "$frames/palette.png"
+ffmpeg -loglevel error -y -framerate 12 -i "$frames/%04d.png" -i "$frames/palette.png" \
+  -lavfi '[0:v]scale=1600:-2:flags=area[s];[s][1:v]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle' -loop 0 "$frames/demo.gif"
 
-# Writes target/studio-demo/NNNN.png.
-cargo test -p citadeldb-studio --test shots -- --ignored demo_reel
-
-# Preserve native frame size; resampling weakens inter-frame compression.
-ffmpeg -loglevel error -y -framerate 12 -i target/studio-demo/%04d.png \
-  -vf "split[s0][s1];[s0]palettegen=max_colors=224:stats_mode=diff[p];\
-[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle" \
-  -loop 0 crates/citadel-studio/docs/demo.gif
-
-ls -l crates/citadel-studio/docs/{memory,query,vector}.png \
-  crates/citadel-studio/docs/demo.gif
+cp "$frames/demo.gif" "$docs/demo.gif"
+cp "$shots/16-memory-light.png" "$docs/memory.png"
+cp "$shots/79-memory-graph.png" "$docs/atlas.png"
+cp "$shots/70-vector-query.png" "$docs/query.png"
+cp "$shots/81-vector-density.png" "$docs/vector.png"
+cp "$docs/memory.png" site/static/studio/memory.png
