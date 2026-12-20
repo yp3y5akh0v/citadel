@@ -165,7 +165,29 @@ pub(super) fn toolbar(
     {
         out.push(Action::ResetCamera);
     }
-    if x - left > 146. {
+    let room = x - left;
+    let both = room >= 172.;
+    if room >= 86. {
+        let mut start = if room > 320. { x - 170. } else { left + 4. };
+        if both {
+            let points = Btn::new("Points", ButtonKind::Ghost)
+                .keyed("vector-points")
+                .toggled(!state.vector_density)
+                .tip("Draw each vector as a point");
+            if ui::button(ui, box_at(start, 75.), points, p).clicked() {
+                out.push(Action::SetVectorDensity(false));
+            }
+            start += 76.;
+        }
+        let density = Btn::new("Density", ButtonKind::Ghost)
+            .keyed("vector-density")
+            .toggled(state.vector_density)
+            .tip("Count vectors in each cell. Click a group to zoom in.");
+        if ui::button(ui, box_at(start, 75.), density, p).clicked() {
+            out.push(Action::SetVectorDensity(both || !state.vector_density));
+        }
+    }
+    if room > 320. {
         w::text_left(
             ui.painter(),
             pos2(left + 10., y),

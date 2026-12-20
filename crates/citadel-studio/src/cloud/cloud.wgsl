@@ -33,10 +33,11 @@ struct Uniforms {
     plot: vec4<f32>,
     // Inclusive source coordinates from the counter and hit-test camera.
     bounds: vec4<f32>,
-    // Centre, zoom, density curve.
+    // Centre (cell scale for density), zoom, opacity curve.
     camera: vec4<f32>,
     // Point count, bin grid width and height, splat radius.
     grid: vec4<u32>,
+    ramp: array<vec4<f32>, 6>,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -62,6 +63,15 @@ fn bin_points(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let pos = points[i].pos;
     if any(pos < u.bounds.xy) || any(pos > u.bounds.zw) {
+        return;
+    }
+    // Count each visible centre once. The upper edge belongs to the last
+    // cell, just as on the CPU. Preserve alerts on top of the colour scale.
+    if u.grid.w == 0u {
+        let cell = min(vec2<u32>((pos - u.bounds.xy) * u.camera.xy), u.grid.yz - vec2<u32>(1u));
+        let idx = cell.y * u.grid.y + cell.x;
+        atomicAdd(&bins[idx], 1u);
+        atomicOr(&bins[idx], 1u << (STATE_SHIFT + points[i].state));
         return;
     }
     let at = to_pixels(pos) - origin();
@@ -135,8 +145,36 @@ fn worst(present: u32) -> u32 {
     return 0u;
 }
 
+fn display(colour: vec3<f32>, alpha: f32) -> vec4<f32> {
+    var rgb = colour;
+    if SRGB_TARGET {
+        rgb = linear_from_gamma(rgb);
+    }
+    return vec4<f32>(rgb * alpha, alpha);
+}
+
+fn density_cell(pixel: vec2<f32>) -> vec4<f32> {
+    let uv = (pixel - plot_origin()) / plot_extent();
+    if any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) { discard; }
+    let tile = uv * vec2<f32>(u.grid.yz);
+    let cell = min(vec2<u32>(tile), u.grid.yz - vec2<u32>(1u));
+    let packed = atomicLoad(&bins[cell.y * u.grid.y + cell.x]);
+    let count = packed & COVERAGE_MASK;
+    if count == 0u { discard; }
+    let state = worst(packed >> STATE_SHIFT);
+    let warning = state >= 2u && state <= 4u;
+    let colour = select(u.ramp[min(firstLeadingBit(count), 5u)].rgb, u.colours[state].rgb, warning);
+    // Antialiased, rounded cells in normalized tile space.
+    let d = abs(fract(tile) - vec2<f32>(0.5)) - vec2<f32>(0.3375);
+    let dist = length(max(d, vec2<f32>(0.0))) + min(max(d.x, d.y), 0.0) - 0.125;
+    let pixel_span = max(f32(u.grid.y) / plot_extent().x, f32(u.grid.z) / plot_extent().y);
+    let alpha = 1.0 - smoothstep(-0.5 * pixel_span, 0.5 * pixel_span, dist);
+    return display(colour, alpha);
+}
+
 @fragment
 fn fs_cloud(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    if u.grid.w == 0u { return density_cell(frag.xy); }
     let at = frag.xy - origin();
     let x = u32(at.x);
     let y = u32(at.y);
@@ -155,10 +193,5 @@ fn fs_cloud(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // still deepens monotonically without changing semantic colour.
     let density = f32(coverage) / COVERAGE_SCALE;
     let alpha = 1.0 - exp(-density * u.camera.w);
-    var rgb = u.colours[state].rgb;
-    if SRGB_TARGET {
-        rgb = linear_from_gamma(rgb);
-    }
-    // Premultiplied, matching the blend state the pipeline is built with.
-    return vec4<f32>(rgb * alpha, alpha);
+    return display(u.colours[state].rgb, alpha);
 }

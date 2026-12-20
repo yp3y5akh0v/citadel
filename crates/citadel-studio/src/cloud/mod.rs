@@ -4,6 +4,7 @@
 //! fullscreen pass colour-maps the result. Atomic coverage and evidence bits keep overlap
 //! deterministic instead of depending on draw order.
 
+pub(crate) mod density;
 mod device;
 mod params;
 
@@ -85,7 +86,10 @@ pub fn paint(
     if points.is_empty() {
         return;
     }
-    let uniforms = Uniforms::new(
+    let density = state
+        .vector_density
+        .then(|| density::Grid::new(plot, state.camera));
+    let mut uniforms = Uniforms::new(
         canvas,
         plot,
         painter.ctx().pixels_per_point(),
@@ -93,8 +97,15 @@ pub fn paint(
         &state.palette,
         points.len() as u32,
     );
+    if let Some(grid) = density {
+        uniforms.set_density(grid, &state.palette);
+    }
     if !state.vector_renderer.accepts(uniforms.bins(), points.len()) {
-        paint_cpu(painter, canvas, plot, state, points);
+        if let Some(grid) = density {
+            grid.paint_cpu(painter, points, &state.palette);
+        } else {
+            paint_cpu(painter, canvas, plot, state, points);
+        }
         return;
     }
     painter.add(egui_wgpu::Callback::new_paint_callback(

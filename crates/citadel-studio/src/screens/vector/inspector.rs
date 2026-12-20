@@ -108,7 +108,9 @@ fn content(
                 ui,
                 &column.ranges[axis],
                 &format!("{name}   ·   Component {}", column.axes[axis]),
-                point.map(|i| column.raw[i].xy[axis]),
+                point
+                    .and_then(|i| column.raw.get(i))
+                    .map(|row| row.xy[axis]),
                 p,
             );
         }
@@ -142,7 +144,12 @@ fn content(
             );
         }
     } else if !column.points.is_empty() {
-        ui.label(RichText::new("Select a point to see its stored values. Distance on this plot uses only two components.").font(role::body()).color(p.text2));
+        let help = if state.vector_density {
+            "Hover for the exact count. Click a group to zoom in or a single vector to inspect it."
+        } else {
+            "Select a point to see its stored values. The plot shows two components."
+        };
+        ui.label(RichText::new(help).font(role::body()).color(p.text2));
         ui.add_space(10.);
     }
     let (_, r) = ui.allocate_space(vec2(ui.available_width(), 36.));

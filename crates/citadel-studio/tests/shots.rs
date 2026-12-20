@@ -4975,6 +4975,131 @@ fn a_failed_check_hides_the_payload_in_both_grids_copy_and_find() {
 }
 
 #[test]
+fn density_colour_and_warning_precedence_agree_at_hidpi() {
+    use citadel_studio::model::{Projected, VectorColumn};
+    use egui::{vec2, Id};
+    let mut d = Driver::hidpi(|_| {});
+    d.open_demo()
+        .apply(Action::OpenDoc(Doc::Vector("documents.embedding".into())))
+        .apply(Action::SetVectorDensity(true));
+    let plot = d.rect_of(Id::new("vector_canvas")).shrink(7.);
+    let span = (plot.size() / 16.).round();
+    let pixel = |i: usize| vec2((i * 2 + 3) as f32 + 0.5, 5.5);
+    let counts = [1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 512, 512];
+    let mut points = Vec::new();
+    for (i, &n) in counts.iter().enumerate() {
+        let pos = pixel(i) / span;
+        points.extend(std::iter::repeat_n(
+            Projected {
+                x: pos.x,
+                y: pos.y,
+                evidence: Evidence::NotAttestable,
+            },
+            n,
+        ));
+    }
+    points.last_mut().unwrap().evidence = Evidence::Tampered;
+    let mut expected = None;
+    for backend in [d.state().vector_renderer, Default::default()] {
+        d.with_state(|s| {
+            s.vector_renderer = backend;
+            s.vault.as_mut().unwrap().vectors[0] = VectorColumn::new(
+                "documents",
+                "embedding",
+                2,
+                points.len() as u64,
+                points.clone(),
+            );
+        });
+        let image = d.harness.render().unwrap();
+        let colours: Vec<_> = (0..counts.len())
+            .map(|i| {
+                let at = plot.min + plot.size() * pixel(i) / span;
+                image
+                    .get_pixel((at.x * DEMO_PPP) as u32, (at.y * DEMO_PPP) as u32)
+                    .0
+            })
+            .collect();
+        for k in [1, 3, 5, 7, 9] {
+            assert_ne!(colours[k - 1], colours[k]);
+            assert_eq!(colours[k], colours[k + 1]);
+        }
+        assert!(colours[11][0] > colours[11][1]);
+        assert_ne!(colours[11], colours[10]);
+        if let Some(prev) = &expected {
+            assert_eq!(prev, &colours);
+        } else {
+            expected = Some(colours);
+        }
+    }
+}
+
+#[test]
+fn density_view_counts_and_zooms_into_an_occupied_cell() {
+    use citadel_studio::model::{Projected, VectorColumn};
+    use citadel_studio::state::{apply, Camera};
+    use egui::{vec2, Id};
+    let mut d = workspace(|s| {
+        apply(
+            s,
+            Action::OpenDoc(Doc::Vector("documents.embedding".into())),
+        )
+    });
+    d.click_id(Id::new(("btn", "vector-density")));
+    assert!(d.state().vector_density);
+    d.shot("81-vector-density")
+        .apply(Action::ToggleTheme)
+        .shot("82-vector-density-light");
+    let renderer = d.state().vector_renderer;
+    let plot = d.rect_of(Id::new("vector_canvas")).shrink(7.);
+    let span = (plot.size() / 16.).round();
+    let xy = (span * 0.37).floor() + vec2(0.5, 0.5);
+    let at = plot.min + plot.size() * xy / span;
+    let pos = xy / span;
+    let mut first = None;
+    for backend in [renderer, Default::default()] {
+        d.with_state(|s| {
+            s.vector_renderer = backend;
+            s.camera = Camera::default();
+            let p = Projected {
+                x: pos.x,
+                y: pos.y,
+                evidence: Evidence::NotAttestable,
+            };
+            s.vault.as_mut().unwrap().vectors[0] =
+                VectorColumn::new("documents", "embedding", 2, 12, vec![p; 12]);
+        });
+        let image = d.harness.render().unwrap();
+        let pixel = image.get_pixel(at.x as u32, at.y as u32).0;
+        for (a, b) in pixel.into_iter().zip([18u8, 126, 114, 255]) {
+            assert!(
+                a.abs_diff(b) < 4,
+                "expected the 8–15 colour, got {pixel:?} on {backend:?}"
+            );
+        }
+        if let Some(prev) = first {
+            assert_eq!(prev, pixel);
+        } else {
+            first = Some(pixel);
+        }
+        d.click(at.x, at.y);
+        assert_eq!(d.state().camera.zoom, 4.);
+        assert!((d.state().camera.centre - pos).length() < 0.00001);
+        d.apply(Action::MoveCamera(Camera {
+            zoom: Camera::MAX_ZOOM,
+            centre: pos,
+        }));
+        let centre = plot.center() + vec2(1., 1.);
+        d.click(centre.x, centre.y);
+        let a = d.state().selected_point.unwrap();
+        d.click(centre.x, centre.y);
+        assert_ne!(d.state().selected_point.unwrap(), a);
+    }
+    d.click_id(Id::new(("btn", "vector-points")));
+    assert!(!d.state().vector_density);
+}
+
+#[test]
 fn the_vector_canvas_hides_offscreen_centres_but_keeps_both_extrema() {
     use citadel_studio::model::{Projected, VectorColumn};
     use citadel_studio::state::Camera;

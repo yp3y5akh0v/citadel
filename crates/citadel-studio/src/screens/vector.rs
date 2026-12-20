@@ -1,4 +1,5 @@
 //! Interactive views of stored components with independently scaled axes.
+mod density;
 mod inspector;
 mod tools;
 pub(crate) use inspector::show as inspect;
@@ -54,6 +55,24 @@ pub(super) fn pane(ui: &mut Ui, rect: Rect, state: &State, compact: bool, out: &
     let shown = c
         .index
         .count(&c.points, lower, vec2(upper.x.next_up(), upper.y.next_up()));
+    if shown == 0 {
+        let msg = Rect::from_center_size(plot.center(), vec2(278., 70.));
+        w::surface(ui.painter(), msg, p.ground1, Some(p.hairline), 10);
+        ui.painter().text(
+            msg.center() - vec2(0., 11.),
+            Align2::CENTER_CENTER,
+            "No vectors in view",
+            role::chrome_strong(),
+            p.text1,
+        );
+        ui.painter().text(
+            msg.center() + vec2(0., 12.),
+            Align2::CENTER_CENTER,
+            "Double-click to fit the sample",
+            role::body(),
+            p.text3,
+        );
+    }
     let total = w::thousands(c.points.len() as u64);
     let summary = if c.sampled() {
         format!(
@@ -86,7 +105,9 @@ pub(super) fn pane(ui: &mut Ui, rect: Rect, state: &State, compact: bool, out: &
         );
     } else {
         w::text_left(ui.painter(), pos2(x, y), &summary, role::body(), p.text2);
-        if foot.width() > 660. {
+        if state.vector_density {
+            density::legend(ui, foot, state);
+        } else if foot.width() > 660. {
             w::text_right(
                 ui.painter(),
                 pos2(foot.right() - 20., y),
@@ -216,7 +237,6 @@ fn camera_controls(
     column: &crate::model::VectorColumn,
     out: &mut Vec<Action>,
 ) {
-    let points = column.points.as_slice();
     // Points at normalized extrema have a visible halo outside the center-mapping rect.
     // Receive pointer input over the full pick radius so those pixels are not dead.
     let response = ui.interact(
@@ -244,32 +264,34 @@ fn camera_controls(
                 (wheel * 0.004).exp(),
             )));
         }
-        if let Some(i) = nearest(plot, camera, column, at) {
-            let point = points[i];
-            let screen = camera.to_screen(plot, egui::vec2(point.x, point.y));
+    }
+    if state.vector_density {
+        density::inspect(ui, &response, plot, state, column, out);
+    } else {
+        let hit = response
+            .hover_pos()
+            .or_else(|| response.interact_pointer_pos())
+            .and_then(|at| nearest(plot, camera, column, at));
+        if let Some(i) = hit {
+            let point = column.points[i];
+            let screen = camera.to_screen(plot, vec2(point.x, point.y));
             ui.painter()
-                .circle_stroke(screen, 8.0, egui::Stroke::new(1.2, state.palette.text2));
+                .circle_stroke(screen, 8., Stroke::new(1.2, state.palette.text2));
             response.clone().on_hover_text(point_summary(column, i));
         }
+        if response.double_clicked() {
+            out.push(Action::ResetCamera);
+        } else if response.clicked() {
+            out.push(Action::SelectPoint(hit));
+        }
     }
-
-    if response.clicked() {
-        // Empty-space clicks clear the inspector selection.
-        let hit = response
-            .interact_pointer_pos()
-            .and_then(|at| nearest(plot, camera, column, at));
-        out.push(Action::SelectPoint(hit));
-    }
-    if response.double_clicked() {
-        out.push(Action::ResetCamera);
-    }
-
     response.widget_info(|| {
         let axes = if column.axes==[0,1] {"zero and one".to_owned()} else {format!("{} and {}",column.axes[0],column.axes[1])};
+        let mode=if state.vector_density{"Density by cell. Click a group to zoom."}else{"Points. Click to select."};
         egui::WidgetInfo::labeled(
             egui::WidgetType::Other,
             true,
-            format!("Raw vector components {axes}, each normalized within this sample. Drag to pan, wheel to zoom, double click to reset."),
+            format!("Raw vector components {axes}, each normalized within this sample. {mode} Drag to pan, wheel to zoom, double click empty space to reset."),
         )
     });
     response.ctx.accesskit_node_builder(response.id, |node| {

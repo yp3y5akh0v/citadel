@@ -77,8 +77,9 @@ pub struct Uniforms {
     bounds: [f32; 4],
     /// Centre, zoom, density curve.
     camera: [f32; 4],
-    /// Point count, bin grid width and height, packed display flags.
+    /// Point count, bin grid width and height, splat radius (zero for density).
     grid: [u32; 4],
+    ramp: [[f32; 4]; super::density::LEVELS],
 }
 
 impl Uniforms {
@@ -118,6 +119,7 @@ impl Uniforms {
         let (lo, hi) = camera.bounds();
         Self {
             colours,
+            ramp: Default::default(),
             bounds: [lo.x, lo.y, hi.x, hi.y],
             viewport: [origin[0], origin[1], size[0], size[1]],
             plot,
@@ -131,6 +133,15 @@ impl Uniforms {
         }
     }
 
+    /// Radius zero selects the cell-count pipeline. Both parameters are shared
+    /// with the CPU hover query, including the last inclusive sample interval.
+    pub(super) fn set_density(&mut self, grid: super::density::Grid, palette: &Palette) {
+        self.grid = [self.grid[0], grid.size[0], grid.size[1], 0];
+        self.ramp =
+            super::density::ramp(palette).map(|c| c.to_array().map(|v| f32::from(v) / 255.));
+        self.camera[0] = grid.scale.x;
+        self.camera[1] = grid.scale.y;
+    }
     pub fn bins(&self) -> (u32, u32) {
         (self.grid[1], self.grid[2])
     }
@@ -201,7 +212,7 @@ mod tests {
     /// Pins the host block size to the shader layout.
     #[test]
     fn the_uniform_block_needs_no_padding() {
-        assert_eq!(std::mem::size_of::<Uniforms>(), 176);
+        assert_eq!(std::mem::size_of::<Uniforms>(), 272);
         assert_eq!(std::mem::size_of::<Uniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<GpuPoint>(), 16);
     }

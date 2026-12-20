@@ -698,6 +698,7 @@ pub enum Action {
     EditQuery(String),
     MoveCamera(Camera),
     ResetCamera,
+    SetVectorDensity(bool),
     SelectPoint(Option<usize>),
     PlotComponents([u16; 2]),
     PrepareNeighbours,
@@ -808,6 +809,7 @@ pub struct State {
     pub query_editor_revision: u64,
     pub next_query_execution: u64,
     pub camera: Camera,
+    pub vector_density: bool,
     pub selected_point: Option<usize>,
     pub renderer: Vec<String>,
     pub vector_renderer: crate::cloud::Renderer,
@@ -1087,6 +1089,7 @@ impl Default for State {
             query_editor_revision: 0,
             next_query_execution: 0,
             camera: Camera::default(),
+            vector_density: false,
             selected_point: None,
             renderer: vec!["renderer not reported".to_owned()],
             vector_renderer: crate::cloud::Renderer::default(),
@@ -2482,6 +2485,7 @@ pub fn apply(state: &mut State, action: Action) {
         Action::SelectCommand(index) => state.palette_index = index,
         Action::ScrollPane(to) => state.pane_scroll = to,
         Action::MoveCamera(camera) => state.camera = camera,
+        Action::SetVectorDensity(enabled) => state.vector_density = enabled,
         Action::ResetCamera => {
             state.camera = Camera::default();
             state.selected_point = None;
