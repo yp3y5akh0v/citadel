@@ -881,6 +881,7 @@ fn import_creates_the_tables_in_the_open_vault() {
             }),
         );
     });
+    d.shot("76-import-destination");
     d.click_id(egui::Id::new(("btn", "Create tables")));
 
     let opened = d
@@ -2467,6 +2468,7 @@ fn an_open_vault_can_reach_import_and_cancel_back_to_the_same_workspace() {
     use egui_kittest::kittest::Queryable;
 
     let mut d = workspace(|_| {});
+    d.apply(Action::SelectRow(4));
     let file = d
         .harness
         .query_by_label("File")
@@ -2494,6 +2496,7 @@ fn an_open_vault_can_reach_import_and_cancel_back_to_the_same_workspace() {
         d.state().vault.is_some(),
         "cancelling import closed the vault"
     );
+    assert_eq!(d.state().selected_row, 4);
 }
 
 #[test]
@@ -3264,7 +3267,7 @@ fn choosing_a_source_reads_it_on_a_worker_and_shows_the_result() {
     d.click_id(egui::Id::new(("home_row", "import_sqlite")));
     assert_eq!(d.state().route, Route::Import);
 
-    d.click_id_working(egui::Id::new(("btn", "Choose")));
+    d.click_id_working(egui::Id::new(("btn", "Choose SQLite file")));
     // The screen remains drawable while the reader runs off-thread.
     d.until("the reader to finish", |s| {
         matches!(s.source, citadel_studio::state::Source::Read { .. })
@@ -3300,7 +3303,7 @@ fn a_dismissed_dialog_leaves_the_screen_alone() {
 
     d.key(egui::Key::Escape);
     d.click_id(egui::Id::new(("home_row", "import_sqlite")));
-    d.click_id(egui::Id::new(("btn", "Choose")));
+    d.click_id(egui::Id::new(("btn", "Choose SQLite file")));
     assert_eq!(
         d.state().source,
         citadel_studio::state::Source::None,
@@ -3356,7 +3359,7 @@ fn the_plan_is_generated_from_the_file_and_copied() {
     let answer = path.clone();
     let mut d = Driver::picking(move |_| Some(answer.clone()));
     d.click_id(egui::Id::new(("home_row", "import_sqlite")));
-    d.click_id_working(egui::Id::new(("btn", "Choose")));
+    d.click_id_working(egui::Id::new(("btn", "Choose SQLite file")));
     d.until("the reader to finish", |s| {
         matches!(s.source, citadel_studio::state::Source::Read { .. })
     });
@@ -3421,6 +3424,11 @@ fn the_import_screen_reports_the_file_it_read() {
     assert_eq!(tables[0].name, "notes");
     assert_eq!(tables[0].rows, 3);
     assert_eq!(tables[1].columns.len(), 3);
+    d.key(egui::Key::ArrowDown);
+    assert_eq!(d.state().import_row, 1);
+    let sql = d.click_for_copy(egui::Id::new(("btn", "copy-selected-schema")));
+    assert!(sql.contains("CREATE TABLE \"tags\"") && !sql.contains("\"notes\""));
+    d.shot("77-import-selected");
 }
 
 /// A read in progress is its own state on screen, and it names the file.
@@ -5035,4 +5043,27 @@ fn large_vector_picker_jumps_to_the_requested_component_only() {
     assert_eq!(sample.axes, [1535, 1]);
     assert_eq!(sample.raw[0].xy, [19., 0.]);
     assert_eq!(sample.raw[0].key, Some(73));
+}
+
+#[test]
+fn import_rejects_missing_primary_keys_even_if_the_button_is_bypassed() {
+    use citadel_studio::state::Source;
+    let (_dir, path) = sqlite_fixture("unkeyed", "CREATE TABLE loose(name TEXT);");
+    let tables = citadel_studio::sqlite::read(&path).unwrap();
+    let mut d = workspace(|_| {});
+    d.apply(Action::BeginImport)
+        .apply(Action::SetImportSource(Source::Read { path, tables }));
+    assert_eq!(
+        d.state().import_blocker(),
+        Some("Every source table needs a primary key")
+    );
+    d.apply(Action::RunImport);
+    assert_eq!(d.state().route, Route::Import);
+    assert!(d.state().import_error.is_none());
+    assert!(!d.state().vault().tables.iter().any(|t| t.name == "loose"));
+    d.key(egui::Key::Escape);
+    d.apply(Action::SetImportSource(Source::Reading {
+        path: "stale".into(),
+    }));
+    assert_eq!(d.state().source, Source::None);
 }

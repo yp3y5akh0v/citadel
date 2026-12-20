@@ -155,7 +155,7 @@ impl Effects {
                 let worker_cancelled = Arc::clone(&cancelled);
                 let worker = path.clone();
                 let worker = std::thread::Builder::new()
-                    .name("sqlite-read".to_owned())
+                    .name("sqlite-read".into())
                     .spawn(move || {
                         let read = match sqlite::read_cancellable(&worker, worker_cancelled) {
                             Ok(tables) => Source::Read {
@@ -170,8 +170,18 @@ impl Effects {
                         // Leaving the screen drops the receiver.
                         let _ = tx.send(Action::SetImportSource(read));
                         wake();
-                    })
-                    .expect("spawn the reader");
+                    });
+                let worker = match worker {
+                    Ok(worker) => worker,
+                    Err(error) => {
+                        return Some(Action::SetImportSource(Source::Failed {
+                            path,
+                            error: sqlite::ReadError::NotReadable(format!(
+                                "Could not start the SQLite reader. {error}"
+                            )),
+                        }))
+                    }
+                };
                 self.reading = Some(Reading {
                     kind: Ask::SqliteSource,
                     answer: rx,

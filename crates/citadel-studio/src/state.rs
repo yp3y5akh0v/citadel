@@ -992,6 +992,9 @@ pub struct State {
     pub unlock: UnlockStage,
     pub new_vault: NewVault,
     pub source: Source,
+    /// SQLite schema selection is independent from the open document behind it.
+    pub import_row: usize,
+    pub import_first: usize,
     pub import_progress: ImportProgress,
     /// A destination-side import failure. Kept apart from a source read failure because
     /// one describes the SQLite file and the other describes the open vault.
@@ -1256,6 +1259,8 @@ impl Default for State {
             unlock: UnlockStage::Ready,
             new_vault: NewVault::default(),
             source: Source::default(),
+            import_row: 0,
+            import_first: 0,
             import_progress: ImportProgress::Idle,
             import_error: None,
             open_error: None,
@@ -1546,6 +1551,23 @@ impl State {
         }
     }
 
+    pub fn import_blocker(&self) -> Option<&'static str> {
+        if self.route != Route::Import || self.vault.is_none() {
+            return Some("Open a destination vault to create tables");
+        }
+        if self.import_progress.busy() {
+            return Some("Table creation is already running");
+        }
+        if self
+            .import_error
+            .as_ref()
+            .is_some_and(|e| e.kind == crate::engine::Kind::Completed)
+        {
+            return Some("The tables were created. Return to your vault.");
+        }
+        self.source.blocker().or_else(|| self.foreground_blocker())
+    }
+
     pub fn scroll(&self) -> grid::Scroll {
         grid::Scroll {
             id: egui::Id::new((
@@ -1560,8 +1582,16 @@ impl State {
                 },
             )),
             density: self.density,
-            selected: self.selected_row,
-            first: self.scroll_row,
+            selected: if self.route == Route::Import {
+                self.import_row
+            } else {
+                self.selected_row
+            },
+            first: if self.route == Route::Import {
+                self.import_first
+            } else {
+                self.scroll_row
+            },
             modal: self.palette_open
                 || self.about_open
                 || self.forget_prompt.is_some()
@@ -1723,7 +1753,6 @@ impl State {
         }
     }
 
-    /// The reported viewport and point index belong to the document that painted them.
     fn dismiss_rotation(&mut self) {
         if self.rotate.form().is_some() {
             self.revealed = None;
@@ -1731,6 +1760,7 @@ impl State {
         }
     }
 
+    /// The reported viewport and point index belong to the document that painted them.
     fn reset_document_view(&mut self) {
         self.dismiss_rotation();
         self.find = None;
@@ -1968,6 +1998,7 @@ pub fn apply(state: &mut State, action: Action) {
             state.import_error = match (outcome, refresh_error) {
                 (Ok(()), None) => {
                     state.route = Route::Workspace;
+                    state.source = Source::default();
                     None
                 }
                 (Ok(()), Some(error)) => Some(crate::engine::StudioError::new(
@@ -2181,8 +2212,8 @@ pub fn apply(state: &mut State, action: Action) {
             state.source = Source::default();
             state.import_progress = ImportProgress::Idle;
             state.import_error = None;
-            state.selected_row = 0;
-            state.scroll_row = 0;
+            state.import_row = 0;
+            state.import_first = 0;
         }
         Action::CancelImport => {
             if state.import_progress.busy() {
@@ -2202,9 +2233,12 @@ pub fn apply(state: &mut State, action: Action) {
             }
         }
         Action::SetImportSource(source) => {
-            state.source = source;
-            state.selected_row = 0;
-            state.scroll_row = 0;
+            if state.route == Route::Import && !state.import_progress.busy() {
+                state.import_error = None;
+                state.source = source;
+                state.import_row = 0;
+                state.import_first = 0;
+            }
         }
         Action::SetKdf(kdf) => state.new_vault.kdf = kdf,
         Action::SetArgon2Profile(profile) => state.new_vault.profile = profile,
@@ -2229,6 +2263,16 @@ pub fn apply(state: &mut State, action: Action) {
                     state.route = Route::Home;
                 }
             }
+        }
+        Action::SelectRow(i) if state.route == Route::Import => state.import_row = i,
+        Action::ScrollTo(i) if state.route == Route::Import => state.import_first = i,
+        Action::ReportWindow { .. } if state.route == Route::Import => {}
+        Action::MoveSelection(delta) if state.route == Route::Import => {
+            let last = state.source.tables().len().saturating_sub(1);
+            state.import_row = state
+                .import_row
+                .saturating_add_signed(delta as isize)
+                .min(last);
         }
         Action::SelectRow(i) => state.selected_row = i,
         Action::ScrollTo(i) => state.scroll_row = i,

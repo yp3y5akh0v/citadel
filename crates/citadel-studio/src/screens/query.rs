@@ -499,7 +499,7 @@ fn complete_editor_bottom(top: f32, bottom: f32, row_h: f32) -> f32 {
 }
 
 /// Colour a SQL source string with the palette's syntax ramp.
-fn highlight(src: &str, p: &Palette) -> egui::text::LayoutJob {
+pub(super) fn highlight(src: &str, p: &Palette) -> egui::text::LayoutJob {
     use crate::sql::Token;
     let mut job = egui::text::LayoutJob::default();
     for (range, token) in crate::sql::tokenize(src) {

@@ -65,47 +65,58 @@ pub fn statements(tables: &[SourceTable]) -> String {
     out.push_str("-- defaults, other constraints and indexes are not translated.\n");
     for table in tables {
         out.push('\n');
-        out.push_str(&format!("CREATE TABLE {} (\n", quote(&table.name)));
-        // Column declaration order and primary key order are independent.
-        let mut key: Vec<_> = table
-            .columns
-            .iter()
-            .filter(|c| c.key_position != 0)
-            .collect();
-        key.sort_by_key(|c| c.key_position);
-        for (i, column) in table.columns.iter().enumerate() {
-            let mapping = affinity(&column.declared);
-            let comma = if i + 1 == table.columns.len() && key.is_empty() {
-                ""
-            } else {
-                ","
-            };
-            out.push_str(&format!(
-                "    {} {}{}",
-                quote(&column.name),
-                mapping.citadel(),
-                comma
-            ));
-            if let Mapping::Approximate { why, .. } = mapping {
-                out.push_str(&format!(
-                    "  -- {} declared {}: {why}",
-                    comment_text(&column.name),
-                    comment_text(&column.declared)
-                ));
-            }
-            out.push('\n');
-        }
-        // Do not invent a key for a source table that lacks one.
-        if !key.is_empty() {
-            let named: Vec<String> = key.iter().map(|c| quote(&c.name)).collect();
-            out.push_str(&format!("    PRIMARY KEY ({})\n", named.join(", ")));
-        }
-        out.push_str(");\n");
+        write_definition(&mut out, table);
     }
     out
 }
 
-/// How many columns did not map exactly, so the screen can say so before anyone runs it.
+/// Render exactly the CREATE statement used by the batch for this table.
+pub(super) fn definition(table: &SourceTable) -> String {
+    let mut out = String::new();
+    write_definition(&mut out, table);
+    out
+}
+
+fn write_definition(out: &mut String, table: &SourceTable) {
+    out.push_str(&format!("CREATE TABLE {} (\n", quote(&table.name)));
+    // Column declaration order and primary key order are independent.
+    let mut key: Vec<_> = table
+        .columns
+        .iter()
+        .filter(|c| c.key_position != 0)
+        .collect();
+    key.sort_by_key(|c| c.key_position);
+    for (i, column) in table.columns.iter().enumerate() {
+        let mapping = affinity(&column.declared);
+        let comma = if i + 1 == table.columns.len() && key.is_empty() {
+            ""
+        } else {
+            ","
+        };
+        out.push_str(&format!(
+            "    {} {}{}",
+            quote(&column.name),
+            mapping.citadel(),
+            comma
+        ));
+        if let Mapping::Approximate { why, .. } = mapping {
+            out.push_str(&format!(
+                "  -- {} declared {}: {why}",
+                comment_text(&column.name),
+                comment_text(&column.declared)
+            ));
+        }
+        out.push('\n');
+    }
+    // Do not invent a key for a source table that lacks one.
+    if !key.is_empty() {
+        let named: Vec<String> = key.iter().map(|c| quote(&c.name)).collect();
+        out.push_str(&format!("    PRIMARY KEY ({})\n", named.join(", ")));
+    }
+    out.push_str(");\n");
+}
+
+/// How many columns have only approximate type mappings.
 pub fn approximate_columns(tables: &[SourceTable]) -> usize {
     tables
         .iter()

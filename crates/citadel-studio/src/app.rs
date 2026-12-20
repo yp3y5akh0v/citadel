@@ -401,11 +401,10 @@ impl Studio {
                 command
             }
             Action::RunImport => {
-                let tables = self.state.source.tables();
-                if tables.is_empty() {
+                if self.state.import_blocker().is_some() {
                     return None;
                 }
-                Command::Import(crate::plan::statements(tables))
+                Command::Import(crate::plan::statements(self.state.source.tables()))
             }
             Action::ExplainQuery => {
                 let request = self.state.next_query_request();
