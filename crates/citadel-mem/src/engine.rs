@@ -1431,11 +1431,11 @@ impl MemoryMaintenance {
             region,
             |conn, stored, table, atom_wrap, cancel, _lifecycle| {
                 if let Some(atom_wrap) = atom_wrap {
-                    return maintenance_fetch_sealed(
+                    return fetch_sealed(
                         &self.db, conn, stored.id, table, atom_wrap, query, cancel,
                     );
                 }
-                maintenance_fetch_plain(conn, stored.id, table, query, cancel)
+                fetch_plain(conn, stored.id, table, query, cancel)
             },
         )
     }
@@ -5207,11 +5207,19 @@ impl MemoryEngine {
         }
         let hits = if h.atom_wrap.is_some() {
             self.with_live_sealed_read(&key, &h, |conn, atom_wrap, _kl| {
-                self.fetch_sealed(&h, q, conn, atom_wrap, cancel.as_ref())
+                fetch_sealed(
+                    &self.db,
+                    conn,
+                    h.id,
+                    &h.table,
+                    atom_wrap,
+                    q,
+                    cancel.as_ref(),
+                )
             })?
         } else {
             self.with_live_plain_access(&key, &h, |conn| {
-                maintenance_fetch_plain(conn, h.id, &h.table, q, cancel.as_ref())
+                fetch_plain(conn, h.id, &h.table, q, cancel.as_ref())
             })?
         };
         check_cancel(cancel.as_ref())?;
@@ -9380,133 +9388,6 @@ impl MemoryEngine {
         Ok((result, Some(table_stamp)))
     }
 
-    fn fetch_sealed(
-        &self,
-        h: &RegionHandle,
-        q: &FetchQuery,
-        conn: &Connection<'_>,
-        atom_wrap: &AtomWrapKey,
-        cancel: Option<&citadel_core::CancelToken>,
-    ) -> Result<Vec<AtomHit>> {
-        let mut params: Vec<Value> = vec![Value::Integer(h.id)];
-        let mut preds = String::new();
-        if let Some(kind) = &q.kind {
-            params.push(Value::Text(kind.as_str().into()));
-            preds += &format!(" AND kind = ${}", params.len());
-        }
-        if let Some(from) = q.created_from {
-            params.push(Value::Timestamp(from));
-            preds += &format!(" AND created_at >= ${}", params.len());
-        }
-        if let Some(before) = q.created_before {
-            params.push(Value::Timestamp(before));
-            preds += &format!(" AND created_at < ${}", params.len());
-        }
-        params.push(Value::Timestamp(now_micros()));
-        preds += &format!(
-            " AND (expires_at IS NULL OR expires_at > ${})",
-            params.len()
-        );
-        // Walking down, `after_id` is a fixed bound, not the ascending watermark.
-        if q.newest {
-            if let Some(after) = q.after_id {
-                params.push(Value::Integer(after));
-                preds += &format!(" AND id > ${}", params.len());
-            }
-        }
-        // The payload filter runs after decryption, so page by id until
-        // `limit` is met or drained; the id cursor doubles as the watermark.
-        let page_param = params.len() + 1;
-        let limit_param = page_param + 1;
-        let (cmp, dir) = if q.newest {
-            ("<", "DESC")
-        } else {
-            (">", "ASC")
-        };
-        let sql = format!(
-            "SELECT id, kind, sealed, score, confidence, immutable, created_at, expires_at, \
-             key_slot, key_gen \
-             FROM {table} \
-             WHERE region_id = $1{preds} AND id {cmp} ${page_param} \
-              ORDER BY id {dir} LIMIT ${limit_param}",
-            table = h.table
-        );
-
-        let mut out = Vec::new();
-        let mut last_id: AtomId = if q.newest {
-            i64::MAX
-        } else {
-            q.after_id.unwrap_or(i64::MIN)
-        };
-        // A healthy region should read just the requested window. Only
-        // erased keys and a post-decryption filter require a refill.
-        let mut page_limit = q.limit.min(EXACT_SCAN_LIMIT);
-        params.extend([Value::Integer(0), Value::Integer(0)]);
-        'pages: loop {
-            check_cancel(cancel)?;
-            params[page_param - 1] = Value::Integer(last_id);
-            params[limit_param - 1] = Value::Integer(page_limit as i64);
-            let qr = conn.query_params(&sql, &params)?;
-            if qr.rows.is_empty() {
-                break;
-            }
-            let wrapped = exact_live_atom_wrapped_rows(&self.db, &qr.rows, 0, 8, 9)?;
-            let batch = qr.rows.len();
-            let before = out.len();
-            for (row, wrapped) in qr.rows.iter().zip(wrapped) {
-                check_cancel(cancel)?;
-                let id = as_int(&row[0])?;
-                last_id = id;
-                let Some(wrapped) = wrapped else {
-                    continue;
-                };
-                let (mut text, mut payload) =
-                    open_atom_content(atom_wrap, &wrapped, id, as_blob(&row[2])?)?;
-                if let Some(filter) = &q.payload_filter {
-                    if !json_contains(&payload, filter) {
-                        zeroize_atom_content(&mut text, &mut payload);
-                        continue;
-                    }
-                }
-                let kind = as_text(&row[1])?.to_string();
-                charge_owned_atom_content(&kind, &mut text, &mut payload)?;
-                out.push(AtomHit {
-                    id,
-                    kind,
-                    payload,
-                    text,
-                    importance: as_f32(&row[3])?,
-                    confidence: as_f32(&row[4])?,
-                    relevance: None,
-                    distance: None,
-                    graph_depth: None,
-                    created_at: as_ts(&row[6])?,
-                    expires_at: opt_ts(&row[7])?,
-                    immutable: as_bool(&row[5])?,
-                });
-                if out.len() >= q.limit {
-                    break 'pages;
-                }
-            }
-            if batch < page_limit {
-                break;
-            }
-            // Round the yield estimate down to avoid fetching a speculative
-            // extra row. Both factors are capped even for an unbounded limit.
-            let kept = out.len() - before;
-            let remaining = (q.limit - out.len()).min(EXACT_SCAN_LIMIT);
-            page_limit = (remaining * batch)
-                .checked_div(kept)
-                .unwrap_or(batch * 2)
-                .min(EXACT_SCAN_LIMIT);
-        }
-        // The window was taken from the end; callers still read oldest first.
-        if q.newest {
-            out.reverse();
-        }
-        Ok(out)
-    }
-
     fn fetch_one_sealed(
         &self,
         h: &RegionHandle,
@@ -10276,7 +10157,9 @@ fn exact_live_atom_wrapped_batch(
         .collect())
 }
 
-fn maintenance_live_atom_wrapped_rows(
+/// Read the slots in one batch but deliver any per-row error in page order.
+/// A refill can read ahead of the last match the caller requested.
+fn page_atom_keys(
     db: &Database,
     rows: &[Vec<Value>],
     id_column: usize,
@@ -11155,19 +11038,39 @@ fn maintenance_count_sealed(
     Ok(count)
 }
 
-fn maintenance_fetch_plain(
+/// Predicates common to plain and sealed atom pages. The payload filter
+/// runs in SQL on plain rows and after decryption on sealed rows.
+fn fetch_predicates(region_id: RegionId, query: &FetchQuery) -> (Vec<Value>, String) {
+    let mut params: Vec<Value> = vec![Value::Integer(region_id)];
+    let mut preds = String::new();
+    if let Some(kind) = &query.kind {
+        params.push(Value::Text(kind.as_str().into()));
+        preds += &format!(" AND kind = ${}", params.len());
+    }
+    if let Some(from) = query.created_from {
+        params.push(Value::Timestamp(from));
+        preds += &format!(" AND created_at >= ${}", params.len());
+    }
+    if let Some(before) = query.created_before {
+        params.push(Value::Timestamp(before));
+        preds += &format!(" AND created_at < ${}", params.len());
+    }
+    params.push(Value::Timestamp(now_micros()));
+    preds += &format!(
+        " AND (expires_at IS NULL OR expires_at > ${})",
+        params.len()
+    );
+    (params, preds)
+}
+
+fn fetch_plain(
     conn: &Connection<'_>,
     region_id: RegionId,
     table: &str,
     query: &FetchQuery,
     cancel: Option<&citadel_core::CancelToken>,
 ) -> Result<Vec<AtomHit>> {
-    let mut params = vec![Value::Integer(region_id)];
-    let mut predicates = String::new();
-    if let Some(kind) = &query.kind {
-        params.push(Value::Text(kind.as_str().into()));
-        predicates += &format!(" AND kind = ${}", params.len());
-    }
+    let (mut params, mut predicates) = fetch_predicates(region_id, query);
     if let Some(filter) = &query.payload_filter {
         let json = serde_json::to_string(filter).map_err(|error| {
             MemError::Invalid(format!("payload_filter not serializable: {error}"))
@@ -11179,19 +11082,6 @@ fn maintenance_fetch_plain(
         params.push(Value::Integer(after));
         predicates += &format!(" AND id > ${}", params.len());
     }
-    if let Some(from) = query.created_from {
-        params.push(Value::Timestamp(from));
-        predicates += &format!(" AND created_at >= ${}", params.len());
-    }
-    if let Some(before) = query.created_before {
-        params.push(Value::Timestamp(before));
-        predicates += &format!(" AND created_at < ${}", params.len());
-    }
-    params.push(Value::Timestamp(now_micros()));
-    predicates += &format!(
-        " AND (expires_at IS NULL OR expires_at > ${})",
-        params.len()
-    );
     let qr = conn.query_params(
         &format!(
             "SELECT id, kind, CAST(payload AS TEXT), text_content, score, confidence, immutable, \
@@ -11420,8 +11310,7 @@ fn fetch_mmr_embeddings_sealed(
     Ok(found)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn maintenance_fetch_sealed(
+fn fetch_sealed(
     db: &Database,
     conn: &Connection<'_>,
     region_id: RegionId,
@@ -11430,86 +11319,70 @@ fn maintenance_fetch_sealed(
     query: &FetchQuery,
     cancel: Option<&citadel_core::CancelToken>,
 ) -> Result<Vec<AtomHit>> {
-    let mut params = vec![Value::Integer(region_id)];
-    let mut predicates = String::new();
-    if let Some(kind) = &query.kind {
-        params.push(Value::Text(kind.as_str().into()));
-        predicates += &format!(" AND kind = ${}", params.len());
-    }
-    if let Some(from) = query.created_from {
-        params.push(Value::Timestamp(from));
-        predicates += &format!(" AND created_at >= ${}", params.len());
-    }
-    if let Some(before) = query.created_before {
-        params.push(Value::Timestamp(before));
-        predicates += &format!(" AND created_at < ${}", params.len());
-    }
-    params.push(Value::Timestamp(now_micros()));
-    predicates += &format!(
-        " AND (expires_at IS NULL OR expires_at > ${})",
-        params.len()
-    );
+    let (mut params, mut preds) = fetch_predicates(region_id, query);
+    // Walking down, `after_id` is a fixed bound, not the ascending watermark.
     if query.newest {
         if let Some(after) = query.after_id {
             params.push(Value::Integer(after));
-            predicates += &format!(" AND id > ${}", params.len());
+            preds += &format!(" AND id > ${}", params.len());
         }
     }
-    let cursor_parameter = params.len() + 1;
-    let (comparison, direction) = if query.newest {
+    // The payload filter runs after decryption, so page by id until
+    // `limit` is met or drained; the id cursor doubles as the watermark.
+    let page_param = params.len() + 1;
+    let limit_param = page_param + 1;
+    let (cmp, dir) = if query.newest {
         ("<", "DESC")
     } else {
         (">", "ASC")
     };
-    let mut hits = Vec::new();
-    let mut cursor = if query.newest {
+    let sql = format!(
+        "SELECT id, kind, sealed, score, confidence, immutable, created_at, expires_at, \
+         key_slot, key_gen \
+         FROM {table} \
+         WHERE region_id = $1{preds} AND id {cmp} ${page_param} \
+          ORDER BY id {dir} LIMIT ${limit_param}"
+    );
+
+    let mut out = Vec::new();
+    let mut last_id: AtomId = if query.newest {
         i64::MAX
     } else {
         query.after_id.unwrap_or(i64::MIN)
     };
+    // A healthy region should read just the requested window. Only
+    // erased keys and a post-decryption filter require a refill.
+    let mut page_limit = query.limit.min(EXACT_SCAN_LIMIT);
+    params.extend([Value::Integer(0), Value::Integer(0)]);
     'pages: loop {
         check_cancel(cancel)?;
-        let remaining = query.limit - hits.len();
-        let page_limit = if query.payload_filter.is_some() {
-            EXACT_SCAN_LIMIT
-        } else {
-            remaining.min(EXACT_SCAN_LIMIT)
-        };
-        let sql = format!(
-            "SELECT id, kind, sealed, score, confidence, immutable, created_at, expires_at, \
-             key_slot, key_gen \
-             FROM {table} \
-             WHERE region_id = $1{predicates} AND id {comparison} ${cursor_parameter} \
-             ORDER BY id {direction} LIMIT {page_limit}"
-        );
-        let mut page_params = params.clone();
-        page_params.push(Value::Integer(cursor));
-        let qr = conn.query_params(&sql, &page_params)?;
+        params[page_param - 1] = Value::Integer(last_id);
+        params[limit_param - 1] = Value::Integer(page_limit as i64);
+        let qr = conn.query_params(&sql, &params)?;
         if qr.rows.is_empty() {
             break;
         }
-        let wrapped = maintenance_live_atom_wrapped_rows(db, &qr.rows, 0, 8, 9)?;
-        let page_len = qr.rows.len();
-        for (row, wrapped_key) in qr.rows.iter().zip(wrapped) {
+        let wrapped = page_atom_keys(db, &qr.rows, 0, 8, 9)?;
+        let batch = qr.rows.len();
+        let before = out.len();
+        for (row, wrapped) in qr.rows.iter().zip(wrapped) {
             check_cancel(cancel)?;
             let id = as_int(&row[0])?;
-            cursor = id;
-            let Some(wrapped_key) = wrapped_key? else {
+            last_id = id;
+            let Some(wrapped) = wrapped? else {
                 continue;
             };
             let (mut text, mut payload) =
-                open_atom_content(atom_wrap, &wrapped_key, id, as_blob(&row[2])?)?;
-            if query
-                .payload_filter
-                .as_ref()
-                .is_some_and(|filter| !json_contains(&payload, filter))
-            {
-                zeroize_atom_content(&mut text, &mut payload);
-                continue;
+                open_atom_content(atom_wrap, &wrapped, id, as_blob(&row[2])?)?;
+            if let Some(filter) = &query.payload_filter {
+                if !json_contains(&payload, filter) {
+                    zeroize_atom_content(&mut text, &mut payload);
+                    continue;
+                }
             }
-            let kind = as_text(&row[1])?.to_owned();
+            let kind = as_text(&row[1])?.to_string();
             charge_owned_atom_content(&kind, &mut text, &mut payload)?;
-            hits.push(AtomHit {
+            out.push(AtomHit {
                 id,
                 kind,
                 payload,
@@ -11523,18 +11396,27 @@ fn maintenance_fetch_sealed(
                 expires_at: opt_ts(&row[7])?,
                 immutable: as_bool(&row[5])?,
             });
-            if hits.len() >= query.limit {
+            if out.len() >= query.limit {
                 break 'pages;
             }
         }
-        if page_len < page_limit {
+        if batch < page_limit {
             break;
         }
+        // Round the yield estimate down to avoid fetching a speculative
+        // extra row. Both factors are capped even for an unbounded limit.
+        let kept = out.len() - before;
+        let remaining = (query.limit - out.len()).min(EXACT_SCAN_LIMIT);
+        page_limit = (remaining * batch)
+            .checked_div(kept)
+            .unwrap_or(batch * 2)
+            .min(EXACT_SCAN_LIMIT);
     }
+    // The window was taken from the end; callers still read oldest first.
     if query.newest {
-        hits.reverse();
+        out.reverse();
     }
-    Ok(hits)
+    Ok(out)
 }
 
 fn maintenance_verify_plain(

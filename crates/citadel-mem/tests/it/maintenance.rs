@@ -501,6 +501,45 @@ fn sealed_filtered_fetch_stops_before_a_later_corrupt_key_slot() {
 }
 
 #[test]
+fn sealed_refill_reports_a_bad_slot_only_when_the_page_reaches_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = encrypted_database(dir.path());
+    let engine = MemoryEngine::open(Arc::clone(&db)).unwrap();
+    engine
+        .create_encrypted_region("refill", Arc::new(MockEmbedder::new(DIM)))
+        .unwrap();
+    let ids = engine
+        .remember_batch(
+            "refill",
+            [false, true, true]
+                .into_iter()
+                .enumerate()
+                .map(|(i, keep)| {
+                    AtomInput::new("fact", format!("row {i}"))
+                        .with_payload(serde_json::json!({"keep": keep}))
+                })
+                .collect(),
+        )
+        .unwrap();
+    corrupt_atom_key_slot(&db, atom_key_slot(&db, ids[2]));
+
+    // The rejected first row makes the next read span two slots. Only the
+    // first of those two is needed. A larger page must still report damage.
+    let maintenance = MemoryMaintenance::open(Arc::clone(&db)).unwrap();
+    let page = |limit| FetchQuery::new(limit).with_payload_filter(serde_json::json!({"keep":true}));
+    for result in [
+        maintenance.fetch_range("refill", &page(1)),
+        engine.fetch_range("refill", &page(1)),
+    ] {
+        let hits = result.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, ids[1]);
+    }
+    assert!(maintenance.fetch_range("refill", &page(2)).is_err());
+    assert!(engine.fetch_range("refill", &page(2)).is_err());
+}
+
+#[test]
 fn verify_atoms_isolates_a_corrupt_key_slot_verdict() {
     let dir = tempfile::tempdir().unwrap();
     let db = encrypted_database(dir.path());
