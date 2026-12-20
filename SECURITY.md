@@ -1,37 +1,24 @@
-# Security Policy
+# Security policy
 
-## Reporting a Vulnerability
+## Report a vulnerability
 
-**Please do not report security vulnerabilities through public GitHub issues.**
+Use [GitHub private vulnerability reporting](https://github.com/yp3y5akh0v/citadel/security/advisories/new)
+(preferred) or email [yuriy.peysakhov@gmail.com](mailto:yuriy.peysakhov@gmail.com).
+Keep vulnerability reports out of public issues.
 
-Instead, use one of the following:
+Include the affected versions, a description, reproduction steps and
+potential impact. Limit testing to what is necessary to verify the issue.
+Wait for a fix before public disclosure.
 
-- [GitHub Private Vulnerability Reporting](https://github.com/yp3y5akh0v/citadel/security/advisories/new) (preferred)
-- Email: yuriy.peysakhov@gmail.com
+Reports are acknowledged within five business days. Updates follow during
+investigation and resolution.
 
-Include the following in your report:
+## Supported versions
 
-- Description of the vulnerability
-- Steps to reproduce
-- Affected versions
-- Potential impact
+| Version | Security support |
+| --- | --- |
+| 3.2.x | Supported |
+| Before 3.2.0 | Unsupported |
 
-## Response
-
-I will acknowledge your report within 5 business days and provide updates as the issue is investigated and resolved.
-
-## Supported Versions
-
-| Version | Supported           |
-|---------|---------------------|
-| 3.2.x   | Yes                 |
-| < 3.2.0 | No                  |
-
-Upgrade to the latest release before reporting issues in older versions.
-
-## Responsible Disclosure
-
-- Do report vulnerabilities privately using the methods above
-- Do provide enough detail to reproduce the issue
-- Do not publicly disclose the vulnerability until a fix is available
-- Do not exploit the vulnerability beyond what is needed to verify it
+Upgrade to the [latest release](https://github.com/yp3y5akh0v/citadel/releases/latest)
+before reporting issues in older versions.
