@@ -254,10 +254,8 @@ pub fn kdf_label(kdf: KdfAlgorithm) -> &'static str {
 /// One line describing the algorithm. Numbers live in the cost row.
 pub fn kdf_detail(kdf: KdfAlgorithm) -> &'static str {
     match kdf {
-        KdfAlgorithm::Argon2id => "Memory-hard. The default, and what a new vault should use.",
-        KdfAlgorithm::Pbkdf2HmacSha256 => {
-            "No memory hardness. For FIPS-constrained deployments only."
-        }
+        KdfAlgorithm::Argon2id => "Memory-hard key derivation for new vaults.",
+        KdfAlgorithm::Pbkdf2HmacSha256 => "For compatibility with deployments that require PBKDF2.",
     }
 }
 
@@ -1358,6 +1356,13 @@ impl State {
                 .is_some_and(|running| running == request && self.result.busy())
     }
 
+    fn clear_opening_error(&mut self) {
+        self.open_error = None;
+        if matches!(self.session, SessionState::Failed(_)) {
+            self.session = SessionState::None;
+        }
+    }
+
     pub fn opening_error(&self) -> Option<&crate::engine::StudioError> {
         self.open_error.as_ref().or_else(|| self.session.error())
     }
@@ -1781,6 +1786,7 @@ pub fn apply(state: &mut State, action: Action) {
         }
         Action::EngineBusy(what) => match what {
             Busy::Opening => {
+                state.revealed = None;
                 state.open_error = None;
                 if state.vault.is_none() {
                     state.session = SessionState::Opening;
@@ -1792,7 +1798,10 @@ pub fn apply(state: &mut State, action: Action) {
                 state.import_progress = ImportProgress::Running;
             }
             Busy::Checking => state.integrity = IntegrityState::Checking,
-            Busy::Rotating => state.rotate = RotateState::Working,
+            Busy::Rotating => {
+                state.revealed = None;
+                state.rotate = RotateState::Working;
+            }
             Busy::Verifying(region) => {
                 state.maintenance_error = None;
                 state.maintenance = Maintenance::Verifying;
@@ -1979,7 +1988,10 @@ pub fn apply(state: &mut State, action: Action) {
                 state.rotate = RotateState::Open(Box::default());
             }
         }
-        Action::CancelRotate => state.rotate = RotateState::Closed,
+        Action::CancelRotate => {
+            state.revealed = None;
+            state.rotate = RotateState::Closed;
+        }
         Action::PassphraseChanged(mutation) => {
             let crate::engine::Mutation { outcome, refreshed } = *mutation;
             let changed = outcome.is_ok()
@@ -2038,7 +2050,7 @@ pub fn apply(state: &mut State, action: Action) {
         Action::CancelDiscardQuery => state.query_discard = None,
         Action::BeginUnlock(target, facts) => {
             state.route = Route::Unlock;
-            state.open_error = None;
+            state.clear_opening_error();
             state.unlock = UnlockStage::Ready;
             state.passphrase.clear();
             state.revealed = None;
@@ -2048,6 +2060,7 @@ pub fn apply(state: &mut State, action: Action) {
         Action::SetSecret(field, value) => match field {
             SecretField::Unlock => {
                 if state.unlock != UnlockStage::Deriving {
+                    state.clear_opening_error();
                     state.passphrase = value;
                     state.unlock = UnlockStage::Ready;
                 }
@@ -2055,18 +2068,19 @@ pub fn apply(state: &mut State, action: Action) {
             SecretField::New => state.new_vault.passphrase = value,
             SecretField::Confirm => state.new_vault.confirm = value,
             SecretField::RotateCurrent | SecretField::RotateNext | SecretField::RotateConfirm => {
-                let mut form = match std::mem::take(&mut state.rotate) {
-                    RotateState::Open(form) => *form,
-                    _ => RotateKey::default(),
+                let RotateState::Open(form) = &mut state.rotate else {
+                    return;
                 };
                 match field {
                     SecretField::RotateCurrent => form.current = value,
                     SecretField::RotateNext => form.next = value,
                     _ => form.confirm = value,
                 }
-                state.rotate = RotateState::Open(Box::new(form));
             }
         },
+        Action::ToggleReveal(_)
+            if state.unlock == UnlockStage::Deriving
+                || matches!(state.rotate, RotateState::Working) => {}
         Action::ToggleReveal(field) => {
             state.revealed = if state.revealed == Some(field) {
                 None
@@ -2084,7 +2098,7 @@ pub fn apply(state: &mut State, action: Action) {
         // Replacing the form zeroizes any abandoned passphrases.
         Action::BeginCreate => {
             state.route = Route::Create;
-            state.open_error = None;
+            state.clear_opening_error();
             state.new_vault = NewVault::default();
             state.revealed = None;
         }
@@ -2094,7 +2108,10 @@ pub fn apply(state: &mut State, action: Action) {
             state.new_vault = NewVault::default();
             state.revealed = None;
         }
-        Action::SetCreatePath(path) => state.new_vault.path = Some(path),
+        Action::SetCreatePath(path) => {
+            state.clear_opening_error();
+            state.new_vault.path = Some(path);
+        }
         Action::BeginImport => {
             state.route = Route::Import;
             state.source = Source::default();

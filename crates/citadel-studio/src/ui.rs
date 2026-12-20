@@ -106,6 +106,11 @@ pub fn button(ui: &mut Ui, rect: Rect, btn: Btn<'_>, p: &Palette) -> Response {
         tooltip,
     } = btn;
 
+    let font = if rect.height() >= 38. || matches!(kind, ButtonKind::Primary) {
+        role::chrome_strong()
+    } else {
+        role::chrome()
+    };
     // Geometry must not enter an id or resizing drops keyboard focus.
     let sense = if enabled {
         Sense::click()
@@ -113,6 +118,14 @@ pub fn button(ui: &mut Ui, rect: Rect, btn: Btn<'_>, p: &Palette) -> Response {
         Sense::hover()
     };
     let response = ui.interact(rect, Id::new(("btn", key)), sense);
+    let response = if enabled {
+        if response.gained_focus() {
+            ui.scroll_to_rect(rect, None);
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
     let painter = ui.painter();
 
     if !enabled {
@@ -130,13 +143,7 @@ pub fn button(ui: &mut Ui, rect: Rect, btn: Btn<'_>, p: &Palette) -> Response {
                 egui::StrokeKind::Inside,
             );
         }
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            role::chrome(),
-            p.text4,
-        );
+        painter.text(rect.center(), Align2::CENTER_CENTER, label, font, p.text4);
         let name = label.to_owned();
         response.widget_info(|| button_info(on, false, &name));
         describe_button(&response, tooltip);
@@ -189,13 +196,7 @@ pub fn button(ui: &mut Ui, rect: Rect, btn: Btn<'_>, p: &Palette) -> Response {
             egui::StrokeKind::Inside,
         );
     }
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        role::chrome(),
-        text,
-    );
+    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, text);
     if response.has_focus() {
         focus_ring(ui, rect, p, radius::CONTROL);
     }
@@ -581,29 +582,42 @@ pub fn secret(ui: &mut Ui, rect: Rect, s: Secret<'_>, p: &Palette) -> SecretOut 
         (_, true) => p.focus,
         _ => p.hairline_strong,
     };
-    w::surface(ui.painter(), rect, p.ground0, Some(border), radius::CONTROL);
+    if response.gained_focus() {
+        ui.scroll_to_rect(rect.expand2(egui::vec2(0., 19.)), None);
+    }
+    if response.has_focus() && !s.frozen {
+        ui.painter().rect_filled(
+            rect.expand(3.),
+            radius::CONTROL + 3,
+            Palette::tint(border, 26),
+        );
+    }
+    w::surface(
+        ui.painter(),
+        rect,
+        if p.is_light() { p.ground5 } else { p.ground0 },
+        Some(border),
+        radius::CONTROL,
+    );
 
     let eye = Rect::from_center_size(
-        egui::pos2(rect.right() - 18.0, rect.center().y),
-        Vec2::splat(24.0),
+        egui::pos2(rect.right() - 22.0, rect.center().y),
+        Vec2::splat(rect.height().clamp(24., 34.)),
     );
-    let text_room = (eye.left() - rect.left() - 16.0).max(0.0);
+    let text_room = (eye.left() - rect.left() - 20.0).max(0.0);
     let display_for = |value: &str| {
         if value.is_empty() {
             (s.placeholder.to_owned(), p.text4)
         } else if s.revealed {
             (value.to_owned(), p.text1)
         } else {
-            (
-                std::iter::repeat_n('.', value.chars().count()).collect(),
-                p.text1,
-            )
+            ("•".repeat(value.chars().count()), p.text1)
         }
     };
     let (shown_before, _) = display_for(s.value);
     let before_galley = ui
         .painter()
-        .layout_no_wrap(shown_before, role::cell(), p.text1);
+        .layout_no_wrap(shown_before, role::intro(), p.text1);
     let cursor_x = if s.value.is_empty() {
         0.0
     } else {
@@ -618,7 +632,7 @@ pub fn secret(ui: &mut Ui, rect: Rect, s: Secret<'_>, p: &Palette) -> SecretOut 
     } else {
         0.0
     };
-    let text_origin_x = rect.left() + 10.0 - offset;
+    let text_origin_x = rect.left() + 14.0 - offset;
     let pointer_char = |position: egui::Pos2| {
         if s.value.is_empty() {
             0
@@ -780,7 +794,7 @@ pub fn secret(ui: &mut Ui, rect: Rect, s: Secret<'_>, p: &Palette) -> SecretOut 
     let current = edited.as_ref().map_or(s.value, |value| value.as_str());
     edit.clamp(current.chars().count());
     let (shown, colour) = display_for(current);
-    let galley = ui.painter().layout_no_wrap(shown, role::cell(), colour);
+    let galley = ui.painter().layout_no_wrap(shown, role::intro(), colour);
     let cursor_x = if current.is_empty() {
         0.0
     } else {
@@ -796,11 +810,11 @@ pub fn secret(ui: &mut Ui, rect: Rect, s: Secret<'_>, p: &Palette) -> SecretOut 
         0.0
     };
     let origin = egui::pos2(
-        rect.left() + 10.0 - offset,
+        rect.left() + 14.0 - offset,
         rect.center().y - galley.size().y * 0.5,
     );
     let clip = Rect::from_min_max(
-        egui::pos2(rect.left() + 10.0, rect.top() + 2.0),
+        egui::pos2(rect.left() + 14.0, rect.top() + 2.0),
         egui::pos2(eye.left() - 6.0, rect.bottom() - 2.0),
     );
     let painter = ui.painter().with_clip_rect(clip);
@@ -856,14 +870,25 @@ pub fn secret(ui: &mut Ui, rect: Rect, s: Secret<'_>, p: &Palette) -> SecretOut 
     }
     ui.data_mut(|data| data.insert_temp(edit_id, edit));
 
-    let toggle = ui.interact(eye, s.id.with("reveal"), Sense::click());
+    let toggle = ui.interact(
+        eye,
+        s.id.with("reveal"),
+        if s.frozen {
+            Sense::hover()
+        } else {
+            Sense::click()
+        },
+    );
+    if toggle.hovered() && !s.frozen {
+        ui.painter().rect_filled(eye, 7., p.wash(16));
+    }
     let ink = if toggle.hovered() { p.text1 } else { p.text3 };
     eye_glyph(ui.painter(), eye.center(), ink, s.revealed);
     if toggle.has_focus() {
         focus_ring(ui, eye, p, radius::CONTROL);
     }
     let name = format!("{} {}", if s.revealed { "Hide" } else { "Reveal" }, s.label);
-    toggle.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+    toggle.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !s.frozen, &name));
 
     // Report masks only; revealing changes paint, not diagnostics or accessibility data.
     let previous_mask = std::iter::repeat_n('.', s.value.chars().count()).collect::<String>();
@@ -886,20 +911,154 @@ pub fn secret(ui: &mut Ui, rect: Rect, s: Secret<'_>, p: &Palette) -> SecretOut 
     }
 }
 
+/// A disclosure keeps less common settings discoverable without displaying
+/// every option. Open state lives in the GUI context, never in the vault.
+pub fn expanded(ui: &Ui, key: &'static str) -> bool {
+    ui.data(|d| d.get_temp(Id::new(("disclosure", key))).unwrap_or(false))
+}
+
+pub fn disclosure(
+    ui: &mut Ui,
+    r: Rect,
+    key: &'static str,
+    title: &str,
+    summary: &str,
+    p: &Palette,
+) {
+    let id = Id::new(("disclosure", key));
+    let open = expanded(ui, key);
+    let response = ui.interact(r, id, Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(r, 8., p.wash(12));
+    }
+    let center = r.center().y;
+    let ink = if response.hovered() {
+        p.accent
+    } else {
+        p.text2
+    };
+    let w = w::text_left(
+        ui.painter(),
+        egui::pos2(r.left() + 4., center),
+        title,
+        role::chrome_strong(),
+        ink,
+    );
+    let x = r.right() - 12.;
+    let dy = if open { -1. } else { 1. };
+    ui.painter().add(egui::Shape::line(
+        vec![
+            egui::pos2(x - 4.5, center - dy * 2.2),
+            egui::pos2(x, center + dy * 2.2),
+            egui::pos2(x + 4.5, center - dy * 2.2),
+        ],
+        Stroke::new(1.6, ink),
+    ));
+    let width = (r.width() - w - 50.).max(0.);
+    if width > 30. && !open {
+        let line = w::elide_galley(ui.painter(), summary, role::body(), width, p.text3);
+        ui.painter().galley(
+            egui::pos2(x - 17. - line.size().x, center - line.size().y / 2.),
+            line,
+            p.text3,
+        );
+    }
+    if response.has_focus() {
+        focus_ring(ui, r, p, 8);
+    }
+    if response.clicked() {
+        ui.data_mut(|d| d.insert_temp(id, !open));
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), title)
+    });
+    response.ctx.accesskit_node_builder(id, |n| {
+        n.set_expanded(open);
+        if !summary.is_empty() {
+            n.set_description(summary);
+        }
+    });
+    response.on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
+/// Equally sized options for form settings, so the active background and
+/// click targets stay put when the underlying selection changes.
+pub fn choices(
+    ui: &mut Ui,
+    rect: Rect,
+    key: &str,
+    labels: &[&str],
+    active: usize,
+    p: &Palette,
+) -> Option<usize> {
+    let mut clicked = None;
+    let bar = rect.shrink(3.);
+    ui.painter().rect_filled(rect, 10., p.wash(16));
+    let width = bar.width() / labels.len() as f32;
+    for (index, &name) in labels.iter().enumerate() {
+        let pos = bar.min + egui::vec2(width * index as f32, 0.);
+        let tile = Rect::from_min_size(pos, egui::vec2(width, bar.height()));
+        let id = Id::new(("seg", key, name));
+        let response = ui.interact(tile, id, Sense::click());
+        let selected = index == active;
+        if selected {
+            w::surface(
+                ui.painter(),
+                tile,
+                if p.is_light() { p.ground4 } else { p.ground3 },
+                Some(p.hairline),
+                8,
+            );
+        } else if response.hovered() {
+            ui.painter().rect_filled(tile, 8., p.wash(18));
+        }
+        let ink = if selected { p.accent } else { p.text2 };
+        let text = w::elide_galley(ui.painter(), name, role::chrome(), width - 8., ink);
+        ui.painter()
+            .galley(tile.center() - text.size() / 2., text, ink);
+        if response.has_focus() {
+            focus_ring(ui, tile, p, 8);
+        }
+        if response.gained_focus() {
+            ui.scroll_to_rect(rect, None);
+        }
+        if response.clicked() {
+            clicked = Some(index);
+        }
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::RadioButton,
+                ui.is_enabled(),
+                selected,
+                name,
+            )
+        });
+        response
+            .on_hover_text(name)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    clicked
+}
+
 /// Reveal-state eye glyph.
 fn eye_glyph(painter: &egui::Painter, c: egui::Pos2, ink: Color32, revealed: bool) {
-    let stroke = Stroke::new(1.2, ink);
-    painter.add(egui::Shape::line(
-        vec![
-            egui::pos2(c.x - 7.0, c.y),
-            egui::pos2(c.x, c.y - 4.5),
-            egui::pos2(c.x + 7.0, c.y),
-            egui::pos2(c.x, c.y + 4.5),
-            egui::pos2(c.x - 7.0, c.y),
-        ],
-        stroke,
-    ));
-    painter.circle_stroke(c, 1.8, stroke);
+    let stroke = Stroke::new(1.45, ink);
+    for sign in [-1., 1.] {
+        painter.add(egui::Shape::CubicBezier(
+            egui::epaint::CubicBezierShape::from_points_stroke(
+                [
+                    c - Vec2::new(9., 0.),
+                    c + Vec2::new(-4.5, 7.6 * sign),
+                    c + Vec2::new(4.5, 7.6 * sign),
+                    c + Vec2::new(9., 0.),
+                ],
+                false,
+                Color32::TRANSPARENT,
+                stroke,
+            ),
+        ));
+    }
+    painter.circle_stroke(c, 2.3, stroke);
     if revealed {
         painter.line_segment(
             [

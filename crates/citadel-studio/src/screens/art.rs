@@ -67,6 +67,7 @@ pub(super) fn garden(painter: &Painter, rect: Rect, p: &Palette, style: Garden) 
             let sides = smooth(edge);
             let strength = match style {
                 Garden::Welcome => 1.0 - (1.0 - sides * 0.94) * (1.0 - smooth((y - 0.67) / 0.33)),
+                Garden::Sheet => 0.18 + 0.70 * sides.max(smooth((y - 0.5) / 0.5)),
                 Garden::Entry => (sides * 0.56).max(smooth((y - 0.78) / 0.26) * 0.25),
                 Garden::Footer => smooth(y) * 0.72,
             };
@@ -95,6 +96,7 @@ fn smooth(x: f32) -> f32 {
 
 pub(super) enum Garden {
     Welcome,
+    Sheet,
     Entry,
     Footer,
 }

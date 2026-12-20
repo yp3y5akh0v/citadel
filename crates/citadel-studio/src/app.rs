@@ -322,10 +322,13 @@ impl Studio {
                 if form.blocker().is_some() {
                     return None;
                 }
-                let form = std::mem::take(&mut self.state.new_vault);
+                // A rejected location should not discard the user's security choices.
+                // Move only the secret into the worker and zeroize the confirmation.
+                let form = &mut self.state.new_vault;
+                form.confirm.clear();
                 Command::Create(Box::new(CreateSpec {
-                    path: form.path?,
-                    passphrase: form.passphrase,
+                    path: form.path.clone()?,
+                    passphrase: std::mem::take(&mut form.passphrase),
                     kdf: form.kdf,
                     profile: form.profile,
                 }))

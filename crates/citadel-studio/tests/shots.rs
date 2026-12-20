@@ -650,6 +650,13 @@ fn unlock_screen() {
 #[test]
 fn create_screen() {
     Driver::new(|s| citadel_studio::state::apply(s, Action::BeginCreate)).shot("42-create");
+    let mut d = Driver::sized(1366., 768., |s| {
+        citadel_studio::state::apply(s, Action::ToggleTheme);
+        citadel_studio::state::apply(s, Action::BeginCreate);
+    });
+    d.shot("42-create-light");
+    d.click_id(egui::Id::new(("disclosure", "create-settings")));
+    d.shot("42-create-light-settings");
 }
 
 #[test]
@@ -2144,7 +2151,12 @@ fn wrong_passphrase_is_rejected_not_blamed_on_the_file() {
     };
 
     let mut d = Driver::new(unlocking(path.clone()));
-    d.type_text("nope").key(egui::Key::Enter);
+    d.click_id(egui::Id::new("passphrase").with("reveal"));
+    assert!(d.state().revealed.is_some());
+    d.click_id(egui::Id::new("passphrase"))
+        .type_text("nope")
+        .key(egui::Key::Enter);
+    assert_eq!(d.state().revealed, None, "retries must start masked");
     assert_eq!(d.state().unlock, UnlockStage::Rejected);
     assert!(d.state().vault.is_none());
     // Pin the specific passphrase category rather than any generic open failure.
@@ -2155,8 +2167,8 @@ fn wrong_passphrase_is_rejected_not_blamed_on_the_file() {
     );
     d.shot("21-unlock-rejected");
 
-    // The correct passphrase still opens it.
-    let mut d = Driver::new(unlocking(path));
+    // Retry in the same application, without leaving the form.
+    assert!(d.state().passphrase.is_empty());
     d.type_text(&spec.passphrase).key(egui::Key::Enter);
     assert!(d.state().vault.is_some());
     assert_eq!(d.state().route, Route::Workspace);
@@ -3639,6 +3651,8 @@ fn choosing_pbkdf2_replaces_the_argon2_profile_control() {
     );
 
     let profile = |label: &str| egui::Id::new(("seg", "profile", label));
+    assert!(d.harness.ctx.read_response(profile("Server")).is_none());
+    d.click_id(egui::Id::new(("disclosure", "create-settings")));
     assert!(
         d.harness.ctx.read_response(profile("Server")).is_some(),
         "the Argon2 profile control is missing while Argon2id is chosen"
@@ -3664,6 +3678,8 @@ fn the_whole_create_form_fits_the_minimum_window() {
         citadel_studio::state::apply(s, Action::BeginCreate);
     });
     d.shot("45-create-min");
+    d.click_id(egui::Id::new(("disclosure", "create-settings")));
+    d.shot("45-create-expanded");
 
     let window = egui::Rect::from_min_size(egui::Pos2::ZERO, d.size);
     for id in [
@@ -4062,6 +4078,9 @@ fn a_picked_file_states_the_header_it_read() {
         }
     });
     d.shot("37-unlock-picked");
+    d.click_id(egui::Id::new(("disclosure", "unlock-details")));
+    d.shot("37-unlock-details");
+    d.click_id(egui::Id::new("passphrase"));
 
     let s = d.state();
     assert_eq!(s.target, Target::Picked(picked.clone()));
@@ -4650,4 +4669,28 @@ fn atlas_handles_dismissed_dialogs_and_invalid_files() {
     d.apply(Action::CloseAtlas);
     d.apply(Action::AtlasLoaded(Err("obsolete".into())));
     assert!(matches!(d.state().atlas, View::Closed));
+}
+
+#[test]
+fn a_refused_create_keeps_the_location_and_profile_but_no_secrets() {
+    use citadel_studio::state::Argon2Profile;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("protected.cdl");
+    std::fs::write(&path, b"existing content").unwrap();
+    let mut d = Driver::new(|s| {
+        s.route = Route::Create;
+        s.new_vault.path = Some(path.clone());
+        s.new_vault.profile = Argon2Profile::Iot;
+        s.new_vault.passphrase = "a-long-enough-passphrase".into();
+        s.new_vault.confirm = "a-long-enough-passphrase".into();
+    });
+    d.click_id(egui::Id::new(("btn", "Create vault")));
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing content");
+    assert!(d.state().opening_error().is_some());
+    let form = &d.state().new_vault;
+    assert_eq!(form.path.as_ref(), Some(&path));
+    assert_eq!(form.profile, Argon2Profile::Iot);
+    assert!(form.passphrase.is_empty() && form.confirm.is_empty());
+    d.apply(Action::SetCreatePath(temp.path().join("different.cdl")));
+    assert!(d.state().opening_error().is_none());
 }

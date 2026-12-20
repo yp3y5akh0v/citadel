@@ -263,7 +263,7 @@ pub mod metrics {
 pub mod radius {
     pub const ROW: u8 = 0;
     pub const PILL: u8 = 6;
-    pub const CONTROL: u8 = 7;
+    pub const CONTROL: u8 = 9;
     pub const CARD: u8 = 12;
     pub const PALETTE: u8 = 16;
 }
@@ -289,6 +289,7 @@ pub fn style(p: &Palette) -> Style {
         Visuals::dark()
     };
     visuals.dark_mode = !p.is_light();
+    visuals.weak_text_color = Some(p.text4);
 
     visuals.panel_fill = p.ground1;
     visuals.window_fill = p.ground4;

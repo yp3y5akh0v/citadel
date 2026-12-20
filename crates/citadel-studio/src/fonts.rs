@@ -206,25 +206,20 @@ pub mod role {
     pub fn section() -> FontId {
         f(14.0, UI_STRONG)
     }
-    /// 13/400. Prose and empty states.
     pub fn body() -> FontId {
-        f(13.0, UI_REGULAR)
+        f(14.0, UI_REGULAR)
     }
-    /// 13/500. Buttons, tabs, tree rows, toolbar labels.
     pub fn chrome() -> FontId {
-        f(13.0, UI)
+        f(14.0, UI)
     }
-    /// 13/600. The active tab.
     pub fn chrome_strong() -> FontId {
-        f(13.0, UI_STRONG)
+        f(14.0, UI_STRONG)
     }
-    /// 11/500. Status bar, tooltips, metadata.
     pub fn meta() -> FontId {
-        f(11.0, UI)
+        f(12.0, UI)
     }
-    /// 11/600 uppercase. Sidebar section headers.
     pub fn section_label() -> FontId {
-        f(11.0, UI_STRONG)
+        f(12.0, UI_STRONG)
     }
     /// 13/400 mono. Grid cells at default and comfortable density.
     pub fn cell() -> FontId {
@@ -234,9 +229,9 @@ pub mod role {
     pub fn cell_compact() -> FontId {
         f(12.0, MONO)
     }
-    /// 11/500 mono uppercase. Grid column headers.
+    /// Preserve the spelling of column names from the active result.
     pub fn column_header() -> FontId {
-        f(11.0, MONO_MEDIUM)
+        f(12.5, UI_STRONG)
     }
     /// 10/400 mono. Row-number gutter.
     pub fn gutter() -> FontId {

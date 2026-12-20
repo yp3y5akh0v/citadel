@@ -5,6 +5,7 @@ mod art;
 mod atlas;
 mod chrome;
 mod create;
+mod entry;
 mod home;
 mod import;
 mod palette;
@@ -86,20 +87,6 @@ impl Shell {
 pub fn entry_column(body: Rect, want: f32) -> (f32, f32) {
     let w = want.min(body.width() - 48.0).max(200.0);
     (w, body.center().x - w * 0.5)
-}
-
-/// A circled plus drawn as strokes for size-independent alignment.
-pub fn plus_glyph(painter: &Painter, c: Pos2, colour: Color32) {
-    let stroke = egui::Stroke::new(1.6, colour);
-    painter.circle_stroke(c, 8.5, stroke);
-    painter.line_segment(
-        [Pos2::new(c.x - 4.0, c.y), Pos2::new(c.x + 4.0, c.y)],
-        stroke,
-    );
-    painter.line_segment(
-        [Pos2::new(c.x, c.y - 4.0), Pos2::new(c.x, c.y + 4.0)],
-        stroke,
-    );
 }
 
 /// A disclosure chevron drawn as strokes for predictable small-size alignment.
@@ -217,23 +204,6 @@ pub fn card(painter: &Painter, rect: Rect, title: &str, p: &Palette) {
 pub fn paint_toolbar(painter: &Painter, rect: Rect, p: &Palette) {
     w::fill(painter, rect, p.ground3);
     w::hairline_bottom(painter, rect, p.hairline);
-}
-
-/// A form's cancel-and-confirm row, laid out so it stays inside its column.
-///
-/// Returns `(cancel, primary)`.
-pub fn form_buttons(x: f32, y: f32, col_w: f32) -> (Rect, Rect) {
-    const GAP: f32 = 9.0;
-    const H: f32 = 32.0;
-    // Preserve the primary action width before shrinking Cancel.
-    let primary_w = 160.0_f32.min((col_w - GAP) * 0.6);
-    let cancel_w = 120.0_f32.min((col_w - GAP - primary_w).max(0.0));
-    let primary = Rect::from_min_size(Pos2::new(x + col_w - primary_w, y), Vec2::new(primary_w, H));
-    let cancel = Rect::from_min_size(
-        Pos2::new(primary.left() - GAP - cancel_w, y),
-        Vec2::new(cancel_w, H),
-    );
-    (cancel, primary)
 }
 
 /// Explicit inspector empty state.
