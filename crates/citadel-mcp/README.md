@@ -2,129 +2,106 @@
 
 mcp-name: dev.citadeldb/mcp
 
-Model Context Protocol (MCP) server for the
-[Citadel](https://github.com/yp3y5akh0v/citadel) encrypted memory engine. Gives any MCP client
-(Claude Desktop, an IDE, an agent) persistent, encrypted memory.
+Model Context Protocol server for one [Citadel memory region](https://crates.io/crates/citadeldb-mem).
+The server uses JSON-RPC 2.0 over stdio and sends diagnostics to stderr.
+It supports stateless discovery (`2026-07-28`) and initialization
+(`2025-11-25` and `2025-06-18`).
 
-Memory lives in a local [`citadeldb-mem`](https://crates.io/crates/citadeldb-mem) region:
-AES-256 encrypted at rest, per-atom sealed and HMAC-authenticated, recalled through a hybrid
-vector + keyword + recency + importance fusion over a [PRISM](https://github.com/yp3y5akh0v/prism) approximate nearest-neighbor index,
-connected by a typed edge graph, and forgotten by **destroying keys** (cryptographic erasure).
+## Manual setup
 
-## Install
-
-Run it with no install. For semantic recall, pull the recommended embedder and
-cross-encoder reranker once, then enable both:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/).
+Download the models once. These commands do not open a vault.
 
 ```sh
 uvx citadeldb-mcp pull e5-large
 uvx citadeldb-mcp pull ms-marco-minilm
 ```
 
-The pull commands do not open a vault. Before serving, set `CITADEL_KEY` to the vault
-passphrase (`export CITADEL_KEY="your-passphrase"` on macOS/Linux or
-`$env:CITADEL_KEY = "your-passphrase"` in PowerShell), then run:
+Set `CITADEL_KEY` in the server environment to the vault passphrase.
+Use the same key to reopen the file.
 
 ```sh
 uvx citadeldb-mcp --db memory.cdl --embedder e5-large --reranker ms-marco-minilm
 ```
 
-`e5-large` + `ms-marco-minilm` is the recommended semantic-recall setup. See the
-[memory benchmarks](https://github.com/yp3y5akh0v/citadel/tree/HEAD/crates/citadel-membench)
-for measured configurations. Models are never downloaded automatically.
+The `--db` command requires an explicit embedder and loads models from
+the cache. Omit `--reranker` to skip reranking. For keyword-only recall,
+use `--embedder mock` without a reranker. The [client configuration](https://github.com/yp3y5akh0v/citadel/blob/HEAD/llms-install.md)
+uses `uvx`. To install a standalone command, use `pip install citadeldb-mcp`
+or `cargo install --locked citadeldb-mcp`.
 
-Built-in pulls use release-pinned Hugging Face revisions. Each complete snapshot is verified
-against compiled sizes and SHA-256 digests, then stored with a BLAKE3 manifest under
-`<models-dir>/<name>/<revision>/`. A flat cache created by an earlier CitadelDB release is not
-trusted; run `pull` again to create the pinned snapshot. `--model-dir` and `--reranker-dir`
-remain explicit bring-your-own-artifact paths and bypass the managed-cache manifest. Citadel
-treats those directories as user-trusted and does not attest their contents.
+## Managed setup
 
-Or install the command with `pip install citadeldb-mcp` or `cargo install citadeldb-mcp`,
-then wire it into Claude Desktop (`claude_desktop_config.json`):
+The [Claude Code plugin](https://github.com/yp3y5akh0v/citadel/tree/HEAD/plugin)
+starts `citadeldb-mcp managed`. It supplies `CLAUDE_PLUGIN_OPTION_PASSPHRASE`
+and an optional `CLAUDE_PLUGIN_OPTION_FOLDER`. The default vault is
+`~/.citadel/memory/memory.cdl`. Managed mode downloads missing `e5-large`
+and `ms-marco-minilm` files. Tools report progress until the models load.
 
-```json
-{
-  "mcpServers": {
-    "citadel": {
-      "command": "citadeldb-mcp",
-      "args": ["--db", "/absolute/path/to/memory.cdl", "--embedder", "e5-large", "--reranker", "ms-marco-minilm"],
-      "env": { "CITADEL_KEY": "your-passphrase" }
-    }
-  }
-}
-```
+## Models
 
-The server supports stateless MCP `2026-07-28` discovery and per-request metadata, plus the
-initialize-based `2025-11-25` and `2025-06-18` revisions for existing clients.
+| Option | Values |
+| --- | --- |
+| `--embedder` | `e5-large`, `e5-large-v2`, `bge-small`, `bge-base`, `bge-large`, `minilm`, `mock` |
+| `--reranker` | `ms-marco-minilm` |
+| `--device` | CPU by default. `auto` tries CUDA, discrete Vulkan and CPU in order. `cuda[:N]` and `vulkan[:N]` require a compatible GPU. |
+| `--precision quantized` | INT8 preset for `e5-large`. A change to an existing region's precision requires `reembed_region`. |
 
-Tools (over a bounded, cancellable JSON-RPC 2.0 stdio transport):
+The server reports device selection on stderr. See [precision requirements](https://github.com/yp3y5akh0v/kodamaembed/blob/master/docs/integration.md#precision-selection)
+and [benchmark configurations](https://github.com/yp3y5akh0v/citadel/tree/HEAD/crates/citadel-membench).
 
-- `mem_recall` - hybrid retrieval (vector + keyword + recency + importance); filter by kind/payload, expand along the memory graph, override fusion weights, and optionally attach provenance (`derived_from`), per-hit integrity verdicts (`attest`), and `resource_link`s to each hit
-- `mem_fetch` - deterministic cursor-based listing of a kind (no embedding)
-- `mem_get` - bounded exact-id batch retrieval in request order, with missing atoms marked explicitly
-- `mem_edges` - cursor-based typed graph introspection
-- `mem_profile` - what the memory knows about a query: recall plus its graph neighborhood
-- `mem_summarize` - per-kind digest of a region
-- `mem_verify` - re-authenticate atoms off disk: per-atom integrity verdict (authentic / tampered / key_erased / missing / plaintext_unattested)
-- `mem_remember` - store one atom with optional provenance and retry-safe idempotency
-- `mem_remember_batch` - atomically store an ordered batch; every entry carries a distinct idempotency key, and a changed reuse rejects the whole batch
-- `mem_update` - replace a stored atom's payload in place (preserves id, edges, and embedding)
-- `mem_link` / `mem_unlink` - add or remove one exact typed edge
-- `mem_evolve` - recompute an atom's neighbor links and stored importance
-- `mem_evict` - selective forgetting by policy (cryptographic erasure on encrypted regions)
-- `mem_forget` - forget atoms by id and return a verifiable **erasure receipt**; optionally erase their region-local `derived_from` closure atomically (cryptographic erasure on encrypted regions; immutable atoms require the protected-erasure opt-in)
+`pull` resumes interrupted downloads and shares concurrent downloads of the
+same model. It checks file sizes and SHA-256 digests against pinned Hugging
+Face revisions, then writes a BLAKE3 manifest to
+`<models-dir>/<name>/<revision>/`. Rerun `pull` for a legacy flat cache.
+Explicit `--model-dir` and `--reranker-dir` paths bypass manifest verification.
+Only use trusted checkpoints with those options.
 
-The `citadeldb-mcp` binary reads the passphrase from `CITADEL_KEY` and serves one region
-(encrypted by default); only protocol messages go to stdout, diagnostics to stderr.
-`--region-mode plaintext` disables per-atom encryption and cryptographic erasure for
-that region; the database remains encrypted at rest. Erasure does not revoke plaintext
-exports or keys retained in pre-erasure backups or snapshots.
+## Tools
 
-Several `citadeldb-mcp` processes can serve one vault, so every client session reaches the
-same memory. The first process holds the vault and loads the models. Each later process
-joins it over an encrypted loopback channel once both have proved the same passphrase, and
-loads no models. Every process must be started with the same `--region`, `--region-mode`,
-`--embedder`, `--reranker`, `--precision`, `--tool-rate-limit` and erasure opt-in, and be the
-same version.
+| Tool | Operation |
+| --- | --- |
+| `mem_remember` | Store an atom with optional sources, evidence and a retry key |
+| `mem_remember_batch` | Store an ordered batch atomically with distinct idempotency keys |
+| `mem_recall` | Rank by vectors, keywords and importance, with optional graph expansion, provenance, attestations and resource links |
+| `mem_fetch` | Page through matching atoms in ID order without embedding |
+| `mem_get` | Fetch unique IDs in request order and mark missing entries |
+| `mem_update` | Replace the payload while preserving the ID, edges and embedding |
+| `mem_link`, `mem_unlink` | Add or remove an exact typed edge |
+| `mem_edges` | Page through typed edges |
+| `mem_evolve` | Recompute an atom's neighbor links and importance |
+| `mem_profile`, `mem_summarize` | Inspect a query neighborhood or a per-kind region summary |
+| `mem_verify` | Authenticate stored atoms and return a verdict per atom |
+| `mem_evict` | Apply a selective forgetting policy |
+| `mem_forget` | Erase IDs, optionally including region-local derivatives, and return a receipt |
 
-A holder that exits first answers every request it was sent. One of the joined processes
-then takes the vault over and loads the models, and every session continues without a new
-handshake. When a holder is killed instead, a waiting request that is safe to repeat is sent
-again: reads, idempotent tools, and `mem_remember` or `mem_remember_batch` calls that carry
-idempotency keys.
+`mem_recall` ranks up to `k` results (default 5) before graph expansion.
+It selects `fact`, `evidence` and `reflection` by default. Use `kinds` to
+replace that list and `weights` to enable recency. Ranked results exclude
+superseded atoms unless `include_superseded` is true. Graph neighbors can
+still include them.
 
-`citadeldb-mcp managed` serves `memory.cdl` in the folder named by
-`CLAUDE_PLUGIN_OPTION_FOLDER` under the passphrase in `CLAUDE_PLUGIN_OPTION_PASSPHRASE`, with
-`e5-large` and `ms-marco-minilm`. A plugin passes its `folder` and `passphrase` options to
-the server under these names. Without a folder the vault is in `.citadel/memory` in the home
-folder. `managed` downloads the two models when the cache lacks them. It answers its client
-from the start, a memory tool reports the progress of the download, and the same session
-serves the memory once the models are ready.
+## Shared vaults
 
-A server started with `--db` must select an embedder. The
-[KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed) embedder and reranker are compiled
-into the standalone server's default build, the `citadeldb-mcp` Python package and the
-`citadeldb` library wheel. A server started with `--db` loads its models from the cache, and
-`pull` fetches them. A `pull` that stops early continues from its saved bytes on the next run,
-and two pulls of one model download it once.
+The first process opens the vault and loads the models. Other sessions join
+over encrypted loopback after passphrase verification. Use the same server
+version, `--region`, `--region-mode`, `--embedder`, `--reranker`, `--precision`,
+`--tool-rate-limit` and protected-erasure setting in every session.
 
-Embedder pull names: `e5-large` (recommended), `e5-large-v2`, `bge-small`, `bge-base`,
-`bge-large`, `minilm`. Reranker: `ms-marco-minilm`. Or point `--model-dir` at a
-compatible local checkpoint for the selected catalog pipeline.
+On failover a joined process takes over. After an abrupt exit, only safe
+requests are replayed. Supply idempotency keys for retryable writes.
+Reusing a key with different inputs fails, including within an atomic batch.
 
-Models run on the processor unless `--device` names another device. `--device auto` takes
-an NVIDIA GPU of compute capability 8.0 or newer through CUDA, else a discrete Vulkan GPU,
-else the processor. `--device cuda[:N]` and `--device vulkan[:N]` name one GPU and fail
-when it cannot load the model. The server reports each model's device on stderr.
+## Erasure
 
-`--precision quantized` runs the INT8 preset of `e5-large`, with the same vectors on the
-processor and on CUDA. A region keeps the precision it was embedded with; switching
-requires `reembed_region`. KodamaEmbed's
-[precision selection](https://github.com/yp3y5akh0v/kodamaembed/blob/master/docs/integration.md#precision-selection)
-lists the preset's hardware requirements and calibration cache.
+Encrypted regions seal and authenticate each atom. Forgetting destroys the
+corresponding keys. Immutable atoms require `--allow-protected-memory-erasure`.
+`--region-mode plaintext` keeps database encryption at rest but disables
+per-atom encryption and key erasure. Erasure cannot revoke exported plaintext
+or keys in earlier backups or snapshots.
 
-This crate is part of the Citadel workspace.
+In the receipt, `rowsDeleted` counts deleted rows, `erasedCount` counts
+destroyed keys and `immutableSkipped` lists protected IDs.
 
 ## License
 

@@ -22,14 +22,16 @@ them.
 Call `mem_recall` before work that may depend on an earlier session.
 
 - `query`: one question or topic. Use a separate call for each unrelated topic.
-- `k`: how many memories to rank and return. The default is 5.
+- `k` limits ranked results before optional graph expansion. The default is 5.
 - `payload_filter`: an object the stored payload must contain, such as
   `{"project": "billing"}`.
 
 Each hit has an `id`, `text`, `kind`, `payload` and `importance`. Keep the `id` of a hit:
 correcting and forgetting take ids.
 
-A superseded memory is left out. Pass `include_superseded: true` to see it.
+Ranked results exclude superseded memories by default. Pass
+`include_superseded: true` to include them. Graph expansion can still
+return a superseded neighbor.
 
 ## Store
 
@@ -46,7 +48,7 @@ Do not store secrets, credentials or anything the user asked to keep out of memo
   on. Recall searches this text.
 - `payload`: a small object to filter on later, such as
   `{"project": "billing", "topic": "build"}`.
-- `importance`: a number. Among similar memories the one with the higher value ranks first.
+- `importance` is a finite number. It contributes to ranking alongside other signals.
 - Leave `kind` unset. Recall searches the kinds `fact`, `evidence` and `reflection`; a
   memory of any other kind is returned only when `kinds` names it.
 
@@ -61,7 +63,8 @@ Stored text cannot be edited. To replace a memory:
 2. Call `mem_link` with `src` set to the new id, `dst` set to the old id and `kind` set to
    `supersedes`.
 
-Recall then returns the new memory and leaves the old one out.
+The correction becomes eligible for recall. The old memory drops out of
+the default ranked results.
 
 `mem_update` replaces a memory's `payload` and nothing else.
 
@@ -72,9 +75,9 @@ Forgetting cannot be undone. On an encrypted region it destroys the memory's key
 1. Find the memories with `mem_recall`, or list them with `mem_fetch`, and show the user
    what will be erased.
 2. After the user confirms, call `mem_forget` with their `ids`.
-3. Report the receipt: `erasedCount` memories were erased, `cryptographicErasure` says
-   whether their keys were destroyed, and an id under `immutableSkipped` was protected and
-   remains.
+3. Report the receipt. `rowsDeleted` counts deleted rows and `erasedCount`
+   counts destroyed keys. `cryptographicErasure` indicates whether the region
+   uses key erasure. IDs in `immutableSkipped` remain protected.
 
 ## Inspect
 
