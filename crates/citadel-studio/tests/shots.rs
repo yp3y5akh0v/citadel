@@ -4639,6 +4639,54 @@ fn example_atlas() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[test]
+fn sql_results_trace_only_loaded_edges_and_preserve_the_source_grid() {
+    use citadel_studio::atlas::{Source, View};
+    use egui::Id;
+    let query="CREATE TABLE trail (id INTEGER PRIMARY KEY, src_id TEXT, dst_id TEXT);
+        INSERT INTO trail VALUES (1, 'Intake', 'Review'), (2, 'Review', 'Delivery'), (3, 'Intake', 'Review');
+        SELECT src_id AS \"source\", dst_id AS \"target\" FROM trail ORDER BY id;";
+    let mut d = workspace(|_| {});
+    d.apply(Action::OpenDoc(Doc::Query))
+        .apply(Action::EditQuery(query.into()))
+        .apply(Action::RunQuery);
+    assert!(
+        d.state().result.done().unwrap().failed.is_none(),
+        "{:?}",
+        d.state().result.done()
+    );
+    d.click_id(Id::new(("btn", "result-links")));
+    let View::Open(view) = &d.state().atlas else {
+        panic!()
+    };
+    assert_eq!(
+        (view.graph.source, view.graph.edges, view.graph.nodes.len()),
+        (Source::Rows, 2, 3)
+    );
+    assert_eq!(view.graph.nodes[view.current].name, "Intake");
+    d.click_id(Id::new(("btn", "atlas-pin")));
+    d.click_id(Id::new(("atlas-node", false, 1usize)));
+    d.click_id(Id::new(("atlas-node", false, 2usize)));
+    assert_eq!(
+        d.click_for_copy(Id::new(("btn", "Copy path"))),
+        "Intake → Review → Delivery"
+    );
+    d.shot("83-sql-atlas");
+    d.click_id(Id::new(("btn", "atlas-show-row")));
+    assert_eq!(d.state().selected_row, 1);
+    assert_eq!(d.state().query, query);
+    d.apply(Action::EditQuery("SELECT 9;".into()))
+        .apply(Action::OpenResultAtlas);
+    assert_eq!(d.state().route, Route::Workspace);
+    d.apply(Action::OpenDoc(Doc::Table("trail".into())));
+    d.click_id(Id::new(("btn", "result-links")));
+    let View::Open(view) = &d.state().atlas else {
+        panic!()
+    };
+    assert_eq!(view.graph.edges, 2);
+    assert_eq!(d.state().query, "SELECT 9;");
+}
+
+#[test]
 fn stored_memory_links_use_real_edges_and_go_back_to_the_exact_row() {
     use citadel_studio::atlas::{Source, View};
     use egui::Id;

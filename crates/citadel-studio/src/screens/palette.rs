@@ -213,7 +213,7 @@ fn glyph(command: &Command, light: bool) -> Glyph {
         Action::BeginCreate => Glyph::Create,
         Action::OpenDemoVault => Glyph::Demo,
         Action::BeginImport => Glyph::Import,
-        Action::ChooseAtlas | Action::OpenMemoryAtlas => Glyph::Atlas,
+        Action::ChooseAtlas | Action::OpenMemoryAtlas | Action::OpenResultAtlas => Glyph::Atlas,
         Action::Find(_) => Glyph::Search,
         _ => Glyph::Folder,
     }

@@ -264,7 +264,7 @@ pub(super) fn row_actions(
     right: f32,
     data: &citadel_sql::QueryResult,
     state: &State,
-    _out: &mut Vec<Action>,
+    out: &mut Vec<Action>,
 ) -> f32 {
     let Some(row) = data.rows.get(state.selected_row) else {
         return right;
@@ -278,7 +278,23 @@ pub(super) fn row_actions(
         || crate::engine::value::clipboard_row(&data.columns, row),
         &state.palette,
     );
-    copy.left() - 6.
+    let end = copy.left() - 6.;
+    if state.result_links().is_none() {
+        return end;
+    }
+    let width = if end - bar.left() > 400. { 88. } else { 34. };
+    let button = Rect::from_center_size(
+        Pos2::new(end - width / 2., bar.center().y),
+        Vec2::new(width, 34.),
+    );
+    let link = ui::Btn::new("Links", ui::ButtonKind::Outlined)
+        .icon(crate::glyph::Glyph::Atlas)
+        .keyed("result-links")
+        .tip("Explore source → target links in the loaded rows. Duplicate pairs count once.");
+    if ui::button(ui, button, link, &state.palette).clicked() {
+        out.push(Action::OpenResultAtlas);
+    }
+    button.left() - 6.
 }
 
 fn discard_dialog(

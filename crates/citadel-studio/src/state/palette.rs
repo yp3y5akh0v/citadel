@@ -113,6 +113,13 @@ pub fn commands(s: &State) -> Vec<Command> {
                 Action::Find(find::Intent::Open),
             );
         }
+        if s.result_links().is_some() {
+            add(
+                "Explore links in loaded rows",
+                "Atlas".into(),
+                Action::OpenResultAtlas,
+            );
+        }
         if s.can_open_memory_atlas() {
             add(
                 "Explore memory links",

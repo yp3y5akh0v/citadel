@@ -37,14 +37,19 @@ pub(super) fn show(ui: &mut Ui, rect: Rect, view: &Explore, p: &Palette, out: &m
     }
     let mut limit = pin.left();
     if let Some(row) = view.graph.nodes[view.current].source_row {
+        let (title, tip) = if view.graph.source == Source::Rows {
+            ("Show row", "Return to a result row containing this key")
+        } else {
+            ("Show memory", "Return to this memory in the grid")
+        };
         let reveal = Rect::from_min_size(pos2(limit - 138., pin.top()), vec2(130., pin.height()));
         if reveal.left() >= x {
             if ui::button(
                 ui,
                 reveal,
-                Btn::new("Show memory", ButtonKind::Outlined)
+                Btn::new(title, ButtonKind::Outlined)
                     .keyed("atlas-show-row")
-                    .tip("Return to this memory in the grid"),
+                    .tip(tip),
                 p,
             )
             .clicked()

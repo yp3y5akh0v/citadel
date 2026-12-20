@@ -7,6 +7,8 @@ mod memory;
 pub use memory::MemoryWindow;
 pub(crate) use memory::LINK_LIMIT;
 mod navigation;
+mod rows;
+pub(crate) use rows::Columns;
 
 pub use json::read;
 pub use navigation::{Explore, Filter, Intent, Path, View};
@@ -17,6 +19,7 @@ pub enum Source {
     Atlas,
     Receipt,
     Memories,
+    Rows,
 }
 
 impl Source {
@@ -25,6 +28,7 @@ impl Source {
             Self::Atlas => "Atlas file",
             Self::Receipt => "Readback file",
             Self::Memories => "Stored memory links",
+            Self::Rows => "SQL rows",
         }
     }
 }

@@ -617,6 +617,7 @@ pub enum GridTab {
 pub enum Action {
     ChooseAtlas,
     OpenMemoryAtlas,
+    OpenResultAtlas,
     AtlasLoading(String),
     AtlasFailedToStart(String),
     AtlasLoaded(Result<std::sync::Arc<crate::atlas::Graph>, String>),
@@ -1455,6 +1456,39 @@ impl State {
         }
     }
 
+    /// The actual result displayed in the grid, independent of editor text.
+    pub(crate) fn grid_data(&self) -> Option<&citadel_sql::QueryResult> {
+        match self.active_doc()? {
+            Doc::Table(name) if !self.table_structure => self
+                .browse
+                .as_ref()
+                .filter(|b| b.table == *name)?
+                .rows
+                .as_ref()
+                .ok(),
+            Doc::Query if self.plan.is_none() => self.result.done()?.last_rows(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn result_links(
+        &self,
+    ) -> Option<(crate::atlas::Columns, &citadel_sql::QueryResult)> {
+        if self.route != Route::Workspace || !self.can_open_atlas() {
+            return None;
+        }
+        match self.active_doc()? {
+            Doc::Query if self.query_outcome_stale() || self.result.done()?.failed.is_some() => {
+                return None
+            }
+            Doc::Table(table) if citadel_mem::owns_table(table) => return None,
+            _ => {}
+        }
+        let rows = self.grid_data()?;
+        rows.rows.get(self.selected_row)?;
+        Some((crate::atlas::Columns::detect(&rows.columns)?, rows))
+    }
+
     pub fn can_open_memory_atlas(&self) -> bool {
         self.route == Route::Workspace
             && self.can_open_atlas()
@@ -1679,6 +1713,19 @@ pub fn apply(state: &mut State, action: Action) {
                 false,
                 "an engine intent reached apply; the dispatcher must consume it"
             );
+        }
+        Action::OpenResultAtlas => {
+            if let Some((pair, data)) = state.result_links() {
+                let graph = pair.build(data, state.selected_row);
+                state.atlas_revision = state.atlas_revision.wrapping_add(1);
+                state.route = Route::Atlas;
+                state.atlas = match graph {
+                    Ok(g) => crate::atlas::View::Open(Box::new(crate::atlas::Explore::new(
+                        std::sync::Arc::new(g),
+                    ))),
+                    Err(e) => crate::atlas::View::Failed(e),
+                };
+            }
         }
         Action::AtlasFailedToStart(error) => {
             state.dismiss_rotation();
