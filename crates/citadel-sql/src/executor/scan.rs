@@ -1355,6 +1355,9 @@ pub(super) fn collect_rows_with_read_decoded(
     plan: ScanPlan,
     projection: Option<&SelectScanDecoder<'_>>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
+    if limit.is_some_and(|page| page.rows == 0) {
+        return Ok((Vec::new(), true));
+    }
     let cancel = rtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
     let lower_name = &table_schema.name;
@@ -1589,6 +1592,9 @@ pub(super) fn collect_rows_write_decoded(
     plan: ScanPlan,
     projection: Option<&SelectScanDecoder<'_>>,
 ) -> Result<(Vec<Vec<Value>>, bool)> {
+    if limit.is_some_and(|page| page.rows == 0) {
+        return Ok((Vec::new(), true));
+    }
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
     let lower_name = &table_schema.name;

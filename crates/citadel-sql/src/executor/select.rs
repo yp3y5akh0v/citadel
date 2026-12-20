@@ -1707,6 +1707,15 @@ pub(super) fn compute_scan_limit(
     }
     let limit = stmt.limit.as_ref()?;
     let limit_val = eval_row_count(limit).ok()?;
+    // An empty page needs no sorting, even with mixed directions or an
+    // offset. Leave expression and output validation to the normal pipeline.
+    if limit_val == 0 {
+        return Some(ScanLimit {
+            rows: 0,
+            order: ReadOrder::Forward,
+            columns: table_schema.primary_key_columns.clone(),
+        });
+    }
     let offset_val = stmt
         .offset
         .as_ref()
@@ -1716,11 +1725,7 @@ pub(super) fn compute_scan_limit(
     // rows the statement wants first; a read in any other order ignores the limit.
     let (columns, order) = read_order(stmt, table_schema)?;
     Some(ScanLimit {
-        rows: if limit_val == 0 {
-            0
-        } else {
-            limit_val.saturating_add(offset_val)
-        },
+        rows: limit_val.saturating_add(offset_val),
         order,
         columns,
     })

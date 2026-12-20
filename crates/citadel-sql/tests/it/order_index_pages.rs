@@ -242,6 +242,26 @@ fn explain_gives_both_paths_for_a_filtered_page() {
 }
 
 #[test]
+fn an_empty_table_page_neither_visits_nor_charges_the_first_row() {
+    let db = items(&["CREATE INDEX items_rank ON items (rank)"]);
+    for tail in [
+        "LIMIT 0",
+        "WHERE grp = 1 LIMIT -1 OFFSET 90",
+        "WHERE rank > 1 ORDER BY grp, id LIMIT 0",
+        "ORDER BY grp, rank DESC LIMIT 0",
+    ] {
+        let sql = format!("SELECT id FROM items {tail}");
+        assert_eq!(read(&db, &sql), (vec![], 0), "{sql}");
+        let conn = Connection::open(&db).unwrap();
+        let result = conn
+            .query_params_bounded(&sql, &[], &ReadBudget::new(0, 0))
+            .unwrap();
+        assert!(result.rows.is_empty());
+        assert_eq!(result.columns, ["id"]);
+    }
+}
+
+#[test]
 fn a_zero_limit_reads_no_entries_even_with_an_offset() {
     let db = items(&["CREATE INDEX items_rank ON items (rank)"]);
     for page in [
