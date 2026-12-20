@@ -124,10 +124,11 @@ fn the_ends_of_the_rows_a_condition_names_are_read_in_key_order() {
                 vec![int(1_022)],
                 2,
             ),
+            // Seek within the group's implicit primary-key suffix.
             (
                 "SELECT MIN(id) FROM items WHERE id > 100 AND grp = 0",
                 vec![int(102)],
-                2,
+                1,
             ),
             // Only the first or last entry of the group is needed.
             (

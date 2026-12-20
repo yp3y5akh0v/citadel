@@ -350,13 +350,14 @@ fn a_descending_page_under_an_index_reads_from_the_end_of_its_entries() {
     let db = grouped_database("CREATE INDEX items_grp ON items (grp)");
     // A group's entries come in id order and hold all a page reads: it takes its own eight.
     select_page(&db, "grp = 1 ORDER BY id DESC", &[], &last_of_group, 8);
-    // This index cannot narrow a key range, whose rows of other groups are passed over.
+    // A non-unique index on the group ends with the primary key, so the
+    // reader can seek under 300 without visiting rows of other groups.
     select_page(
         &db,
         "grp = 1 AND id < 300 ORDER BY id DESC",
         &[],
         &under_300,
-        23,
+        8,
     );
 
     let db = grouped_database("CREATE INDEX items_grp_id ON items (grp, id)");

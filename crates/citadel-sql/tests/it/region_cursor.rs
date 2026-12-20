@@ -244,19 +244,129 @@ fn unproven_index_order_does_not_stop_before_sorting() {
 }
 
 #[test]
+fn a_region_index_alone_seeks_to_the_key_of_a_page() {
+    use citadel_sql::parser::parse_sql_expr;
+    use citadel_sql::planner::{describe_plan, index_scan_full_cover, plan_select};
+
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    conn.execute("DROP INDEX region_id").unwrap();
+    conn.execute("CREATE INDEX by_region ON atoms (region)")
+        .unwrap();
+    let schema = conn.table_schema("atoms").unwrap();
+    let predicate = "region = 3 AND id > 1027 AND id <= 1891";
+    let expr = parse_sql_expr(predicate).unwrap();
+    let plan = plan_select(&schema, &Some(expr.clone()));
+    assert_eq!(
+        describe_plan(&plan, &schema),
+        "USING INDEX by_region (region = ?, id > ?, id <= ?)"
+    );
+    assert!(index_scan_full_cover(&schema, &expr, &plan));
+    for begin in [None, Some("BEGIN READ ONLY"), Some("BEGIN")] {
+        if let Some(begin) = begin {
+            conn.execute(begin).unwrap();
+        }
+        for (order, ids) in [("ASC", [1091, 1123, 1155]), ("DESC", [1859, 1827, 1795])] {
+            let sql = format!(
+                "SELECT id FROM atoms WHERE {predicate} ORDER BY id {order} LIMIT 3 OFFSET 1"
+            );
+            let measured = db.measure_scans();
+            let result = conn
+                .query_params_bounded(&sql, &[], &citadel_sql::ReadBudget::new(0, 0))
+                .unwrap();
+            assert_eq!(result.rows, ids.map(|id| vec![Value::Integer(id)]));
+            assert_eq!(measured.rows_scanned(), 4, "{begin:?} {order}");
+        }
+        let rows = conn.prepare("SELECT id, content FROM atoms WHERE region = $1 AND id BETWEEN $2 AND $3 ORDER BY id")
+            .unwrap().query_collect(&[Value::Integer(3), Value::Integer(1027), Value::Integer(1059)]).unwrap().rows;
+        assert_eq!(
+            rows,
+            [1027, 1059].map(|id| vec![Value::Integer(id), Value::Text("content".into())])
+        );
+        if begin.is_some() {
+            conn.execute("ROLLBACK").unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_key_range_begins_after_all_the_held_columns_and_preserves_zero_bytes() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "CREATE TABLE docs (id TEXT PRIMARY KEY, region INTEGER, flag INTEGER, mark INTEGER)",
+    )
+    .unwrap();
+    conn.execute("CREATE INDEX by_region_flag ON docs (region, flag)")
+        .unwrap();
+    for (id, region, flag) in [
+        ("a", 3, 1),
+        ("a\0", 3, 1),
+        ("a\0b", 3, 1),
+        ("ab", 3, 0),
+        ("ac", 2, 1),
+        ("ad", 3, 1),
+        ("b", 3, 1),
+    ] {
+        conn.execute_params(
+            "INSERT INTO docs VALUES ($1, $2, $3, 0)",
+            &[
+                Value::Text(id.into()),
+                Value::Integer(region),
+                Value::Integer(flag),
+            ],
+        )
+        .unwrap();
+    }
+    let condition = "flag = 1 AND region = 3 AND id > 'a' AND id < 'b'";
+    let expected = ["ad", "a\0b", "a\0"].map(|id| vec![Value::Text(id.into())]);
+    {
+        let measured = db.measure_scans();
+        assert_eq!(
+            conn.query(&format!(
+                "SELECT id FROM docs WHERE {condition} ORDER BY id DESC"
+            ))
+            .unwrap()
+            .rows,
+            expected
+        );
+        assert_eq!(measured.rows_scanned(), 3);
+    }
+    conn.execute("BEGIN").unwrap();
+    conn.execute(&format!("UPDATE docs SET mark = 1 WHERE {condition}"))
+        .unwrap();
+    assert_eq!(
+        conn.query("SELECT id FROM docs WHERE mark = 1 ORDER BY id DESC")
+            .unwrap()
+            .rows,
+        expected
+    );
+    conn.execute(&format!("DELETE FROM docs WHERE {condition}"))
+        .unwrap();
+    assert_eq!(
+        conn.query("SELECT id FROM docs ORDER BY id").unwrap().rows,
+        ["a", "ab", "ac", "b"].map(|id| vec![Value::Text(id.into())])
+    );
+    conn.execute("ROLLBACK").unwrap();
+}
+
+#[test]
 fn narrower_index_proof_rejects_unproven_definitions() {
     use citadel_sql::planner::{plan_select, ScanPlan};
     for definition in [
-        "(region, id) WHERE flag = 1",
-        "(region, id COLLATE NOCASE)",
-        "(region, CAST(id AS INTEGER))",
+        "UNIQUE INDEX candidate ON items (region)",
+        "INDEX candidate ON items (region) WHERE flag = 1",
+        "INDEX candidate ON items (region, flag)",
+        "INDEX candidate ON items (region, id) WHERE flag = 1",
+        "INDEX candidate ON items (region, id COLLATE NOCASE)",
+        "INDEX candidate ON items (region, CAST(id AS INTEGER))",
     ] {
         let db = database();
         let conn = Connection::open(&db).unwrap();
         conn.execute("CREATE TABLE items (id TEXT PRIMARY KEY, region INTEGER, flag INTEGER)")
             .unwrap();
-        conn.execute(&format!("CREATE INDEX candidate ON items {definition}"))
-            .unwrap();
+        conn.execute(&format!("CREATE {definition}")).unwrap();
         let predicate = citadel_sql::parser::parse_sql_expr("region = 2 AND id > 'a'").unwrap();
         let schema = conn.table_schema("items").unwrap();
         assert!(

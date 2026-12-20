@@ -202,6 +202,8 @@ pub enum ScanPlan {
         idx_table: Vec<u8>,
         prefix: Vec<u8>,
         num_prefix_cols: usize,
+        /// Bounds on the first free column, including the row key after a
+        /// fully fixed, non-unique index.
         range_conds: Vec<(BinOp, Value)>,
         is_unique: bool,
         index_columns: Vec<u16>,
@@ -634,6 +636,28 @@ fn try_pk_range_scan(
     })
 }
 
+/// The column a range of index entries is bounded on. Only a non-unique
+/// index always stores the row key immediately after the declared columns.
+fn index_range_column<'a>(schema: &'a TableSchema, plan: &'a ScanPlan) -> Option<&'a u16> {
+    let ScanPlan::IndexScan {
+        num_prefix_cols,
+        index_columns,
+        range_conds,
+        is_unique,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    if range_conds.is_empty() {
+        return None;
+    }
+    if !is_unique && *num_prefix_cols == index_columns.len() {
+        return schema.primary_key_columns.first();
+    }
+    index_columns.get(*num_prefix_cols)
+}
+
 /// True when an IndexScan's prefix+range conds consume the ENTIRE predicate,
 /// each prefix column exactly once and no NULL bounds (NULL never matches).
 pub fn index_scan_full_cover(schema: &TableSchema, where_expr: &Expr, plan: &ScanPlan) -> bool {
@@ -652,7 +676,7 @@ pub fn index_scan_full_cover(schema: &TableSchema, where_expr: &Expr, plan: &Sca
         return false;
     }
     let prefix_cols = &index_columns[..*num_prefix_cols];
-    let range_col = index_columns.get(*num_prefix_cols);
+    let range_col = index_range_column(schema, plan);
     let mut eq_cols: Vec<u16> = Vec::with_capacity(*num_prefix_cols);
     let mut range_seen = 0usize;
     for c in flatten_and(where_expr) {
@@ -985,21 +1009,32 @@ fn try_narrower_pk_index(
         if !partial_predicate_implied(index, where_expr, &conjuncts) {
             continue;
         }
-        let Some((score, plan)) = try_index_scan(schema, index, predicates, range_preds) else {
+        let Some((mut score, mut plan)) = try_index_scan(schema, index, predicates, range_preds)
+        else {
             continue;
         };
         let ScanPlan::IndexScan {
             num_prefix_cols,
             range_conds,
+            is_unique,
+            index_columns,
             ..
-        } = &plan
+        } = &mut plan
         else {
             continue;
         };
-        if *num_prefix_cols == 0
-            || !plan_preserves_pk_order(schema, &plan)
-            || range_conds != primary_bounds
-        {
+        if *num_prefix_cols == 0 {
+            continue;
+        }
+        // With every indexed column fixed, a non-unique entry continues
+        // with the primary key. Apply the same typed bounds already proved
+        // for that key by try_pk_range_scan. Unique entries can store the
+        // key in their value instead.
+        if !*is_unique && *num_prefix_cols == index_columns.len() {
+            range_conds.clone_from(primary_bounds);
+            score.has_range = true;
+        }
+        if range_conds != primary_bounds || !plan_preserves_pk_order(schema, &plan) {
             continue;
         }
         if best.as_ref().is_none_or(|(previous, _)| score > *previous) {
@@ -1435,9 +1470,8 @@ pub fn describe_plan(plan: &ScanPlan, table_schema: &TableSchema) -> String {
                 let col_name = &table_schema.columns[col_idx].name;
                 conditions.push(format!("{col_name} = ?"));
             }
-            if !range_conds.is_empty() && *num_prefix_cols < index_columns.len() {
-                let col_idx = index_columns[*num_prefix_cols] as usize;
-                let col_name = &table_schema.columns[col_idx].name;
+            if let Some(&column) = index_range_column(table_schema, plan) {
+                let col_name = &table_schema.columns[column as usize].name;
                 for (op, _) in range_conds {
                     conditions.push(format!("{col_name} {} ?", op_symbol(*op)));
                 }
