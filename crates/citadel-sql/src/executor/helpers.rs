@@ -2820,11 +2820,18 @@ pub(super) fn insert_index_entries_or_fetch(
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
     let col_map = any_partial_index(table_schema).then(|| table_schema.column_map());
+    // An inverted index can write many keys and never rejects a duplicate.
+    // Wait for every unique key to accept the row before writing its postings.
+    let mut inverted = Vec::new();
     for (i, idx) in table_schema.indices.iter().enumerate() {
         if let Some(cm) = col_map.as_ref() {
             if !row_matches_partial_with_cancel(idx, row, cm, cancel)? {
                 continue;
             }
+        }
+        if let IndexKind::Inverted(kind) = idx.kind {
+            inverted.push((idx, kind));
+            continue;
         }
         let idx_table = TableSchema::index_table_name(&table_schema.name, &idx.name);
         let key =
@@ -2862,6 +2869,10 @@ pub(super) fn insert_index_entries_or_fetch(
                 .map_err(SqlError::Storage)?;
             inserted_keys.push((i, key));
         }
+    }
+    for (idx, kind) in inverted {
+        let idx_table = TableSchema::index_table_name(&table_schema.name, &idx.name);
+        insert_inverted_entries(wtx, idx, kind, row, pk_values, &idx_table)?;
     }
     Ok(None)
 }

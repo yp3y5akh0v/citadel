@@ -4603,6 +4603,64 @@ fn create_index_required_virtual_errors_do_not_publish_partial_state() {
 }
 
 #[test]
+fn upsert_writes_inverted_indexes_only_for_rows_it_inserts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, body TEXT, data JSONB)",
+        "CREATE INDEX by_body ON t USING fts (body)",
+        "CREATE INDEX by_data ON t USING gin (data)",
+        "CREATE UNIQUE INDEX by_name ON t (name)",
+        "INSERT INTO t VALUES (1,'one','quick fox',CAST('{\"k\":1}' AS JSONB)) ON CONFLICT DO NOTHING",
+        "INSERT INTO t VALUES (2,'one','red fox',CAST('{\"k\":2}' AS JSONB)) ON CONFLICT DO NOTHING",
+        "INSERT INTO t VALUES (2,'two','blue bird',CAST('{\"k\":3}' AS JSONB)) \
+         ON CONFLICT (id) DO UPDATE SET body=excluded.body, data=excluded.data",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    assert_inverted_ids(
+        &db,
+        &conn,
+        "SELECT id FROM t WHERE body @@ to_tsquery('fox')",
+        &[1],
+    );
+    assert_inverted_ids(
+        &db,
+        &conn,
+        "SELECT id FROM t WHERE body @@ phraseto_tsquery('blue bird')",
+        &[2],
+    );
+    for (k, expected) in [(1, &[1][..]), (2, &[][..]), (3, &[2][..])] {
+        let sql = format!("SELECT id FROM t WHERE data @> CAST('{{\"k\":{k}}}' AS JSONB)");
+        assert_inverted_ids(&db, &conn, &sql, expected);
+    }
+    conn.execute(
+        "INSERT INTO t VALUES (2,'two','red panda',CAST('{\"k\":4}' AS JSONB)) \
+         ON CONFLICT (id) DO UPDATE SET body=excluded.body, data=excluded.data",
+    )
+    .unwrap();
+    assert_inverted_ids(
+        &db,
+        &conn,
+        "SELECT id FROM t WHERE body @@ to_tsquery('bird')",
+        &[],
+    );
+    assert_inverted_ids(
+        &db,
+        &conn,
+        "SELECT id FROM t WHERE body @@ phraseto_tsquery('red panda')",
+        &[2],
+    );
+    assert_inverted_ids(
+        &db,
+        &conn,
+        "SELECT id FROM t WHERE data @> CAST('{\"k\":4}' AS JSONB)",
+        &[2],
+    );
+}
+
+#[test]
 fn create_inverted_index_populates_existing_rows_without_unrelated_virtuals() {
     for_each_existing_row_index_mode(|db, conn, explicit, concurrently| {
         conn.execute(
