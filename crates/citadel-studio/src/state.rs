@@ -2,6 +2,8 @@
 //! `apply` is the only place it changes.
 
 pub mod find;
+mod palette;
+pub use palette::{commands, Command};
 
 use crate::grid::{self, Density};
 use crate::model::{Receipt, Vault};
@@ -751,40 +753,14 @@ pub enum Action {
         mutation: Box<crate::engine::Mutation<citadel_mem::ErasureReceipt>>,
     },
     TogglePalette,
-    PaletteChar(char),
-    PaletteBackspace,
-    PaletteMove(i32),
-    PaletteRun,
+    EditPalette(String),
+    SelectCommand(usize),
+    PaletteRun {
+        title: String,
+        kind: &'static str,
+    },
     /// Absolute scroll offset, clamped by the pane that knows its content height.
     ScrollPane(f32),
-}
-
-/// One command-palette entry.
-pub struct Command {
-    pub title: String,
-    pub group: Group,
-    pub hint: String,
-    pub action: Action,
-}
-
-/// Palette sections, in the order they are offered.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Group {
-    GoTo,
-    Proof,
-    Vault,
-    View,
-}
-
-impl Group {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::GoTo => "Go to",
-            Self::Proof => "Proof",
-            Self::Vault => "Vault",
-            Self::View => "View",
-        }
-    }
 }
 
 /// Label a shortcut using the platform modifier represented by `egui::Modifiers::command`.
@@ -795,160 +771,6 @@ pub fn shortcut(keys: &str) -> String {
     } else {
         format!("Ctrl {keys}")
     }
-}
-
-/// Everything reachable from the palette, given what is open right now.
-pub fn commands(state: &State) -> Vec<Command> {
-    let mut out = Vec::new();
-    let mut push = |title: String, group: Group, hint: String, action: Action| {
-        out.push(Command {
-            title,
-            group,
-            hint,
-            action,
-        });
-    };
-
-    if state.vault_navigation_available() {
-        let vault = state.vault.as_ref().expect("availability requires a vault");
-        let workspace_shortcuts = state.route == Route::Workspace;
-        for region in &vault.regions {
-            push(
-                format!("Open region: {}", region.name()),
-                Group::GoTo,
-                format!("{}d {}", region.facts.dim, region.facts.metric_label()),
-                Action::OpenDoc(Doc::Region(region.name().to_owned())),
-            );
-        }
-        for table in &vault.tables {
-            push(
-                format!("Open table: {}", table.name),
-                Group::GoTo,
-                format!("{} rows", crate::widgets::thousands(table.rows)),
-                Action::OpenDoc(Doc::Table(table.name.clone())),
-            );
-        }
-        for vector in &vault.vectors {
-            let name = vector.qualified();
-            push(
-                format!("Open vector: {name}"),
-                Group::GoTo,
-                format!("{}d", vector.dim),
-                Action::OpenDoc(Doc::Vector(name)),
-            );
-        }
-        push(
-            "Open Security".into(),
-            Group::GoTo,
-            if workspace_shortcuts {
-                shortcut("I")
-            } else {
-                "vault document".into()
-            },
-            Action::OpenDoc(Doc::Security),
-        );
-        push(
-            "Open query editor".into(),
-            Group::GoTo,
-            if workspace_shortcuts {
-                shortcut("N")
-            } else {
-                "vault document".into()
-            },
-            Action::OpenDoc(Doc::Query),
-        );
-        if state.verify_rows_blocker().is_none() {
-            push(
-                "Check visible memories for changes".into(),
-                Group::Proof,
-                "check stored content and origin".into(),
-                Action::VerifyPage,
-            );
-        }
-        if state.forget_row_blocker().is_none() {
-            let hint = if state
-                .visible_region()
-                .is_some_and(|region| region.plaintext())
-            {
-                "deletes the selected plaintext row"
-            } else {
-                "destroys its key, issues a receipt"
-            };
-            push(
-                "Forget the selected memory".into(),
-                Group::Proof,
-                hint.into(),
-                Action::BeginForgetSelected,
-            );
-        }
-        if state.close_vault_blocker().is_none() {
-            push(
-                "Close vault".into(),
-                Group::Vault,
-                shortcut("Shift W"),
-                Action::CloseVault,
-            );
-        }
-    } else if state.vault.is_none() && state.route == Route::Home {
-        push(
-            "Open disposable demo".into(),
-            Group::Vault,
-            shortcut("D"),
-            Action::OpenDemoVault,
-        );
-        // Only with nothing open: leaving the form returns Home, which from a workspace
-        // would close a vault nobody asked to close.
-        push(
-            "Create vault".into(),
-            Group::Vault,
-            "choose a passphrase and a KDF".into(),
-            Action::BeginCreate,
-        );
-    }
-    if state.route == Route::Atlas {
-        push(
-            "Close Atlas".into(),
-            Group::View,
-            "Esc".into(),
-            Action::CloseAtlas,
-        );
-    } else if state.can_open_atlas() {
-        push(
-            "Open Atlas from JSON".into(),
-            Group::View,
-            "local file".into(),
-            Action::ChooseAtlas,
-        );
-    }
-    push(
-        "Toggle theme".into(),
-        Group::View,
-        if state.route == Route::Workspace {
-            shortcut("L")
-        } else {
-            "light / dark".into()
-        },
-        Action::ToggleTheme,
-    );
-    push(
-        "Cycle density".into(),
-        Group::View,
-        "compact, default, comfortable".into(),
-        Action::CycleDensity,
-    );
-
-    let q = state.palette_query.trim().to_lowercase();
-    if q.is_empty() {
-        return out;
-    }
-    // Subsequence match, so "orsc" finds "Open region: scratch".
-    out.retain(|c| subsequence(&q, &c.title.to_lowercase()));
-    out
-}
-
-fn subsequence(needle: &str, haystack: &str) -> bool {
-    let mut chars = haystack.chars();
-    needle.chars().all(|want| chars.any(|have| have == want))
 }
 
 pub struct State {
@@ -2628,21 +2450,11 @@ pub fn apply(state: &mut State, action: Action) {
             state.palette_query.clear();
             state.palette_index = 0;
         }
-        Action::PaletteChar(c) => {
-            state.palette_query.push(c);
+        Action::EditPalette(query) => {
+            state.palette_query = query;
             state.palette_index = 0;
         }
-        Action::PaletteBackspace => {
-            state.palette_query.pop();
-            state.palette_index = 0;
-        }
-        Action::PaletteMove(delta) => {
-            let len = commands(state).len();
-            if len > 0 {
-                let next = state.palette_index as i32 + delta;
-                state.palette_index = next.rem_euclid(len as i32) as usize;
-            }
-        }
+        Action::SelectCommand(index) => state.palette_index = index,
         Action::ScrollPane(to) => state.pane_scroll = to,
         Action::MoveCamera(camera) => state.camera = camera,
         Action::ResetCamera => {
@@ -2650,7 +2462,7 @@ pub fn apply(state: &mut State, action: Action) {
             state.selected_point = None;
         }
         Action::SelectPoint(i) => state.selected_point = i,
-        Action::PaletteRun => {
+        Action::PaletteRun { .. } => {
             debug_assert!(false, "the dispatcher must resolve a palette intent");
         }
     }

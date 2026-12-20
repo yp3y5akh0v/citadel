@@ -1,240 +1,272 @@
-//! Accessible in-canvas command palette.
-
+//! Keyboard and pointer access to the same scoped command list.
 use crate::fonts::role;
-use crate::state::{self, Action, State};
-use crate::theme::radius;
+use crate::glyph::Glyph;
+use crate::state::{self, Action, Command, Doc, State};
+use crate::theme::{radius, Palette};
+use crate::ui;
 use crate::widgets as w;
-use egui::{Align, Align2, Frame, Margin, Modal, Pos2, Rect, Stroke, TextEdit, Ui, Vec2};
+use egui::{pos2, vec2, Align2, Frame, Id, Key, Modal, Rect, Ui};
 
-const WIDTH: f32 = 620.0;
-const ROW_H: f32 = 44.0;
-const MAX_ROWS: usize = 8;
+const ROW_H: f32 = 42.;
+const HEAD: f32 = 68.;
+const FOOT: f32 = 42.;
 
 pub fn palette(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
     let p = &state.palette;
     let commands = state::commands(state);
-    let shown = commands.len().min(MAX_ROWS);
-    let overflow = commands.len() > shown;
-    let height = 56.0
-        + shown as f32 * ROW_H
-        + if shown == 0 { 44.0 } else { 12.0 }
-        + if overflow { 26.0 } else { 0.0 };
-    let first = if shown > 0 {
-        state
-            .palette_index
-            .saturating_sub(shown - 1)
-            .min(commands.len() - shown)
-    } else {
-        0
-    };
-    let size = Vec2::new(WIDTH, height);
-    let desired_center = Pos2::new(
-        full.center().x,
-        full.top() + full.height() * 0.16 + height * 0.5,
-    );
-    let area = Modal::default_area(egui::Id::new("command_palette"))
-        .anchor(Align2::CENTER_CENTER, desired_center - full.center());
-
-    let modal = Modal::new(egui::Id::new("command_palette"))
+    let n = commands.len();
+    let visible = (((full.height() - HEAD - FOOT - 48.) / ROW_H).floor() as usize).clamp(1, 9);
+    let width = (full.width() - 28.).clamp(280., 640.);
+    let height = HEAD + FOOT + ROW_H * n.clamp(1, visible) as f32;
+    let top = (full.height() * 0.16)
+        .min(full.height() - height - 14.)
+        .max(8.);
+    let id = Id::new("command_palette");
+    let area = Modal::default_area(id).anchor(Align2::CENTER_TOP, vec2(0., top));
+    let modal = Modal::new(id)
         .area(area)
         .frame(Frame::NONE)
-        .backdrop_color(egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120))
+        .backdrop_color(egui::Color32::from_black_alpha(if p.is_light() {
+            70
+        } else {
+            110
+        }))
         .show(ui.ctx(), |ui| {
+            let size = vec2(width, height);
             ui.set_min_size(size);
             let rect = Rect::from_min_size(ui.min_rect().min, size);
             ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
                 node.set_role(egui::accesskit::Role::Dialog);
                 node.set_label("Command palette");
             });
-
-            ui.painter().rect_filled(
-                rect.translate(egui::vec2(0.0, 12.0)).expand(6.0),
-                egui::CornerRadius::same(radius::PALETTE),
-                egui::Color32::from_rgba_unmultiplied(6, 10, 16, 150),
-            );
+            let shadow = egui::epaint::Shadow {
+                offset: [0, 12],
+                blur: 42,
+                spread: 3,
+                color: egui::Color32::from_black_alpha(if p.is_light() { 35 } else { 95 }),
+            };
+            ui.painter().add(shadow.as_shape(rect, radius::PALETTE));
             w::surface(
                 ui.painter(),
                 rect,
-                p.ground4,
-                Some(p.stroke),
+                p.ground1,
+                Some(p.hairline_strong),
                 radius::PALETTE,
             );
-
-            let query = Rect::from_min_size(rect.left_top(), Vec2::new(rect.width(), 56.0));
-            let search_id = egui::Id::new("palette_search");
-            let placeholder = if state.vault.is_some() {
-                "Type a command or an object name"
+            let input = Rect::from_min_size(rect.min + vec2(12., 12.), vec2(width - 24., 43.));
+            let search_id = Id::new("palette_search");
+            let mut query = state.palette_query.clone();
+            let hint = if state.vault.is_some() {
+                "Search objects and commands"
             } else {
-                "Type a command"
+                "Find a command"
             };
-            let mut edited = state.palette_query.clone();
-            let search = ui.put(
-                query,
-                TextEdit::singleline(&mut edited)
-                    .id(search_id)
-                    .font(role::dialog_title())
-                    .text_color(p.text1)
-                    .hint_text(
-                        egui::RichText::new(placeholder)
-                            .font(role::dialog_title())
-                            .color(p.text4),
-                    )
-                    .frame(Frame::NONE)
-                    .margin(Margin::symmetric(20, 0))
-                    .min_size(query.size())
-                    .vertical_align(Align::Center),
+            let response = ui::search_field(
+                ui,
+                input,
+                search_id,
+                &mut query,
+                "Search commands and objects",
+                hint,
+                p,
             );
-            w::hairline_bottom(ui.painter(), query, p.hairline);
-            if search.has_focus() {
-                ui.painter().rect_stroke(
-                    query.shrink(3.0),
-                    egui::CornerRadius::same(radius::CONTROL),
-                    Stroke::new(2.0, p.focus),
-                    egui::StrokeKind::Inside,
-                );
+            let changed = query != state.palette_query;
+            if changed {
+                out.push(Action::EditPalette(query));
             }
-            search.widget_info(|| {
-                egui::WidgetInfo::text_edit(
-                    true,
-                    &state.palette_query,
-                    &state.palette_query,
-                    placeholder,
-                )
-            });
-            search.ctx.accesskit_node_builder(search.id, |node| {
-                node.set_role(egui::accesskit::Role::SearchInput);
-                node.set_label("Search commands and objects");
-            });
-            if edited != state.palette_query {
-                out.extend(std::iter::repeat_n(
-                    Action::PaletteBackspace,
-                    state.palette_query.chars().count(),
-                ));
-                out.extend(edited.chars().map(Action::PaletteChar));
-            }
-
-            let focused = ui.memory(|memory| memory.focused());
-            let focus_is_inside = focused == Some(search_id)
-                || (first..first + shown)
-                    .any(|index| focused == Some(egui::Id::new(("palette_row", index))));
-            // Do not reclaim focus while Tab hands it to the next row.
-            let traversing = ui.input(|input| input.key_pressed(egui::Key::Tab));
-            if !focus_is_inside && !traversing {
-                search.request_focus();
-            }
-
-            if shown == 0 {
+            let tab = ui.input(|i| i.key_pressed(Key::Tab));
+            let mut row_focus = false;
+            let selected = state.palette_index.min(n.saturating_sub(1));
+            let rows = Rect::from_min_max(
+                pos2(rect.left() + 8., rect.top() + HEAD),
+                pos2(rect.right() - 8., rect.bottom() - FOOT),
+            );
+            let footer = Rect::from_min_max(pos2(rect.left(), rows.bottom() + 5.), rect.max);
+            w::hairline_top(ui.painter(), footer, p.hairline_quiet);
+            let total = match n {
+                0 => "No results".to_owned(),
+                1 => "1 result".to_owned(),
+                _ => format!("{} of {}", selected + 1, n),
+            };
+            w::text_left(
+                ui.painter(),
+                footer.left_center() + vec2(18., 0.),
+                &total,
+                role::meta(),
+                p.text3,
+            );
+            w::text_right(
+                ui.painter(),
+                footer.right_center() - vec2(18., 0.),
+                if width >= 450. {
+                    "↑ ↓  Navigate      Enter  Open      Esc  Close"
+                } else {
+                    "Esc  Close"
+                },
+                role::meta(),
+                p.text3,
+            );
+            let mut invoked = None;
+            if n == 0 {
+                let empty = "No matches. Try a shorter name.";
                 w::text_left(
                     ui.painter(),
-                    Pos2::new(rect.left() + 20.0, query.bottom() + 22.0),
-                    "No command matches. Esc to close.",
+                    rows.left_center() + vec2(10., 0.),
+                    empty,
                     role::body(),
                     p.text3,
                 );
+                w::semantic_status(ui, rows, "command-empty", empty, false);
+            } else {
+                let mut list = ui.new_child(egui::UiBuilder::new().max_rect(rows));
+                list.set_clip_rect(rows);
+                list.spacing_mut().item_spacing.y = 0.;
+                let scroll_id = id.with("selection");
+                let moved = ui.data_mut(|data| {
+                    let old = data.get_temp::<usize>(scroll_id);
+                    data.insert_temp(scroll_id, selected);
+                    old != Some(selected)
+                });
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt("command-results")
+                    .auto_shrink([false, false]);
+                if moved || changed || (selected == 0 && !response.has_focus()) {
+                    let first = selected
+                        .saturating_sub(visible / 2)
+                        .min(n.saturating_sub(visible));
+                    scroll = scroll.vertical_scroll_offset(ROW_H * first as f32);
+                }
+                scroll.show_rows(&mut list, ROW_H, n, |ui, range| {
+                    for index in range {
+                        let command = &commands[index];
+                        let (_, r) = ui.allocate_space(vec2(ui.available_width() - 6., ROW_H));
+                        let response =
+                            command_row(ui, r.shrink2(vec2(0., 1.)), command, index == selected, p);
+                        if response.clicked() {
+                            invoked = Some(index);
+                        }
+                        if response.has_focus() {
+                            row_focus = true;
+                            if !response.clicked() && index != selected {
+                                out.push(Action::SelectCommand(index));
+                            }
+                        }
+                    }
+                });
+            }
+            if !tab && !row_focus && !response.has_focus() {
+                response.request_focus();
+            }
+            if changed {
                 return;
             }
-
-            let mut last_group = None;
-            for (i, command) in commands.iter().skip(first).take(shown).enumerate() {
-                let index = first + i;
-                let r = Rect::from_min_size(
-                    Pos2::new(rect.left() + 6.0, query.bottom() + 4.0 + i as f32 * ROW_H),
-                    Vec2::new(rect.width() - 12.0, ROW_H),
-                );
-                let response = ui.interact(
-                    r,
-                    egui::Id::new(("palette_row", index)),
-                    egui::Sense::click(),
-                );
-                let on = index == state.palette_index;
-                if on {
-                    ui.painter().rect_filled(
-                        r,
-                        egui::CornerRadius::same(radius::CONTROL),
-                        p.wash(26),
-                    );
-                } else if response.hovered() {
-                    ui.painter().rect_filled(
-                        r,
-                        egui::CornerRadius::same(radius::CONTROL),
-                        p.wash(12),
-                    );
-                }
-                if response.has_focus() {
-                    ui.painter().rect_stroke(
-                        r,
-                        egui::CornerRadius::same(radius::CONTROL),
-                        Stroke::new(2.0, p.focus),
-                        egui::StrokeKind::Inside,
-                    );
-                    if !on && !response.clicked() {
-                        out.push(Action::PaletteMove(
-                            index as i32 - state.palette_index as i32,
-                        ));
-                    }
-                }
-
-                if last_group != Some(command.group) {
-                    w::text_left(
-                        ui.painter(),
-                        Pos2::new(r.left() + 14.0, r.center().y - 9.0),
-                        &command.group.label().to_uppercase(),
-                        role::meta(),
-                        p.text4,
-                    );
-                    last_group = Some(command.group);
-                }
-                let ink = if on { p.text1 } else { p.text2 };
-                let hint_w = ui
-                    .painter()
-                    .layout_no_wrap(command.hint.clone(), role::meta_mono(), p.text4)
-                    .size()
-                    .x;
-                let room = (r.width() - 14.0 - 14.0 - hint_w - 12.0).max(40.0);
-                let title =
-                    w::elide_galley(ui.painter(), &command.title, role::chrome(), room, ink);
-                ui.painter().galley(
-                    Pos2::new(r.left() + 14.0, r.center().y + 7.0 - title.size().y * 0.5),
-                    title,
-                    ink,
-                );
-                w::text_right(
-                    ui.painter(),
-                    Pos2::new(r.right() - 14.0, r.center().y),
-                    &command.hint,
-                    role::meta_mono(),
-                    p.text4,
-                );
-
-                let name = if command.hint.is_empty() {
-                    command.title.clone()
-                } else {
-                    format!("{}, {}", command.title, command.hint)
-                };
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name)
-                });
-                if response.clicked() {
-                    out.push(Action::PaletteMove(
-                        index as i32 - state.palette_index as i32,
-                    ));
-                    out.push(Action::PaletteRun);
-                }
+            let composing = ui.input(|i| {
+                i.events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Ime(_)))
+            });
+            if composing {
+                return;
             }
-
-            if overflow {
-                w::text_left(
-                    ui.painter(),
-                    Pos2::new(rect.left() + 20.0, rect.bottom() - 15.0),
-                    &format!("{} more. Keep typing to narrow.", commands.len() - shown),
-                    role::meta(),
-                    p.text4,
-                );
+            if let Some(i) =
+                invoked.or_else(|| ui.input(|i| i.key_pressed(Key::Enter)).then_some(selected))
+            {
+                if let Some(command) = commands.get(i) {
+                    out.push(command.invoke());
+                }
+            } else if n > 0 {
+                let target = ui.input(|i| {
+                    if i.key_pressed(Key::ArrowDown) {
+                        Some((selected + 1) % n)
+                    } else if i.key_pressed(Key::ArrowUp) {
+                        Some((selected + n - 1) % n)
+                    } else if i.key_pressed(Key::PageDown) {
+                        Some((selected + visible).min(n - 1))
+                    } else if i.key_pressed(Key::PageUp) {
+                        Some(selected.saturating_sub(visible))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(index) = target {
+                    response.request_focus();
+                    out.push(Action::SelectCommand(index));
+                }
             }
         });
-
-    if modal.should_close() {
+    if modal.should_close() || ui.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
         out.push(Action::TogglePalette);
+    }
+}
+
+fn glyph(command: &Command, light: bool) -> Glyph {
+    match &command.action {
+        Action::OpenDoc(Doc::Region(_)) => Glyph::Memory,
+        Action::OpenDoc(Doc::Table(_)) => Glyph::Table,
+        Action::OpenDoc(Doc::Vector(_)) => Glyph::Vector,
+        Action::OpenDoc(Doc::Security) | Action::VerifyPage => Glyph::Shield,
+        Action::OpenDoc(Doc::Query) => Glyph::Query,
+        Action::ToggleTheme if light => Glyph::Moon,
+        Action::ToggleTheme => Glyph::Sun,
+        Action::CycleDensity => Glyph::Rows,
+        Action::BeginForgetSelected | Action::CloseVault | Action::CloseAtlas => Glyph::Close,
+        Action::BeginCreate => Glyph::Create,
+        Action::OpenDemoVault => Glyph::Demo,
+        Action::BeginImport => Glyph::Import,
+        Action::ChooseAtlas => Glyph::Atlas,
+        Action::Find(_) => Glyph::Search,
+        _ => Glyph::Folder,
+    }
+}
+
+fn command_row(ui: &mut Ui, r: Rect, command: &Command, on: bool, p: &Palette) -> egui::Response {
+    let kind = command.kind();
+    let name = &command.title;
+    let id = Id::new(("palette-choice", kind, name));
+    let response = ui.interact(r, id, egui::Sense::click());
+    let color = if on {
+        p.select
+    } else if response.hovered() {
+        p.ground3
+    } else {
+        p.ground1
+    };
+    ui.painter().rect_filled(r, 8., color);
+    if response.has_focus() {
+        ui::focus_ring(ui, r, p, 8);
+    }
+    let ink = if on { p.accent } else { p.text2 };
+    glyph(command, p.is_light()).paint(ui.painter(), r.left_center() + vec2(22., 0.), 19., ink);
+    let info = if kind == "Command" {
+        command.hint.clone()
+    } else {
+        format!("{kind}   ·   {}", command.hint)
+    };
+    let hint = w::elide_galley(ui.painter(), &info, role::body(), r.width() * 0.43, p.text3);
+    let width = r.width() - hint.size().x - 78.;
+    let label = w::elide_galley(ui.painter(), name, role::chrome(), width, p.text1);
+    let elided = label.elided || hint.elided;
+    ui.painter().galley(
+        r.left_center() + vec2(44., -label.size().y / 2.),
+        label,
+        p.text1,
+    );
+    ui.painter().galley(
+        r.right_center() - vec2(hint.size().x + 14., hint.size().y / 2.),
+        hint,
+        p.text3,
+    );
+    let desc = if info.is_empty() {
+        name.clone()
+    } else {
+        format!("{name}, {info}")
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &desc));
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if elided {
+        response.on_hover_text(desc)
+    } else {
+        response
     }
 }
 

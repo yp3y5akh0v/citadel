@@ -130,7 +130,6 @@ impl eframe::App for Studio {
         if !self.state.about_open {
             if self.state.palette_open {
                 screens::palette(ui, rect, &self.state, &mut out);
-                self.palette_keys(ui, &mut out);
             } else if self.state.query_discard.is_some() {
                 self.query_discard_keys(ui, &mut out);
             } else if self.state.forget_prompt.is_none() {
@@ -485,17 +484,18 @@ impl Studio {
             }
             return;
         }
-        let mut action = if matches!(action, Action::PaletteRun) {
-            let chosen = state::commands(&self.state)
-                .get(self.state.palette_index)
-                .map(|command| command.action.clone());
-            self.state.palette_open = false;
-            self.state.palette_query.clear();
-            self.state.palette_index = 0;
-            let Some(chosen) = chosen else {
+        let mut action = if let Action::PaletteRun { title, kind } = action {
+            if !self.state.palette_open {
+                return;
+            }
+            let Some(command) = state::commands(&self.state)
+                .into_iter()
+                .find(|c| c.kind() == kind && c.title == title)
+            else {
                 return;
             };
-            chosen
+            state::apply(&mut self.state, Action::TogglePalette);
+            command.action
         } else {
             action
         };
@@ -650,31 +650,6 @@ impl Studio {
     }
 
     /// Route keyboard input exclusively to the open palette.
-    fn palette_keys(&self, ui: &Ui, out: &mut Vec<Action>) {
-        ui.input(|i| {
-            for event in &i.events {
-                if let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } = event
-                {
-                    match key {
-                        Key::ArrowDown => out.push(Action::PaletteMove(1)),
-                        Key::ArrowUp => out.push(Action::PaletteMove(-1)),
-                        Key::Enter => out.push(Action::PaletteRun),
-                        Key::Escape => out.push(Action::TogglePalette),
-                        // Modifiers arrive as their own event in egui 0.36, so read the
-                        // state carried on this key press rather than end-of-frame state.
-                        Key::K if modifiers.command => out.push(Action::TogglePalette),
-                        _ => {}
-                    }
-                }
-            }
-        });
-    }
-
     fn query_discard_keys(&self, ui: &Ui, out: &mut Vec<Action>) {
         if ui.input(|input| input.key_pressed(Key::Escape)) {
             out.push(Action::CancelDiscardQuery);
@@ -992,9 +967,9 @@ mod tests {
     fn palette_engine_commands_cross_the_dispatch_boundary() {
         let mut studio = Studio::default();
         studio.state.palette_open = true;
-        studio.state.palette_query = "open disposable demo".to_owned();
-
-        studio.perform(Action::PaletteRun);
+        studio.state.palette_query = "demo".to_owned();
+        let run = state::commands(&studio.state)[0].invoke();
+        studio.perform(run);
 
         assert!(!studio.state.palette_open);
         assert!(matches!(studio.state.session, state::SessionState::Opening));

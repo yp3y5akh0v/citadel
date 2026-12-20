@@ -231,9 +231,9 @@ fn application_menu(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action
             };
             menu_item(ui, &import_label, can_import, Action::BeginImport, out);
             let demo_label = if can_enter {
-                format!("Open disposable demo\t{}", state::shortcut("D"))
+                format!("Try a demo vault\t{}", state::shortcut("D"))
             } else {
-                "Open disposable demo".to_owned()
+                "Try a demo vault".to_owned()
             };
             menu_item(ui, &demo_label, can_enter, Action::OpenDemoVault, out);
             ui.separator();

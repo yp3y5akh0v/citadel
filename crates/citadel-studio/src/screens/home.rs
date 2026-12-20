@@ -133,7 +133,7 @@ pub fn home(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
     for (id, label, key, icon, action) in [
         (
             "demo",
-            "Open disposable demo",
+            "Try a demo vault",
             "D",
             Glyph::Demo,
             Action::OpenDemoVault,

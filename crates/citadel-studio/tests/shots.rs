@@ -1741,10 +1741,7 @@ fn same_named_objects_and_tabs_have_independent_controls() {
 fn the_palette_opens_a_vector_sample() {
     let mut d = workspace(|_| {});
     d.apply(Action::TogglePalette);
-    for c in "documents.embedding".chars() {
-        d.harness.state_mut().perform(Action::PaletteChar(c));
-    }
-    d.apply(Action::PaletteRun);
+    d.type_text("documents.embedding").key(egui::Key::Enter);
     assert_eq!(
         d.state().active_doc(),
         Some(&Doc::Vector("documents.embedding".into()))
@@ -2874,6 +2871,9 @@ fn command_palette() {
     let mut d = workspace(|_| {});
     d.key_mod(egui::Key::K, egui::Modifiers::COMMAND);
     assert!(d.state().palette_open, "Ctrl+K did not open the palette");
+    assert!(!citadel_studio::state::commands(d.state())
+        .iter()
+        .any(|c| c.title == "memory_edges"));
     d.shot("27-palette");
 
     // Subsequence match, so a few letters reach a buried command.
@@ -2883,6 +2883,9 @@ fn command_palette() {
         list.iter().any(|c| c.title.contains("scratch")),
         "filter dropped the scratch region"
     );
+    assert!(list
+        .iter()
+        .all(|c| !matches!(c.action, Action::BeginForgetSelected)));
     d.shot("28-palette-filtered");
 
     d.key(egui::Key::Enter);
@@ -5066,4 +5069,48 @@ fn import_rejects_missing_primary_keys_even_if_the_button_is_bypassed() {
         path: "stale".into(),
     }));
     assert_eq!(d.state().source, Source::None);
+}
+
+#[test]
+fn palette_revalidates_the_chosen_object_instead_of_its_old_position() {
+    let mut d = workspace(|_| {});
+    d.apply(Action::TogglePalette);
+    let run = citadel_studio::state::commands(d.state())
+        .into_iter()
+        .find(|c| c.title == "documents" && c.kind() == "Table")
+        .unwrap()
+        .invoke();
+    d.with_state(|s| s.vault.as_mut().unwrap().tables.reverse());
+    d.apply(run);
+    assert_eq!(
+        d.state().active_doc(),
+        Some(&Doc::Table("documents".into()))
+    );
+    d.apply(Action::TogglePalette);
+    d.type_text("memory_edges");
+    assert_eq!(
+        citadel_studio::state::commands(d.state())[0].title,
+        "memory_edges"
+    );
+    d.type_text("xxxxxxxxxxxxxxxx").key(egui::Key::Enter);
+    assert!(d.state().palette_open);
+    d.key(egui::Key::Escape);
+    assert!(!d.state().palette_open);
+}
+
+#[test]
+fn palette_reaches_later_commands_by_mouse_and_keyboard() {
+    let mut d = sized_workspace(900., 540., |_| {});
+    d.apply(Action::TogglePalette);
+    d.key(egui::Key::PageDown);
+    assert!(d.state().palette_index > 0);
+    d.shot("78-command-page");
+    d.type_text("editor");
+    d.click_id(egui::Id::new((
+        "palette-choice",
+        "Command",
+        "SQL query editor",
+    )));
+    assert_eq!(d.state().active_doc(), Some(&Doc::Query));
+    assert!(!d.state().palette_open);
 }
