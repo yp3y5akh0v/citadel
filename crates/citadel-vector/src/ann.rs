@@ -306,10 +306,14 @@ impl AnnIndex {
         self.id_map.len()
     }
 
-    /// Post-snapshot tail exceeds the rebuild cap or a quarter of the indexed set.
+    /// Estimate tail growth from the high-water mark for dense row ids.
     pub fn tail_is_stale(&self, live_max: u64) -> bool {
-        let tail = live_max.saturating_sub(self.snapshot_max);
-        tail > REBUILD_TAIL_MAX as u64 || tail > (self.indexed_len() / 4) as u64
+        self.tail_len_is_stale(live_max.saturating_sub(self.snapshot_max))
+    }
+
+    /// Sparse or shared id spaces must count actual rows beyond the snapshot.
+    pub fn tail_len_is_stale(&self, rows: u64) -> bool {
+        rows > REBUILD_TAIL_MAX as u64 || rows > (self.indexed_len() / 4) as u64
     }
 }
 

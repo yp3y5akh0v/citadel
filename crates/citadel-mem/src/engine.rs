@@ -4,7 +4,6 @@ pub(crate) mod graph_snapshot;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -288,11 +287,6 @@ struct RegionState {
     identity_mac: Option<Arc<IdentityMacKey>>,
     /// Lazy in-RAM ANN index over decrypted vectors for sealed recall.
     ann: Arc<RwLock<Option<SealedAnn>>>,
-    /// The highest atom id this engine has stored since it attached the region.
-    /// Sealed recall ranks the atoms past its index's snapshot up to this id
-    /// exactly, with no `MAX(id)` scan per call. An index is built from every
-    /// atom there is, so nothing stored before the attach lies past one.
-    max_id: Arc<AtomicI64>,
 }
 
 /// Region fields needed off-lock by remember/recall.
@@ -306,7 +300,6 @@ struct RegionHandle {
     atom_wrap: Option<Arc<AtomWrapKey>>,
     identity_mac: Option<Arc<IdentityMacKey>>,
     ann: Arc<RwLock<Option<SealedAnn>>>,
-    max_id: Arc<AtomicI64>,
 }
 
 /// Lazy per-region in-RAM PRISM index over decrypted vectors; zeroized on drop
@@ -325,6 +318,9 @@ struct SealedAnn {
     zero_norm_atoms: FxHashSet<AtomId>,
     /// Persisted sealed segment or a scan build.
     source: AnnIndexSource,
+    /// Live appends to this snapshot. Atom ids are shared across regions,
+    /// so the distance between ids cannot measure the cost of its tail.
+    tail_len: u64,
     /// [`Database::cache_epoch`] at build; once it moves, stale plaintext is refused.
     build_epoch: u64,
     /// Non-ABA stamp of the atom table snapshot that supplied every cached field.
@@ -2476,7 +2472,6 @@ impl MemoryEngine {
                 atom_wrap,
                 identity_mac,
                 ann: Arc::new(RwLock::new(None)),
-                max_id: Arc::new(AtomicI64::new(0)),
             },
         );
         if let Some(state) = replaced {
@@ -2594,7 +2589,6 @@ impl MemoryEngine {
                 atom_wrap,
                 identity_mac,
                 ann: Arc::new(RwLock::new(None)),
-                max_id: Arc::new(AtomicI64::new(0)),
             },
         );
         if let Some(state) = replaced {
@@ -3936,6 +3930,7 @@ impl MemoryEngine {
         // Keys precede row commit; guard against a mid-span reconcile reclaim.
         let _kl = h.atom_wrap.is_some().then(|| self.db.key_lifecycle_lock());
         let edges_guard = self.db.memory_edges_lock();
+        let append_base = self.sealed_append_base(&h);
         let mut pending = PendingAtomSlots::new(_kl.as_ref(), 1);
         let result = with_write_txn(&conn, |c| {
             check_cancel(cancel.as_ref())?;
@@ -3956,8 +3951,7 @@ impl MemoryEngine {
                 return Err(error);
             }
         };
-        h.max_id.fetch_max(id, Ordering::Relaxed);
-        self.note_sealed_insert(&h);
+        self.note_sealed_inserts(&conn, &h, append_base, [id]);
         Ok(id)
     }
 
@@ -3980,6 +3974,7 @@ impl MemoryEngine {
         // Keys precede row commit; guard against a mid-span reconcile reclaim.
         let _kl = h.atom_wrap.is_some().then(|| self.db.key_lifecycle_lock());
         let edges_guard = self.db.memory_edges_lock();
+        let append_base = self.sealed_append_base(&h);
         let mut pending = PendingAtomSlots::new(_kl.as_ref(), 1);
         let result = with_write_txn(&conn, |c| {
             check_cancel(cancel.as_ref())?;
@@ -4010,9 +4005,8 @@ impl MemoryEngine {
                 return Err(error);
             }
         };
-        h.max_id.fetch_max(out.id, Ordering::Relaxed);
         if out.inserted {
-            self.note_sealed_insert(&h);
+            self.note_sealed_inserts(&conn, &h, append_base, [out.id]);
         }
         Ok(out)
     }
@@ -4086,6 +4080,7 @@ impl MemoryEngine {
         // so a concurrent reconcile cannot reclaim them mid-span.
         let _kl = h.atom_wrap.is_some().then(|| self.db.key_lifecycle_lock());
         let edges_guard = self.db.memory_edges_lock();
+        let append_base = self.sealed_append_base(&h);
         let mut pending = PendingAtomSlots::new(_kl.as_ref(), 1);
         let result = with_write_txn(&conn, |c| {
             check_cancel(cancel.as_ref())?;
@@ -4127,9 +4122,8 @@ impl MemoryEngine {
                 return Err(error);
             }
         };
-        h.max_id.fetch_max(out.id, Ordering::Relaxed);
         if out.inserted {
-            self.note_sealed_insert(&h);
+            self.note_sealed_inserts(&conn, &h, append_base, [out.id]);
         }
         Ok(out)
     }
@@ -4178,6 +4172,7 @@ impl MemoryEngine {
         // Sealed inserts allocate keys before their rows commit; hold the guard
         // so a concurrent reconcile cannot reclaim them mid-span.
         let _kl = h.atom_wrap.is_some().then(|| self.db.key_lifecycle_lock());
+        let append_base = self.sealed_append_base(&h);
         let mut pending = PendingAtomSlots::new(_kl.as_ref(), atoms.len());
         let result = with_write_txn(&conn, |c| {
             check_cancel(cancel.as_ref())?;
@@ -4249,15 +4244,12 @@ impl MemoryEngine {
                 return Err(error);
             }
         };
-        if let Some(max) = outcomes
-            .iter()
-            .filter(|outcome| outcome.inserted)
-            .map(|outcome| outcome.id)
-            .max()
-        {
-            h.max_id.fetch_max(max, Ordering::Relaxed);
-            self.note_sealed_insert(&h);
-        }
+        self.note_sealed_inserts(
+            &conn,
+            &h,
+            append_base,
+            outcomes.iter().filter(|o| o.inserted).map(|o| o.id),
+        );
         Ok(outcomes)
     }
 
@@ -4339,6 +4331,7 @@ impl MemoryEngine {
             self.retire_sealed_segment(&h, &conn, kl)?;
         }
         let KeyedBatchTags { kinds, tags } = identity;
+        let append_base = self.sealed_append_base(&h);
         let mut pending = PendingAtomSlots::new(_kl.as_ref(), atoms.len());
         let result = with_write_txn(&conn, |c| {
             check_cancel(cancel.as_ref())?;
@@ -4447,11 +4440,13 @@ impl MemoryEngine {
             let kl = _kl.as_ref().expect("sealed slots imply a lifecycle span");
             kl.atom_store_tombstone_batch(&doomed)?;
         }
-        if let Some(max) = out.iter().map(|o| o.id).max() {
-            h.max_id.fetch_max(max, Ordering::Relaxed);
-        }
         if doomed.is_empty() {
-            self.note_sealed_insert(&h);
+            self.note_sealed_inserts(
+                &conn,
+                &h,
+                append_base,
+                out.iter().filter(|o| o.inserted).map(|o| o.id),
+            );
         } else {
             // A deleted row invalidates the cached index outright.
             *h.ann.write().unwrap() = None;
@@ -4713,6 +4708,7 @@ impl MemoryEngine {
         // so a concurrent reconcile cannot reclaim them mid-span.
         let _kl = h.atom_wrap.is_some().then(|| self.db.key_lifecycle_lock());
         let edges_guard = self.db.memory_edges_lock();
+        let append_base = self.sealed_append_base(&h);
         let mut pending = PendingAtomSlots::new(_kl.as_ref(), 1);
         let result = with_write_txn(&conn, |c| {
             check_cancel(cancel.as_ref())?;
@@ -4733,8 +4729,7 @@ impl MemoryEngine {
                 return Err(error);
             }
         };
-        h.max_id.fetch_max(id, Ordering::Relaxed);
-        self.note_sealed_insert(&h);
+        self.note_sealed_inserts(&conn, &h, append_base, [id]);
         Ok(id)
     }
 
@@ -4820,24 +4815,59 @@ impl MemoryEngine {
         Ok(())
     }
 
-    /// Bump the epoch so other handles rebuild; the caller's current cache re-stamps.
-    fn note_sealed_insert(&self, h: &RegionHandle) {
+    /// Only a warm cache can benefit from extending the snapshot. Hold
+    /// no reader or cache lock across the write.
+    fn sealed_append_base(&self, h: &RegionHandle) -> Option<AtomTableVersion> {
+        if h.atom_wrap.is_none() || h.ann.read().unwrap().is_none() {
+            return None;
+        }
+        atom_table_version(&self.db, &h.table).ok()
+    }
+
+    /// A direct SQL edit can change the table without moving the cache
+    /// epoch. Require the cached root before the insert and exactly one
+    /// commit between the two reads. If either check fails, rebuild on
+    /// demand rather than stamping stale fields with the latest root.
+    fn note_sealed_inserts(
+        &self,
+        conn: &Connection<'_>,
+        h: &RegionHandle,
+        base: Option<AtomTableVersion>,
+        ids: impl IntoIterator<Item = AtomId>,
+    ) {
         if h.atom_wrap.is_none() {
             return;
         }
+        let mut ids = ids.into_iter();
+        let Some(first) = ids.next() else {
+            return;
+        };
+        let (least, count) = ids.fold((first, 1_u64), |(least, count), id| {
+            (least.min(id), count + 1)
+        });
         let new_epoch = self.db.bump_cache_epoch();
-        let table_stamp = atom_table_root_stamp(&self.db, &h.table).ok();
+        let versions = base.and_then(|old| {
+            // Even a single commit can change older rows via triggers on
+            // the insert or on another write, such as reserving atom ids.
+            if conn.has_enabled_triggers() {
+                return None;
+            }
+            let new = atom_table_version(&self.db, &h.table).ok()?;
+            (old.generation.checked_add(1) == Some(new.generation)).then_some((old, new))
+        });
         let mut guard = h.ann.write().unwrap();
-        if let Some(sa) = guard.as_mut() {
-            if sa.build_epoch == new_epoch - 1 {
-                if let Some(table_stamp) = table_stamp {
-                    sa.build_epoch = new_epoch;
-                    sa.table_stamp = table_stamp;
-                } else {
-                    *guard = None;
-                }
+        if let (Some(sa), Some((old, new))) = (guard.as_mut(), versions) {
+            if sa.build_epoch.checked_add(1) == Some(new_epoch)
+                && sa.table_stamp == old.root
+                && u64::try_from(least).is_ok_and(|id| id > sa.index.snapshot_max)
+            {
+                sa.tail_len = sa.tail_len.saturating_add(count);
+                sa.build_epoch = new_epoch;
+                sa.table_stamp = new.root;
+                return;
             }
         }
+        *guard = None;
     }
 
     /// Write one atom row inside the caller's transaction.
@@ -4971,6 +5001,7 @@ impl MemoryEngine {
         // Sealed inserts allocate keys before their rows commit; hold the guard
         // so a concurrent reconcile cannot reclaim them mid-span.
         let _kl = h.atom_wrap.is_some().then(|| self.db.key_lifecycle_lock());
+        let append_base = self.sealed_append_base(&h);
         let mut pending = PendingAtomSlots::new(_kl.as_ref(), atoms.len());
         let result = with_write_txn(&conn, |c| {
             check_cancel(cancel.as_ref())?;
@@ -4987,10 +5018,7 @@ impl MemoryEngine {
                 return Err(error);
             }
         };
-        if let Some(&last) = ids.last() {
-            h.max_id.fetch_max(last, Ordering::Relaxed);
-            self.note_sealed_insert(&h);
-        }
+        self.note_sealed_inserts(&conn, &h, append_base, ids.iter().copied());
         Ok(ids)
     }
 
@@ -5954,6 +5982,7 @@ impl MemoryEngine {
             kind_codes,
             cached,
             zero_norm_atoms,
+            tail_len: 0,
             source: AnnIndexSource::Loaded { segment_b3 },
             // Entry epoch, never re-read: pre-bump data must not be stamped current.
             build_epoch: epoch,
@@ -8627,7 +8656,6 @@ impl MemoryEngine {
             atom_wrap: st.atom_wrap.clone(),
             identity_mac: st.identity_mac.clone(),
             ann: Arc::clone(&st.ann),
-            max_id: Arc::clone(&st.max_id),
         })
     }
 
@@ -9052,7 +9080,7 @@ impl MemoryEngine {
         }
 
         // The ANN cache is a ranking snapshot, not a key-liveness authority. Raw
-        // corruption or a missing sidecar need not move cache_epoch/max_id, so bind
+        // corruption or a missing sidecar need not move the cache epoch, so bind
         // every candidate back to its current row and exact key-slot generation.
         let ranked_ids: Vec<AtomId> = ranked.iter().map(|(id, _)| *id).collect();
         let qr = conn.query_params(
@@ -9219,7 +9247,6 @@ impl MemoryEngine {
             .atom_wrap
             .as_ref()
             .expect("sealed_ann_candidates on plaintext region");
-        let max_id = h.max_id.load(Ordering::Relaxed);
         // Stable within this call: the held guard excludes key destruction.
         let epoch = self.db.cache_epoch();
         let table_stamp = atom_table_root_stamp(&self.db, &h.table)?;
@@ -9229,9 +9256,9 @@ impl MemoryEngine {
         {
             let guard = h.ann.read().unwrap();
             if let Some(sa) = guard.as_ref() {
-                if !sealed_index_stale(sa, max_id, epoch, table_stamp) {
+                if !sealed_index_stale(sa, epoch, table_stamp) {
                     let result = search_sealed_index(
-                        sa, qvec, q, cand_k, conn, atom_wrap, &self.db, h, max_id, cancel,
+                        sa, qvec, q, cand_k, conn, atom_wrap, &self.db, h, cancel,
                     )?;
                     return Ok((result, Some(sa.table_stamp)));
                 }
@@ -9246,7 +9273,7 @@ impl MemoryEngine {
             let table_stamp = atom_table_root_stamp(&self.db, &h.table)?;
             let need_full = guard
                 .as_ref()
-                .map(|sa| sealed_index_stale(sa, max_id, epoch, table_stamp))
+                .map(|sa| sealed_index_stale(sa, epoch, table_stamp))
                 .unwrap_or(true);
             if !need_full {
                 None
@@ -9335,6 +9362,7 @@ impl MemoryEngine {
                 kind_codes,
                 cached,
                 zero_norm_atoms,
+                tail_len: 0,
                 source: AnnIndexSource::Built { refusal },
                 build_epoch,
                 table_stamp,
@@ -9346,9 +9374,8 @@ impl MemoryEngine {
             return Ok((Vec::new(), None));
         };
         let table_stamp = sa.table_stamp;
-        let result = search_sealed_index(
-            sa, qvec, q, cand_k, conn, atom_wrap, &self.db, h, max_id, cancel,
-        )?;
+        let result =
+            search_sealed_index(sa, qvec, q, cand_k, conn, atom_wrap, &self.db, h, cancel)?;
         drop(guard);
         Ok((result, Some(table_stamp)))
     }
@@ -9707,23 +9734,33 @@ impl MemoryEngine {
     }
 }
 
-fn atom_table_root_stamp(db: &Database, table: &str) -> Result<(PageId, TxnId)> {
+/// The root and generation must come from the same committed snapshot.
+struct AtomTableVersion {
+    root: (PageId, TxnId),
+    generation: u64,
+}
+
+fn atom_table_version(db: &Database, table: &str) -> Result<AtomTableVersion> {
     let mut read = db.begin_read();
-    read.table_root_stamp(table.as_bytes())?
-        .ok_or_else(|| MemError::Invalid(format!("atom table '{table}' is missing")))
+    let root = read
+        .table_root_stamp(table.as_bytes())?
+        .ok_or_else(|| MemError::Invalid(format!("atom table '{table}' is missing")))?;
+    Ok(AtomTableVersion {
+        root,
+        generation: read.commit_generation(),
+    })
+}
+
+fn atom_table_root_stamp(db: &Database, table: &str) -> Result<(PageId, TxnId)> {
+    Ok(atom_table_version(db, table)?.root)
 }
 
 /// Cached index needs a rebuild when either the managed epoch or the underlying
 /// table snapshot moved, or when its exact-ranked tail grew too large.
-fn sealed_index_stale(
-    sa: &SealedAnn,
-    max_id: i64,
-    epoch: u64,
-    table_stamp: (PageId, TxnId),
-) -> bool {
+fn sealed_index_stale(sa: &SealedAnn, epoch: u64, table_stamp: (PageId, TxnId)) -> bool {
     sa.build_epoch != epoch
         || sa.table_stamp != table_stamp
-        || sa.index.tail_is_stale(max_id.max(0) as u64)
+        || sa.index.tail_len_is_stale(sa.tail_len)
 }
 
 /// Top `cand_k` `(atom_id, distance)` from the cached index, plus exact-ranked
@@ -9738,7 +9775,6 @@ fn search_sealed_index(
     atom_wrap: &AtomWrapKey,
     db: &Database,
     h: &RegionHandle,
-    max_id: i64,
     cancel: Option<&citadel_core::CancelToken>,
 ) -> Result<Vec<(AtomId, Option<f32>)>> {
     check_cancel(cancel)?;
@@ -9785,7 +9821,7 @@ fn search_sealed_index(
     // decryption; selected ACK slots for cached candidates are authenticated
     // separately before their cached plaintext is materialized.
     let snap = sa.index.snapshot_max as i64;
-    if max_id > snap {
+    if sa.tail_len != 0 {
         let ttl_now = now_micros();
         let mut tail = decrypt_scan(conn, db, atom_wrap, &h.table, h.id, Some(snap), cancel)?;
         for (id, emb, kind, text, payload, _, _, _, _, expires) in &mut tail.0 {

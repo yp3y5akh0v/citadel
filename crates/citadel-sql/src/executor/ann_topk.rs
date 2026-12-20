@@ -770,7 +770,7 @@ impl AnnTopKPlan {
             &start_key,
             &mut |key, value| {
                 seen += 1;
-                if allow_rebuild && index.tail_is_stale(snapshot_max.saturating_add(seen)) {
+                if allow_rebuild && index.tail_len_is_stale(seen) {
                     needs_rebuild = true;
                     return Ok(false);
                 }

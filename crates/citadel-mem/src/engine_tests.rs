@@ -4,6 +4,7 @@ use crate::error::MemError;
 use crate::read_limits::MemoryReadLimits;
 use crate::types::FusionWeights;
 use citadel::{Argon2Profile, Database, DatabaseBuilder};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 const MOCK_MODEL_ID: &str = "mock-fnv1a-bow-v1";
@@ -3196,6 +3197,148 @@ fn a_warm_sealed_ann_cache_rebuilds_after_raw_row_metadata_changes() {
         hits[0].kind, "after",
         "cached plaintext metadata must be bound to its atom-table snapshot"
     );
+}
+
+#[test]
+fn a_sealed_append_cannot_make_a_stale_snapshot_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_enc_db(dir.path());
+    let eng = MemoryEngine::open(Arc::clone(&db)).unwrap();
+    eng.create_encrypted_region("s", Arc::new(MockEmbedder::new(8)))
+        .unwrap();
+    let ids = eng
+        .remember_batch(
+            "s",
+            (0..8)
+                .map(|i| {
+                    AtomInput::new("before", format!("seed {i}"))
+                        .with_embedding(unit(8, usize::from(i != 0)))
+                })
+                .collect(),
+        )
+        .unwrap();
+    let q = RecallQuery::by_embedding(unit(8, 0), 1).with_weights(FusionWeights::semantic_only());
+    assert_eq!(eng.recall("s", q.clone()).unwrap()[0].id, ids[0]);
+
+    // This edit moves the table's root, but does not advance the managed
+    // epoch. Appending a single unrelated atom must not hide the edit.
+    let table = atoms_table(8, EmbeddingMetric::Cosine, true);
+    Connection::open(&db)
+        .unwrap()
+        .execute_params(
+            &format!("UPDATE {table} SET kind = 'edited' WHERE id = $1"),
+            &[Value::Integer(ids[0])],
+        )
+        .unwrap();
+    assert!(eng.ann_cache_status("s").unwrap().is_none());
+    eng.remember("s", AtomInput::new("new", "new").with_embedding(unit(8, 1)))
+        .unwrap();
+    let hits = eng.recall("s", q).unwrap();
+    assert_eq!(hits[0].id, ids[0]);
+    assert_eq!(hits[0].kind, "edited");
+}
+
+#[test]
+fn a_trigger_edit_in_the_same_commit_is_not_a_pure_sealed_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_enc_db(dir.path());
+    let eng = MemoryEngine::open(Arc::clone(&db)).unwrap();
+    eng.create_encrypted_region("s", Arc::new(MockEmbedder::new(8)))
+        .unwrap();
+    let ids = eng
+        .remember_batch(
+            "s",
+            (0..8)
+                .map(|i| {
+                    AtomInput::new("before", format!("seed {i}"))
+                        .with_embedding(unit(8, usize::from(i != 0)))
+                })
+                .collect(),
+        )
+        .unwrap();
+    // Reserving an id writes a different table. Its trigger changes a
+    // cached row in the same commit as the new atom.
+    let table = atoms_table(8, EmbeddingMetric::Cosine, true);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(&format!(
+        "CREATE TRIGGER edit_cached AFTER UPDATE ON memory_meta FOR EACH ROW \
+         BEGIN UPDATE {table} SET kind = 'edited' WHERE id = {}; END",
+        ids[0]
+    ))
+    .unwrap();
+    let q = RecallQuery::by_embedding(unit(8, 0), 1).with_weights(FusionWeights::semantic_only());
+    assert_eq!(eng.recall("s", q.clone()).unwrap()[0].kind, "before");
+    eng.remember(
+        "s",
+        AtomInput::new("next", "new").with_embedding(unit(8, 1)),
+    )
+    .unwrap();
+    assert_eq!(eng.fetch_one("s", ids[0]).unwrap().unwrap().kind, "edited");
+    let hits = eng.recall("s", q).unwrap();
+    assert_eq!(hits[0].id, ids[0]);
+    assert_eq!(hits[0].kind, "edited");
+}
+
+#[test]
+fn sealed_rebuilds_count_appended_atoms_instead_of_gaps_in_global_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = MemoryEngine::open(create_enc_db(dir.path())).unwrap();
+    eng.create_encrypted_region("s", Arc::new(MockEmbedder::new(8)))
+        .unwrap();
+    eng.create_region("other", Arc::new(MockEmbedder::new(8)))
+        .unwrap();
+    eng.remember_batch(
+        "s",
+        (0..16)
+            .map(|i| AtomInput::new("seed", format!("seed {i}")).with_embedding(unit(8, 1)))
+            .collect(),
+    )
+    .unwrap();
+    let query =
+        RecallQuery::by_embedding(unit(8, 0), 1).with_weights(FusionWeights::semantic_only());
+    let h = eng.region_handle("s").unwrap();
+    let snapshot = || h.ann.read().unwrap().as_ref().unwrap().index.snapshot_max;
+    eng.recall("s", query.clone()).unwrap();
+    let original = snapshot();
+    // These ids belong to a different table and add no vectors to s.
+    eng.remember_batch(
+        "other",
+        (0..64)
+            .map(|i| AtomInput::new("other", format!("outside {i}")))
+            .collect(),
+    )
+    .unwrap();
+    let tail = || AtomInput::new("tail", "new").with_embedding(unit(8, 0));
+    let hit = eng.remember("s", tail()).unwrap();
+    assert!(hit as u64 > original + 64);
+    assert_eq!(eng.recall("s", query.clone()).unwrap()[0].id, hit);
+    assert_eq!(
+        snapshot(),
+        original,
+        "one local append must stay in the tail"
+    );
+
+    // Three more reach exactly one quarter of the original index. An
+    // idempotent replay is not an additional insert.
+    eng.remember_batch(
+        "s",
+        (0..3)
+            .map(|i| AtomInput::new("batch", format!("tail {i}")).with_embedding(unit(8, 1)))
+            .collect(),
+    )
+    .unwrap();
+    let replay = eng.remember_if_absent("s", tail(), &[], None).unwrap();
+    assert!(!replay.inserted);
+    assert_eq!(eng.recall("s", query.clone()).unwrap()[0].id, hit);
+    assert_eq!(snapshot(), original);
+    let last = eng
+        .remember(
+            "s",
+            AtomInput::new("next", "next").with_embedding(unit(8, 1)),
+        )
+        .unwrap();
+    assert_eq!(eng.recall("s", query).unwrap()[0].id, hit);
+    assert_eq!(snapshot(), last as u64);
 }
 
 #[test]

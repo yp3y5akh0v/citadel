@@ -824,6 +824,12 @@ impl<'a> Connection<'a> {
         self.inner.borrow().schema.get(name).cloned()
     }
 
+    /// Whether the schema admitted by this session has enabled triggers.
+    /// A trigger can change a table other than the target of the statement.
+    pub fn has_enabled_triggers(&self) -> bool {
+        self.inner.borrow().schema.all_triggers().any(|t| t.enabled)
+    }
+
     pub fn refresh_schema(&self) -> Result<()> {
         let mut inner = self.inner.borrow_mut();
         inner.admit_schema_for_prepare(self.db)
