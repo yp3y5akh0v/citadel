@@ -1,4 +1,4 @@
-//! Citadel Studio: native desktop client for the CitadelDB engine.
+//! Citadel Studio is a desktop client for exploring local Citadel vaults.
 //!
 //! Screens read `State` and emit `Action`s. `effects` and `engine` perform external work
 //! off the UI thread, while `state::apply` remains the sole state-mutation boundary.

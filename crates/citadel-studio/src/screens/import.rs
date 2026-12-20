@@ -387,7 +387,7 @@ fn actions(ui: &mut Ui, r: Rect, state: &State, compact: bool, out: &mut Vec<Act
             },
         )
         .keyed("Copy CREATE TABLE")
-        .tip("Copy all table definitions for CitadelDB");
+        .tip("Copy all table definitions as Citadel SQL");
         if let Some(reason) = state.source.blocker() {
             copy = copy.unavailable(reason);
         }

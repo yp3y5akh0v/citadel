@@ -2,10 +2,10 @@
 Type=Application
 Name=Citadel Studio
 GenericName=Encrypted Database Client
-Comment=Read an encrypted vault and prove what has happened to it
+Comment=Explore memories, run SQL and compare vectors in a local Citadel vault
 Exec=citadel-studio
 Icon=dev.citadeldb.studio
 Terminal=false
 Categories=Development;Database;
-Keywords=database;encrypted;vector;sql;citadeldb;
+Keywords=database;encrypted;vector;sql;memory;atlas;citadeldb;
 StartupWMClass=dev.citadeldb.studio

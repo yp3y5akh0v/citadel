@@ -63,7 +63,7 @@ impl Kind {
             Self::Passphrase => "That passphrase did not unlock this file",
             Self::PassphraseRequired => "This vault needs a passphrase",
             Self::KeyFile => "The key file is missing, unreadable, or belongs to another vault",
-            Self::NotAVault => "That file is not a CitadelDB vault",
+            Self::NotAVault => "That file is not a Citadel vault",
             Self::Unsupported => "This build cannot read that format",
             Self::UnsupportedStatement => "This build does not support that statement",
             Self::Damaged => "The file failed its integrity check",

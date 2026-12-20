@@ -64,25 +64,27 @@ cat > "$APPDIR/usr/share/metainfo/$ID.appdata.xml" <<META
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>Apache-2.0</project_license>
   <name>Citadel Studio</name>
-  <summary>Browse and prove an encrypted database</summary>
+  <summary>Explore memories, run SQL and compare vectors in a local Citadel vault</summary>
   <developer_name>Yuriy Peysakhov</developer_name>
   <description>
     <p>
-      Native desktop client for CitadelDB, an encrypted-first embedded database
-      that doubles as memory for AI agents.
+      Citadel Studio opens encrypted Citadel vaults on your computer.
+      Browse tables, follow memory links in Atlas and inspect individual records.
     </p>
     <p>
-      Browse a vault, run SQL, explore an embedding space, and see what can
-      actually be proven about every row. Verdicts always appear with the scope
-      they cover, so a check over rows that cannot be attested reports what it
-      really covered.
+      Run SQL queries, inspect query plans and explore the distribution of
+      stored vectors. Studio runs locally without a database server.
     </p>
   </description>
   <launchable type="desktop-id">$ID.desktop</launchable>
   <screenshots>
     <screenshot type="default">
       <image>$RAW/memory.png</image>
-      <caption>Memory browser with per-row proof state</caption>
+      <caption>Stored memories and the selected record</caption>
+    </screenshot>
+    <screenshot>
+      <image>$RAW/atlas.png</image>
+      <caption>Atlas view of links between memories</caption>
     </screenshot>
     <screenshot>
       <image>$RAW/query.png</image>
@@ -90,7 +92,7 @@ cat > "$APPDIR/usr/share/metainfo/$ID.appdata.xml" <<META
     </screenshot>
     <screenshot>
       <image>$RAW/vector.png</image>
-      <caption>Vector space explorer</caption>
+      <caption>Vector density and individual points</caption>
     </screenshot>
   </screenshots>
   <url type="homepage">https://citadeldb.dev</url>

@@ -8,6 +8,7 @@ use egui::{Align, Frame, Layout, Margin, Modal, Pos2, Rect, RichText, Stroke, Ui
 const WEBSITE: &str = env!("CARGO_PKG_HOMEPAGE");
 const SOURCE: &str = env!("CARGO_PKG_REPOSITORY");
 const LICENSE: &str = env!("CARGO_PKG_LICENSE");
+const DESCRIPTION: &str = concat!(env!("CARGO_PKG_DESCRIPTION"), ".");
 const VERSION_LABEL: &str = concat!("Version ", env!("CARGO_PKG_VERSION"));
 
 pub fn about(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
@@ -55,14 +56,8 @@ pub fn about(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
             );
             ui.add_space(16.0);
             ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "Explore memories, run SQL and compare vectors in a local vault.",
-                    )
-                    .font(role::body())
-                    .color(p.text2),
-                )
-                .wrap(),
+                egui::Label::new(RichText::new(DESCRIPTION).font(role::body()).color(p.text2))
+                    .wrap(),
             );
             if !state.renderer.is_empty() {
                 ui.add_space(12.);

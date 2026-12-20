@@ -28,11 +28,11 @@ pub fn native_picker() -> Picker {
             .pick_file(),
         Ask::ExistingVault => rfd::FileDialog::new()
             .set_title("Open vault")
-            .add_filter("CitadelDB vault", &["cdl"])
+            .add_filter("Citadel vault", &["cdl"])
             .pick_file(),
         Ask::VaultDestination => rfd::FileDialog::new()
             .set_title("Create vault")
-            .add_filter("CitadelDB vault", &["cdl"])
+            .add_filter("Citadel vault", &["cdl"])
             .set_file_name("vault.cdl")
             .save_file(),
         // The reader does not trust these conventional extensions as format evidence.

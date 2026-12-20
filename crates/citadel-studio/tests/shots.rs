@@ -2453,7 +2453,7 @@ fn application_menu_opens_versioned_about_information() {
     );
     for text in [
         concat!("Version ", env!("CARGO_PKG_VERSION")),
-        "Explore memories, run SQL and compare vectors in a local vault.",
+        "Explore memories, run SQL and compare vectors in a local Citadel vault.",
         "Copyright © 2026 Yuriy Peysakhov",
         env!("CARGO_PKG_LICENSE"),
     ] {

@@ -1,8 +1,8 @@
-//! Converts SQLite schemas into CitadelDB statements without executing them.
+//! Converts SQLite schemas into Citadel SQL statements without executing them.
 
 use crate::sqlite::SourceTable;
 
-/// How a SQLite declared type maps to CitadelDB, including approximate mappings.
+/// How a SQLite declared type maps to Citadel SQL, including approximate mappings.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mapping {
     Exact(&'static str),
@@ -38,7 +38,7 @@ pub fn affinity(declared: &str) -> Mapping {
     } else if d.contains("REAL") || d.contains("FLOA") || d.contains("DOUB") {
         Mapping::Exact("REAL")
     } else {
-        // NUMERIC has no exact CitadelDB equivalent: it preserves integers and floats.
+        // SQLite NUMERIC preserves both integers and floats and has no exact Citadel equivalent.
         Mapping::Approximate {
             citadel: "REAL",
             why: "SQLite NUMERIC stores integers exactly and other values as floats",

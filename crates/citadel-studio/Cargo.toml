@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["gui", "database-client", "encrypted-database", "egui", "desktop"]
 categories = ["database", "gui", "visualization"]
-description = "Native desktop client for the Citadel encrypted database"
+description = "Explore memories, run SQL and compare vectors in a local Citadel vault"
 readme = "README.md"
 # Shipped as an installer, not from crates.io. `cargo install` cannot declare the system
 # libraries eframe links against, so it would fail on a bare Linux box.

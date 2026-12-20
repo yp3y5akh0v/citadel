@@ -68,7 +68,7 @@
                  Directory="StudioMenuFolder">
         <Shortcut Id="StudioStartMenu"
                   Name="Citadel Studio"
-                  Description="Read an encrypted vault and prove what has happened to it"
+                  Description="Explore memories, run SQL and compare vectors in a local Citadel vault"
                   Target="[INSTALLFOLDER]citadel-studio.exe"
                   WorkingDirectory="INSTALLFOLDER"
                   Icon="StudioIcon" />
