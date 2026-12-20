@@ -56,8 +56,9 @@ to create a backup.
 ### Citadel Studio
 
 [Studio](crates/citadel-studio/README.md) opens local vaults on Windows, macOS
-and Linux. It can inspect SQL plans, stored memory, vectors and integrity
-results without a running MCP server.
+and Linux. Follow stored memory links in Atlas, inspect SQL plans and
+results, or explore the density of a vector sample. The demo uses a
+temporary vault and runs without a server.
 
 ### SQL and key-value
 

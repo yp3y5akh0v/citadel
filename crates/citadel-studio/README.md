@@ -1,64 +1,92 @@
-# citadeldb-studio
+# Citadel Studio
 
-Native [Citadel](https://github.com/yp3y5akh0v/citadel) desktop client for
-local SQL, vector inspection and memory maintenance. It runs without an
-embedding model or server.
+Open a local [Citadel](https://github.com/yp3y5akh0v/citadel) vault to inspect
+memories, follow links, run SQL and compare vectors. Studio runs without a
+server or embedding model.
 
 <img src="docs/demo.gif" width="860"
-     alt="Opening the disposable demo, authenticating visible memory rows, running SQL, and inspecting stored vectors">
+     alt="Following a stored memory link, checking integrity, running SQL and exploring vector density">
 
 ## Install and run
 
-Studio is packaged as an AppImage for Linux x86_64, a DMG for macOS Intel or Apple Silicon,
-and an MSI for Windows x86_64. [Download Citadel Studio](https://citadeldb.dev/download/#studio)
-or see the [installation notes](../../packaging/README.md#desktop-installers).
+[Download Studio](https://citadeldb.dev/download/#studio) for Windows x86_64,
+macOS Intel or Apple Silicon, or Linux x86_64. See the
+[installer notes](../../packaging/README.md#desktop-installers) for details.
 
-Build from the repository root with Rust 1.98 or later.
+To run this checkout, use Rust 1.98 or later. Linux also needs the
+[desktop build dependencies](../../.github/actions/studio-deps/action.yml).
 
 ```sh
 cargo run --locked -p citadeldb-studio
 ```
 
-Linux builds also need the desktop libraries listed in
-[the build dependency setup](../../.github/actions/studio-deps/action.yml). Studio is
-excluded from the default workspace build and must be selected explicitly.
+Choose **Try a demo vault** on Home. The encrypted demo resets when closed.
+Changes to other vaults persist. Close a vault in other Citadel processes
+before opening it in Studio because the database uses an exclusive file lock.
 
-On Home, create a vault, open an existing vault, or select `Open disposable demo`.
-The demo needs no file or passphrase and discards its temporary encrypted vault when
-closed. Changes to other vaults persist normally. Close a vault in other Citadel
-processes before opening it in Studio. The database uses an exclusive file lock.
+## Memories
 
-## Memory and security
+Open a region and press **Ctrl+F** to search loaded text, type or an exact
+memory ID such as `#9`. Enter and Shift+Enter move between matches.
+Double-click a row to open details. **Ctrl+K** finds commands and vault objects.
+On macOS, use Command in place of Ctrl.
 
-Browse memory regions and atoms, verify visible atoms from storage, and forget selected
-atoms. The status shows how many visible atoms were checked. Per-atom attestation
-and cryptographic erasure require an encrypted region. SQL results and vector
-plots carry no per-atom attestation.
-Studio preserves immutable atoms and displays erasure receipts for the current session.
+[Memory browser](docs/memory.png) · [Memory links](docs/atlas.png)
 
-The security view shows cipher and key-derivation settings, audit-chain status when
-available, full-vault integrity checks, and passphrase changes.
+| Task | Where to go |
+| --- | --- |
+| Follow a correction or dependency | Select a memory and choose **Links** |
+| Check the visible memories for changes | **Integrity → Check for changes** |
+| Find an issue or an unchecked memory | **Security → Review memories** |
+| Read pages across saved snapshots for errors | **Security → Check storage** |
+| Remove a memory | **Forget memory**, then review and confirm |
+
+A memory check compares stored data with its authentication code. It cannot
+establish whether a statement is true. **Covers** distinguishes authenticated
+content from content bound to its origin. Plaintext regions have no individual
+authentication codes. Erasure receipts describe the operation performed, and
+immutable memories cannot be forgotten.
+
+## Atlas
+
+**Pin start**, then select another node. Atlas finds a shortest directed path.
+If no directed path exists it looks in both directions and preserves the
+original arrows. **Show memory** or **Show row** returns to the source grid.
+
+- **Memory links** uses stored relationships among up to 500 loaded memories
+  near the selection. Studio displays at most 4,096 links and flags a partial graph.
+- **SQL links** uses the loaded rows of a result or user table. Name the two
+  columns `source` and `target`, or `src_id` and `dst_id`. Use integer keys or
+  trimmed single-line text keys up to 512 bytes throughout. Duplicate pairs
+  become one edge.
+- **Open Atlas from JSON** on Home reads a [local graph](examples/atlas.json)
+  or a declaration readback. Opening a file does not require a vault.
 
 ## SQL
 
-The SQL editor supports syntax highlighting, formatting, multi-statement scripts, and
-query plans. The grid retains up to 2,000 rows per statement. Scripts stop at
-the first error. Earlier committed changes persist.
+Choose **Query table** to prepare a quoted SELECT. **Ctrl+Enter** or **F5**
+runs the editor. **Explain** shows a plan. **Analyze (runs)** executes the
+statement, including writes, and reports actual work. A script stops at its
+first error. Earlier commits persist.
 
-| Action | Effect |
-| --- | --- |
-| `Explain` | Show the plan without executing the statement |
-| `Analyze (runs)` | Execute the statement and report elapsed time, scanned rows and emitted rows |
+The [result grid](docs/query.png) retains up to 2,000 rows per statement.
+Double-click a row and select a column to inspect or copy a single value.
+**Copy row** includes column names and tab-separated values.
 
-SQLite schema import opens the source read-only and translates column types and primary
-keys into table definitions. Every source table must have a primary key. It does not
-copy rows or translate defaults, other constraints, indexes, triggers, or views.
+**Import SQLite schema** opens the source read-only. Every source table must
+have a primary key. Review the generated definitions before creating tables.
+Rows, defaults, other constraints, indexes, triggers and views are excluded.
 
 ## Vectors
 
-Pan, zoom and pick a bounded sample of a vector column. The plot maps the first two stored
-dimensions and normalizes each independently over the sample. Screen distance
-can differ from the distance used by the vector index.
+Choose X and Y components to plot a sample. Each axis scales independently.
+**[Density](docs/vector.png)** counts samples per cell. Hover for the count,
+click a group to zoom in and use **Fit** to restore the full sample. At maximum
+zoom, click a group repeatedly to inspect overlapping records.
+
+The plot shows only two components. For a point with a supported key,
+**Find similar** prepares a cosine-distance query using all components. Review
+the SQL before running it. With an edited draft, use **Copy query** instead.
 
 ## Tests
 
@@ -66,14 +94,12 @@ can differ from the distance used by the vector index.
 cargo test --locked -p citadeldb-studio
 ```
 
-The headless application tests use `egui_kittest` with a wgpu device, write screen renders
-to `target/studio-shots/`, and check that they are non-blank. A compatible hardware or
-software GPU driver is required.
-
-`docs/` contains the demo recording and memory, SQL, and vector screenshots. Regenerate
-the recording with [studio-demo.sh](../../scripts/studio-demo.sh).
+Headless tests use a hardware or software wgpu adapter and write native
+screenshots to `target/studio-shots/`. Run
+[studio-demo.sh](../../scripts/studio-demo.sh) with FFmpeg to refresh the
+recording and screenshots.
 
 ## License
 
-Apache-2.0. Bundled fonts remain under their upstream licenses. See
-[Third-party notices](licenses/THIRD_PARTY_NOTICES.md).
+Apache-2.0. Bundled fonts retain their upstream licenses.
+See [third-party notices](licenses/THIRD_PARTY_NOTICES.md).
