@@ -32,6 +32,14 @@ pub(super) trait TableRead {
     /// The value `table` stores under `key`.
     fn stored_value(&mut self, table: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>>;
 
+    /// Visit only the named rows, in the order their keys were supplied.
+    fn visit_keys<'k>(
+        &mut self,
+        table: &[u8],
+        keys: impl IntoIterator<Item = &'k [u8]>,
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()>;
+
     /// Every entry of `table`.
     fn scan(&mut self, table: &[u8], visit: impl FnMut(&[u8], &[u8]) -> Result<bool>)
         -> Result<()>;
@@ -115,6 +123,18 @@ impl TableRead for ReadView<'_, '_> {
         self.table_get(table, key).map_err(SqlError::Storage)
     }
 
+    fn visit_keys<'k>(
+        &mut self,
+        table: &[u8],
+        keys: impl IntoIterator<Item = &'k [u8]>,
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut visitor = ScanVisitor::new(visit);
+        let fetched =
+            self.table_visit_keys(table, keys, |key, value| Ok(visitor.visit(key, value)));
+        visitor.finish(fetched)
+    }
+
     fn scan(
         &mut self,
         table: &[u8],
@@ -191,6 +211,18 @@ impl TableRead for WriteTxn<'_> {
         self.table_get(table, key).map_err(SqlError::Storage)
     }
 
+    fn visit_keys<'k>(
+        &mut self,
+        table: &[u8],
+        keys: impl IntoIterator<Item = &'k [u8]>,
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut visitor = ScanVisitor::new(visit);
+        let fetched =
+            self.table_visit_keys(table, keys, |key, value| Ok(visitor.visit(key, value)));
+        visitor.finish(fetched)
+    }
+
     fn scan(
         &mut self,
         table: &[u8],
@@ -260,22 +292,28 @@ pub(super) enum ReadOrder {
 const INDEX_KEY_MIN_BATCH_SIZE: usize = 32;
 const INDEX_KEY_BATCH_SIZE: usize = 256;
 
+/// Keep variable-width keys together. A row key is often just a few bytes.
 struct IndexKeyBatch {
-    keys: Vec<Vec<u8>>,
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
     resume: Option<Vec<u8>>,
 }
 
 impl IndexKeyBatch {
+    fn keys(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let key = &self.bytes[start..end];
+            start = end;
+            key
+        })
+    }
+
     /// Takes the row key of the entry under `index_key`; whether the batch takes more.
-    fn take(
-        &mut self,
-        row_key: Vec<u8>,
-        index_key: &[u8],
-        order: ReadOrder,
-        limit: Option<usize>,
-    ) -> bool {
-        self.keys.push(row_key);
-        let full = limit.is_some_and(|limit| self.keys.len() >= limit);
+    fn take(&mut self, row_key: &[u8], index_key: &[u8], order: ReadOrder, limit: usize) -> bool {
+        self.bytes.extend_from_slice(row_key);
+        self.ends.push(self.bytes.len());
+        let full = self.ends.len() >= limit;
         if full {
             // A forward seek includes its start. Appending a zero gives the
             // least byte string strictly after this complete entry key.
@@ -306,7 +344,7 @@ fn index_key_batch(
     plan: &ScanPlan,
     order: ReadOrder,
     resume: Option<&[u8]>,
-    limit: Option<usize>,
+    limit: usize,
 ) -> Result<IndexKeyBatch> {
     let ScanPlan::IndexScan {
         index_name,
@@ -323,7 +361,8 @@ fn index_key_batch(
     let num_index_cols = index_key_components(schema, index_name, index_columns);
     let range = KeyRange::for_index(prefix, range_conds);
     let mut batch = IndexKeyBatch {
-        keys: Vec::new(),
+        bytes: Vec::new(),
+        ends: Vec::with_capacity(limit.min(INDEX_KEY_MIN_BATCH_SIZE)),
         resume: None,
     };
     range.scan_index(txn, idx_table, order, resume, |key, value| {
@@ -550,20 +589,20 @@ pub(super) fn covered_index_count(
 
 /// The key of the row an index entry names: the entry's value where a unique index keeps
 /// it, else what follows the index columns in the entry's key.
-fn row_key(
-    idx_key: &[u8],
-    idx_value: &[u8],
+fn row_key<'a>(
+    idx_key: &'a [u8],
+    idx_value: &'a [u8],
     is_unique: bool,
     num_index_cols: usize,
-) -> Result<Vec<u8>> {
+) -> Result<&'a [u8]> {
     if is_unique && !idx_value.is_empty() {
-        return Ok(idx_value.to_vec());
+        return Ok(idx_value);
     }
     let mut rest = idx_key;
     for _ in 0..num_index_cols {
         rest = &rest[skip_key_value(rest)?..];
     }
-    Ok(rest.to_vec())
+    Ok(rest)
 }
 
 /// Owned expression/decode metadata, reusable for a compiled schema generation.
@@ -954,9 +993,11 @@ pub(super) fn visit_planned_rows(
             loop {
                 let size = rows
                     .left
-                    .map(|left| left.clamp(INDEX_KEY_MIN_BATCH_SIZE, INDEX_KEY_BATCH_SIZE));
+                    .unwrap_or(INDEX_KEY_BATCH_SIZE)
+                    .clamp(INDEX_KEY_MIN_BATCH_SIZE, INDEX_KEY_BATCH_SIZE);
                 let batch = index_key_batch(txn, schema, plan, order, resume.as_deref(), size)?;
-                if !rows.offer_stored(txn, table, &batch.keys)? || batch.resume.is_none() {
+                txn.visit_keys(table, batch.keys(), |key, value| rows.offer(key, value))?;
+                if rows.left == Some(0) || batch.resume.is_none() {
                     break;
                 }
                 resume = batch.resume;
@@ -1014,23 +1055,24 @@ impl OrderProbe {
         Ok((keep <= entries).then_some(Self { plan, entries }))
     }
 
-    pub(super) fn keys(
+    pub(super) fn visit(
         &self,
         txn: &mut impl TableRead,
         schema: &TableSchema,
         order: ReadOrder,
-    ) -> Result<Vec<Vec<u8>>> {
-        Ok(index_key_batch(txn, schema, &self.plan, order, None, Some(self.entries))?.keys)
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let batch = index_key_batch(txn, schema, &self.plan, order, None, self.entries)?;
+        txn.visit_keys(schema.name.as_bytes(), batch.keys(), visit)
     }
 }
 
-/// The keys of the rows an index scan names, in key order, when they are few enough to
-/// fetch one by one.
+/// The keys of the rows an index scan names, when they are few enough to fetch.
 fn few_row_keys(
     txn: &mut impl TableRead,
     schema: &TableSchema,
     plan: &ScanPlan,
-) -> Result<Option<Vec<Vec<u8>>>> {
+) -> Result<Option<IndexKeyBatch>> {
     let most = most_keyed_rows(txn.row_count(schema.name.as_bytes())?);
     let named = index_key_batch(
         txn,
@@ -1038,14 +1080,9 @@ fn few_row_keys(
         plan,
         ReadOrder::Forward,
         None,
-        Some(most.saturating_add(1)),
+        most.saturating_add(1),
     )?;
-    if named.keys.len() > most {
-        return Ok(None);
-    }
-    let mut keys = named.keys;
-    keys.sort_unstable();
-    Ok(Some(keys))
+    Ok((named.ends.len() <= most).then_some(named))
 }
 
 /// Passes `visit` the stored rows that can satisfy the condition `plan` was made for, in
@@ -1062,17 +1099,13 @@ pub(super) fn visit_candidate_rows(
     let ScanPlan::IndexScan { .. } = plan else {
         return visit_planned_rows(txn, schema, plan, ReadOrder::Forward, None, keep);
     };
-    let Some(keys) = few_row_keys(txn, schema, plan)? else {
+    let Some(batch) = few_row_keys(txn, schema, plan)? else {
         let table = ScanPlan::SeqScan;
         return visit_planned_rows(txn, schema, &table, ReadOrder::Forward, None, keep);
     };
-    let table = schema.name.as_bytes();
-    for key in &keys {
-        if let Some(value) = txn.stored_value(table, key)? {
-            visit(key, &value)?;
-        }
-    }
-    Ok(())
+    let mut keys: Vec<_> = batch.keys().collect();
+    keys.sort_unstable();
+    txn.visit_keys(schema.name.as_bytes(), keys, keep)
 }
 
 /// What a row `plan` reads must still pass to satisfy `where_clause`.

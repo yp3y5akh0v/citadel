@@ -792,6 +792,32 @@ impl<'db> ReadTxn<'db> {
         Ok(value)
     }
 
+    /// Visit the values present under `keys` in the supplied order, including
+    /// duplicates. A missing key is skipped. Each hit uses the same read budget
+    /// as a single get. Returning `false` ends the batch immediately.
+    pub fn table_visit_keys<'k>(
+        &mut self,
+        table: &[u8],
+        keys: impl IntoIterator<Item = &'k [u8]>,
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.check_cancel()?;
+        let root = self.lookup_table(table)?.root_page;
+        let mut view = ReadPages {
+            cache: &mut self.page_cache,
+            manager: self.manager,
+            snapshot: &self.snapshot,
+        };
+        range_scan::visit_keys(
+            &mut view,
+            root,
+            keys,
+            self.cancel.as_ref(),
+            self.read_budget.as_ref(),
+            visit,
+        )
+    }
+
     pub fn table_contains_key(&mut self, table: &[u8], key: &[u8]) -> Result<bool> {
         Ok(self.table_get(table, key)?.is_some())
     }

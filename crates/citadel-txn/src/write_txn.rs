@@ -2076,6 +2076,33 @@ impl<'db> WriteTxn<'db> {
         Ok(value)
     }
 
+    /// Visit present values in caller order, including duplicates and the
+    /// transaction's own changes. Returning `false` ends the batch immediately.
+    pub fn table_visit_keys<'k>(
+        &mut self,
+        table: &[u8],
+        keys: impl IntoIterator<Item = &'k [u8]>,
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.check_cancel()?;
+        self.ensure_table(table)?;
+        let root = self.named_trees[table].root;
+        let mut view = WriteScanPages {
+            owned: &self.pages,
+            loaded: FxHashMap::default(),
+            manager: self.manager,
+            snapshot: &self.old_slot,
+        };
+        range_scan::visit_keys(
+            &mut view,
+            root,
+            keys,
+            self.cancel.as_ref(),
+            self.read_budget.as_ref(),
+            visit,
+        )
+    }
+
     pub fn commit(self) -> Result<()> {
         self.commit_with_generation().map(|_| ())
     }

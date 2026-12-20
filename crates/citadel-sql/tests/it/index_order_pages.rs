@@ -89,6 +89,31 @@ fn assert_page(
 }
 
 #[test]
+fn a_range_larger_than_two_batches_visits_each_entry_once_in_both_directions() {
+    let db = database("CREATE UNIQUE INDEX items_rank ON items (rank)", false);
+    // The row key changes width inside this range and is kept in the value
+    // of the unique index. The spare column forces a fetch of the row.
+    assert_page(
+        &db,
+        "rank >= 0 AND spare IS NULL ORDER BY rank LIMIT 600",
+        0..ROWS,
+        ROWS as u64,
+    );
+    assert_page(
+        &db,
+        "rank >= 0 AND spare IS NULL ORDER BY rank DESC LIMIT 600",
+        (0..ROWS).rev(),
+        ROWS as u64,
+    );
+    assert_page(
+        &db,
+        "rank >= 0 AND spare IS NULL ORDER BY rank",
+        0..ROWS,
+        ROWS as u64,
+    );
+}
+
+#[test]
 fn a_page_in_the_order_of_an_index_range_reads_one_batch_of_its_entries() {
     let db = database("CREATE INDEX items_rank ON items (rank)", false);
     assert_page(

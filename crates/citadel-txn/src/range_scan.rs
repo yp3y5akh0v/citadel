@@ -1,7 +1,8 @@
-//! Shared range traversal with one independent handle per visited leaf.
+//! Shared range and point reads with one independent handle per visited leaf.
 
-use citadel_buffer::cursor::{Cursor, PageLoader};
-use citadel_core::{CancelToken, PageId, Result, ValueType};
+use citadel_buffer::cursor::{Cursor, DescentGuard, PageLoader};
+use citadel_core::{CancelToken, Error, PageId, PageType, Result, ValueType};
+use citadel_page::branch_node;
 use citadel_page::leaf_node::{self, LeafCell, OverflowRef};
 use citadel_page::page::Page;
 
@@ -45,6 +46,75 @@ fn visit_cell(
             f(cell.key, &value)
         }
     }
+}
+
+/// A point lookup does not need the cursor's stack of parent pages.
+fn key_leaf<P: LeafLoader>(view: &mut P, root: PageId, key: &[u8]) -> Result<P::Leaf> {
+    let mut current = root;
+    let mut descent = DescentGuard::new(root);
+    loop {
+        view.ensure_loaded(current)?;
+        let page = view
+            .get_page(&current)
+            .ok_or(Error::PageOutOfBounds(current))?;
+        match page.page_type() {
+            Some(PageType::Leaf) => return view.load_leaf(current),
+            Some(PageType::Branch) => {
+                let child = branch_node::search_child_index(page, key);
+                current = branch_node::get_child(page, child);
+                descent.follow(current)?;
+            }
+            _ => return Err(Error::InvalidPageType(page.page_type_raw(), current)),
+        }
+    }
+}
+
+/// Point reads in caller order. Retain the current leaf across neighboring
+/// keys, even across an overflow read. A miss outside its stored key range
+/// always descends from the root again.
+pub(crate) fn visit_keys<'k, P: LeafLoader>(
+    view: &mut P,
+    root: PageId,
+    keys: impl IntoIterator<Item = &'k [u8]>,
+    cancel: Option<&CancelToken>,
+    budget: Option<&ReadBudget>,
+    mut f: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+) -> Result<()> {
+    let mut held: Option<P::Leaf> = None;
+    let mut position = 0;
+    for key in keys {
+        if let Some(token) = cancel {
+            token.check()?;
+        }
+        let previous = held.as_ref().map(AsRef::as_ref).filter(|page| {
+            let n = page.num_cells();
+            n != 0 && leaf_node::read_key(page, 0) <= key && key <= leaf_node::read_key(page, n - 1)
+        });
+        let (page, slot) = match previous {
+            Some(page) => (page, leaf_node::search_with_hint(page, key, position)),
+            None => {
+                let leaf: &P::Leaf = held.insert(key_leaf(view, root, key)?);
+                let page = leaf.as_ref();
+                (page, leaf_node::search(page, key))
+            }
+        };
+        match slot {
+            Ok(index) => {
+                position = index;
+                if !visit_cell(
+                    view,
+                    leaf_node::read_cell(page, index),
+                    cancel,
+                    budget,
+                    &mut f,
+                )? {
+                    break;
+                }
+            }
+            Err(next) => position = next,
+        }
+    }
+    Ok(())
 }
 
 /// The entries whose keys lie in `start_key..end`, in key order; with no `end`, to the last

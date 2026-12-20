@@ -94,6 +94,16 @@ impl<'db> ReadView<'_, 'db> {
         self.reader.table_get(table, key)
     }
 
+    /// Visit the hits of a batch of point reads in the supplied order.
+    pub fn table_visit_keys<'k>(
+        &mut self,
+        table: &[u8],
+        keys: impl IntoIterator<Item = &'k [u8]>,
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.reader.table_visit_keys(table, keys, visit)
+    }
+
     pub fn table_entry_count(&mut self, table: &[u8]) -> Result<u64> {
         self.reader.table_entry_count(table)
     }

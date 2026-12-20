@@ -397,18 +397,12 @@ impl TopKScanPlan {
             return Ok(None);
         };
         let mut hits = Vec::with_capacity(self.keep);
-        for key in probe.keys(txn, schema, self.read_order())? {
-            check_cancel(cancel)?;
-            let Some(value) = txn.stored_value(schema.name.as_bytes(), &key)? else {
-                continue;
-            };
-            if predicate.matches_raw(&key, &value)? {
-                hits.push((key, value));
-                if hits.len() == self.keep {
-                    break;
-                }
+        probe.visit(txn, schema, self.read_order(), |key, value| {
+            if predicate.matches_raw(key, value)? {
+                hits.push((key.to_vec(), value.to_vec()));
             }
-        }
+            Ok(hits.len() < self.keep)
+        })?;
         if hits.len() < self.keep {
             return Ok(None);
         }

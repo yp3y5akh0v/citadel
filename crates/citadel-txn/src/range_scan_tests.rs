@@ -176,6 +176,182 @@ fn fixture() -> (TestPages, PageId, Rows) {
 }
 
 #[test]
+fn point_batches_visit_only_hits_in_caller_order_and_charge_each_hit() {
+    let (mut view, root, stored) = fixture();
+    let keys = [
+        fixture_key(221),
+        fixture_key(89),
+        fixture_key(3),
+        fixture_key(3),
+        fixture_key(17),
+        fixture_key(0),
+        fixture_key(299),
+        fixture_key(318),
+        fixture_key(2),
+    ];
+    // Two overflow hits, three tombstones, a miss and a repeated inline hit.
+    let expected: Rows = keys
+        .iter()
+        .filter_map(|key| stored.iter().find(|(k, _)| k.as_slice() == key).cloned())
+        .collect();
+    assert_eq!(expected.len(), 5);
+    let total = expected.iter().map(|(_, value)| value.len()).sum();
+    let budget = ReadBudget::new(9_000, total);
+    let mut seen = Vec::new();
+    visit_keys(
+        &mut view,
+        root,
+        keys.iter().map(<[u8; 3]>::as_slice),
+        None,
+        Some(&budget),
+        |key, value| {
+            seen.push((key.to_vec(), value.to_vec()));
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert_eq!(seen, expected);
+    assert_eq!(budget.remaining(), 0);
+}
+
+#[test]
+fn point_batches_load_each_leaf_once_for_consecutive_keys_in_either_direction() {
+    for reverse in [false, true] {
+        let (mut view, root, mut expected) = fixture();
+        let mut keys: Vec<_> = (0..FIXTURE_ENTRIES).map(fixture_key).collect();
+        let mut leaves: Vec<_> = leaves_in_key_order(&view)
+            .into_iter()
+            .filter(|(first, _, _)| first.as_slice() < b"b".as_slice())
+            .map(|(_, id, _)| id)
+            .collect();
+        if reverse {
+            keys.reverse();
+            leaves.reverse();
+            expected.reverse();
+        }
+        assert!(leaves.len() > 1);
+        let mut actual = Vec::new();
+        visit_keys(
+            &mut view,
+            root,
+            keys.iter().map(<[u8; 3]>::as_slice),
+            None,
+            None,
+            |key, value| {
+                actual.push((key.to_vec(), value.to_vec()));
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(view.leaf_loads, leaves);
+    }
+}
+
+#[test]
+fn point_batches_leave_later_values_unread_on_stop_error_cancellation_or_budget_failure() {
+    for outcome in ["stop", "error", "cancel", "budget"] {
+        let (mut view, root, _) = fixture();
+        let token = CancelToken::new();
+        let budget = ReadBudget::new(128, 128);
+        let keys = [fixture_key(1), fixture_key(17)];
+        let mut called = 0;
+        let result = visit_keys(
+            &mut view,
+            root,
+            keys.iter().map(<[u8; 3]>::as_slice),
+            Some(&token),
+            Some(&budget),
+            |_, _| {
+                called += 1;
+                match outcome {
+                    "stop" => Ok(false),
+                    "error" => Err(Error::DatabaseCorrupted),
+                    "cancel" => {
+                        token.cancel();
+                        Ok(true)
+                    }
+                    _ => Ok(true),
+                }
+            },
+        );
+        assert_eq!(called, 1);
+        assert_eq!(budget.remaining(), 0);
+        match outcome {
+            "stop" => result.unwrap(),
+            "error" => assert!(matches!(result, Err(Error::DatabaseCorrupted))),
+            "cancel" => assert!(matches!(result, Err(Error::Interrupted))),
+            _ => assert!(matches!(
+                result,
+                Err(Error::ReadBudgetExceeded { size: 9000, .. })
+            )),
+        }
+    }
+}
+
+#[test]
+fn a_point_batch_preserves_descent_and_page_failures() {
+    let (mut view, root, _) = fixture();
+    view.fail_on = Some(root);
+    let read = |pages: &mut TestPages| {
+        visit_keys(pages, root, [b"k".as_slice()], None, None, |_, _| {
+            panic!("unreachable")
+        })
+    };
+    assert!(matches!(read(&mut view), Err(Error::PageOutOfBounds(id)) if id == root));
+    view.fail_on = None;
+    let mut cycle = Page::new(root, PageType::Branch, TxnId(1));
+    cycle.set_right_child(root);
+    view.source.insert(root, Arc::new(cycle));
+    assert!(matches!(read(&mut view), Err(Error::DatabaseCorrupted)));
+}
+
+#[test]
+fn point_batches_follow_the_read_snapshot_and_the_writers_current_root() {
+    let manager = crate::manager::tests::create_test_manager();
+    let mut writer = manager.begin_write().unwrap();
+    writer.create_table(b"t").unwrap();
+    writer.table_insert(b"t", b"a", b"a").unwrap();
+    writer.table_insert(b"t", b"b", b"b").unwrap();
+    writer.commit().unwrap();
+    let mut reader = manager.begin_read();
+    let mut writer = manager.begin_write().unwrap();
+    let snapshot = writer.begin_savepoint().unwrap();
+    writer.table_delete(b"t", b"a").unwrap();
+    writer.table_insert(b"t", b"c", b"c").unwrap();
+    let keys: [&[u8]; 5] = [b"b", b"c", b"a", b"x", b"b"];
+    let observe = |values: &mut Vec<u8>, value: &[u8]| {
+        values.extend_from_slice(value);
+        Ok(true)
+    };
+    let mut seen = Vec::new();
+    writer
+        .table_visit_keys(b"t", keys, |_, v| observe(&mut seen, v))
+        .unwrap();
+    assert_eq!(seen, b"bcb");
+    writer.restore_snapshot(snapshot).unwrap();
+    seen.clear();
+    writer
+        .table_visit_keys(b"t", keys, |_, v| observe(&mut seen, v))
+        .unwrap();
+    assert_eq!(seen, b"bab");
+    writer.table_delete(b"t", b"b").unwrap();
+    writer.commit().unwrap();
+    seen.clear();
+    reader
+        .table_visit_keys(b"t", keys, |_, v| observe(&mut seen, v))
+        .unwrap();
+    assert_eq!(seen, b"bab");
+    seen.clear();
+    manager
+        .begin_read()
+        .view()
+        .table_visit_keys(b"t", keys, |_, v| observe(&mut seen, v))
+        .unwrap();
+    assert_eq!(seen, b"a");
+}
+
+#[test]
 fn range_leaf_handles_cover_seek_overflow_tombstones_end_and_exact_budget() {
     let (mut view, root, expected) = fixture();
     let start = [b'a', 0, 5];

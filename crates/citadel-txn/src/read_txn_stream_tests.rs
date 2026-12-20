@@ -1246,6 +1246,10 @@ fn committed_overflow_is_checked_before_any_reader_exposes_its_bytes() {
             true
         };
         check("get", read.table_get(TABLE, key).map(drop));
+        check(
+            "batch",
+            read.table_visit_keys(TABLE, [key], |k, v| Ok(accept(k, v))),
+        );
         check("raw", read.table_scan_raw(TABLE, &mut accept));
         check(
             "range",
@@ -1275,6 +1279,10 @@ fn committed_overflow_is_checked_before_any_reader_exposes_its_bytes() {
         {
             let mut writer = manager.begin_write().unwrap();
             check("writer get", writer.table_get(TABLE, key).map(drop));
+            check(
+                "writer batch",
+                writer.table_visit_keys(TABLE, [key], |k, v| Ok(accept(k, v))),
+            );
             check(
                 "writer range",
                 writer.table_scan_from(TABLE, b"", |k, v| Ok(accept(k, v))),
@@ -1319,6 +1327,44 @@ fn committed_overflow_is_checked_before_any_reader_exposes_its_bytes() {
         );
         assert_eq!(calls, 0);
     }
+}
+
+#[test]
+fn a_batch_mixes_committed_and_pending_overflow_without_retaining_the_chain() {
+    let (manager, _, expected) = seeded(1);
+    let old = expected[0].0.as_slice();
+    let new = b"new".as_slice();
+    let value = vec![19; 17_000];
+    let mut writer = manager.begin_write().unwrap();
+    writer.table_insert(TABLE, new, &value).unwrap();
+    let mut statement = writer.read_snapshot().unwrap();
+    let mut rows = Vec::new();
+    writer
+        .table_visit_keys(TABLE, [new, old], |k, v| {
+            rows.push((k.to_vec(), v.to_vec()));
+            Ok(true)
+        })
+        .unwrap();
+    let before = vec![(new.to_vec(), value.clone()), expected[0].clone()];
+    assert_eq!(rows, before);
+    writer.table_insert(TABLE, new, &[5; 17_000]).unwrap();
+    writer.commit().unwrap();
+    rows.clear();
+    statement
+        .view()
+        .table_visit_keys(TABLE, [new, old], |k, v| {
+            rows.push((k.to_vec(), v.to_vec()));
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(rows, before);
+    let mut read = manager.begin_read();
+    read.table_visit_keys(TABLE, [new, old], |_, _| Ok(true))
+        .unwrap();
+    assert!(!read
+        .page_cache
+        .values()
+        .any(|page| page.page_type() == Some(PageType::Overflow)));
 }
 
 #[test]
