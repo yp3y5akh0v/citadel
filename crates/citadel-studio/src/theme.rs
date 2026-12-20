@@ -35,6 +35,8 @@ pub struct Palette {
     /// Chrome only. Never means "good", never fills a grid cell.
     pub accent: Color32,
     pub accent_solid: Color32,
+    pub on_accent: Color32,
+    pub garden: Color32,
     pub focus: Color32,
     pub select: Color32,
 
@@ -44,7 +46,7 @@ pub struct Palette {
     pub tampered: Color32,
     pub missing: Color32,
 
-    /// SQL syntax colours remain distinct from evidence hues.
+    /// SQL syntax uses a separate set of colours from the evidence rail.
     pub syntax_keyword: Color32,
     pub syntax_function: Color32,
     pub syntax_string: Color32,
@@ -55,85 +57,89 @@ pub struct Palette {
 
 impl Palette {
     pub const DARK: Self = Self {
-        ground0: hex(0x060a10),
-        ground1: hex(0x0a0e14),
-        ground2: hex(0x10151b),
-        ground3: hex(0x161a21),
-        ground4: hex(0x1d2128),
-        ground5: hex(0x24292f),
+        ground0: hex(0x07120f),
+        ground1: hex(0x0d1917),
+        ground2: hex(0x111f1c),
+        ground3: hex(0x162622),
+        ground4: hex(0x1a2d29),
+        ground5: hex(0x233934),
 
-        text1: hex(0xe6edf3),
-        text2: hex(0xa7b3c0),
-        text3: hex(0x7d8a99),
-        text4: hex(0x5c6773),
+        text1: hex(0xeaf6ef),
+        text2: hex(0xc6d9d0),
+        text3: hex(0xa0b6ac),
+        text4: hex(0x90a79d),
 
-        hairline_quiet: hex(0x23282d),
-        hairline: hex(0x2d3136),
-        hairline_strong: hex(0x363a3f),
-        stroke: hex(0x45484d),
+        hairline_quiet: hex(0x1c302b),
+        hairline: hex(0x293f39),
+        hairline_strong: hex(0x365149),
+        stroke: hex(0x567167),
 
-        accent: hex(0x5fb9ea),
-        accent_solid: hex(0x248abb),
-        focus: hex(0x56baef),
-        select: hex(0x11374b),
+        accent: hex(0x74e4b3),
+        accent_solid: hex(0x7aefbd),
+        on_accent: hex(0x062d21),
+        garden: hex(0x53887c),
+        focus: hex(0x57d7a4),
+        select: hex(0x214a3e),
 
-        verified: hex(0x249d6f),
-        unverified: hex(0x8b8676),
-        erased: hex(0xa76ab9),
-        tampered: hex(0xcf5d5e),
-        missing: hex(0xb47729),
+        verified: hex(0x63d796),
+        unverified: hex(0xa9b8c6),
+        erased: hex(0xd49ee3),
+        tampered: hex(0xff908d),
+        missing: hex(0xf4bb6d),
 
-        syntax_keyword: hex(0x7fb3d5),
-        syntax_function: hex(0x9db8c9),
-        syntax_string: hex(0xc8a973),
-        syntax_number: hex(0xa8bfa0),
-        syntax_comment: hex(0x7b8794),
+        syntax_keyword: hex(0x74e4b3),
+        syntax_function: hex(0x8fcaf6),
+        syntax_string: hex(0xf8d294),
+        syntax_number: hex(0xccb3ff),
+        syntax_comment: hex(0x89a198),
     };
 
     /// Light variant with semantic hues tuned for light grounds.
     pub const LIGHT: Self = Self {
-        ground0: hex(0xffffff),
-        ground1: hex(0xfbfcfd),
-        ground2: hex(0xf3f5f8),
-        ground3: hex(0xeaeef3),
+        ground0: hex(0xf6faf7),
+        ground1: hex(0xfcfdfb),
+        ground2: hex(0xf3f7f4),
+        ground3: hex(0xedf4ef),
         ground4: hex(0xffffff),
         ground5: hex(0xffffff),
 
-        text1: hex(0x11161c),
-        text2: hex(0x3d4854),
-        text3: hex(0x5f6b78),
-        text4: hex(0x8a95a1),
+        text1: hex(0x10251e),
+        text2: hex(0x324d42),
+        text3: hex(0x486255),
+        text4: hex(0x53695f),
 
-        hairline_quiet: hex(0xe3e8ee),
-        hairline: hex(0xd4dae2),
-        hairline_strong: hex(0xc0c8d2),
-        stroke: hex(0xa4aeba),
+        hairline_quiet: hex(0xe5ede7),
+        hairline: hex(0xd6e3da),
+        hairline_strong: hex(0xbdd2c5),
+        stroke: hex(0x92aa9d),
 
-        accent: hex(0x1f7aa6),
-        accent_solid: hex(0x1b6d95),
-        focus: hex(0x156189),
-        select: hex(0xd7e9f5),
+        accent: hex(0x056548),
+        accent_solid: hex(0x075540),
+        on_accent: hex(0xffffff),
+        garden: hex(0xffffff),
+        focus: hex(0x034735),
+        select: hex(0xd9f1e4),
 
-        verified: hex(0x1a7a53),
-        unverified: hex(0x8a8264),
-        erased: hex(0x7d3f8e),
-        tampered: hex(0xa8322f),
-        missing: hex(0x8a5710),
+        verified: hex(0x14723e),
+        unverified: hex(0x58667c),
+        erased: hex(0x7b418a),
+        tampered: hex(0xaf3238),
+        missing: hex(0x8a4b03),
 
         // Light-theme semantic ink needs greater contrast against near-white.
-        syntax_keyword: hex(0x1f5c85),
-        syntax_function: hex(0x40606f),
-        syntax_string: hex(0x8a5c1a),
-        syntax_number: hex(0x3f6b39),
-        syntax_comment: hex(0x676f79),
+        syntax_keyword: hex(0x006046),
+        syntax_function: hex(0x1c527e),
+        syntax_string: hex(0x88420c),
+        syntax_number: hex(0x6a4096),
+        syntax_comment: hex(0x5e7068),
     };
 
     /// Overlay that moves a surface toward its text colour.
     pub fn wash(&self, alpha: u8) -> Color32 {
         if self.is_light() {
-            Color32::from_rgba_unmultiplied(0x1a, 0x2a, 0x3a, alpha / 2)
+            Color32::from_rgba_unmultiplied(0x0c, 0x3a, 0x28, alpha / 2)
         } else {
-            Color32::from_rgba_unmultiplied(0xd9, 0xe8, 0xf8, alpha)
+            Color32::from_rgba_unmultiplied(0xdf, 0xfa, 0xed, alpha)
         }
     }
 
@@ -228,8 +234,8 @@ impl From<Option<citadel_mem::AttestVerdict>> for Evidence {
 /// Geometry, in logical points. Every value is a multiple of 4 except the 24/28/32 row
 /// ladder and the 3pt rail.
 pub mod metrics {
-    pub const BAND_H: f32 = 40.0;
-    pub const TAB_H: f32 = 34.0;
+    pub const BAND_H: f32 = 46.0;
+    pub const TAB_H: f32 = 38.0;
     pub const STATUS_H: f32 = 26.0;
     pub const TOOLBAR_H: f32 = 32.0;
     pub const SIDEBAR_W: f32 = 280.0;
@@ -240,7 +246,7 @@ pub mod metrics {
     pub const ROW_DEFAULT: f32 = 28.0;
     pub const ROW_COMFORTABLE: f32 = 32.0;
     pub const HEADER_H: f32 = 32.0;
-    pub const TREE_ROW_H: f32 = 26.0;
+    pub const TREE_ROW_H: f32 = 30.0;
 
     /// rail + gap + row number + checkbox, sticky, never scrolls horizontally.
     pub const GUTTER_W: f32 = 40.0;
@@ -256,10 +262,10 @@ pub mod metrics {
 
 pub mod radius {
     pub const ROW: u8 = 0;
-    pub const PILL: u8 = 4;
-    pub const CONTROL: u8 = 6;
-    pub const CARD: u8 = 8;
-    pub const PALETTE: u8 = 12;
+    pub const PILL: u8 = 6;
+    pub const CONTROL: u8 = 7;
+    pub const CARD: u8 = 12;
+    pub const PALETTE: u8 = 16;
 }
 
 /// Install the fonts and the style for the palette in use.

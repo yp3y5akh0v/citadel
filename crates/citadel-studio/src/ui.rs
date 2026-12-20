@@ -1,6 +1,8 @@
 //! Custom-painted interactive primitives over explicit screen-owned rectangles.
 
 use crate::fonts::role;
+use crate::glyph::Glyph;
+use crate::state::Doc;
 use crate::theme::{radius, Palette};
 use crate::widgets as w;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, Ui, Vec2};
@@ -153,7 +155,7 @@ pub fn button(ui: &mut Ui, rect: Rect, btn: Btn<'_>, p: &Palette) -> Response {
             } else {
                 p.accent_solid
             };
-            (Some(base), Color32::WHITE, None)
+            (Some(base), p.on_accent, None)
         }
         ButtonKind::Outlined => {
             let fill = response.hovered().then(|| p.wash(15));
@@ -212,11 +214,17 @@ pub fn button(ui: &mut Ui, rect: Rect, btn: Btn<'_>, p: &Palette) -> Response {
 pub fn tab(
     ui: &mut Ui,
     rect: Rect,
-    id: Id,
-    label: &str,
+    doc: &Doc,
     active: bool,
+    dirty: bool,
     p: &Palette,
 ) -> (Response, Response) {
+    let id = Id::new(("tab", doc));
+    let title = doc.title();
+    let label = match doc {
+        Doc::Region(name) => name.as_str(),
+        _ => &title,
+    };
     let response = ui.interact(rect, id, Sense::click());
     let close_rect = Rect::from_center_size(
         egui::pos2(rect.right() - 16.0, rect.center().y),
@@ -224,11 +232,15 @@ pub fn tab(
     );
     let close = ui.interact(close_rect, id.with("close"), Sense::click());
 
-    let tab_name = format!("{label}{}", if active { ", selected" } else { "" });
+    let tab_name = format!(
+        "{title}{}{}",
+        if dirty { ", edited" } else { "" },
+        if active { ", selected" } else { "" }
+    );
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, &tab_name)
     });
-    let close_name = format!("Close {label}");
+    let close_name = format!("Close {title}");
     close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &close_name));
 
     let painter = ui.painter();
@@ -257,15 +269,37 @@ pub fn tab(
         (role::chrome(), p.text2)
     };
     // Reserve close-button room so hover never reflows the label.
-    let galley = w::elide_galley(painter, label, font, rect.width() - 38.0, colour);
+    Glyph::document(doc).paint(
+        painter,
+        egui::pos2(rect.left() + 19.0, rect.center().y),
+        16.0,
+        if active { p.accent } else { p.text3 },
+    );
+    let galley = w::elide_galley(
+        painter,
+        label,
+        font,
+        rect.width() - if dirty { 74.0 } else { 62.0 },
+        colour,
+    );
+    if dirty {
+        painter.circle_filled(
+            egui::pos2(rect.left() + 39.0 + galley.size().x, rect.center().y),
+            3.0,
+            p.accent,
+        );
+    }
     let elided = galley.text() != label;
     painter.galley(
-        egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5),
+        egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y * 0.5),
         galley,
         colour,
     );
 
-    if active || response.hovered() || close.hovered() {
+    if active || response.hovered() || close.hovered() || close.has_focus() {
+        if close.hovered() {
+            painter.rect_filled(close_rect, 5.0, p.wash(22));
+        }
         let c = close_rect.center();
         let stroke = Stroke::new(1.2, if close.hovered() { p.text1 } else { p.text3 });
         painter.line_segment(
@@ -315,17 +349,17 @@ pub fn tab(
 pub fn tree_row(
     ui: &mut Ui,
     rect: Rect,
-    id: Id,
+    doc: &Doc,
     label: &str,
     meta: Option<&str>,
     selected: bool,
     p: &Palette,
 ) -> Response {
-    let response = ui.interact(rect, id, Sense::click());
+    let response = ui.interact(rect, Id::new(("tree", doc)), Sense::click());
     let painter = ui.painter();
 
     let fill = if selected {
-        Some(p.wash(26))
+        Some(p.select)
     } else if response.hovered() {
         Some(p.wash(9))
     } else {
@@ -338,7 +372,15 @@ pub fn tree_row(
             fill,
         );
     }
-    let colour = if selected || response.hovered() {
+    Glyph::document(doc).paint(
+        painter,
+        egui::pos2(rect.left() + 24.0, rect.center().y),
+        17.0,
+        if selected { p.accent } else { p.text3 },
+    );
+    let colour = if selected {
+        p.accent
+    } else if response.hovered() {
         p.text1
     } else {
         p.text2
@@ -349,11 +391,21 @@ pub fn tree_row(
             .size()
             .x
     });
-    let label_room = (rect.width() - 20.0 - 14.0 - meta_w - 10.0).max(0.0);
-    let galley = w::elide_galley(painter, label, role::chrome(), label_room, colour);
+    let label_room = (rect.width() - 42.0 - 14.0 - meta_w - 10.0).max(0.0);
+    let galley = w::elide_galley(
+        painter,
+        label,
+        if selected {
+            role::chrome_strong()
+        } else {
+            role::chrome()
+        },
+        label_room,
+        colour,
+    );
     let elided = galley.text() != label;
     painter.galley(
-        egui::pos2(rect.left() + 20.0, rect.center().y - galley.size().y * 0.5),
+        egui::pos2(rect.left() + 42.0, rect.center().y - galley.size().y * 0.5),
         galley,
         colour,
     );
@@ -368,6 +420,7 @@ pub fn tree_row(
     }
     if response.has_focus() {
         focus_ring(ui, rect.shrink2(Vec2::new(6.0, 0.0)), p, radius::PILL);
+        response.scroll_to_me(None);
     }
     // Include trailing metadata in the accessible name.
     let name = match meta {

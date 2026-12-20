@@ -30,6 +30,8 @@ path = "src/main.rs"
 # `eframe::set_value`, which stores the theme and density.
 eframe = { version = "0.36", features = ["persistence"] }
 egui = "0.36"
+# Bundled artwork only. Opening a vault never decodes user-provided images.
+image = { version = "0.25.6", default-features = false, features = ["jpeg", "png"] }
 # The vector cloud's GPU buffers. Casting to bytes by hand would need unsafe.
 bytemuck = { version = "1.25", features = ["derive"] }
 fontdb = "0.24"
@@ -66,5 +68,4 @@ winresource = "0.1"
 
 [dev-dependencies]
 egui_kittest = { version = "0.36", features = ["wgpu", "eframe"] }
-image = { version = "0.25.6", default-features = false, features = ["png"] }
 sha2 = { workspace = true }

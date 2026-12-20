@@ -50,6 +50,7 @@
                  Directory="LICENSEFOLDER">
         <File Id="LicenceApache" Source="LICENSE-APACHE" />
         <File Id="LicenceInter" Source="Inter-OFL.txt" />
+        <File Id="LicenceInstrument" Source="InstrumentSans-OFL.txt" />
         <File Id="LicenceJetBrains" Source="JetBrainsMonoNL-OFL.txt" />
         <File Id="LicenceEguiFonts" Source="EguiDefaultFonts-Licenses.txt" />
         <File Id="ThirdPartyNotices" Source="THIRD_PARTY_NOTICES.md" />

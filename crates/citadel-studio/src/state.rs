@@ -1446,7 +1446,7 @@ impl State {
         self.session = SessionState::Open(Box::new(opened.clone()));
     }
 
-    fn first_doc(vault: &Vault) -> Doc {
+    pub(crate) fn first_doc(vault: &Vault) -> Doc {
         vault
             .regions
             .first()

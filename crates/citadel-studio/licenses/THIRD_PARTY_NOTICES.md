@@ -3,6 +3,15 @@
 Citadel Studio embeds the fonts below for deterministic offline rendering. Their
 licence texts are distributed with the source and desktop installers.
 
+## Instrument Sans
+
+- File: `assets/InstrumentSans.ttf`
+- Upstream: [Instrument Sans](https://github.com/Instrument/instrument-sans)
+- Latin variable face unpacked from the website's `instrument-sans.woff2`
+- SHA-256 `83de837ee7d7dc3ea0311376947b5709abdd1c648df41a057b3e95ea6da843d5`
+- Copyright 2022 The Instrument Sans Project Authors
+- Licence: [SIL Open Font License 1.1](InstrumentSans-OFL.txt)
+
 ## Inter
 
 - File: `assets/Inter.ttf`

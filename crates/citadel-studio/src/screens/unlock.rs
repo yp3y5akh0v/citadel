@@ -13,6 +13,12 @@ pub fn unlock(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
     let p = &state.palette;
     let s = Shell::new(full);
     w::fill(ui.painter(), full, p.ground1);
+    art::garden(
+        ui.painter(),
+        Rect::from_min_max(s.band.left_bottom(), s.status.right_top()),
+        p,
+        art::Garden::Entry,
+    );
     band(ui, s.band, state, out);
 
     // Shell chrome is painted outside the clipped content column.

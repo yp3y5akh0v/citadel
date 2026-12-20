@@ -27,7 +27,7 @@ pub(super) struct Group {
 pub(super) fn groups(vault: &Vault) -> Vec<Group> {
     vec![
         Group {
-            header: "Regions",
+            header: "Memory regions",
             mark: "R",
             entries: vault
                 .regions
@@ -123,7 +123,7 @@ pub(super) fn objects(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Acti
         .auto_shrink([false; 2])
         .show(&mut child, |ui| {
             let top = ui.min_rect().top();
-            let mut y = top;
+            let mut y = top + 6.0;
             // Omit empty groups and their headers.
             for group in groups(state.vault())
                 .iter()
@@ -132,13 +132,14 @@ pub(super) fn objects(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Acti
                 if y > top {
                     y += 8.0;
                 }
-                w::section_header(
-                    ui.painter(),
-                    Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(rect.width(), 32.0)),
-                    group.header,
-                    p,
+                let head = Rect::from_min_size(
+                    Pos2::new(rect.left() + 8.0, y),
+                    Vec2::new(rect.width() - 16.0, 30.0),
                 );
-                y += 32.0;
+                y += head.height();
+                if !group_heading(ui, head, group, state) {
+                    continue;
+                }
                 for entry in &group.entries {
                     let r = Rect::from_min_size(
                         Pos2::new(rect.left(), y),
@@ -147,7 +148,7 @@ pub(super) fn objects(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Acti
                     let row = ui::tree_row(
                         ui,
                         r,
-                        egui::Id::new(("tree", &entry.doc)),
+                        &entry.doc,
                         &entry.label,
                         entry.meta.as_deref(),
                         is_open(entry, state),
@@ -159,8 +160,71 @@ pub(super) fn objects(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Acti
                     y += metrics::TREE_ROW_H;
                 }
             }
+            // Keep artwork below the final object even in scrolling catalogs.
+            let h = (rect.bottom() - y - 12.0).min(195.0);
+            if h > 48.0 {
+                let footer = Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.bottom() - h),
+                    rect.right_bottom(),
+                );
+                super::art::garden(ui.painter(), footer, p, super::art::Garden::Footer);
+            }
             ui.allocate_space(Vec2::new(rect.width(), y - top));
         });
+}
+
+fn group_heading(ui: &mut Ui, rect: Rect, group: &Group, state: &State) -> bool {
+    let p = &state.palette;
+    let id = egui::Id::new(("object_group", state.vault_revision, group.header));
+    let mut expanded = ui
+        .data(|d| d.get_temp::<bool>(id))
+        .unwrap_or(group.mark != "M");
+    let response = ui.interact(rect, id, egui::Sense::click());
+    if response.clicked() {
+        expanded = !expanded;
+        ui.data_mut(|d| d.insert_temp(id, expanded));
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, expanded, group.header)
+    });
+    response
+        .ctx
+        .accesskit_node_builder(id, |node| node.set_expanded(expanded));
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 6.0, p.wash(12));
+    }
+    if response.has_focus() {
+        ui::focus_ring(ui, rect, p, radius::PILL);
+        response.scroll_to_me(None);
+    }
+    let centre = Pos2::new(rect.left() + 11.0, rect.center().y);
+    if expanded {
+        super::caret_down(ui.painter(), centre, p.text3);
+    } else {
+        let tip = egui::vec2(1.5, 0.0);
+        let wing = egui::vec2(0.0, 3.5);
+        ui.painter().add(egui::Shape::line(
+            vec![centre - tip - wing, centre + tip, centre - tip + wing],
+            egui::Stroke::new(1.3, p.text3),
+        ));
+    }
+    w::text_left(
+        ui.painter(),
+        Pos2::new(rect.left() + 25.0, rect.center().y),
+        &group.header.to_uppercase(),
+        role::section_label(),
+        p.text3,
+    );
+    if !expanded {
+        w::text_right(
+            ui.painter(),
+            Pos2::new(rect.right() - 8.0, rect.center().y),
+            &group.entries.len().to_string(),
+            role::meta_mono(),
+            p.text3,
+        );
+    }
+    expanded
 }
 
 /// Chip side, and the pitch between chips.

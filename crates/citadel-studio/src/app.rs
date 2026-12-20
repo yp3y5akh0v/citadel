@@ -45,11 +45,15 @@ impl Studio {
     }
 
     pub fn wire(&mut self, cc: &eframe::CreationContext<'_>) {
-        if let Some(storage) = cc.storage {
-            let prefs: state::Prefs =
-                eframe::get_value(storage, eframe::APP_KEY).unwrap_or_default();
-            prefs.apply(&mut self.state);
-        }
+        let prefs = cc
+            .storage
+            .and_then(|storage| eframe::get_value::<state::Prefs>(storage, eframe::APP_KEY));
+        prefs
+            .unwrap_or_else(|| state::Prefs {
+                light: cc.egui_ctx.theme() == egui::Theme::Light,
+                ..Default::default()
+            })
+            .apply(&mut self.state);
         // Report the adapter wgpu selected, including software fallbacks.
         let render = cc
             .wgpu_render_state

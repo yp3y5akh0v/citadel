@@ -1,10 +1,12 @@
-//! Vendored Inter and JetBrains Mono faces plus system-script fallbacks. Mono numerals use
+//! Bundled Instrument Sans, Inter and JetBrains Mono faces plus system-script fallbacks. Mono numerals use
 //! a fixed 0.6-em advance because epaint exposes no OpenType-feature API for `tnum`.
 
 use egui::epaint::text::VariationCoords;
 use egui::{FontData, FontDefinitions, FontFamily, FontTweak};
 use std::sync::{Arc, OnceLock};
 
+const INSTRUMENT: &[u8] = include_bytes!("../assets/InstrumentSans.ttf");
+const DISPLAY: &str = "display";
 const INTER: &[u8] = include_bytes!("../assets/Inter.ttf");
 
 /// Upstream no-ligature JetBrains Mono NL; epaint cannot disable ligatures at layout time.
@@ -126,7 +128,8 @@ fn build_definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
 
     // opsz 14 selects Inter's Text design for small chrome.
-    let entries: [(&str, Arc<FontData>); 5] = [
+    let entries: [(&str, Arc<FontData>); 6] = [
+        (DISPLAY, variable_face(INSTRUMENT, 620.0, None)),
         (UI, variable_face(INTER, 500.0, Some(14.0))),
         (UI_REGULAR, variable_face(INTER, 400.0, Some(14.0))),
         (UI_STRONG, variable_face(INTER, 600.0, Some(14.0))),
@@ -187,13 +190,17 @@ pub mod role {
         FontId::new(size, FontFamily::Name(family.into()))
     }
 
-    /// 20/600. Unlock and Home only.
-    pub fn headline() -> FontId {
-        f(20.0, UI_STRONG)
+    pub fn display(size: f32) -> FontId {
+        f(size, DISPLAY)
     }
-    /// 16/600.
+    pub fn intro() -> FontId {
+        f(15.0, UI_REGULAR)
+    }
+    pub fn headline() -> FontId {
+        display(24.0)
+    }
     pub fn dialog_title() -> FontId {
-        f(16.0, UI_STRONG)
+        display(18.0)
     }
     /// 14/600. Inspector and card headings.
     pub fn section() -> FontId {

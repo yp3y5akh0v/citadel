@@ -46,9 +46,8 @@ mod tests {
         }
     }
 
-    /// `#1F7AA6` measures 4.78:1 on white and 3.41:1 on the Windows dark taskbar, which
-    /// is what clears Microsoft's 3.0:1 floor on both themes.
-    const TILE: [u8; 3] = [0x1F, 0x7A, 0xA6];
+    /// Evergreen tile with a white mark. Both desktop backgrounds must clear 3:1.
+    const TILE: [u8; 3] = [0x08, 0x7e, 0x5d];
 
     #[test]
     fn the_tile_clears_the_contrast_floor_on_both_themes() {

@@ -1458,10 +1458,10 @@ fn the_packaged_icons_are_present_and_agree() {
     // The vector and 1024 raster are the canonical source; the window icon is its
     // detailed 256 px rendering.
     let svg = std::fs::read_to_string("assets/icon.svg").expect("assets/icon.svg");
-    assert!(svg.contains("L 14 8"));
-    assert!(svg.contains("L 14 12"));
-    assert!(svg.contains("L 20 12"));
-    assert!(svg.contains("Q 24 16.6 10.5 21"));
+    assert!(svg.contains("#087e5d"));
+    assert!(svg.contains("M44.7 11.9 28.2 2.4"));
+    assert!(svg.contains("M17.5 29.2C17.5 22.6"));
+    assert!(svg.contains("#adffb7"));
     assert_eq!(open("icon.png").dimensions(), (1024, 1024));
     let window_png = open("icon-256.png");
     assert_eq!(window_png.dimensions(), (256, 256));
@@ -1501,23 +1501,23 @@ fn the_windows_icon_has_every_size() {
         [
             (
                 16,
-                "7efd9db7b947df71fa066099bfb273e5da7bd46cbe23eb4fa1bda12494f909e1".into()
+                "104000651c35d10ca954324d6257ba016c48238cde63478aaefa9ae72f4b5faf".into()
             ),
             (
                 24,
-                "8061890c54eb97c0a3242cd9fc6ba2da6989a3e71837dc737b36b1fe46b28edc".into()
+                "90cf337dcca2f5e071ddb4da78bf9191def27633a19f6f4f6a5ac33822541ede".into()
             ),
             (
                 32,
-                "b97c22bdf758ebe584396f21887c751d27a94d68cee5d65703c151adea6b6ee6".into()
+                "bca68f9c0bd489b11d41cb07796324e86ebe30fc08c6bf68ae8568fe4b14d059".into()
             ),
             (
                 48,
-                "8f875fcab226b4c5b26928e3b9956a71a290f6f7feeba35546d775b08cef61d9".into()
+                "9d53e179b840101ba4921bd34120ffe080bd49437ae130904a37767e8d8a8a67".into()
             ),
             (
                 256,
-                "fbe2cfbb8532c0641164cbdc2e3b71653d30ec4dc2c779c8935411b8495ba75d".into()
+                "1d9e4cadda71f5e32bd7638fd8e764338f7cfeb5a9e0f8ed295da73b1fc0beeb".into()
             ),
         ],
         "the shell icon sizes or canonical detailed artwork changed"
@@ -1586,6 +1586,45 @@ fn plaintext_region() {
         "plaintext policy was presented as a verification event"
     );
     d.shot("18-plaintext-region");
+}
+
+#[test]
+fn closing_the_last_tab_offers_a_route_back_to_the_draft() {
+    let mut d = workspace(|_| {});
+    d.apply(Action::OpenDoc(Doc::Query))
+        .apply(Action::EditQuery("SELECT 17;".into()));
+    d.apply(Action::CloseDoc(0)).apply(Action::CloseDoc(0));
+    assert_eq!(d.state().route, Route::Home);
+    d.click_id(egui::Id::new(("btn", "Resume SQL draft")));
+    assert_eq!(d.state().active_doc(), Some(&Doc::Query));
+    assert_eq!(d.state().query, "SELECT 17;");
+}
+
+#[test]
+fn home_screen_light() {
+    Driver::new(|s| citadel_studio::state::apply(s, Action::ToggleTheme)).shot("10-home-light");
+}
+
+#[test]
+fn title_bar_keeps_actions_separate_at_the_minimum_width() {
+    let mut d = sized_workspace(900.0, 540.0, |_| {});
+    let close = d.rect_of(egui::Id::new(("btn", "close_vault")));
+    let search = d.rect_of(egui::Id::new("command_search"));
+    let density = d.rect_of(egui::Id::new(("btn", "density")));
+    let theme = d.rect_of(egui::Id::new(("btn", "theme")));
+    assert!(close.right() < search.left() && search.right() < density.left());
+    assert!(density.right() < theme.left());
+    assert!(theme.right() < 900.0 - citadel_studio::window::CAPTION_STRIP_W);
+    d.click(close.left() - 12.0, close.center().y);
+    assert!(
+        d.state().vault.is_some(),
+        "the label itself closed the vault"
+    );
+    d.click(search.center().x, search.center().y);
+    assert!(d.state().palette_open);
+    d.key(egui::Key::Escape);
+    d.click(close.center().x, close.center().y);
+    assert!(d.state().vault.is_none());
 }
 
 /// Every pane fits the declared minimum window.

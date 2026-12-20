@@ -31,7 +31,7 @@ pub fn about(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
 
             let (_, header) = ui.allocate_space(Vec2::new(ui.available_width(), 48.0));
             let mark = Rect::from_min_size(header.left_top(), Vec2::splat(48.0));
-            app_mark(ui.painter(), mark.center(), 44.0, p.accent, p.ground3);
+            app_mark(ui.painter(), mark.center(), 44.0, p);
             let text_x = mark.right() + 10.0;
             let mut title = ui.new_child(
                 egui::UiBuilder::new()
@@ -61,6 +61,14 @@ pub fn about(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
                 )
                 .wrap(),
             );
+            if !state.renderer.is_empty() {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(state.renderer.join(" · "))
+                        .font(role::meta())
+                        .color(p.text3),
+                );
+            }
             ui.add_space(16.0);
             ui.label(
                 RichText::new("Copyright © 2026 Yuriy Peysakhov")

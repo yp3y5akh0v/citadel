@@ -5,7 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/citadel-studio.manifest");
 
-    // Decode once so the binary needs no runtime image codec.
+    // Decode once for the native window manager before egui's first frame.
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let png = image::open("assets/icon-256.png").expect("read assets/icon-256.png");
     std::fs::write(out.join("icon-rgba.bin"), png.to_rgba8().into_raw())

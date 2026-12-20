@@ -8,6 +8,7 @@ pub mod cloud;
 pub mod effects;
 pub mod engine;
 pub mod fonts;
+mod glyph;
 pub mod gpu;
 pub mod grid;
 pub mod icon;

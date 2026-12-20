@@ -1,214 +1,327 @@
-//! Vault manager shown when no document is open.
+//! Starting a session and returning to a vault after closing its last tab.
 
 use super::*;
-use crate::fonts::role;
-use crate::rail;
-use crate::state::{Action, State};
-use crate::theme::{radius, Evidence, Palette};
-use crate::ui;
-use crate::widgets as w;
-use egui::{Color32, Painter, Pos2, Rect, Ui, Vec2};
+use crate::glyph::Glyph;
+use egui::{Align2, Id, Sense};
 
 pub fn home(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
     let p = &state.palette;
     let s = Shell::new(full);
+    let body = Rect::from_min_max(s.band.left_bottom(), s.status.right_top());
     w::fill(ui.painter(), full, p.ground1);
+    art::garden(ui.painter(), body, p, art::Garden::Welcome);
     band(ui, s.band, state, out);
 
-    // Shell chrome is painted outside the clipped content column.
-    let open = state
-        .vault
-        .as_ref()
-        .map(|v| format!("{} open, no document", v.name));
-    let mut right: Vec<&str> = state.renderer.iter().map(String::as_str).collect();
-    right.push(super::BUILD_LABEL);
-    w::status_bar(
-        ui,
-        s.status,
-        p,
-        &[open.as_deref().unwrap_or("no vault open")],
-        &right,
-    );
-
-    let (col_w, x) = entry_column(s.body, 520.0);
-    // Clip the fixed-height block to the body at undersized window dimensions.
-    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(s.body));
-    ui.set_clip_rect(s.body);
-    // Preserve a usable recent-vault viewport at the minimum window height while
-    // keeping the quieter vertical lead-in on taller windows.
-    let intro = ((s.body.height() - 420.0) * 0.35).clamp(24.0, 88.0);
-    let mut y = s.body.top() + intro;
-
-    // Align mark and name on one baseline.
-    const MARK: f32 = 30.0;
-    y += MARK * 0.5;
+    let status = if state.session.busy() {
+        "Opening vault…".to_owned()
+    } else if let Some(vault) = &state.vault {
+        format!("{} is open", vault.name)
+    } else {
+        "No vault open".to_owned()
+    };
+    w::status_bar(ui, s.status, p, &[&status], &[BUILD_LABEL]);
+    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(body));
+    ui.set_clip_rect(body);
+    let (width, x) = entry_column(body, 592.0);
+    let compact = body.height() < 630.0;
+    let narrow = width < 450.0;
+    let lead = if compact {
+        18.0
+    } else {
+        ((body.height() - 488.0) * 0.38).clamp(50.0, 226.0)
+    };
+    let mut y = body.top() + lead;
+    let title_size = if narrow {
+        25.0
+    } else if compact {
+        35.0
+    } else {
+        46.0
+    };
+    let logo = title_size * 1.15;
+    let name =
+        ui.painter()
+            .layout_no_wrap("Citadel Studio".into(), role::display(title_size), p.text1);
+    let left = body.center().x - (logo + 14.0 + name.size().x) * 0.5;
     app_mark(
         ui.painter(),
-        Pos2::new(x + MARK * 0.5, y),
-        MARK,
-        p.accent,
-        p.ground1,
+        Pos2::new(left + logo * 0.5, y + logo * 0.5),
+        logo,
+        p,
     );
-    w::text_left(
-        ui.painter(),
-        Pos2::new(x + MARK + 12.0, y),
-        "Citadel Studio",
-        role::headline(),
+    ui.painter().galley(
+        Pos2::new(left + logo + 14.0, y + (logo - name.size().y) * 0.5),
+        name,
         p.text1,
     );
-    y += MARK * 0.5 + 26.0;
-    let sub = ui.painter().layout(
-        "An encrypted vault holds tables, vectors, and an agent's memory. Studio reads \
-         what is in one and proves what has happened to it."
-            .to_owned(),
-        role::body(),
+    y += logo + if compact { 16.0 } else { 25.0 };
+    let sub = if narrow {
+        "One local, encrypted vault."
+    } else {
+        "Explore tables, vectors and memory in one encrypted vault."
+    };
+    ui.painter().text(
+        Pos2::new(body.center().x, y),
+        Align2::CENTER_CENTER,
+        sub,
+        role::intro(),
         p.text2,
-        col_w,
     );
-    let sub_h = sub.size().y;
-    ui.painter().galley(Pos2::new(x, y - 8.0), sub, p.text2);
-    y += sub_h + 22.0;
+    y += if compact { 26.0 } else { 46.0 };
 
-    let card_w = (col_w - 12.0) * 0.5;
-    for (i, (title, detail)) in [
-        ("Open vault", "Choose an existing .cdl file"),
-        ("Create vault", "Choose a passphrase and a KDF"),
+    if let Some(vault) = &state.vault {
+        let doc = if state.query_dirty {
+            Doc::Query
+        } else {
+            State::first_doc(vault)
+        };
+        let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, 40.0));
+        let label = if state.query_dirty {
+            "Resume SQL draft"
+        } else {
+            "Return to open vault"
+        };
+        if ui::button(ui, r, ui::Btn::new(label, ui::ButtonKind::Outlined), p).clicked() {
+            out.push(Action::OpenDoc(doc));
+        }
+        y += 50.0;
+    }
+
+    let gap = 14.0;
+    let card_w = (width - gap) * 0.5;
+    let card_h = if compact { 95.0 } else { 128.0 };
+    let busy = state.session.busy();
+    for (i, (title, detail, icon, action)) in [
+        (
+            "Open vault",
+            "Choose a .cdl file",
+            Glyph::Folder,
+            Action::ChooseVaultToOpen,
+        ),
+        (
+            "Create vault",
+            "Start with an empty vault",
+            Glyph::Create,
+            Action::BeginCreate,
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         let r = Rect::from_min_size(
-            Pos2::new(x + i as f32 * (card_w + 12.0), y),
-            Vec2::new(card_w, 108.0),
+            Pos2::new(x + i as f32 * (card_w + gap), y),
+            Vec2::new(card_w, card_h),
         );
-        let response = ui.interact(r, egui::Id::new(("home_card", title)), egui::Sense::click());
-        let fill = if response.hovered() {
-            p.ground4
-        } else {
-            p.ground3
-        };
-        w::surface(ui.painter(), r, fill, Some(p.hairline_strong), radius::CARD);
-        let ink = p.accent;
-        let tile = Rect::from_min_size(
-            Pos2::new(r.left() + 20.0, r.top() + 20.0),
-            Vec2::new(40.0, 40.0),
-        );
-        ui.painter().rect_filled(
-            tile,
-            egui::CornerRadius::same(radius::CARD),
-            Palette::tint(ink, 26),
-        );
-        if i == 0 {
-            folder_glyph(ui.painter(), tile.center(), ink);
-        } else {
-            plus_glyph(ui.painter(), tile.center(), ink);
-        }
-        w::text_left(
-            ui.painter(),
-            Pos2::new(r.left() + 20.0, r.top() + 74.0),
-            title,
-            role::chrome_strong(),
-            p.text1,
-        );
-        w::text_left(
-            ui.painter(),
-            Pos2::new(r.left() + 20.0, r.top() + 92.0),
-            detail,
-            role::meta(),
-            p.text4,
-        );
-        if response.has_focus() {
-            ui::focus_ring(ui, r, p, radius::CARD);
-        }
-        let name = title.to_owned();
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
-        if response.clicked() {
-            if i == 0 {
-                // The effect layer owns the dialog; dismissal has no state transition.
-                out.push(Action::ChooseVaultToOpen);
-            } else {
-                out.push(Action::BeginCreate);
-            }
+        if launch_card(
+            ui,
+            r,
+            Launch {
+                title,
+                detail,
+                icon,
+                primary: i == 0,
+            },
+            !busy,
+            p,
+        ) {
+            out.push(action);
         }
     }
-    y += 108.0 + 14.0;
+    y += card_h + if compact { 10.0 } else { 16.0 };
 
-    for (id, label, key, action) in [
-        (
-            "import_sqlite",
-            "Import SQLite schema",
-            crate::state::shortcut("I"),
-            Action::BeginImport,
-        ),
+    let row_h = if compact { 35.0 } else { 44.0 };
+    for (id, label, key, icon, action) in [
         (
             "demo",
             "Open disposable demo",
-            crate::state::shortcut("D"),
+            "D",
+            Glyph::Demo,
             Action::OpenDemoVault,
         ),
+        (
+            "import_sqlite",
+            "Import SQLite schema",
+            "I",
+            Glyph::Import,
+            Action::BeginImport,
+        ),
     ] {
-        let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(col_w, 36.0));
-        let response = ui.interact(r, egui::Id::new(("home_row", id)), egui::Sense::click());
-        if response.hovered() {
+        let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, row_h));
+        let response = ui.interact(
+            rect,
+            Id::new(("home_row", id)),
+            if busy { Sense::hover() } else { Sense::click() },
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !busy, label));
+        let hovered = !busy && response.hovered();
+        if hovered {
             ui.painter()
-                .rect_filled(r, egui::CornerRadius::same(radius::PILL), p.wash(12));
+                .rect_filled(rect, egui::CornerRadius::same(radius::CONTROL), p.wash(18));
         }
-        w::hairline_bottom(ui.painter(), r, p.hairline);
+        let mid = rect.center().y;
+        icon.paint(ui.painter(), Pos2::new(x + 16.0, mid), 19.0, p.accent);
         w::text_left(
             ui.painter(),
-            Pos2::new(r.left() + 6.0, r.center().y),
+            Pos2::new(x + 36.0, mid),
             label,
             role::chrome(),
-            if response.hovered() { p.text1 } else { p.text2 },
+            if hovered { p.accent } else { p.text1 },
         );
         keycap(
             ui.painter(),
-            Pos2::new(r.right() - 6.0, r.center().y),
-            &key,
+            Pos2::new(rect.right() - 6.0, mid),
+            &state::shortcut(key),
             p,
         );
         if response.has_focus() {
-            ui::focus_ring(ui, r, p, radius::PILL);
+            ui::focus_ring(ui, rect, p, radius::CONTROL);
         }
-        let name = label.to_owned();
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
-        if response.clicked() {
+        if response.clicked() && !busy {
             out.push(action);
         }
-        y += 36.0;
+        if id == "demo" {
+            response.on_hover_text(
+                "Try a working copy with sample data. Changes reset when you close it.",
+            );
+        }
+        y += row_h;
     }
 
-    // Show the current opening attempt's engine failure in place.
     if let Some(error) = state.opening_error() {
         let text = error.to_string();
         let galley = ui
             .painter()
-            .layout(text.clone(), role::meta(), p.tampered, col_w);
-        let h = galley.size().y;
-        let at = Rect::from_min_size(Pos2::new(x, y + 8.0), Vec2::new(col_w, h));
-        // Register diagnostics in the accessibility tree as well as painting them.
-        ui.interact(at, egui::Id::new("home_error"), egui::Sense::hover())
-            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &text));
-        ui.painter().galley(at.left_top(), galley, p.tampered);
-        y += h + 12.0;
+            .layout(text.clone(), role::body(), p.tampered, width - 20.0);
+        let at = Rect::from_min_size(
+            Pos2::new(x, y + 6.0),
+            Vec2::new(width, galley.size().y + 12.0),
+        );
+        ui.painter().rect_filled(
+            at,
+            egui::CornerRadius::same(radius::CONTROL),
+            Palette::tint(p.tampered, 17),
+        );
+        w::semantic_status(ui, at, "home_error", &text, true);
+        ui.painter()
+            .galley(at.left_top() + egui::vec2(10.0, 6.0), galley, p.tampered);
+        y = at.bottom() + 4.0;
     }
-    y += 22.0;
-
-    w::section_header(
+    y += if compact { 8.0 } else { 18.0 };
+    w::hairline_top(
         ui.painter(),
-        Rect::from_min_size(Pos2::new(x - 12.0, y - 8.0), Vec2::new(col_w, 20.0)),
+        Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, 1.0)),
+        p.hairline,
+    );
+    y += if compact { 20.0 } else { 28.0 };
+    Glyph::History.paint(ui.painter(), Pos2::new(x + 16.0, y), 18.0, p.text3);
+    w::text_left(
+        ui.painter(),
+        Pos2::new(x + 36.0, y),
         "Recent vaults",
-        p,
+        role::chrome_strong(),
+        p.text2,
     );
-    y += 20.0;
+    y += 16.0;
+    let bottom = (body.bottom() - 8.0)
+        .min(body.top() + body.height() * 0.79)
+        .max(y + 60.0)
+        .min(body.bottom() - 4.0);
+    let recent = Rect::from_min_max(Pos2::new(x, y), Pos2::new(x + width, bottom.max(y)));
+    if recent.is_positive() {
+        recent_vaults(ui, recent, state, out);
+    }
+}
 
-    // Keep all recent entries reachable at the minimum window height instead of clipping
-    // a fixed-height list against the status bar.
-    let recent = Rect::from_min_max(
-        Pos2::new(x, y),
-        Pos2::new(x + col_w, (s.body.bottom() - 8.0).max(y)),
+struct Launch {
+    title: &'static str,
+    detail: &'static str,
+    icon: Glyph,
+    primary: bool,
+}
+
+fn launch_card(ui: &mut Ui, r: Rect, item: Launch, enabled: bool, p: &Palette) -> bool {
+    let response = ui.interact(
+        r,
+        Id::new(("home_card", item.title)),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
-    recent_vaults(ui, recent, state, out);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, item.title));
+    let hover = enabled && response.hovered();
+    let fill = if item.primary && enabled {
+        if response.is_pointer_button_down_on() {
+            p.focus
+        } else if hover {
+            Palette::lighten(p.accent_solid, 12)
+        } else {
+            p.accent_solid
+        }
+    } else if hover {
+        p.select
+    } else {
+        p.ground4
+    };
+    let ink = if item.primary && enabled {
+        p.on_accent
+    } else {
+        p.text1
+    };
+    let accent = if item.primary && enabled {
+        ink
+    } else {
+        p.accent
+    };
+    let edge =
+        (!item.primary || !enabled).then_some(if hover { p.accent } else { p.hairline_strong });
+    w::surface(ui.painter(), r, fill, edge, 15);
+    let tight = r.height() < 100.0 || r.width() < 200.0;
+    let pad = if tight { 14.0 } else { 22.0 };
+    let top = r.top() + pad + 11.0;
+    item.icon.paint(
+        ui.painter(),
+        Pos2::new(r.left() + pad + 12.0, top),
+        if tight { 21.0 } else { 26.0 },
+        accent,
+    );
+    Glyph::Arrow.paint(
+        ui.painter(),
+        Pos2::new(r.right() - pad - 8.0, top),
+        18.0,
+        Palette::tint(accent, if hover { 255 } else { 176 }),
+    );
+    let tx = r.left() + pad;
+    w::text_left(
+        ui.painter(),
+        Pos2::new(tx, r.bottom() - pad - 28.0),
+        item.title,
+        role::display(if tight { 17.0 } else { 21.0 }),
+        ink,
+    );
+    let detail_colour = if item.primary && enabled {
+        Palette::tint(ink, 222)
+    } else {
+        p.text3
+    };
+    let line = w::elide_galley(
+        ui.painter(),
+        item.detail,
+        role::body(),
+        r.width() - 2.0 * pad,
+        detail_colour,
+    );
+    ui.painter().galley(
+        Pos2::new(tx, r.bottom() - pad - line.size().y),
+        line,
+        detail_colour,
+    );
+    if response.has_focus() {
+        ui::focus_ring(ui, r.expand(3.0), p, 17);
+    }
+    response.clicked() && enabled
 }
 
 fn recent_vaults(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
@@ -219,7 +332,7 @@ fn recent_vaults(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) 
         .id_salt("recent_vaults")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_width(rect.width());
+            ui.set_width(ui.available_width());
             for pf in &state.recent {
                 let (_, r) = ui.allocate_space(Vec2::new(ui.available_width(), 40.0));
                 let name = pf.name();
@@ -241,28 +354,27 @@ fn recent_vaults(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) 
                     ui.painter()
                         .rect_filled(r, egui::CornerRadius::same(radius::PILL), p.wash(12));
                 }
-                rail::paint(
+                Glyph::Vault.paint(
                     ui.painter(),
-                    Rect::from_min_size(Pos2::new(r.left(), r.top() + 9.0), Vec2::new(3.0, 22.0)),
-                    Evidence::Unverified,
-                    p,
-                    state.ppp,
+                    Pos2::new(r.left() + 16.0, r.center().y),
+                    19.0,
+                    p.text3,
                 );
                 let facts_w = ui
                     .painter()
                     .layout_no_wrap(facts.clone(), role::meta_mono(), p.text3)
                     .size()
                     .x;
-                let room = (r.width() - 16.0 - 24.0 - facts_w - 16.0).max(40.0);
+                let room = (r.width() - 36.0 - 24.0 - facts_w - 16.0).max(40.0);
                 let title = w::elide_galley(ui.painter(), &name, role::chrome(), room, p.text1);
                 ui.painter().galley(
-                    Pos2::new(r.left() + 16.0, r.center().y - 8.0 - title.size().y * 0.5),
+                    Pos2::new(r.left() + 36.0, r.center().y - 8.0 - title.size().y * 0.5),
                     title,
                     p.text1,
                 );
                 let line = w::elide_galley(ui.painter(), &path, role::meta_mono(), room, p.text3);
                 ui.painter().galley(
-                    Pos2::new(r.left() + 16.0, r.center().y + 8.0 - line.size().y * 0.5),
+                    Pos2::new(r.left() + 36.0, r.center().y + 8.0 - line.size().y * 0.5),
                     line,
                     p.text3,
                 );
@@ -281,7 +393,7 @@ fn recent_vaults(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) 
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label)
                 });
-                if response.clicked() {
+                if response.clicked() && !state.session.busy() {
                     out.push(Action::OpenRecent(pf.path.clone()));
                 }
             }
@@ -292,35 +404,21 @@ fn recent_vaults(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) 
                 "Counts are read from each vault's header. Nothing is attested until a vault is \
                  unlocked."
             };
-            let galley =
-                ui.painter()
-                    .layout(note.to_owned(), role::meta(), p.text4, ui.available_width());
+            let galley = ui.painter().layout(
+                note.to_owned(),
+                role::body(),
+                p.text3,
+                (ui.available_width() - 36.0).max(1.0),
+            );
             let (_, note_rect) =
                 ui.allocate_space(Vec2::new(ui.available_width(), galley.size().y + 12.0));
             ui.painter().galley(
-                Pos2::new(note_rect.left(), note_rect.top() + 6.0),
+                Pos2::new(note_rect.left() + 36.0, note_rect.top() + 4.0),
                 galley,
-                p.text4,
+                p.text3,
             );
             w::semantic_status(ui, note_rect, "recent_vault_note", note, false);
         });
-}
-
-fn folder_glyph(painter: &Painter, c: Pos2, colour: Color32) {
-    let stroke = egui::Stroke::new(1.5, colour);
-    painter.rect_stroke(
-        Rect::from_center_size(Pos2::new(c.x, c.y + 1.0), Vec2::new(18.0, 13.0)),
-        egui::CornerRadius::same(2),
-        stroke,
-        egui::StrokeKind::Inside,
-    );
-    painter.line_segment(
-        [
-            Pos2::new(c.x - 9.0, c.y - 5.5),
-            Pos2::new(c.x - 2.0, c.y - 5.5),
-        ],
-        stroke,
-    );
 }
 
 fn keycap(painter: &Painter, right_centre: Pos2, key: &str, p: &Palette) {
