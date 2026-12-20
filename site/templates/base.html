@@ -40,22 +40,28 @@
   {% if current_path == "/404.html" %}
   <meta name="robots" content="noindex">
   {% else %}
+  {% set preview = get_url(path="social-preview.png", cachebust=true) %}
+  {% set preview_size = get_image_metadata(path="static/social-preview.png") %}
+  {% set preview_alt = "Citadel — The local-first data ecosystem." %}
   <link rel="canonical" href="{{ current_url | default(value=home) | safe }}">
   <meta property="og:type" content="{% if page %}article{% else %}website{% endif %}">
   <meta property="og:site_name" content="Citadel">
   <meta property="og:title" content="{{ meta_title }}">
   <meta property="og:description" content="{{ summary }}">
   <meta property="og:url" content="{{ current_url | default(value=home) | safe }}">
-  <meta property="og:image" content="{{ get_url(path='social-preview.png') | safe }}">
-  <meta property="og:image:width" content="1280">
-  <meta property="og:image:height" content="640">
-  <meta property="og:image:alt" content="Citadel — The local-first data ecosystem.">
+  <meta property="og:image" content="{{ preview | safe }}">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="{{ preview_size.width }}">
+  <meta property="og:image:height" content="{{ preview_size.height }}">
+  <meta property="og:image:alt" content="{{ preview_alt }}">
   <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="{{ preview | safe }}">
+  <meta name="twitter:image:alt" content="{{ preview_alt }}">
   {% endif %}
-  <link rel="icon" href="{{ get_url(path='favicon.ico') }}" sizes="any">
-  <link rel="icon" type="image/svg+xml" href="{{ get_url(path='citadel.svg') }}">
-  <link rel="apple-touch-icon" sizes="180x180" href="{{ get_url(path='apple-touch-icon.png') }}">
-  <link rel="manifest" href="{{ get_url(path='site.webmanifest') }}">
+  <link rel="icon" href="{{ get_url(path='favicon.ico', cachebust=true) }}" sizes="16x16 32x32 48x48">
+  <link rel="icon" type="image/svg+xml" href="{{ get_url(path='citadel.svg', cachebust=true) }}" sizes="any">
+  <link rel="apple-touch-icon" sizes="180x180" href="{{ get_url(path='apple-touch-icon.png', cachebust=true) }}">
+  <link rel="manifest" href="{{ get_url(path='site.webmanifest', cachebust=true) }}">
   <link rel="alternate" type="application/rss+xml" title="Citadel blog" href="{{ get_url(path='rss.xml') }}">
   <link rel="preload" as="font" type="font/woff2" crossorigin href="{{ get_url(path='fonts/instrument-sans.woff2') }}">
   <link rel="stylesheet" href="{{ get_url(path='css/style.css', cachebust=true) }}">

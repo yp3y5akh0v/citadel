@@ -53,8 +53,9 @@
       <a class="btn light" href="{{ download }}#studio">{{ ui::icon(name="download", size=18) }}{% if release.studio %}Download Studio{% else %}Studio packages{% endif %}</a>
       <p class="systems">Windows, macOS and Linux</p>
     </div>
-    <a class="studio-image" href="{{ get_url(path='studio/memory.png') }}" aria-label="View full Citadel Studio screenshot">
-      <img alt="Stored memories in Citadel Studio" loading="lazy" src="{{ get_url(path='studio/memory.png') }}" width="1600" height="1000">
+    {% set studio_image = get_url(path="studio/memory.png", cachebust=true) %}
+    <a class="studio-image" href="{{ studio_image | safe }}" aria-label="View full Citadel Studio screenshot">
+      <img alt="Stored memories in Citadel Studio" loading="lazy" src="{{ studio_image | safe }}" width="1600" height="1000">
     </a>
   </div>
 </section>

@@ -43,7 +43,7 @@
 {%- endmacro %}
 
 {% macro brand() -%}
-<a class="brand" href="{{ config.base_url | safe }}/" aria-label="Citadel home"><img src="{{ get_url(path='citadel.svg') | safe }}" alt="" width="35" height="35">Citadel</a>
+<a class="brand" href="{{ config.base_url | safe }}/" aria-label="Citadel home"><img src="{{ get_url(path='citadel.svg', cachebust=true) | safe }}" alt="" width="35" height="35">Citadel</a>
 {%- endmacro %}
 
 {% macro copy() -%}

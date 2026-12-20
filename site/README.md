@@ -46,3 +46,19 @@ both are absent. The generated package and release metadata are ignored by Git.
 - `static/css/style.css` defines the shared palette, fonts and garden artwork.
   Keep the desktop and mobile images in `static/art/` in both AVIF and WebP.
   Font licenses are in `static/fonts/`. Platform marks are in `static/platforms.svg`.
+
+## Brand assets
+
+| Use | Files and sizes in pixels |
+| --- | --- |
+| Citadel logo | [SVG](static/citadel.svg) · [128 PNG](static/logo.png) · [400 PNG](../.github/logo-400.png) |
+| Browser tabs | [16 PNG](static/favicon-16x16.png) · [32 PNG](static/favicon-32x32.png) · [16, 32, 48 ICO](static/favicon.ico) |
+| Home screen | [Apple 180](static/apple-touch-icon.png) · [Android 192](static/android-chrome-192x192.png) · [Android 512](static/android-chrome-512x512.png) |
+| Claude plugin | [512 PNG](../plugin/.claude-plugin/icon.png), same file as Android 512 |
+| Studio | [SVG](static/studio/icon.svg) · [256 PNG](../crates/citadel-studio/assets/icon-256.png) · [1024 PNG](../crates/citadel-studio/assets/icon.png) · [Windows ICO](../crates/citadel-studio/assets/icon.ico) |
+| README and crates.io | [1280 × 408 banner](../.github/banner.png) |
+| Website and GitHub links | [1280 × 640 social preview](static/social-preview.png), under 1 MB |
+
+The website reads the social preview at build time. After replacing it, upload
+the same PNG in [repository settings](https://github.com/yp3y5akh0v/citadel/settings)
+under **Social preview → Edit**. GitHub stores its own copy.
