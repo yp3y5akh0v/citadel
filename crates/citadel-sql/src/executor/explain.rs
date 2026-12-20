@@ -6,7 +6,7 @@ use crate::types::*;
 
 use super::dml::stmt_has_subquery;
 use super::helpers::*;
-use super::scan::page_is_covered;
+use super::scan::{page_is_covered, predicate_scan};
 use super::select::{select_would_cover, Strategy};
 use super::window::has_any_window_function;
 
@@ -356,6 +356,10 @@ pub(super) fn explain_select_cte(
             Strategy::Scan {
                 order: Some(scan), ..
             } => scan.as_ref(),
+            Strategy::Scan { limit, .. } => {
+                planned = predicate_scan(from_schema, stmt, limit.as_ref(), false);
+                &planned
+            }
             _ => {
                 planned = planner::plan_select(from_schema, &stmt.where_clause);
                 &planned

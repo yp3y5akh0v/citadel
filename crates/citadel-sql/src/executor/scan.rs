@@ -770,7 +770,6 @@ pub(super) fn visit_candidate_rows(
     txn.visit_keys(schema.name.as_bytes(), keys, keep)
 }
 
-/// What a row `plan` reads must still pass to satisfy `where_clause`.
 /// A phrase may report a position overflow on a row with none of the
 /// searched words. A posting intersection would never visit such a row.
 /// Legacy indexes lack a count and can also hold terms beyond the limit.
@@ -801,6 +800,7 @@ pub(super) fn usable_inverted_plan<'a>(
     Ok(plan)
 }
 
+/// What a row `plan` reads must still pass to satisfy `where_clause`.
 fn row_filter<'a>(plan: &'a ScanPlan, where_clause: &'a Option<Expr>) -> Option<&'a Expr> {
     if plan.covers_where() {
         return None;
@@ -831,6 +831,17 @@ impl ScanLimit {
     fn fits(&self, schema: &TableSchema, plan: &ScanPlan) -> bool {
         planner::plan_sorts_by(schema, plan, &self.columns)
     }
+}
+
+/// Give the predicate planner the same order the executor can exploit.
+pub(super) fn predicate_scan(
+    schema: &TableSchema,
+    stmt: &SelectStmt,
+    limit: Option<&ScanLimit>,
+    allow_inverted: bool,
+) -> ScanPlan {
+    let order = limit.map_or(&[][..], |limit| limit.columns.as_slice());
+    planner::plan_select_ordered(schema, &stmt.where_clause, allow_inverted, order)
 }
 
 /// Whether a read under `limit` takes its rows in the plan's own order, as one under no

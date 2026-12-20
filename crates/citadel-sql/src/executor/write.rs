@@ -1553,7 +1553,7 @@ pub(super) fn exec_select_in_txn(
             {
                 return result;
             }
-            plan_select(table_schema, &stmt.where_clause)
+            predicate_scan(table_schema, stmt, scan_limit.as_ref(), false)
         }
     };
     let (rows, predicate_applied) =

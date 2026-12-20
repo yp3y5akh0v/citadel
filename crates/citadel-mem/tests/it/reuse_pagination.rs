@@ -259,6 +259,49 @@ fn newest_fetch_batches_a_dead_key_tail_before_selecting_the_live_window() {
 }
 
 #[test]
+fn a_plain_page_uses_the_region_cursor_even_without_an_after_id() {
+    let (_dir, db, engine) = setup();
+    engine
+        .create_region("plain", Arc::new(MockEmbedder::new(16)))
+        .unwrap();
+    let ids = engine
+        .remember_batch(
+            "plain",
+            (0..512)
+                .map(|i| {
+                    AtomInput::new(if i % 2 == 0 { "note" } else { "turn" }, format!("row {i}"))
+                })
+                .collect(),
+        )
+        .unwrap();
+    let check = |engine: &MemoryEngine| {
+        for (query, expected) in [
+            (FetchQuery::new(5), &ids[..5]),
+            (FetchQuery::new(5).newest(), &ids[507..]),
+            (FetchQuery::new(5).with_after_id(ids[239]), &ids[240..245]),
+        ] {
+            let measured = db.measure_scans();
+            let hits = engine.fetch_range("plain", &query).unwrap();
+            assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), expected);
+            let visits = measured.rows_scanned();
+            assert!(visits < 20, "{query:?} visited {visits}");
+        }
+    };
+    check(&engine);
+    drop(engine);
+    // Plain tables from earlier versions have only the region/kind index.
+    Connection::open(&db)
+        .unwrap()
+        .execute("DROP INDEX memory_atoms_d16_cosine_ri")
+        .unwrap();
+    let reopened = MemoryEngine::open(Arc::clone(&db)).unwrap();
+    reopened
+        .attach_existing_region("plain", Arc::new(MockEmbedder::new(16)))
+        .unwrap();
+    check(&reopened);
+}
+
+#[test]
 fn a_small_live_window_reads_only_the_entries_it_needs() {
     let (_dir, db, engine) = setup();
     region(&engine, "window");

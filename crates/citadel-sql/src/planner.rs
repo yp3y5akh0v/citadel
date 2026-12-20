@@ -349,17 +349,20 @@ impl ScanPlan {
 }
 
 pub fn plan_select(schema: &TableSchema, where_clause: &Option<Expr>) -> ScanPlan {
-    plan_select_inner(schema, where_clause, false)
+    plan_select_ordered(schema, where_clause, false, &[])
 }
 
 pub fn plan_select_inverted(schema: &TableSchema, where_clause: &Option<Expr>) -> ScanPlan {
-    plan_select_inner(schema, where_clause, true)
+    plan_select_ordered(schema, where_clause, true, &[])
 }
 
-fn plan_select_inner(
+/// When two indexes serve the predicate equally well, prefer the one
+/// that can stop at the page boundary. Other reads pass an empty order.
+pub(crate) fn plan_select_ordered(
     schema: &TableSchema,
     where_clause: &Option<Expr>,
     allow_inverted: bool,
+    order: &[u16],
 ) -> ScanPlan {
     let where_expr = match where_clause {
         Some(e) => e,
@@ -415,7 +418,7 @@ fn plan_select_inner(
         return plan;
     }
 
-    if let Some(plan) = try_best_index(schema, where_expr, &simple, &range_preds) {
+    if let Some(plan) = try_best_index(schema, where_expr, &simple, &range_preds, order) {
         return plan;
     }
 
@@ -957,32 +960,33 @@ fn try_best_index(
     where_expr: &Expr,
     predicates: &[Option<SimplePredicate>],
     range_preds: &[&SimplePredicate],
+    order: &[u16],
 ) -> Option<ScanPlan> {
-    let mut best_score: Option<IndexScore> = None;
-    let mut best_plan: Option<ScanPlan> = None;
-
+    let mut best: Option<(IndexScore, ScanPlan)> = None;
     let conjuncts = flatten_and(where_expr);
     for idx in &schema.indices {
         if !partial_predicate_implied(idx, where_expr, &conjuncts) {
             continue;
         }
-        if let Some((score, plan)) = try_index_scan(schema, idx, predicates, range_preds) {
-            if best_score.is_none() || score > *best_score.as_ref().unwrap() {
-                best_score = Some(score);
-                best_plan = Some(plan);
-            }
-        }
-        if !idx.is_pure_column_index() {
-            if let Some((score, plan)) = try_expr_index_scan(schema, idx, &conjuncts) {
-                if best_score.is_none() || score > *best_score.as_ref().unwrap() {
-                    best_score = Some(score);
-                    best_plan = Some(plan);
-                }
-            }
+        let candidate = if idx.is_pure_column_index() {
+            try_index_scan(schema, idx, predicates, range_preds)
+        } else {
+            try_expr_index_scan(schema, idx, &conjuncts)
+        };
+        let Some((score, plan)) = candidate else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(prior, current)| {
+            score > *prior
+                || (score == *prior
+                    && !order.is_empty()
+                    && plan_sorts_by(schema, &plan, order)
+                    && !plan_sorts_by(schema, current, order))
+        }) {
+            best = Some((score, plan));
         }
     }
-
-    best_plan
+    best.map(|(_, plan)| plan)
 }
 
 /// A fixed secondary-index prefix followed by the same PK bounds visits a

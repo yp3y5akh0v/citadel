@@ -332,7 +332,7 @@ pub(super) fn exec_select_with_read(
 
     let plan = match order {
         Some(scan) => *scan,
-        None => plan_select_inverted(table_schema, &stmt.where_clause),
+        None => predicate_scan(table_schema, stmt, scan_limit.as_ref(), true),
     };
     let (rows, predicate_applied) =
         collect_select_rows_with_read(rtx, table_schema, stmt, scan_limit.as_ref(), plan)?;

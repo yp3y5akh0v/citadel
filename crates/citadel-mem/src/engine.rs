@@ -1727,10 +1727,11 @@ impl MemoryEngine {
                         .into(),
                 ));
             }
-            // Upgrade existing sealed tables once as well as indexing new ones.
-            // This index contains only the already-public region and atom IDs.
+            // The kind index groups each region by kind, so it cannot
+            // serve a page in atom order across kinds. Upgrade existing
+            // tables as well as indexing new ones.
             for table in conn.tables() {
-                if parse_encrypted_atoms_table(&table).is_some() {
+                if parse_atoms_table(&table).is_some() {
                     ensure_region_cursor_index(&conn, &table)?;
                 }
             }
@@ -11863,12 +11864,8 @@ fn parse_atoms_table(name: &str) -> Option<(u16, EmbeddingMetric, bool)> {
 
 /// Canonical inverse of [`atoms_table`]; a prefix-sharing user table is never claimed.
 fn parse_encrypted_atoms_table(name: &str) -> Option<(u16, EmbeddingMetric)> {
-    let rest = name.strip_prefix("memory_atoms_d")?;
-    let rest = rest.strip_suffix("_enc")?;
-    let (dim, metric) = rest.split_once('_')?;
-    let dim: u16 = dim.parse().ok()?;
-    let metric = metric_from_str(metric).ok()?;
-    (atoms_table(dim, metric, true) == name).then_some((dim, metric))
+    let (dim, metric, encrypted) = parse_atoms_table(name)?;
+    encrypted.then_some((dim, metric))
 }
 
 fn ensure_atoms_table(
@@ -11888,9 +11885,8 @@ fn ensure_atoms_table(
                      (pre-per-atom-erasure schema); recreate the database"
                 )));
             }
-            ensure_region_cursor_index(conn, &t)?;
         }
-        return Ok(());
+        return ensure_region_cursor_index(conn, &t);
     }
     if encrypted {
         // Sealed-only: no plaintext column (a stale CoW page can't leak it).
@@ -11913,8 +11909,7 @@ fn ensure_atoms_table(
         conn.execute(&format!(
             "CREATE INDEX IF NOT EXISTS {t}_rk ON {t} (region_id, kind)"
         ))?;
-        ensure_region_cursor_index(conn, &t)?;
-        return Ok(());
+        return ensure_region_cursor_index(conn, &t);
     }
     let tag = metric_tag(metric);
     conn.execute(&format!(
@@ -11943,7 +11938,7 @@ fn ensure_atoms_table(
     conn.execute(&format!(
         "CREATE INDEX IF NOT EXISTS {t}_jsonb ON {t} USING gin (payload) WITH (ops = 'jsonb_path_ops')"
     ))?;
-    Ok(())
+    ensure_region_cursor_index(conn, &t)
 }
 
 /// The equality prefix and ID range support bounded, ordered region scans.

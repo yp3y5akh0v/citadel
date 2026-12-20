@@ -79,6 +79,44 @@ fn ranks_without_spare(count: i64) -> Vec<Vec<Value>> {
 }
 
 #[test]
+fn a_tie_on_the_index_prefix_prefers_the_requested_order() {
+    let by_rank = "CREATE INDEX by_rank ON items (grp, rank)";
+    let by_id = "CREATE INDEX by_id ON items (grp, id)";
+    for indexes in [[by_rank, by_id], [by_id, by_rank]] {
+        let db = items(&indexes);
+        let conn = Connection::open(&db).unwrap();
+        for (sql, expected, entries, index) in [
+            (
+                "SELECT id, rank FROM items WHERE grp = 0 ORDER BY id DESC LIMIT 3 OFFSET 1",
+                rows(&[[594, 58], [591, 37], [588, 16]]),
+                4,
+                "by_id",
+            ),
+            (
+                "SELECT id, rank FROM items WHERE grp = 0 ORDER BY rank, id LIMIT 3",
+                rows(&[[0, 0], [300, 0], [243, 1]]),
+                3,
+                "by_rank",
+            ),
+            (
+                "SELECT id, rank FROM items WHERE grp = 0 AND rank = 0 ORDER BY id LIMIT 2",
+                rows(&[[0, 0], [300, 0]]),
+                2,
+                "by_rank",
+            ),
+        ] {
+            assert_eq!(read(&db, sql), (expected, entries), "{sql}");
+            let plan = conn.query(&format!("EXPLAIN {sql}")).unwrap();
+            let text = format!("{:?}", plan.rows);
+            assert!(
+                text.contains(&format!("USING INDEX {index}")),
+                "{sql} {text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_filtered_page_can_fill_from_the_first_entries_in_either_order() {
     let db = items(&["CREATE INDEX items_rank ON items (rank)"]);
     // Each rank has two rows in group 1. The offset consumes the first rank.
