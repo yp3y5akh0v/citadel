@@ -1,11 +1,20 @@
 # citadeldb-sql-json-path
 
-Vendored SQL/JSON Path implementation for the [Citadel](https://github.com/yp3y5akh0v/citadel) encrypted embedded database engine. Parses and evaluates `$.path.expressions` used by Citadel's JSON functions and JSONB operators, including the SQL:2023 conversion methods `.bigint()`, `.decimal()`, `.integer()`, `.number()`, `.string()`, `.boolean()`, `.date()`, `.time()`, `.time_tz()`, `.timestamp()`, and `.timestamp_tz()`.
+SQL/JSON path parsing and evaluation for [Citadel SQL](https://crates.io/crates/citadeldb-sql).
+The JSON functions and JSONB operators use paths such as `$.items[*].price`.
 
-Forked from [sql-json-path](https://github.com/risingwavelabs/sql-json-path) v0.1.1 (RisingWave Labs, Apache-2.0) with backend slimming, PostgreSQL-compatible numeric and datetime semantics, session-time-zone support, and bug fixes. Direct users can bind `_tz` evaluation to a stable context with `JsonPath::with_session_tz` and `JsonPath::with_session_date`. See `NOTICE` for attribution.
+## Conversion methods
 
-This crate is part of the Citadel workspace. Depend on the main [`citadeldb`](https://crates.io/crates/citadeldb) crate instead.
+| Type | Methods |
+| --- | --- |
+| Numeric | `.bigint()`, `.decimal()`, `.integer()`, `.number()` |
+| Text and boolean | `.string()`, `.boolean()` |
+| Date and time | `.date()`, `.time()`, `.time_tz()`, `.timestamp()`, `.timestamp_tz()` |
+
+For stable `_tz` evaluation, set the session context with
+`JsonPath::with_session_tz` and `JsonPath::with_session_date`.
 
 ## License
 
-Apache-2.0
+Apache-2.0. Derived from [sql-json-path](https://github.com/risingwavelabs/sql-json-path)
+v0.1.1 by RisingWave Labs. See `NOTICE` for attribution.

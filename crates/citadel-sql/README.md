@@ -1,15 +1,94 @@
 # citadeldb-sql
 
-SQL engine for the [Citadel](https://github.com/yp3y5akh0v/citadel) encrypted embedded database engine. Supports CREATE/DROP TABLE (incl. `STRICT` and `TEMP`), ALTER TABLE (incl. `DISABLE/ENABLE TRIGGER`), TRUNCATE, SELECT with JOINs (INNER, LEFT, RIGHT, CROSS, FULL OUTER, LATERAL), subqueries, CTEs (recursive + WITH-DML), UNION/INTERSECT/EXCEPT, window functions, `ANY` / `ALL` quantified comparisons, INSERT (with UPSERT / `ON CONFLICT`), UPDATE, DELETE, RETURNING (with `OLD`/`NEW` row aliases), generated columns (`STORED` + `VIRTUAL`), triggers (BEFORE/AFTER/INSTEAD OF × ROW/STATEMENT, transition tables, `WHEN`, `UPDATE OF`, ENABLE/DISABLE, name-order firing), materialized views (with `REFRESH [CONCURRENTLY]` diff-merge), `BEGIN [READ ONLY | READ WRITE]` transaction modes (READ ONLY rejects mutations), transactional `SET [LOCAL] TIME ZONE`, partial indexes (`CREATE INDEX … WHERE`), expression indexes (`CREATE INDEX ON t (LOWER(email))` with full symbolic-equivalence matching), `CREATE INDEX … CONCURRENTLY` (non-blocking pre-scan under ReadTxn; commit-generation re-scan only if a writer committed between snapshot and merge), `REINDEX [DATABASE]` / `REINDEX [TABLE | INDEX] name`, GIN inverted indexes (`CREATE INDEX … USING gin`) for JSONB `@>` containment queries, FTS inverted indexes (`CREATE INDEX … USING fts`) for `tsvector @@ tsquery` matching, `COLLATE` (BINARY/NOCASE/RTRIM) at column/expression/ORDER BY/index level, JSON / JSONB types with 14 PG operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `#-`, `@?`, `@@`, `@?_tz`, `@@_tz`), `JSON_TABLE` / `JSON_EXISTS` / `JSON_VALUE` / `JSON_QUERY` with the SQL:2023 item-method set, 16 JSON scalar functions, 4 JSON/JSONB aggregates (`json_agg`, `jsonb_agg`, `json_object_agg`, `jsonb_object_agg`), and 5 set-returning JSON functions, ARRAY type with element-wise comparison, full-text search (`tsvector` / `tsquery`, `to_tsvector` / `to_tsquery` / `plainto_tsquery` / `phraseto_tsquery` / `websearch_to_tsquery`, `ts_rank` / `ts_rank_cd`, `strip`, `setweight` (2- and 3-arg selective), `tsvector || tsvector`, weighted-vector A/B/C/D and prefix-match support), `information_schema.*` (including `triggers`) and `pg_timezone_names` / `pg_timezone_abbrevs` / `pg_matviews` system catalog tables, `SHOW TRIGGERS` / `SHOW MATERIALIZED VIEWS` extensions, foreign keys with full referential actions (CASCADE / SET NULL / SET DEFAULT / RESTRICT / NO ACTION), aggregates with `FILTER (WHERE ...)`, `GREATEST` / `LEAST`, constraints, transactions with savepoints, prepared statements with snapshot-tagged plan caching (join inner-side and compound branches cached across executions, invalidated on commit), and multi-statement scripts. Large values (TEXT / BLOB / JSON / JSONB) transparently spill to overflow page chains.
+SQL for the [Citadel](https://github.com/yp3y5akh0v/citadel) embedded database.
+Install both crates and open `citadel_sql::Connection` on a `citadel::Database`.
+
+```sh
+cargo add citadeldb citadeldb-sql
+```
+
+## Rust API
+
+| Task | `Connection` methods |
+| --- | --- |
+| Run one statement | `execute`, `execute_params` |
+| Read rows | `query`, `query_params` |
+| Limit storage reads | `query_params_bounded` with a shared `ReadBudget` |
+| Reuse a statement | `prepare` with `$1`, `$2` and subsequent parameters |
+| Run a script | `execute_script` returns `completed` results and an optional `error` |
+
+A read budget can span multiple queries. Storage checks the row size before
+allocating an overflow buffer. A prepared read uses the active transaction
+or opens a read snapshot for that execution. The connection recompiles the
+statement if its schema generation has changed.
+
+## Indexes and pagination
+
+Put equality filters first in a composite B-tree. Follow them with the sort
+keys and a unique tie-breaker. For a page after ID 100 in region 7, use
+
+```sql
+CREATE TABLE events (id INTEGER PRIMARY KEY, region INTEGER, body TEXT);
+CREATE INDEX events_page ON events (region, id);
+EXPLAIN SELECT id FROM events
+WHERE region = 7 AND id > 100 ORDER BY id LIMIT 20;
+```
+
+- `EXPLAIN` identifies the selected index. `COVERING` means the index can
+  supply the required values without loading the base rows.
+- A matching ordered scan can stop after the requested number of qualifying
+  rows. Use `ORDER BY` for deterministic pages.
+- The planner can seek individual keys for eligible `IN` lists, including
+  lists after a fixed index prefix. Repeated values do not duplicate rows.
+  Exact matches can supply `COUNT(*)` directly. Additional conditions may
+  require reading and filtering rows.
+- Partial indexes use `CREATE INDEX ... WHERE`. Expression indexes can use
+  keys such as `LOWER(email)`. `CREATE INDEX CONCURRENTLY` scans a read
+  snapshot and rescans at commit if the generation changed.
+
+## Search
+
+| Index | Predicate |
+| --- | --- |
+| `USING gin` | JSONB containment with `@>` |
+| `USING fts` | `tsvector @@ tsquery` with matching document configuration |
+| [PRISM](https://crates.io/crates/citadeldb-vector) | Nearest neighbors of a `VECTOR(N)` value |
+
+A text column on the left of `@@` uses English by default. To preserve
+unmodified words, select `simple` for both the index and the document.
+
+```sql
+CREATE INDEX event_words ON events USING fts (body) WITH (config = 'simple');
+SELECT id FROM events
+WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'cats');
+```
+
+Full-text functions include `plainto_tsquery`, `phraseto_tsquery`,
+`websearch_to_tsquery`, `setweight`, `strip`, `ts_rank` and `ts_rank_cd`.
+JSON and JSONB support path operators, `JSON_TABLE`, `JSON_EXISTS`,
+`JSON_VALUE`, `JSON_QUERY` and the SQL/JSON item methods.
+
+## Statements
+
+| Area | Forms |
+| --- | --- |
+| Schema | `STRICT` and `TEMP` tables, stored and virtual generated columns, views, materialized views, `REFRESH ... CONCURRENTLY` |
+| Queries | Inner and outer joins, `CROSS`, `LATERAL`, `ANY`, `ALL`, recursive CTEs, set operations, window functions, arrays |
+| Writes | `INSERT ... ON CONFLICT`, `UPDATE`, `DELETE`, `TRUNCATE`, `RETURNING` with `OLD` and `NEW` aliases, data-modifying CTEs |
+| Triggers | Row and statement triggers, transition tables, `WHEN`, `UPDATE OF`, `ENABLE TRIGGER` and `DISABLE TRIGGER` |
+| Transactions | `BEGIN READ ONLY`, `BEGIN READ WRITE`, savepoints, `SET LOCAL TIME ZONE` |
+| Catalog | `information_schema`, `pg_timezone_names`, `pg_timezone_abbrevs`, `pg_matviews`, `SHOW TRIGGERS`, `SHOW MATERIALIZED VIEWS` |
+
+### Evaluation rules
 
 Correlated subqueries work in `UPDATE ... SET`, with their values computed from
 the rows before the update. `LATERAL` subqueries support joins, subqueries and
 grouping with `INNER`, `CROSS` or `LEFT` joins. Window functions in grouped queries
 run after `GROUP BY` and `HAVING`, over the remaining groups. Aggregate
-`FILTER (WHERE ...)` is supported without `OVER`; window-call filters are rejected.
+`FILTER (WHERE ...)` is supported without `OVER`. Window-call filters are rejected.
 `GREATEST` and `LEAST` skip NULL arguments and return NULL when all arguments are NULL.
 
-Current date/time functions use the connection's session zone and transaction-start clock;
+Current date/time functions use the connection's session zone and transaction-start clock.
 `STATEMENT_TIMESTAMP()` is statement-stable and `CLOCK_TIMESTAMP()` reads the wall clock.
 `SET TIME ZONE` accepts IANA names, fixed offsets, numeric hours, intervals, `LOCAL`, and `DEFAULT`.
 
@@ -21,8 +100,8 @@ folding, with or without data. Use distinct aliases for repeated names.
 
 ## Collations and constraints
 
-Text primary keys enforce their declared collation: `NOCASE` ignores ASCII case,
-and `RTRIM` ignores trailing spaces. Foreign-key checks and referential actions
+Text primary keys enforce their declared collation. `NOCASE` ignores ASCII
+case and `RTRIM` ignores trailing spaces. Foreign-key checks and referential actions
 use the referenced parent columns' collations. Column index keys inherit their
 column's collation unless explicitly overridden, including by `COLLATE BINARY`.
 
@@ -31,15 +110,15 @@ a table's indexes, and `REINDEX INDEX name` rebuilds one index. `REINDEX name`
 resolves a table name before an index name. Rebuilds are atomic and can run inside
 an explicit transaction.
 
-INTERVAL keys compare by length, as `=` does: '1 month', '30 days' and '720 hours'
-are one primary, unique, foreign or index key; stored interval fields remain
+`INTERVAL` keys compare by length. `'1 month'`, `'30 days'` and `'720 hours'`
+represent the same primary, unique, foreign or index key. Stored fields remain
 unchanged. `COLLATE` on an INTERVAL column or index key is an error. Interval
 columns stored by earlier versions keep exact-field keys until `REINDEX` or
-`REINDEX TABLE` converts them; a conversion that meets two keys of one length fails
+`REINDEX TABLE` converts them. A conversion that meets two keys of one length fails
 and changes nothing. `REINDEX INDEX` rebuilds one index without converting it.
 
 Foreign keys require a primary key or a compatible full unique B-tree index on
-the referenced columns; partial and expression indexes do not qualify. An index
+the referenced columns. Partial and expression indexes do not qualify. An index
 needed to enforce a constraint cannot be dropped without a suitable replacement.
 
 When an older schema lacks required constraint-index definitions, `Connection::open`
@@ -49,6 +128,7 @@ A declared index whose storage is missing returns an error.
 
 ## Storage and metadata limits
 
+Large text, binary and JSON values can span overflow pages.
 Stored rows support at most **32,767 physical non-primary-key slots**, including
 preserved `DROP COLUMN` holes and the NULL slots of `VIRTUAL` generated columns.
 Trigger transition tables also encode the base table's primary-key columns in
@@ -57,7 +137,7 @@ schema metadata supports up to 65,535 logical columns.
 
 `DEFAULT` and `CHECK` expressions must serialize to at most **65,535 UTF-8 bytes**,
 including SQL quotes and escaping. Metadata lengths and counts are checked before
-catalog persistence; the metadata types also expose fallible `try_serialize()`
+catalog persistence. Metadata types also expose fallible `try_serialize()`
 methods. Loading truncated required metadata returns an error.
 
 `encoding::RawColumn::to_value`, `cmp_value`, and `eq_value` return
@@ -78,8 +158,6 @@ expressions cannot store it.
 `parser::CreateIndexStmt.collations` is `Vec<Option<Collation>>`. Use `None` to
 inherit a column's collation and `Some(...)` for an explicit override when
 constructing an AST.
-
-This crate is part of the Citadel workspace. Depend on the main [`citadeldb`](https://crates.io/crates/citadeldb) crate instead.
 
 ## License
 

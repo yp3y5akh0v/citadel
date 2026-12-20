@@ -1,8 +1,14 @@
 # citadeldb-sync
 
-Replication and sync layer for the [Citadel](https://github.com/yp3y5akh0v/citadel) encrypted embedded database engine. Implements Merkle tree diffing, CRDT metadata, HLC timestamps, and Noise-encrypted P2P transport.
+Peer synchronization for [`citadeldb`](https://crates.io/crates/citadeldb).
 
-This crate is part of the Citadel workspace. Depend on the main [`citadeldb`](https://crates.io/crates/citadeldb) crate instead.
+| Component | Role |
+| --- | --- |
+| `merkle_diff` | Compare tree digests and identify changed entries |
+| `CrdtMeta`, `HlcTimestamp` | Track version and hybrid logical clock metadata |
+| `SyncPatch` | Represent changes for application to a tree or table |
+| `SyncSession` | Coordinate an exchange over a `SyncTransport` |
+| `NoiseTransport` | Protect the transport with Noise and a shared `SyncKey` |
 
 ## License
 

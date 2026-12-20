@@ -1,8 +1,18 @@
 # citadeldb-io
 
-I/O layer for the [Citadel](https://github.com/yp3y5akh0v/citadel) encrypted embedded database engine. Provides the `PageIO` trait, synchronous file I/O, file locking, and optional io_uring support on Linux.
+Page I/O, file locking and storage backends for [`citadeldb`](https://crates.io/crates/citadeldb).
 
-This crate is part of the Citadel workspace. Depend on the main [`citadeldb`](https://crates.io/crates/citadeldb) crate instead.
+## Page access
+
+`traits::PageIO` takes byte offsets. `read_page` and `write_page` operate on
+8,208-byte pages. Use `read_at` and `write_at` for arbitrary byte ranges and
+`fsync` to flush pending writes.
+
+| Backend | Use |
+| --- | --- |
+| `MemoryPageIO` | In-memory storage |
+| `MmapPageIO` | Memory-mapped files on native targets |
+| `UringPageIO` | Linux with the `io-uring` feature |
 
 ## License
 
