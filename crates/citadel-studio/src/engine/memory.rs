@@ -135,16 +135,25 @@ impl AtomView {
     }
 
     /// Verdict label including id binding when present.
+    /// Legacy records can authenticate the bytes without binding the atom identity.
+    pub fn scope(&self) -> &'static str {
+        if self.evidence() == crate::theme::Evidence::Verified && !self.aad_bound {
+            "content only, origin not bound"
+        } else {
+            self.evidence().scope()
+        }
+    }
+
     pub fn verdict_label(&self) -> String {
         match (self.verdict, self.aad_bound) {
-            (Some(AttestVerdict::Authentic), true) => "AUTHENTIC . aad_bound".to_owned(),
+            (Some(AttestVerdict::Authentic), true) => "Authentic · origin bound".to_owned(),
             _ => self.evidence().label().to_owned(),
         }
     }
 
     pub fn key_label(&self) -> String {
         match (self.key_slot, self.key_gen) {
-            (Some(slot), Some(gen)) => format!("{slot} . gen {gen}"),
+            (Some(slot), Some(gen)) => format!("{slot} · gen {gen}"),
             _ => "-".to_owned(),
         }
     }

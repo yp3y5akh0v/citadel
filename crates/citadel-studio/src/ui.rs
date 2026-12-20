@@ -368,14 +368,14 @@ pub fn tree_row(
     };
     if let Some(fill) = fill {
         painter.rect_filled(
-            rect.shrink2(Vec2::new(6.0, 0.0)),
+            rect.shrink2(Vec2::new(9.0, 1.0)),
             CornerRadius::same(radius::PILL),
             fill,
         );
     }
     Glyph::document(doc).paint(
         painter,
-        egui::pos2(rect.left() + 24.0, rect.center().y),
+        egui::pos2(rect.left() + 30.0, rect.center().y),
         17.0,
         if selected { p.accent } else { p.text3 },
     );
@@ -388,11 +388,11 @@ pub fn tree_row(
     };
     let meta_w = meta.map_or(0.0, |meta| {
         painter
-            .layout_no_wrap(meta.to_owned(), role::meta_mono(), p.text4)
+            .layout_no_wrap(meta.to_owned(), role::meta(), p.text4)
             .size()
             .x
     });
-    let label_room = (rect.width() - 42.0 - 14.0 - meta_w - 10.0).max(0.0);
+    let label_room = (rect.width() - 47.0 - 19.0 - meta_w - 10.0).max(0.0);
     let galley = w::elide_galley(
         painter,
         label,
@@ -406,16 +406,16 @@ pub fn tree_row(
     );
     let elided = galley.text() != label;
     painter.galley(
-        egui::pos2(rect.left() + 42.0, rect.center().y - galley.size().y * 0.5),
+        egui::pos2(rect.left() + 47.0, rect.center().y - galley.size().y * 0.5),
         galley,
         colour,
     );
     if let Some(meta) = meta {
         w::text_right(
             painter,
-            egui::pos2(rect.right() - 14.0, rect.center().y),
+            egui::pos2(rect.right() - 19.0, rect.center().y),
             meta,
-            role::meta_mono(),
+            role::meta(),
             p.text4,
         );
     }
@@ -1070,80 +1070,128 @@ fn eye_glyph(painter: &egui::Painter, c: egui::Pos2, ink: Color32, revealed: boo
     }
 }
 
-/// A segmented control; `salt` prevents ids colliding across instances.
-pub fn segmented(
+pub(crate) fn icon_button(
     ui: &mut Ui,
-    salt: &str,
-    origin: egui::Pos2,
+    r: Rect,
+    key: &str,
+    name: &str,
+    glyph: Glyph,
+    p: &Palette,
+) -> Response {
+    let id = Id::new(("btn", key));
+    let response = ui.interact(r, id, Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+    if response.hovered() {
+        ui.painter().rect_filled(r, 8., p.wash(16));
+    }
+    if response.has_focus() {
+        focus_ring(ui, r, p, 8);
+    }
+    glyph.paint(
+        ui.painter(),
+        r.center(),
+        18.,
+        if response.hovered() {
+            p.accent
+        } else {
+            p.text2
+        },
+    );
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(name)
+}
+
+/// A subdued, accessible copy target. Store the feedback deadline only.
+pub(crate) fn copy(
+    ui: &mut Ui,
+    r: Rect,
+    key: &str,
+    name: &str,
+    value: impl FnOnce() -> String,
+    p: &Palette,
+) {
+    let id = Id::new(("copy_until", key));
+    let now = ui.input(|i| i.time);
+    let until = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(-1.);
+    let done = until > now;
+    let icon = if done { Glyph::Check } else { Glyph::Copy };
+    if icon_button(ui, r, key, if done { "Copied" } else { name }, icon, p).clicked() {
+        ui.ctx().copy_text(value());
+        ui.data_mut(|d| d.insert_temp(id, now + 1.6));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(1610));
+    }
+}
+
+/// Single line of view choices. The marker belongs to the selected view.
+pub(crate) fn view_tabs(
+    ui: &mut Ui,
+    rect: Rect,
+    key: &str,
     items: &[&str],
-    active: usize,
+    selected: usize,
     p: &Palette,
 ) -> Option<usize> {
-    let widths = segmented_widths(ui.painter(), items, p);
-    let total: f32 = widths.iter().sum();
-    let track = Rect::from_min_size(
-        egui::pos2(origin.x, origin.y - 12.0),
-        Vec2::new(total + 4.0, 24.0),
-    );
-    ui.painter()
-        .rect_filled(track, CornerRadius::same(radius::CONTROL), p.wash(15));
-
+    let mut x = rect.left();
     let mut clicked = None;
-    let mut x = origin.x + 2.0;
-    for (i, (label, width)) in items.iter().zip(&widths).enumerate() {
-        let r = Rect::from_min_size(egui::pos2(x, origin.y - 10.0), Vec2::new(*width, 20.0));
-        let response = ui.interact(r, Id::new(("seg", salt, *label)), Sense::click());
-        let on = i == active;
-        if on {
+    let sizes: Vec<_> = items
+        .iter()
+        .map(|s| {
             ui.painter()
-                .rect_filled(r, CornerRadius::same(radius::PILL), p.wash(26));
-        } else if response.hovered() {
-            ui.painter()
-                .rect_filled(r, CornerRadius::same(radius::PILL), p.wash(12));
-        }
-        ui.painter().text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            *label,
-            role::meta(),
-            if on || response.hovered() {
-                p.text1
-            } else {
-                p.text3
-            },
-        );
-        // Click-sensing controls need a visible focus indicator.
-        if response.has_focus() {
-            focus_ring(ui, r, p, radius::PILL);
-        }
-        let name = (*label).to_owned();
+                .layout_no_wrap((*s).into(), role::chrome_strong(), p.text2)
+                .size()
+                .x
+                + 28.
+        })
+        .collect();
+    let scale = (rect.width() / sizes.iter().sum::<f32>()).clamp(0., 1.);
+    for (i, (&name, width)) in items.iter().zip(sizes).enumerate() {
+        let w = width * scale;
+        let cell = Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(w, rect.height()));
+        x += w;
+        let response = ui.interact(cell, Id::new(("seg", key, name)), Sense::click());
+        let on = i == selected;
         response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, &name)
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, name)
         });
+        let inner = cell.shrink2(egui::vec2(3., (rect.height() - 34.).max(4.) * 0.5));
+        if response.hovered() {
+            ui.painter().rect_filled(inner, 7., p.wash(14));
+        }
+        if on {
+            let marker = Rect::from_min_max(
+                egui::pos2(cell.left() + 9., rect.bottom() - 2.5),
+                egui::pos2(cell.right() - 9., rect.bottom()),
+            );
+            ui.painter().rect_filled(marker, 1., p.accent);
+        }
+        let ink = if on { p.accent } else { p.text2 };
+        let text = w::elide_galley(
+            ui.painter(),
+            name,
+            if on {
+                role::chrome_strong()
+            } else {
+                role::chrome()
+            },
+            (w - 6.).max(0.),
+            ink,
+        );
+        ui.painter()
+            .galley(cell.center() - text.size() / 2., text, ink);
+        if response.has_focus() {
+            focus_ring(ui, inner, p, 7);
+        }
         if response.clicked() {
             clicked = Some(i);
         }
-        x += width;
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(name);
     }
     clicked
-}
-
-/// Painted width of a segmented control, used by owners to avoid adjacent labels.
-pub fn segmented_width(painter: &egui::Painter, items: &[&str], p: &Palette) -> f32 {
-    segmented_widths(painter, items, p).iter().sum::<f32>() + 4.0
-}
-
-fn segmented_widths(painter: &egui::Painter, items: &[&str], p: &Palette) -> Vec<f32> {
-    items
-        .iter()
-        .map(|label| {
-            painter
-                .layout_no_wrap((*label).to_owned(), role::meta(), p.text3)
-                .size()
-                .x
-                + 20.0
-        })
-        .collect()
 }
 
 #[cfg(test)]

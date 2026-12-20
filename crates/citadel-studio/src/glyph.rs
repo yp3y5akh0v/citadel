@@ -24,6 +24,10 @@ pub(crate) enum Glyph {
     Vault,
     History,
     Atlas,
+    PanelLeft,
+    PanelRight,
+    Copy,
+    Check,
 }
 
 impl Glyph {
@@ -207,6 +211,27 @@ impl Glyph {
                 }
                 dot(12., 12., 3.);
             }
+            Self::PanelLeft | Self::PanelRight => {
+                border(2.5, 4., 21.5, 20.);
+                let x = if matches!(self, Self::PanelLeft) {
+                    9.
+                } else {
+                    15.
+                };
+                path(&[(x, 4.), (x, 20.)]);
+            }
+            Self::Copy => {
+                border(8., 8., 21., 21.);
+                path(&[
+                    (15., 5.),
+                    (15., 3.),
+                    (4., 3.),
+                    (3., 4.),
+                    (3., 15.),
+                    (5., 15.),
+                ]);
+            }
+            Self::Check => path(&[(4., 12.), (9., 17.), (20., 6.)]),
             Self::History => {
                 let arc = (0..=32).map(|i| {
                     let (s, c) = (-150.0 + i as f32 * 10.0).to_radians().sin_cos();

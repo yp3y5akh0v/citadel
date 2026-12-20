@@ -235,24 +235,24 @@ impl From<Option<citadel_mem::AttestVerdict>> for Evidence {
 /// ladder and the 3pt rail.
 pub mod metrics {
     pub const BAND_H: f32 = 46.0;
-    pub const TAB_H: f32 = 38.0;
-    pub const STATUS_H: f32 = 26.0;
+    pub const TAB_H: f32 = 44.0;
+    pub const STATUS_H: f32 = 30.0;
     pub const TOOLBAR_H: f32 = 32.0;
-    pub const SIDEBAR_W: f32 = 280.0;
-    pub const SIDEBAR_RAIL_W: f32 = 48.0;
-    pub const INSPECTOR_W: f32 = 420.0;
+    pub const SIDEBAR_W: f32 = 260.0;
+    pub const SIDEBAR_RAIL_W: f32 = 54.0;
+    pub const INSPECTOR_W: f32 = 364.0;
 
-    pub const ROW_COMPACT: f32 = 24.0;
-    pub const ROW_DEFAULT: f32 = 28.0;
-    pub const ROW_COMFORTABLE: f32 = 32.0;
-    pub const HEADER_H: f32 = 32.0;
-    pub const TREE_ROW_H: f32 = 30.0;
+    pub const ROW_COMPACT: f32 = 26.0;
+    pub const ROW_DEFAULT: f32 = 32.0;
+    pub const ROW_COMFORTABLE: f32 = 42.0;
+    pub const HEADER_H: f32 = 38.0;
+    pub const TREE_ROW_H: f32 = 37.0;
 
     /// rail + gap + row number + checkbox, sticky, never scrolls horizontally.
     pub const GUTTER_W: f32 = 40.0;
     pub const RAIL_W: f32 = 3.0;
 
-    pub const CELL_PAD_X: f32 = 8.0;
+    pub const CELL_PAD_X: f32 = 11.0;
     /// Inset from a pane edge to its content.
     pub const PANE_PAD: f32 = 12.0;
     /// Inset from a card edge to its content. Larger than a pane so a card reads as a

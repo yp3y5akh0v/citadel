@@ -189,7 +189,7 @@ pub fn chip(
     bg: Option<Color32>,
     max_w: f32,
 ) -> f32 {
-    let font = role::meta_mono();
+    let font = role::meta();
     let galley = elide_galley(painter, label, font, (max_w - 12.0).max(0.0), text);
     let w = galley.size().x + 12.0;
     let rect = Rect::from_min_size(Pos2::new(origin.x, origin.y - 9.0), Vec2::new(w, 18.0));
@@ -252,7 +252,7 @@ pub fn status_bar(ui: &mut egui::Ui, rect: Rect, p: &Palette, left: &[&str], rig
     let painter = ui.painter();
     fill(painter, rect, p.ground3);
     let y = rect.center().y;
-    let font = role::meta_mono();
+    let font = role::meta();
     let measure = |s: &str| {
         painter
             .layout_no_wrap(s.to_owned(), font.clone(), p.text3)
@@ -320,12 +320,12 @@ fn divider(painter: &Painter, at: Pos2, p: &Palette) {
 pub fn section_header(painter: &Painter, rect: Rect, label: &str, p: &Palette) {
     let mut job = egui::text::LayoutJob::default();
     job.append(
-        &label.to_uppercase(),
+        label,
         0.0,
         egui::TextFormat {
             font_id: role::section_label(),
             color: p.text3,
-            extra_letter_spacing: 0.6,
+            extra_letter_spacing: 0.0,
             ..Default::default()
         },
     );

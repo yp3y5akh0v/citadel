@@ -1809,6 +1809,16 @@ fn verify_covers_the_window_and_no_more() {
     d.apply(Action::VerifyPage);
     d.until("the verdicts to arrive", |s| s.page_checked.scope > 0);
 
+    // Status text must not resize its own verification window or oscillate.
+    for _ in 0..8 {
+        d.harness.step();
+        assert_eq!(
+            d.state().visible_rows,
+            visible,
+            "the result changed the visible page"
+        );
+        assert!(d.state().page_check_belongs_to_visible_window());
+    }
     let s = d.state();
     assert_eq!(
         s.page_checked.scope as usize, visible,
@@ -2589,6 +2599,9 @@ fn controls_are_named_in_the_accessibility_tree() {
             "obsolete duplicate action {duplicate:?} is still exposed"
         );
     }
+    let key = egui::Id::new(("disclosure", "evidence-key"));
+    assert!(d.harness.query_by_label_contains("[+] Authentic").is_none());
+    d.click_id(key);
     for evidence in [
         "[+] Authentic",
         "[ ] Not checked",
@@ -2749,7 +2762,7 @@ fn grid_rows_read_as_whole_sentences() {
         "row name lost its position: {name:?}"
     );
     assert!(
-        name.contains("content,"),
+        name.contains("Content,"),
         "row name lost its column headers: {name:?}"
     );
     // The sentence ends with a lower-case rendering of the engine's actual verdict.
@@ -4693,4 +4706,22 @@ fn a_refused_create_keeps_the_location_and_profile_but_no_secrets() {
     assert!(form.passphrase.is_empty() && form.confirm.is_empty());
     d.apply(Action::SetCreatePath(temp.path().join("different.cdl")));
     assert!(d.state().opening_error().is_none());
+}
+
+#[test]
+fn memory_text_and_evidence_are_usable_without_losing_selection() {
+    let mut d = workspace(|s| s.selected_row = 1);
+    let text = d.state().visible_atoms().unwrap()[1].text.clone();
+    let id = |name: &str| egui::Id::new(("btn", name));
+    assert_eq!(d.click_for_copy(id("copy-memory")), text);
+    d.click_id(egui::Id::new(("disclosure", "evidence-key")));
+    d.shot("63-evidence");
+    d.click_id(id("toggle-explorer"));
+    d.click_id(id("toggle-inspector"));
+    assert!(d.harness.ctx.read_response(id("copy-memory")).is_none());
+    d.shot("64-wide-memory");
+    d.click_id(id("toggle-inspector"));
+    d.click_id(id("toggle-explorer"));
+    assert_eq!(d.state().selected_row, 1);
+    assert_eq!(d.click_for_copy(id("copy-memory")), text);
 }

@@ -149,7 +149,7 @@ pub fn field_list(
         .iter()
         .map(|f| {
             painter
-                .layout_no_wrap(f.label.to_uppercase(), role::meta(), p.text3)
+                .layout_no_wrap(f.label.to_owned(), role::meta(), p.text3)
                 .size()
                 .x
                 + GAP
@@ -162,7 +162,7 @@ pub fn field_list(
             Some(c) => c,
             None => p.text1,
         };
-        let label = painter.layout_no_wrap(field.label.to_uppercase(), role::meta(), p.text3);
+        let label = painter.layout_no_wrap(field.label.to_owned(), role::meta(), p.text3);
         let value = w::elide_galley(
             painter,
             field.value,
@@ -194,7 +194,7 @@ pub fn card(painter: &Painter, rect: Rect, title: &str, p: &Palette) {
     w::text_left(
         painter,
         Pos2::new(rect.left() + 16.0, rect.top() + 18.0),
-        &title.to_uppercase(),
+        title,
         role::section_label(),
         p.text3,
     );
@@ -202,7 +202,7 @@ pub fn card(painter: &Painter, rect: Rect, title: &str, p: &Palette) {
 
 /// Paint a toolbar strip. The caller already owns the rect, so nothing is returned.
 pub fn paint_toolbar(painter: &Painter, rect: Rect, p: &Palette) {
-    w::fill(painter, rect, p.ground3);
+    w::fill(painter, rect, p.ground1);
     w::hairline_bottom(painter, rect, p.hairline);
 }
 

@@ -79,6 +79,7 @@ pub struct Cell {
     pub colour: Option<Color32>,
     /// Downsampled vector components in -1..=1 for the magnitude strip.
     pub strip: Option<Vec<f32>>,
+    prose: bool,
 }
 
 impl Cell {
@@ -87,6 +88,7 @@ impl Cell {
             text: s.into(),
             colour: None,
             strip: None,
+            prose: false,
         }
     }
     pub fn tinted(s: impl Into<String>, c: Color32) -> Self {
@@ -94,13 +96,24 @@ impl Cell {
             text: s.into(),
             colour: Some(c),
             strip: None,
+            prose: false,
         }
     }
+    pub fn prose(text: &str, colour: Option<Color32>) -> Self {
+        Self {
+            text: text.to_owned(),
+            colour,
+            strip: None,
+            prose: true,
+        }
+    }
+
     pub fn vector(s: impl Into<String>, strip: Vec<f32>) -> Self {
         Self {
             text: s.into(),
             colour: None,
             strip: Some(strip),
+            prose: false,
         }
     }
 }
@@ -255,11 +268,11 @@ fn paint(painter: &Painter, rect: Rect, columns: &[Column], rows: &[Row], view: 
     }
 
     let (header, _) = split(rect);
-    widgets::fill(painter, header, p.ground3);
+    widgets::fill(painter, header, p.ground2);
     widgets::hairline_bottom(painter, header, p.hairline);
     for &(i, bound) in &bounds {
         let col = &columns[i];
-        let cell = Cell::new(col.label.to_uppercase());
+        let cell = Cell::new(col.label.clone());
         draw_cell(
             &cells,
             bound,
@@ -316,7 +329,15 @@ fn paint(painter: &Painter, rect: Rect, columns: &[Column], rows: &[Row], view: 
                 cell,
                 &Ink {
                     align: col.align,
-                    font: density.cell_font(),
+                    font: if cell.prose {
+                        if density == Density::Compact {
+                            role::chrome()
+                        } else {
+                            role::body()
+                        }
+                    } else {
+                        density.cell_font()
+                    },
                     colour: cell.colour.unwrap_or(p.text1),
                     palette: p,
                 },

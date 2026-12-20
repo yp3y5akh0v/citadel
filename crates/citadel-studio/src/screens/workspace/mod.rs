@@ -1,11 +1,13 @@
 //! Shared workspace chrome around the focused document.
 
+mod details;
 mod objects;
 mod region;
 mod table;
 
+use details::atom_inspector;
 use objects::{collapsed_objects, objects};
-use region::{atom_inspector, forget_confirmation, region_pane};
+use region::{forget_confirmation, region_pane};
 use table::table_pane;
 
 use super::*;
@@ -16,9 +18,9 @@ use crate::widgets as w;
 use egui::{Pos2, Rect, Ui, Vec2};
 
 /// Minimum useful width of the data pane.
-const CENTRE_MIN: f32 = 620.0;
-/// Minimum body height that can show the complete atom inspector without clipping.
-const INSPECTOR_MIN_H: f32 = 590.0;
+const CENTRE_MIN: f32 = 550.0;
+/// Keep the full-width data view in a short window.
+const INSPECTOR_MIN_H: f32 = 490.0;
 
 /// How much horizontal room the side panes get at this window width.
 struct Panes {
@@ -68,13 +70,86 @@ pub fn workspace(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) 
     w::fill(ui.painter(), full, p.ground1);
 
     band(ui, s.band, state, out);
-    tabs(ui, s.tabs, state, out);
 
     let wants_inspector = matches!(
         state.active_doc(),
         Some(Doc::Region(_)) | Some(Doc::Vector(_))
     );
-    let lanes = panes(s.body.size(), wants_inspector);
+    let rail_id = egui::Id::new("narrow-objects");
+    let details_id = egui::Id::new("hide-inspector");
+    let mut lanes = panes(s.body.size(), wants_inspector);
+    let can_inspect = lanes.inspector > 0.;
+    if ui.data(|d| d.get_temp::<bool>(details_id).unwrap_or(false)) {
+        lanes = panes(s.body.size(), false);
+    }
+    if ui.data(|d| d.get_temp::<bool>(rail_id).unwrap_or(false)) {
+        lanes.sidebar = metrics::SIDEBAR_RAIL_W;
+    }
+    let rail = lanes.sidebar == metrics::SIDEBAR_RAIL_W;
+    let nav = Rect::from_min_size(s.tabs.min, Vec2::new(lanes.sidebar, s.tabs.height()));
+    w::fill(ui.painter(), nav, p.ground2);
+    w::hairline_right(ui.painter(), nav, p.hairline);
+    let title = if rail {
+        "Expand explorer"
+    } else {
+        "Collapse explorer"
+    };
+    if !rail {
+        w::text_left(
+            ui.painter(),
+            nav.left_center() + egui::vec2(20., 0.),
+            "Explorer",
+            role::display(17.),
+            p.text1,
+        );
+    }
+    let toggle = Rect::from_center_size(
+        Pos2::new(nav.right() - metrics::SIDEBAR_RAIL_W / 2., nav.center().y),
+        Vec2::splat(32.),
+    );
+    if ui::icon_button(
+        ui,
+        toggle,
+        "toggle-explorer",
+        title,
+        crate::glyph::Glyph::PanelLeft,
+        p,
+    )
+    .clicked()
+    {
+        if rail && panes(s.body.size(), lanes.inspector > 0.).sidebar == metrics::SIDEBAR_RAIL_W {
+            ui.data_mut(|d| d.insert_temp(details_id, true));
+        }
+        ui.data_mut(|d| d.insert_temp(rail_id, !rail));
+    }
+    let mut docs = Rect::from_min_max(nav.right_top(), s.tabs.right_bottom());
+    if can_inspect {
+        let toggle = Rect::from_min_size(
+            docs.right_top() - egui::vec2(48., 0.),
+            egui::vec2(48., docs.height()),
+        );
+        w::fill(ui.painter(), toggle, p.ground3);
+        w::hairline_bottom(ui.painter(), toggle, p.hairline);
+        let hidden = lanes.inspector == 0.;
+        if ui::icon_button(
+            ui,
+            Rect::from_center_size(toggle.center(), Vec2::splat(32.)),
+            "toggle-inspector",
+            if hidden {
+                "Show details"
+            } else {
+                "Hide details"
+            },
+            crate::glyph::Glyph::PanelRight,
+            p,
+        )
+        .clicked()
+        {
+            ui.data_mut(|d| d.insert_temp(details_id, !hidden));
+        }
+        docs.max.x = toggle.left();
+    }
+    tabs(ui, docs, state, out);
 
     let side = Rect::from_min_size(s.body.left_top(), Vec2::new(lanes.sidebar, s.body.height()));
     if lanes.sidebar > metrics::SIDEBAR_RAIL_W {
@@ -202,11 +277,10 @@ fn status(ui: &mut Ui, rect: Rect, state: &State) {
             .map_or_else(String::new, |o| o.path.display().to_string())
     };
     let cipher = crate::model::cipher_label(&vault.facts.key_file);
-    // Use the shared build label.
-    let left = [path.as_str(), super::BUILD_LABEL, cipher.as_str()];
+    let left = [path.as_str(), cipher.as_str()];
     // Evidence counts cover only data read by this session.
     let vault_line = format!(
-        "{} of {} read authentic",
+        "{} of {} loaded atoms verified",
         w::thousands(c.verified as u64),
         w::thousands(c.total() as u64)
     );
@@ -223,14 +297,32 @@ fn status(ui: &mut Ui, rect: Rect, state: &State) {
             w::SEP,
             w::thousands(a.count_shortfall())
         ),
-        Some(a) => format!("audit {} entries", w::thousands(a.entries)),
-        None => "no audit log".to_owned(),
+        _ => String::new(),
     };
-    let page = state.page_check_label();
-    let mut right = Vec::with_capacity(3);
-    if matches!(state.active_doc(), Some(Doc::Region(_))) {
-        right.push(page.as_str());
+    let mut right: Vec<&str> = Vec::new();
+    let mut feedback = None;
+    if let Some(Doc::Region(name)) = state.active_doc() {
+        if state.maintenance_region.as_ref() == Some(name) {
+            feedback = match state.maintenance {
+                state::Maintenance::Verifying => Some("Authenticating visible rows…".to_owned()),
+                state::Maintenance::Forgetting => Some("Forgetting the selected atom…".to_owned()),
+                state::Maintenance::Idle => None,
+            };
+        }
+        if feedback.is_none()
+            && state.page_checked.scope > 0
+            && state.page_check_belongs_to_visible_window()
+        {
+            feedback = Some(state.page_check_label());
+        }
     }
-    right.extend([vault_line.as_str(), audit.as_str()]);
+    if let Some(info) = &feedback {
+        right.push(info);
+    } else if c.total() > 0 {
+        right.push(vault_line.as_str());
+    }
+    if !audit.is_empty() {
+        right.push(&audit);
+    }
     w::status_bar(ui, rect, p, &left, &right);
 }

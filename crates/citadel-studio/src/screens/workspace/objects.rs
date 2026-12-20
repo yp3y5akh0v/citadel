@@ -1,12 +1,13 @@
 //! Expanded and compact views of objects in the open vault.
 
 use crate::fonts::role;
+use crate::glyph::Glyph;
 use crate::model::Vault;
 use crate::state::{Action, Doc, State};
 use crate::theme::{metrics, radius};
 use crate::ui;
 use crate::widgets as w;
-use egui::{Align2, Pos2, Rect, Ui, Vec2};
+use egui::{Pos2, Rect, Ui, Vec2};
 
 /// One object in the sidebar, and the document opening it produces.
 pub(super) struct Entry {
@@ -18,8 +19,7 @@ pub(super) struct Entry {
 
 pub(super) struct Group {
     pub header: &'static str,
-    /// Compact-rail prefix. The ordinal disambiguates siblings with the same initial.
-    pub mark: &'static str,
+    pub initially_open: bool,
     pub entries: Vec<Entry>,
 }
 
@@ -28,7 +28,7 @@ pub(super) fn groups(vault: &Vault) -> Vec<Group> {
     vec![
         Group {
             header: "Memory regions",
-            mark: "R",
+            initially_open: true,
             entries: vault
                 .regions
                 .iter()
@@ -50,12 +50,12 @@ pub(super) fn groups(vault: &Vault) -> Vec<Group> {
         },
         Group {
             header: "Tables",
-            mark: "T",
+            initially_open: true,
             entries: tables(vault, false),
         },
         Group {
             header: "Vector columns",
-            mark: "V",
+            initially_open: true,
             entries: vault
                 .vectors
                 .iter()
@@ -69,12 +69,12 @@ pub(super) fn groups(vault: &Vault) -> Vec<Group> {
         // Keep memory-owned storage separate from user tables.
         Group {
             header: "Memory storage",
-            mark: "M",
+            initially_open: false,
             entries: tables(vault, true),
         },
         Group {
             header: "Vault",
-            mark: "",
+            initially_open: true,
             entries: vec![
                 Entry {
                     label: "Security".into(),
@@ -123,7 +123,7 @@ pub(super) fn objects(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Acti
         .auto_shrink([false; 2])
         .show(&mut child, |ui| {
             let top = ui.min_rect().top();
-            let mut y = top + 6.0;
+            let mut y = top;
             // Omit empty groups and their headers.
             for group in groups(state.vault())
                 .iter()
@@ -134,7 +134,7 @@ pub(super) fn objects(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Acti
                 }
                 let head = Rect::from_min_size(
                     Pos2::new(rect.left() + 8.0, y),
-                    Vec2::new(rect.width() - 16.0, 30.0),
+                    Vec2::new(rect.width() - 16.0, 34.0),
                 );
                 y += head.height();
                 if !group_heading(ui, head, group, state) {
@@ -178,7 +178,7 @@ fn group_heading(ui: &mut Ui, rect: Rect, group: &Group, state: &State) -> bool 
     let id = egui::Id::new(("object_group", state.vault_revision, group.header));
     let mut expanded = ui
         .data(|d| d.get_temp::<bool>(id))
-        .unwrap_or(group.mark != "M");
+        .unwrap_or(group.initially_open);
     let response = ui.interact(rect, id, egui::Sense::click());
     if response.clicked() {
         expanded = !expanded;
@@ -211,7 +211,7 @@ fn group_heading(ui: &mut Ui, rect: Rect, group: &Group, state: &State) -> bool 
     w::text_left(
         ui.painter(),
         Pos2::new(rect.left() + 25.0, rect.center().y),
-        &group.header.to_uppercase(),
+        group.header,
         role::section_label(),
         p.text3,
     );
@@ -220,7 +220,7 @@ fn group_heading(ui: &mut Ui, rect: Rect, group: &Group, state: &State) -> bool 
             ui.painter(),
             Pos2::new(rect.right() - 8.0, rect.center().y),
             &group.entries.len().to_string(),
-            role::meta_mono(),
+            role::meta(),
             p.text3,
         );
     }
@@ -228,8 +228,8 @@ fn group_heading(ui: &mut Ui, rect: Rect, group: &Group, state: &State) -> bool 
 }
 
 /// Chip side, and the pitch between chips.
-const CHIP: f32 = 26.0;
-const PITCH: f32 = 32.0;
+const CHIP: f32 = 36.0;
+const PITCH: f32 = 40.0;
 
 /// Compact rail with one semantically marked chip per object.
 pub(super) fn collapsed_objects(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
@@ -257,7 +257,11 @@ pub(super) fn collapsed_objects(ui: &mut Ui, rect: Rect, state: &State, out: &mu
                     );
                     y += 9.0;
                 }
-                for (ordinal, entry) in group.entries.iter().enumerate() {
+                if !group.initially_open && !group.entries.iter().any(|entry| is_open(entry, state))
+                {
+                    continue;
+                }
+                for entry in &group.entries {
                     chip(
                         ui,
                         Rect::from_min_size(
@@ -265,7 +269,6 @@ pub(super) fn collapsed_objects(ui: &mut Ui, rect: Rect, state: &State, out: &mu
                             Vec2::splat(CHIP),
                         ),
                         entry,
-                        compact_mark(group, entry, ordinal),
                         state,
                         out,
                     );
@@ -276,15 +279,7 @@ pub(super) fn collapsed_objects(ui: &mut Ui, rect: Rect, state: &State, out: &mu
         });
 }
 
-fn compact_mark(group: &Group, entry: &Entry, ordinal: usize) -> String {
-    match &entry.doc {
-        Doc::Security => "S".to_owned(),
-        Doc::Query => "Q".to_owned(),
-        _ => format!("{}{ordinal}", group.mark, ordinal = ordinal + 1),
-    }
-}
-
-fn chip(ui: &mut Ui, r: Rect, entry: &Entry, mark: String, state: &State, out: &mut Vec<Action>) {
+fn chip(ui: &mut Ui, r: Rect, entry: &Entry, state: &State, out: &mut Vec<Action>) {
     let p = &state.palette;
     let on = is_open(entry, state);
     let response = ui.interact(r, egui::Id::new(("rail", &entry.doc)), egui::Sense::click());
@@ -295,18 +290,11 @@ fn chip(ui: &mut Ui, r: Rect, entry: &Entry, mark: String, state: &State, out: &
             if on { p.wash(26) } else { p.wash(15) },
         );
     }
-    ui.painter().rect_stroke(
-        r,
-        egui::CornerRadius::same(radius::CONTROL),
-        egui::Stroke::new(1.0, if on { p.accent } else { p.hairline_strong }),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().text(
+    Glyph::document(&entry.doc).paint(
+        ui.painter(),
         r.center(),
-        Align2::CENTER_CENTER,
-        mark,
-        role::meta_mono(),
-        if on { p.text1 } else { p.text2 },
+        20.,
+        if on { p.accent } else { p.text2 },
     );
     if response.has_focus() {
         ui::focus_ring(ui, r, p, radius::CONTROL);
