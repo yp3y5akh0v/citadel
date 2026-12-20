@@ -4078,12 +4078,10 @@ fn a_long_statement_scrolls_inside_the_editor() {
     assert_eq!(d.state().query, long, "the editor rewrote the statement");
 }
 
-/// What the canvas costs per frame, measured.
-///
-/// The bound is loose: it catches a catastrophic regression. A wall-clock assertion tight
-/// enough to be interesting fails on a busy machine. Run with `--nocapture` for figures.
+/// Harness::step measures UI preparation only. It never submits a frame.
+/// Keep the limit loose enough to catch severe regressions on busy CI machines.
 #[test]
-fn the_canvas_frame_cost_is_bounded() {
+fn vector_ui_update_cost_is_bounded() {
     let mut d = workspace(|s| {
         citadel_studio::state::apply(
             s,
@@ -4101,26 +4099,20 @@ fn the_canvas_frame_cost_is_bounded() {
     });
     let points = d.state().vault().vectors[0].points.len();
 
-    // Warm the caches so the figure is steady-state, not first-frame.
+    // Exclude initial layout from the steady-state measurement.
     for _ in 0..10 {
         d.harness.step();
     }
     let start = std::time::Instant::now();
-    const FRAMES: u32 = 120;
-    for _ in 0..FRAMES {
+    const UPDATES: u32 = 120;
+    for _ in 0..UPDATES {
         d.harness.step();
     }
-    let per_frame = start.elapsed() / FRAMES;
-
-    println!(
-        "vector canvas: {points} points, {:.2} ms/frame ({:.0} fps equivalent)",
-        per_frame.as_secs_f64() * 1000.0,
-        1.0 / per_frame.as_secs_f64()
-    );
+    let update = start.elapsed() / UPDATES;
+    println!("vector canvas: {points} points, {update:?} per UI update (excludes rendering)");
     assert!(
-        per_frame < std::time::Duration::from_millis(100),
-        "a {points}-point canvas took {per_frame:?} per frame, which is a regression \
-         rather than a slow machine"
+        update < std::time::Duration::from_millis(100),
+        "a {points}-point canvas took {update:?} per UI update"
     );
 }
 
@@ -4142,8 +4134,46 @@ fn twenty_thousand_points_render_at_hidpi() {
         );
     });
 
-    let image = d.harness.render().expect("high-DPI cloud render failed");
-    assert_eq!(image.dimensions(), (3_200, 2_000));
+    // Compare the actual framebuffer away from any toolbar, text or cursor.
+    // Offscreen readback includes a device wait, so it cannot predict display FPS.
+    let plot = d.rect_of(egui::Id::new("vector_canvas")).shrink(10.);
+    let render = |d: &mut Driver, label: &str| {
+        d.harness.step();
+        let start = std::time::Instant::now();
+        let image = d.harness.render().expect("high-DPI cloud render failed");
+        println!(
+            "20,000 vectors, 3200x2000, {label} render and readback: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(image.dimensions(), (3_200, 2_000));
+        let px = |v: f32| (v * DEMO_PPP).round() as u32;
+        image::imageops::crop_imm(
+            &image,
+            px(plot.left()),
+            px(plot.top()),
+            px(plot.width()),
+            px(plot.height()),
+        )
+        .to_image()
+    };
+
+    let points = render(&mut d, "points");
+    assert!(
+        points == render(&mut d, "unchanged points"),
+        "static coverage drifted"
+    );
+    d.apply(Action::SetVectorDensity(true));
+    let density = render(&mut d, "density");
+    assert!(density != points, "density reused point coverage");
+    assert!(
+        density == render(&mut d, "unchanged density"),
+        "density counts accumulated"
+    );
+    d.apply(Action::SetVectorDensity(false));
+    assert!(
+        points == render(&mut d, "restored points"),
+        "density leaked into points"
+    );
 }
 
 /// The canvas is explorable: the wheel zooms, a drag pans, a click picks the nearest
