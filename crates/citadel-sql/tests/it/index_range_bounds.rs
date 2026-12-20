@@ -249,6 +249,69 @@ fn item_plan(conn: &Connection<'_>, condition: &str) -> String {
 }
 
 #[test]
+fn a_projection_from_a_base_row_preserves_the_range_and_the_rest_of_the_filter() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "CREATE TABLE parts (id INTEGER PRIMARY KEY, grp INTEGER, rank INTEGER, label TEXT)",
+    )
+    .unwrap();
+    conn.execute("CREATE INDEX by_rank ON parts (grp, rank)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO parts VALUES (1, 1, 4, 'd'), (2, 2, 3, 'c'), (3, 1, 3, 'C'), (4, 1, NULL, 'N')",
+    ).unwrap();
+    // Rows stored before the column was added get its default at decode time.
+    conn.execute("ALTER TABLE parts ADD COLUMN price INTEGER DEFAULT 7")
+        .unwrap();
+    conn.execute("INSERT INTO parts VALUES (5, 1, 2, 'B', 9)")
+        .unwrap();
+    for (rest, labels) in [
+        ("", vec!["B", "C", "d"]),
+        (" AND label <> 'C'", vec!["B", "d"]),
+        (" AND price = 7", vec!["C", "d"]),
+        (" AND rank = 2", vec!["B"]),
+    ] {
+        let sql = format!(
+            "SELECT price, label, price, rank + 1 FROM parts \
+             WHERE grp = 1 AND rank BETWEEN $1 AND $1 + 2{rest}"
+        );
+        let bound = [Value::Integer(2)];
+        let page = conn.prepare(&sql).unwrap().query_collect(&bound).unwrap();
+        let expected: Vec<_> = labels
+            .into_iter()
+            .map(|label| {
+                let (price, rank) = match label {
+                    "B" => (9, 2),
+                    "C" => (7, 3),
+                    _ => (7, 4),
+                };
+                vec![
+                    Value::Integer(price),
+                    Value::Text(label.into()),
+                    Value::Integer(price),
+                    Value::Integer(rank + 1),
+                ]
+            })
+            .collect();
+        assert_eq!(page.rows, expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_base_row_from_a_real_range_still_has_to_pass_a_strict_bound() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    readings(
+        &conn,
+        "CREATE INDEX readings_level ON readings (level)",
+        &[Some(-f64::NAN), Some(0.0), Some(f64::NAN)],
+    );
+    assert_eq!(ids(&conn, "level < 1.0"), [1]);
+    assert_eq!(ids(&conn, "level > -1.0"), [1]);
+}
+
+#[test]
 fn a_between_plans_and_reads_as_its_two_comparisons() {
     let db = database();
     let conn = Connection::open(&db).unwrap();

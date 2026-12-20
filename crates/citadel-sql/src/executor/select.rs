@@ -5161,6 +5161,16 @@ impl SimpleScanPlan {
                 rows: out,
             });
         }
+        // The filter can be exact even when the output needs the base row.
+        // Project that row directly, just as for an exact primary-key range.
+        // Keep the comparison on REAL ranges: a NaN at either end of the
+        // physical order can still fail the predicate.
+        if where_for_scan.is_none()
+            && matches!(&plan, ScanPlan::IndexScan { range_conds, .. }
+                if !range_conds.iter().any(|(_, v)| matches!(v, Value::Real(_))))
+        {
+            return self.covered_rows(rtx, &plan, cancel);
+        }
         let decoder = self
             .decode_plan
             .as_ref()
@@ -5193,8 +5203,8 @@ impl SimpleScanPlan {
         })
     }
 
-    /// The rows of a key plan that holds the whole condition: each passes it and is
-    /// decoded straight into its output row.
+    /// Decode the rows of a plan that holds the whole condition straight into
+    /// their output rows.
     fn covered_rows(
         &self,
         rtx: &mut ReadView<'_, '_>,
