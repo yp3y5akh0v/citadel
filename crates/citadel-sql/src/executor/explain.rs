@@ -6,7 +6,7 @@ use crate::types::*;
 
 use super::dml::stmt_has_subquery;
 use super::helpers::*;
-use super::scan::{page_is_covered, predicate_scan};
+use super::scan::{page_is_covered, predicate_scan, IndexEntries};
 use super::select::{select_would_cover, Strategy};
 use super::window::has_any_window_function;
 
@@ -538,6 +538,9 @@ fn reads_index_alone(
         return false;
     }
     let limit = match strategy {
+        Strategy::StreamAgg(agg) if agg.counts_rows() => {
+            return IndexEntries::for_count(table, plan, stmt.where_clause.as_ref()).is_some();
+        }
         Strategy::Scan { limit, .. } => limit.as_ref(),
         _ => None,
     };

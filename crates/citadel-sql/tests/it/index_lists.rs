@@ -151,3 +151,43 @@ fn index_list_reads_do_not_charge_for_values_between_the_probes() {
         .rows;
     assert_eq!(integers(&rows), vec![1, 3]);
 }
+
+#[test]
+fn counting_a_list_uses_only_the_index_when_it_covers_every_conjunct() {
+    let db = fixture();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("ALTER TABLE items ADD COLUMN body BLOB")
+        .unwrap();
+    conn.execute_params(
+        "UPDATE items SET body = $1 WHERE id = 7",
+        &[Value::Blob(vec![1; 16_384])],
+    )
+    .unwrap();
+    for (clause, expected, covered) in [
+        ("code IN (99, 3, NULL, 3)", 4, true),
+        ("tenant = 1 AND code IN (99, 3, NULL, 3)", 2, true),
+        ("code IN (3, 99) AND n > 650", 2, false),
+        ("code IN (3, 99) AND code IN (3, 4)", 2, false),
+        ("code IN (3, 99) AND code < 99", 2, false),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM items WHERE {clause}");
+        for begin in [None, Some("BEGIN READ ONLY"), Some("BEGIN")] {
+            if let Some(begin) = begin {
+                conn.execute(begin).unwrap();
+            }
+            let rows = if covered {
+                conn.query_params_bounded(&sql, &[], &ReadBudget::new(256, 2048))
+            } else {
+                conn.query(&sql)
+            }
+            .unwrap_or_else(|e| panic!("{sql} {begin:?}: {e}"));
+            assert_eq!(integers(&rows.rows), vec![expected], "{sql}");
+            if begin.is_some() {
+                conn.execute("ROLLBACK").unwrap();
+            }
+        }
+        let plan = conn.query(&format!("EXPLAIN {sql}")).unwrap();
+        let text = format!("{:?}", plan.rows);
+        assert_eq!(text.contains("COVERING"), covered, "{sql} {text}");
+    }
+}

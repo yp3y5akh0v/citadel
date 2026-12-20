@@ -2795,11 +2795,7 @@ impl StreamAggPlan {
         let scan_plan = plan_select(table_schema, where_clause);
         // A key plan that holds the whole condition names only rows that pass it.
         let condition = where_clause.as_ref().filter(|_| !scan_plan.covers_where());
-        let counts_rows = self
-            .ops
-            .iter()
-            .all(|(op, _)| matches!(op, StreamAgg::CountStar));
-        if counts_rows {
+        if self.counts_rows() {
             let count = self.count_passing(txn, table_schema, &scan_plan, condition, cancel)?;
             return Ok(self
                 .ops
@@ -2821,6 +2817,12 @@ impl StreamAggPlan {
         Ok(states)
     }
 
+    pub(super) fn counts_rows(&self) -> bool {
+        self.ops
+            .iter()
+            .all(|(op, _)| matches!(op, StreamAgg::CountStar))
+    }
+
     /// How many of the rows `scan_plan` names pass `condition`. An index that holds the
     /// whole condition answers from its entries.
     fn count_passing(
@@ -2831,12 +2833,8 @@ impl StreamAggPlan {
         condition: Option<&Expr>,
         cancel: Option<&CancelToken>,
     ) -> Result<i64> {
-        let index_holds_condition = condition
-            .is_some_and(|condition| index_scan_full_cover(table_schema, condition, scan_plan));
-        if index_holds_condition {
-            if let Some(count) = covered_index_count(txn, table_schema, scan_plan)? {
-                return Ok(count);
-            }
+        if let Some(entries) = IndexEntries::for_count(table_schema, scan_plan, condition) {
+            return entries.count(txn);
         }
 
         // Each answer is added as a number: a branch on it would mispredict under a

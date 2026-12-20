@@ -21,8 +21,8 @@ use super::helpers::*;
 mod bounds;
 mod index;
 pub(super) use bounds::KeyRanges;
-pub(super) use index::{covered_index_components, covered_index_count, covered_index_rows};
-use index::{IndexEntries, IndexKeyBatch};
+use index::IndexKeyBatch;
+pub(super) use index::{covered_index_components, covered_index_rows, IndexEntries};
 
 /// The tables of a database, a row's or an index's, as a read view and a write transaction
 /// both read them. A scan passes each entry's key and value to `visit` in key order, a

@@ -9,10 +9,10 @@ use crate::encoding::{decode_key_value, skip_key_value};
 use crate::error::Result;
 use crate::eval::{eval_expr, is_truthy, EvalCtx};
 use crate::parser::Expr;
-use crate::planner::ScanPlan;
+use crate::planner::{self, ScanPlan};
 use crate::types::{Collation, IndexDef, IndexKey, IndexKind, TableSchema, Value};
 
-pub(super) struct IndexEntries<'a> {
+pub(in crate::executor) struct IndexEntries<'a> {
     table: &'a [u8],
     unique: bool,
     columns: usize,
@@ -32,6 +32,14 @@ fn index_def<'s>(schema: &'s TableSchema, plan: &ScanPlan) -> Option<&'s IndexDe
 
 impl<'a> IndexEntries<'a> {
     pub(super) fn new(schema: &TableSchema, plan: &'a ScanPlan, condition: Option<&Expr>) -> Self {
+        Self::with_probes(
+            schema,
+            plan,
+            planner::list_probe_keys(schema, plan, condition),
+        )
+    }
+
+    fn with_probes(schema: &TableSchema, plan: &'a ScanPlan, probes: Option<Vec<Vec<u8>>>) -> Self {
         let ScanPlan::IndexScan {
             idx_table,
             prefix,
@@ -47,10 +55,46 @@ impl<'a> IndexEntries<'a> {
             table: idx_table,
             unique: *is_unique,
             columns: index_def(schema, plan).map_or(index_columns.len(), |index| index.keys.len()),
-            ranges: crate::planner::list_probe_keys(schema, plan, condition)
-                .map_or_else(|| KeyRanges::new(prefix, range_conds), KeyRanges::prefixes),
+            ranges: probes.map_or_else(|| KeyRanges::new(prefix, range_conds), KeyRanges::prefixes),
             resume: None,
         }
+    }
+
+    /// Count entries only if every entry passes the entire condition. For
+    /// a list the inclusive interval by itself is insufficient. Keep the
+    /// exact disjoint probes with the reader that will count them.
+    pub(in crate::executor) fn for_count(
+        schema: &TableSchema,
+        plan: &'a ScanPlan,
+        condition: Option<&Expr>,
+    ) -> Option<Self> {
+        let condition = condition?;
+        let ScanPlan::IndexScan {
+            num_prefix_cols, ..
+        } = plan
+        else {
+            return None;
+        };
+        index_def(schema, plan)?;
+        if planner::index_scan_full_cover(schema, condition, plan) {
+            return Some(Self::new(schema, plan, None));
+        }
+        // try_index_scan consumes a distinct equality per prefix column.
+        // The matched list must be the one remaining conjunct.
+        if planner::flatten_and(condition).len() != num_prefix_cols + 1 {
+            return None;
+        }
+        let keys = planner::list_probe_keys(schema, plan, Some(condition))?;
+        Some(Self::with_probes(schema, plan, Some(keys)))
+    }
+
+    pub(in crate::executor) fn count(self, txn: &mut impl TableRead) -> Result<i64> {
+        let mut count = 0;
+        self.scan(txn, ReadOrder::Forward, |_, _| {
+            count += 1;
+            Ok(true)
+        })?;
+        Ok(count)
     }
 
     fn scan(
@@ -285,22 +329,4 @@ pub(in crate::executor) fn covered_index_rows(
         Ok(limit.is_none_or(|page| rows.len() < page.rows))
     })?;
     Ok(Some(rows))
-}
-
-/// The caller proves that the plan covers the entire predicate.
-pub(in crate::executor) fn covered_index_count(
-    txn: &mut impl TableRead,
-    schema: &TableSchema,
-    plan: &ScanPlan,
-) -> Result<Option<i64>> {
-    if index_def(schema, plan).is_none() {
-        return Ok(None);
-    }
-    let entries = IndexEntries::new(schema, plan, None);
-    let mut count = 0;
-    entries.scan(txn, ReadOrder::Forward, |_, _| {
-        count += 1;
-        Ok(true)
-    })?;
-    Ok(Some(count))
 }
