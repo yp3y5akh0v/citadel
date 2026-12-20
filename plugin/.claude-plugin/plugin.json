@@ -1,6 +1,6 @@
 {
   "name": "citadeldb",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "description": "Give Claude Code persistent memory in a local Citadel vault. Recall, correct and forget facts across sessions.",
   "author": {
     "name": "Yuriy Peysakhov"

@@ -4,14 +4,14 @@
   "title": "Citadel",
   "description": "Model Context Protocol (MCP) server for persistent AI memory in a local Citadel vault",
   "websiteUrl": "https://citadeldb.dev",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "repository": { "url": "https://github.com/yp3y5akh0v/citadel", "source": "github", "subfolder": "crates/citadel-mcp" },
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "citadeldb-mcp",
-      "version": "3.2.0",
+      "version": "3.3.0",
       "runtimeHint": "uvx",
       "transport": { "type": "stdio" },
       "environmentVariables": [

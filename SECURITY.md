@@ -17,8 +17,8 @@ investigation and resolution.
 
 | Version | Security support |
 | --- | --- |
-| 3.2.x | Supported |
-| Before 3.2.0 | Unsupported |
+| 3.3.x | Supported |
+| Before 3.3.0 | Unsupported |
 
 Upgrade to the [latest release](https://github.com/yp3y5akh0v/citadel/releases/latest)
 before reporting issues in older versions.
