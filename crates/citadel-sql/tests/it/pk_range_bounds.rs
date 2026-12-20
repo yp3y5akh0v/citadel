@@ -348,8 +348,8 @@ fn a_descending_page_under_an_index_reads_from_the_end_of_its_entries() {
     let under_300: Vec<i64> = (277..=298).rev().step_by(3).collect();
 
     let db = grouped_database("CREATE INDEX items_grp ON items (grp)");
-    // A group's entries come in id order, and a page takes one batch of them.
-    select_page(&db, "grp = 1 ORDER BY id DESC", &[], &last_of_group, 32);
+    // A group's entries come in id order and hold all a page reads: it takes its own eight.
+    select_page(&db, "grp = 1 ORDER BY id DESC", &[], &last_of_group, 8);
     // This index cannot narrow a key range, whose rows of other groups are passed over.
     select_page(
         &db,
@@ -367,7 +367,7 @@ fn a_descending_page_under_an_index_reads_from_the_end_of_its_entries() {
         "grp = 1 AND id < 300 ORDER BY id DESC",
         &[],
         &under_300,
-        32,
+        8,
     );
 }
 

@@ -328,6 +328,43 @@ impl<'p> IndexRange<'p> {
             .min()
             .or_else(|| prefix_end(self.prefix))
     }
+
+    /// Passes `visit` the entries of the range in `index`: in `order`, from the first up or
+    /// from the last down. After `resume`, the key of an entry of the range, it passes
+    /// those a scan in that order meets behind that entry.
+    fn scan(
+        &self,
+        txn: &mut impl TableRead,
+        index: &[u8],
+        order: ReadOrder,
+        resume: Option<&[u8]>,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        match order {
+            ReadOrder::Forward => {
+                let start = resume.unwrap_or(&self.start);
+                txn.scan_index_from(index, start, |key, value| match self.place(key) {
+                    Placed::After => Ok(false),
+                    Placed::Before => Ok(true),
+                    Placed::Inside if resume == Some(key) => Ok(true),
+                    Placed::Inside => visit(key, value),
+                })
+            }
+            // From the range's end down, the entries past the range come first and those
+            // before it last.
+            ReadOrder::Backward => {
+                let end = self.end();
+                let end = resume.or(end.as_deref());
+                txn.scan_back(index, &self.start, end, |key, value| {
+                    match self.place(key) {
+                        Placed::After => Ok(true),
+                        Placed::Before => Ok(false),
+                        Placed::Inside => visit(key, value),
+                    }
+                })
+            }
+        }
+    }
 }
 
 /// The order a read takes a plan's rows in: the plan's own, or from its last row down.
@@ -396,37 +433,10 @@ fn index_key_batch(
         keys: Vec::new(),
         resume: None,
     };
-    match order {
-        ReadOrder::Forward => {
-            txn.scan_index_from(idx_table, resume.unwrap_or(&range.start), |key, value| {
-                match range.place(key) {
-                    Placed::After => return Ok(false),
-                    Placed::Before => return Ok(true),
-                    Placed::Inside => {}
-                }
-                if resume == Some(key) {
-                    return Ok(true);
-                }
-                let row = row_key(key, value, *is_unique, num_index_cols)?;
-                Ok(batch.take(row, key, limit))
-            })?;
-        }
-        // From the range's end down, the entries past the range come first and those
-        // before it last.
-        ReadOrder::Backward => {
-            let end = range.end();
-            let end = resume.or(end.as_deref());
-            txn.scan_back(idx_table, &range.start, end, |key, value| {
-                match range.place(key) {
-                    Placed::After => return Ok(true),
-                    Placed::Before => return Ok(false),
-                    Placed::Inside => {}
-                }
-                let row = row_key(key, value, *is_unique, num_index_cols)?;
-                Ok(batch.take(row, key, limit))
-            })?;
-        }
-    }
+    range.scan(txn, idx_table, order, resume, |key, value| {
+        let row = row_key(key, value, *is_unique, num_index_cols)?;
+        Ok(batch.take(row, key, limit))
+    })?;
     Ok(batch)
 }
 
@@ -465,18 +475,21 @@ pub(super) fn covered_index_components(
     Some(comp_of)
 }
 
-/// Index-only row service; only Binary components and pk columns reconstruct.
+/// Index-only row service; only Binary components and pk columns reconstruct. A `limit` is
+/// one that fits the plan.
 pub(super) fn covered_index_rows(
     txn: &mut impl TableRead,
     table_schema: &TableSchema,
     plan: &ScanPlan,
     where_clause: &Option<Expr>,
     needed: &[usize],
-    limit: Option<usize>,
+    limit: Option<ScanLimit>,
     emit_direct: Option<&[usize]>,
 ) -> Result<Option<Vec<Vec<Value>>>> {
     let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
+    let read_order = limit.map_or(ReadOrder::Forward, |limit| limit.order);
+    let limit = limit.map(|limit| limit.rows);
     let Some(comp_of) = covered_index_components(table_schema, plan, needed) else {
         return Ok(None);
     };
@@ -521,12 +534,7 @@ pub(super) fn covered_index_rows(
     });
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut scan_err: Option<SqlError> = None;
-    txn.scan_index_from(idx_table, &range.start, |key, value| {
-        match range.place(key) {
-            Placed::After => return Ok(false),
-            Placed::Before => return Ok(true),
-            Placed::Inside => {}
-        }
+    range.scan(txn, idx_table, read_order, None, |key, value| {
         let built = (|| -> Result<Vec<Value>> {
             if let (Some(slots), Some(order)) = (&stream_slots, emit_direct) {
                 // One pass over the key/value bytes straight into the output.
@@ -640,12 +648,7 @@ pub(super) fn covered_index_count(
     }
     let range = IndexRange::new(prefix, range_conds);
     let mut count = 0;
-    txn.scan_index_from(idx_table, &range.start, |key, _value| {
-        match range.place(key) {
-            Placed::After => return Ok(false),
-            Placed::Before => return Ok(true),
-            Placed::Inside => {}
-        }
+    range.scan(txn, idx_table, ReadOrder::Forward, None, |_key, _value| {
         count += 1;
         Ok(true)
     })?;
@@ -1223,20 +1226,19 @@ pub(super) fn collect_rows_with_read_planned(
     collect_rows_with_read_decoded(rtx, table_schema, where_clause, limit, plan, None)
 }
 
-/// How many rows a page takes and the columns its statement reads, for a page an index
-/// may serve from its entries alone: one whose limit ends a forward read of an index plan.
+/// The limit of a page and the columns its statement reads, for a page an index may serve
+/// from its entries alone: one whose limit ends a read of an index plan.
 fn index_page(
     schema: &TableSchema,
     stmt: &SelectStmt,
     limit: Option<ScanLimit>,
     plan: &ScanPlan,
-) -> Option<(usize, Vec<usize>)> {
+) -> Option<(ScanLimit, Vec<usize>)> {
     let ScanPlan::IndexScan { .. } = plan else {
         return None;
     };
-    let limit =
-        limit.filter(|limit| limit.order == ReadOrder::Forward && limit.fits(schema, plan))?;
-    Some((limit.rows, select_columns(schema, stmt)))
+    let limit = limit.filter(|limit| limit.fits(schema, plan))?;
+    Some((limit, select_columns(schema, stmt)))
 }
 
 /// Whether `stmt` reads its page from the entries of its plan's index and no row of the
@@ -1260,7 +1262,7 @@ fn covered_page_rows(
     limit: Option<ScanLimit>,
     plan: &ScanPlan,
 ) -> Result<Option<Vec<Vec<Value>>>> {
-    let Some((rows, needed)) = index_page(schema, stmt, limit, plan) else {
+    let Some((limit, needed)) = index_page(schema, stmt, limit, plan) else {
         return Ok(None);
     };
     // A condition the index plan holds whole needs no test on the rows.
@@ -1268,7 +1270,7 @@ fn covered_page_rows(
         Some(condition) if planner::index_scan_full_cover(schema, condition, plan) => &None,
         condition => condition,
     };
-    covered_index_rows(txn, schema, plan, condition, &needed, Some(rows), None)
+    covered_index_rows(txn, schema, plan, condition, &needed, Some(limit), None)
 }
 
 pub(super) fn collect_select_rows_with_read(

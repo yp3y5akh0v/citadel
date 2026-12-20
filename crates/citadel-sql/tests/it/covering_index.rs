@@ -580,6 +580,7 @@ fn a_page_in_the_order_of_an_index_that_holds_its_columns_reads_no_row() {
             "rank > 80 AND id % 2 = 0 ORDER BY rank LIMIT 3",
             [82, 84, 86],
         ),
+        ("rank >= 85 ORDER BY rank DESC LIMIT 3", [99, 98, 97]),
     ] {
         let sql = format!("SELECT id, rank FROM notes WHERE {tail}");
         assert_eq!(page(&sql).unwrap().rows, ranked(&ranks), "{tail}");
@@ -601,6 +602,10 @@ fn explain_marks_a_page_read_from_its_index_alone() {
     conn.execute("CREATE INDEX t_val ON t (val)").unwrap();
     for (page, covering) in [
         ("SELECT id FROM t WHERE val >= 5 ORDER BY val LIMIT 3", true),
+        (
+            "SELECT id FROM t WHERE val >= 5 ORDER BY val DESC LIMIT 3",
+            true,
+        ),
         (
             "SELECT extra FROM t WHERE val >= 5 ORDER BY val LIMIT 3",
             false,
