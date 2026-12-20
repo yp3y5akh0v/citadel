@@ -1,5 +1,5 @@
 use citadel::{Argon2Profile, DatabaseBuilder};
-use citadel_sql::{Connection, Value};
+use citadel_sql::{Connection, ReadBudget, Value};
 
 fn create_db(dir: &std::path::Path) -> citadel::Database {
     let db_path = dir.join("test.db");
@@ -535,5 +535,111 @@ fn a_read_for_a_value_ends_before_the_one_that_continues_it_past_a_zero_byte() {
             .unwrap();
         assert_eq!(found.rows.len(), rows, "{sql}");
         assert_eq!(scans.rows_scanned(), visited, "{sql}");
+    }
+}
+
+/// A page in the order of an index whose entries hold every column the statement reads is
+/// built from the entries: a budget no row of the table fits in lets it through.
+#[test]
+fn a_page_in_the_order_of_an_index_that_holds_its_columns_reads_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "CREATE TABLE notes (id INTEGER NOT NULL PRIMARY KEY, rank INTEGER NOT NULL, body TEXT, \
+         twice INTEGER GENERATED ALWAYS AS (rank * 2) VIRTUAL)",
+    )
+    .unwrap();
+    conn.execute("CREATE INDEX notes_rank ON notes (rank)")
+        .unwrap();
+    // The note of id `n` has the rank `100 - n` and a body no read below can afford.
+    for id in 1..=20 {
+        let note = [
+            Value::Integer(id),
+            Value::Integer(100 - id),
+            Value::Text("x".repeat(32_768).into()),
+        ];
+        conn.execute_params(
+            "INSERT INTO notes (id, rank, body) VALUES ($1, $2, $3)",
+            &note,
+        )
+        .unwrap();
+    }
+    let page = |sql: &str| conn.query_params_bounded(sql, &[], &ReadBudget::new(128, 128));
+    let ranked = |ranks: &[i64]| -> Vec<Vec<Value>> {
+        ranks
+            .iter()
+            .map(|&rank| vec![Value::Integer(100 - rank), Value::Integer(rank)])
+            .collect()
+    };
+    for (tail, ranks) in [
+        ("rank >= 85 ORDER BY rank LIMIT 3", [85, 86, 87]),
+        ("rank >= 85 ORDER BY rank LIMIT 3 OFFSET 2", [87, 88, 89]),
+        // The rest of a condition is tested on what the entries hold.
+        (
+            "rank > 80 AND id % 2 = 0 ORDER BY rank LIMIT 3",
+            [82, 84, 86],
+        ),
+    ] {
+        let sql = format!("SELECT id, rank FROM notes WHERE {tail}");
+        assert_eq!(page(&sql).unwrap().rows, ranked(&ranks), "{tail}");
+    }
+    // A column the index lacks, stored or computed, sends the page to the table's rows.
+    for column in ["body", "twice"] {
+        let sql = format!("SELECT {column} FROM notes WHERE rank >= 85 ORDER BY rank LIMIT 1");
+        assert!(page(&sql).is_err(), "{column}");
+    }
+}
+
+#[test]
+fn explain_marks_a_page_read_from_its_index_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY, val INTEGER, extra TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX t_val ON t (val)").unwrap();
+    for (page, covering) in [
+        ("SELECT id FROM t WHERE val >= 5 ORDER BY val LIMIT 3", true),
+        (
+            "SELECT extra FROM t WHERE val >= 5 ORDER BY val LIMIT 3",
+            false,
+        ),
+        // Sorted by another column, the page is every row the index names.
+        (
+            "SELECT val FROM t WHERE val >= 5 ORDER BY id LIMIT 3",
+            false,
+        ),
+    ] {
+        let plan = conn.query(&format!("EXPLAIN {page}")).unwrap();
+        let text = format!("{:?}", plan.rows);
+        assert_eq!(text.contains("COVERING"), covering, "{page}: {text}");
+    }
+}
+
+/// How a statement with a subquery reads is settled only once the subquery is resolved, so
+/// none is said to read its index alone.
+#[test]
+fn explain_marks_no_statement_with_a_subquery_as_covering() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY, val INTEGER, extra TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX t_val ON t (val)").unwrap();
+    let extra = Value::Text("x".repeat(32_768).into());
+    conn.execute_params("INSERT INTO t VALUES (1, 5, $1)", &[extra])
+        .unwrap();
+    for statement in [
+        "SELECT id FROM t WHERE val = 5 AND id > (SELECT 0)",
+        "SELECT id, (SELECT COUNT(*) FROM t AS u WHERE u.val = t.val) FROM t \
+         WHERE val >= 5 ORDER BY val LIMIT 3",
+    ] {
+        let plan = conn.query(&format!("EXPLAIN {statement}")).unwrap();
+        let text = format!("{:?}", plan.rows);
+        assert!(!text.contains("COVERING"), "{statement}: {text}");
+        // Each reads the row its index entry names, which no such budget affords.
+        let read = conn.query_params_bounded(statement, &[], &ReadBudget::new(128, 128));
+        assert!(read.is_err(), "{statement}");
     }
 }

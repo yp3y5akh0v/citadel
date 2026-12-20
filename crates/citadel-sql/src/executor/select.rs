@@ -1706,7 +1706,11 @@ pub(super) fn compute_scan_limit(
         .and_then(|e| eval_row_count(e).ok())
         .unwrap_or(0);
     Some(ScanLimit {
-        rows: limit_val.saturating_add(offset_val),
+        rows: if limit_val == 0 {
+            0
+        } else {
+            limit_val.saturating_add(offset_val)
+        },
         order,
         column,
     })
@@ -5109,7 +5113,7 @@ impl SimpleScanPlan {
             StreamProj::Columns { idxs, .. } => Some(idxs.as_slice()),
             _ => None,
         };
-        if let Some(rows) = super::scan::try_covered_index_collect_read(
+        if let Some(rows) = super::scan::covered_index_rows(
             rtx,
             &self.table_schema,
             &plan,

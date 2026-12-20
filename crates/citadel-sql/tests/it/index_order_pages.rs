@@ -14,6 +14,7 @@ fn id_of(rank: i64) -> i64 {
 
 /// `items` with ids 0 to 599, each in the group `rank % 3` with the rank `id * 7 % 600`,
 /// under the index `index` makes. A `sparse` table has no rank where the rank divides by 50.
+/// No row sets `spare` and no index holds it: a page that tests it reads rows of the table.
 fn database(index: &str, sparse: bool) -> citadel::Database {
     let db = DatabaseBuilder::new("")
         .passphrase(b"index-order-test")
@@ -22,7 +23,8 @@ fn database(index: &str, sparse: bool) -> citadel::Database {
         .unwrap();
     let conn = Connection::open(&db).unwrap();
     for sql in [
-        "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, rank INTEGER)",
+        "CREATE TABLE items \
+         (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, rank INTEGER, spare INTEGER)",
         index,
         "BEGIN",
     ] {
@@ -36,7 +38,7 @@ fn database(index: &str, sparse: bool) -> citadel::Database {
             Value::Integer(rank)
         };
         conn.execute_params(
-            "INSERT INTO items VALUES ($1, $2, $3)",
+            "INSERT INTO items (id, grp, rank) VALUES ($1, $2, $3)",
             &[Value::Integer(id), Value::Integer(rank % 3), stored],
         )
         .unwrap();
@@ -89,7 +91,12 @@ fn assert_page(
 #[test]
 fn a_page_in_the_order_of_an_index_range_reads_one_batch_of_its_entries() {
     let db = database("CREATE INDEX items_rank ON items (rank)", false);
-    assert_page(&db, "rank >= 100 ORDER BY rank LIMIT 8", 100..108, 32);
+    assert_page(
+        &db,
+        "rank >= 100 AND spare IS NULL ORDER BY rank LIMIT 8",
+        100..108,
+        32,
+    );
     assert_page(
         &db,
         "rank < 500 ORDER BY rank DESC LIMIT 8",
@@ -115,13 +122,50 @@ fn a_page_in_the_order_of_an_index_range_reads_one_batch_of_its_entries() {
 #[test]
 fn a_page_in_the_order_of_the_column_after_an_index_equality_reads_one_batch() {
     let db = database("CREATE INDEX items_grp_rank ON items (grp, rank)", false);
-    assert_page(&db, "grp = 1 ORDER BY rank LIMIT 8", (1..23).step_by(3), 32);
+    assert_page(
+        &db,
+        "grp = 1 AND spare IS NULL ORDER BY rank LIMIT 8",
+        (1..23).step_by(3),
+        32,
+    );
     assert_page(
         &db,
         "grp = 1 AND rank > 100 ORDER BY rank DESC LIMIT 8",
         (577..=598).rev().step_by(3),
         32,
     );
+}
+
+/// The entries of an index hold its columns and the key: a page that reads nothing else and
+/// takes them forward reads the entries of its rows and no more.
+#[test]
+fn a_forward_page_of_columns_its_index_holds_reads_only_its_own_entries() {
+    let ranked = database("CREATE INDEX items_rank ON items (rank)", false);
+    assert_page(&ranked, "rank >= 100 ORDER BY rank LIMIT 0", [], 0);
+    assert_page(&ranked, "rank >= 100 ORDER BY rank LIMIT 8", 100..108, 8);
+    assert_page(
+        &ranked,
+        "rank >= 100 ORDER BY rank LIMIT 3 OFFSET 2",
+        102..105,
+        5,
+    );
+    // The rest of a condition is tested on the entries: seven hold four even ids.
+    assert_page(
+        &ranked,
+        "rank >= 100 AND id % 2 = 0 ORDER BY rank LIMIT 4",
+        (100..108).step_by(2),
+        7,
+    );
+    let grouped = database("CREATE INDEX items_grp_rank ON items (grp, rank)", false);
+    assert_page(
+        &grouped,
+        "grp = 1 ORDER BY rank LIMIT 8",
+        (1..23).step_by(3),
+        8,
+    );
+    // With no order asked, the entries of one group come in the order of their ids.
+    let by_group = database("CREATE INDEX items_grp ON items (grp)", false);
+    assert_page(&by_group, "grp = 1 LIMIT 5", (7..92).step_by(21), 5);
 }
 
 #[test]
@@ -225,13 +269,14 @@ fn a_page_takes_index_order_only_where_the_index_puts_its_nulls() {
         rows.extend(ranked(ranks));
         rows
     }
-    // An order, the ranks its page answers and the rows it reads: one batch of entries
-    // where the index puts the NULLs as the order does (first ascending, last descending,
-    // which is also where an order puts them unless it says otherwise), and the group's 200
-    // entries with the one that ends them where it does not.
+    // An order, the ranks its page answers and the rows it reads. Where the index puts the
+    // NULLs as the order does (first ascending, last descending, which is also where an
+    // order puts them unless it says otherwise): the entries of the page itself forward,
+    // which hold all it reads, and one batch of entries backward. Where it does not: the
+    // group's 200 entries with the one that ends them.
     let pages = [
-        ("rank LIMIT 6", nulls_then(&[3, 6]), 32),
-        ("rank NULLS FIRST LIMIT 5", nulls_then(&[3]), 32),
+        ("rank LIMIT 6", nulls_then(&[3, 6]), 6),
+        ("rank NULLS FIRST LIMIT 5", nulls_then(&[3]), 5),
         ("rank DESC LIMIT 3", ranked(&[597, 594, 591]), 32),
         ("rank DESC NULLS LAST LIMIT 3", ranked(&[597, 594, 591]), 32),
         ("rank NULLS LAST LIMIT 3", ranked(&[3, 6, 9]), 201),

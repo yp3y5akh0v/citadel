@@ -1058,13 +1058,23 @@ fn compute_scan_limit_with_offset_adds() {
 }
 
 #[test]
+fn an_empty_page_needs_no_rows_for_its_offset() {
+    for limit in [0, -1] {
+        let mut s = empty_select("t");
+        s.limit = Some(Expr::Literal(i(limit)));
+        s.offset = Some(Expr::Literal(i(3)));
+        assert_eq!(compute_scan_limit(&s, &scan_limit_schema()), forward(0));
+    }
+}
+
+#[test]
 fn compute_scan_limit_saturates_large_counts_and_their_sum() {
     for (limit, offset) in [
         (i64::from(u32::MAX) + 1, 0),
         (i64::from(u32::MAX) + 2, 3),
         (3, i64::from(u32::MAX) + 1),
         (i64::MAX, i64::MAX),
-        (-1, 3),
+        (3, -1),
     ] {
         let mut s = empty_select("t");
         s.limit = Some(Expr::Literal(i(limit)));

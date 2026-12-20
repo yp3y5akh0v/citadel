@@ -4,7 +4,10 @@ use crate::planner::{self, ScanPlan};
 use crate::schema::SchemaManager;
 use crate::types::*;
 
+use super::dml::stmt_has_subquery;
 use super::helpers::*;
+use super::scan::page_is_covered;
+use super::select::{select_would_cover, Strategy};
 use super::window::has_any_window_function;
 
 /// How EXPLAIN learns a table's size. `Ok(None)` for anything with no catalog
@@ -340,7 +343,7 @@ pub(super) fn explain_select_cte(
         let plan = planner::plan_select(from_schema, &stmt.where_clause);
         let n = ctx.row_count(&from_schema.name)?;
         let mut line = format_scan_line(&lower_from, &stmt.from_alias, &plan, from_schema, n);
-        if super::select::select_would_cover(schema, stmt) {
+        if reads_index_alone(schema, from_schema, stmt, &strategy, &plan) {
             line.push_str(" COVERING");
         }
         match strategy.label() {
@@ -496,6 +499,23 @@ pub(super) fn explain_select_cte(
     }
 
     Ok(lines)
+}
+
+/// Whether `stmt` builds its rows from the entries of an index and reads none of the
+/// table's. No statement with a subquery is said to: how it reads is settled only once the
+/// subquery is resolved.
+fn reads_index_alone(
+    schema: &SchemaManager,
+    table: &TableSchema,
+    stmt: &SelectStmt,
+    strategy: &Strategy,
+    plan: &ScanPlan,
+) -> bool {
+    if stmt_has_subquery(stmt) {
+        return false;
+    }
+    matches!(strategy, Strategy::Scan { limit } if page_is_covered(table, stmt, *limit, plan))
+        || select_would_cover(schema, stmt)
 }
 
 pub(super) fn explain_subqueries(stmt: &SelectStmt, lines: &mut Vec<String>) {

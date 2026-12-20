@@ -466,8 +466,8 @@ pub(super) fn covered_index_components(
 }
 
 /// Index-only row service; only Binary components and pk columns reconstruct.
-pub(super) fn try_covered_index_collect_read(
-    rtx: &mut ReadView<'_, '_>,
+pub(super) fn covered_index_rows(
+    txn: &mut impl TableRead,
     table_schema: &TableSchema,
     plan: &ScanPlan,
     where_clause: &Option<Expr>,
@@ -475,11 +475,14 @@ pub(super) fn try_covered_index_collect_read(
     limit: Option<usize>,
     emit_direct: Option<&[usize]>,
 ) -> Result<Option<Vec<Vec<Value>>>> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     let Some(comp_of) = covered_index_components(table_schema, plan, needed) else {
         return Ok(None);
     };
+    if limit == Some(0) {
+        return Ok(Some(Vec::new()));
+    }
     let ScanPlan::IndexScan {
         index_name,
         idx_table,
@@ -518,7 +521,7 @@ pub(super) fn try_covered_index_collect_read(
     });
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut scan_err: Option<SqlError> = None;
-    rtx.table_scan_from_fast(idx_table, &range.start, |key, value| {
+    txn.scan_index_from(idx_table, &range.start, |key, value| {
         match range.place(key) {
             Placed::After => return Ok(false),
             Placed::Before => return Ok(true),
@@ -606,8 +609,7 @@ pub(super) fn try_covered_index_collect_read(
         }
         rows.push(row);
         Ok(limit.is_none_or(|n| rows.len() < n))
-    })
-    .map_err(SqlError::Storage)?;
+    })?;
     if let Some(e) = scan_err {
         return Err(e);
     }
@@ -1221,6 +1223,54 @@ pub(super) fn collect_rows_with_read_planned(
     collect_rows_with_read_decoded(rtx, table_schema, where_clause, limit, plan, None)
 }
 
+/// How many rows a page takes and the columns its statement reads, for a page an index
+/// may serve from its entries alone: one whose limit ends a forward read of an index plan.
+fn index_page(
+    schema: &TableSchema,
+    stmt: &SelectStmt,
+    limit: Option<ScanLimit>,
+    plan: &ScanPlan,
+) -> Option<(usize, Vec<usize>)> {
+    let ScanPlan::IndexScan { .. } = plan else {
+        return None;
+    };
+    let limit =
+        limit.filter(|limit| limit.order == ReadOrder::Forward && limit.fits(schema, plan))?;
+    Some((limit.rows, select_columns(schema, stmt)))
+}
+
+/// Whether `stmt` reads its page from the entries of its plan's index and no row of the
+/// table.
+pub(super) fn page_is_covered(
+    schema: &TableSchema,
+    stmt: &SelectStmt,
+    limit: Option<ScanLimit>,
+    plan: &ScanPlan,
+) -> bool {
+    index_page(schema, stmt, limit, plan)
+        .is_some_and(|(_, needed)| covered_index_components(schema, plan, &needed).is_some())
+}
+
+/// The rows of `stmt`'s page, built from the entries of its plan's index alone, or `None`
+/// for a page that needs rows of the table.
+fn covered_page_rows(
+    txn: &mut impl TableRead,
+    schema: &TableSchema,
+    stmt: &SelectStmt,
+    limit: Option<ScanLimit>,
+    plan: &ScanPlan,
+) -> Result<Option<Vec<Vec<Value>>>> {
+    let Some((rows, needed)) = index_page(schema, stmt, limit, plan) else {
+        return Ok(None);
+    };
+    // A condition the index plan holds whole needs no test on the rows.
+    let condition = match &stmt.where_clause {
+        Some(condition) if planner::index_scan_full_cover(schema, condition, plan) => &None,
+        condition => condition,
+    };
+    covered_index_rows(txn, schema, plan, condition, &needed, Some(rows), None)
+}
+
 pub(super) fn collect_select_rows_with_read(
     rtx: &mut ReadView<'_, '_>,
     table_schema: &TableSchema,
@@ -1233,6 +1283,9 @@ pub(super) fn collect_select_rows_with_read(
         .as_ref()
         .map(|plan| plan.bind(table_schema, stmt.where_clause.as_ref()));
     let plan = planner::plan_select_inverted(table_schema, &stmt.where_clause);
+    if let Some(rows) = covered_page_rows(rtx, table_schema, stmt, limit, &plan)? {
+        return Ok((rows, true));
+    }
     collect_rows_with_read_decoded(
         rtx,
         table_schema,
@@ -1462,6 +1515,9 @@ pub(super) fn collect_select_rows_write(
         .as_ref()
         .map(|plan| plan.bind(table_schema, stmt.where_clause.as_ref()));
     let plan = planner::plan_select(table_schema, &stmt.where_clause);
+    if let Some(rows) = covered_page_rows(wtx, table_schema, stmt, limit, &plan)? {
+        return Ok((rows, true));
+    }
     collect_rows_write_decoded(
         wtx,
         table_schema,

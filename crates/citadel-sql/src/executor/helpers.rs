@@ -720,6 +720,38 @@ pub(super) fn eval_fast_gen_with_cancel(
     }
 }
 
+/// The columns of `schema` a select reads from a row: those of its output, of its
+/// conditions and of its order.
+pub(super) fn select_columns(schema: &TableSchema, stmt: &SelectStmt) -> Vec<usize> {
+    let mut needed = Vec::new();
+    for column in &stmt.columns {
+        match column {
+            SelectColumn::Expr { expr, .. } => {
+                needed.extend(crate::eval::referenced_columns(expr, &schema.columns));
+            }
+            SelectColumn::AllColumns | SelectColumn::AllFromOld | SelectColumn::AllFromNew => {
+                needed.extend(0..schema.columns.len());
+            }
+        }
+    }
+    for expr in stmt
+        .where_clause
+        .iter()
+        .chain(&stmt.group_by)
+        .chain(&stmt.having)
+    {
+        needed.extend(crate::eval::referenced_columns(expr, &schema.columns));
+    }
+    for item in &stmt.order_by {
+        if !order_by_uses_projected_output(item) {
+            needed.extend(crate::eval::referenced_columns(&item.expr, &schema.columns));
+        }
+    }
+    needed.sort_unstable();
+    needed.dedup();
+    needed
+}
+
 pub(super) struct SelectRowDecoder<'a> {
     schema: &'a TableSchema,
     partial: Option<PartialDecodeCtx>,
@@ -737,34 +769,7 @@ impl<'a> SelectRowDecoder<'a> {
                 .iter()
                 .any(|column| column.default_expr.is_some())
         {
-            let mut needed = Vec::new();
-            for column in &stmt.columns {
-                match column {
-                    SelectColumn::Expr { expr, .. } => {
-                        needed.extend(crate::eval::referenced_columns(expr, &schema.columns));
-                    }
-                    SelectColumn::AllColumns
-                    | SelectColumn::AllFromOld
-                    | SelectColumn::AllFromNew => {
-                        needed.extend(0..schema.columns.len());
-                    }
-                }
-            }
-            for expr in stmt
-                .where_clause
-                .iter()
-                .chain(&stmt.group_by)
-                .chain(&stmt.having)
-            {
-                needed.extend(crate::eval::referenced_columns(expr, &schema.columns));
-            }
-            for item in &stmt.order_by {
-                if !order_by_uses_projected_output(item) {
-                    needed.extend(crate::eval::referenced_columns(&item.expr, &schema.columns));
-                }
-            }
-            needed.sort_unstable();
-            needed.dedup();
+            let needed = select_columns(schema, stmt);
             Some(PartialDecodeCtx::new_with_cancel(schema, &needed, cancel)?)
         } else {
             None
