@@ -591,7 +591,7 @@ fn sized_workspace(w: f32, h: f32, setup: impl FnOnce(&mut State)) -> Driver {
 #[test]
 #[ignore]
 fn demo_reel() {
-    let tree = |label: &str| egui::Id::new(("tree", label));
+    let tree = |doc: Doc| egui::Id::new(("tree", doc));
     let btn = |label: &str| egui::Id::new(("btn", label));
 
     let mut d = Driver::hidpi(|_| {});
@@ -613,7 +613,7 @@ fn demo_reel() {
         .tap(&mut d)
         .rest(&mut d, 34);
 
-    reel.glide(&mut d, tree("Query"), 20)
+    reel.glide(&mut d, tree(Doc::Query), 20)
         .rest(&mut d, 4)
         .tap(&mut d)
         .rest(&mut d, 24);
@@ -623,7 +623,7 @@ fn demo_reel() {
         .tap(&mut d)
         .rest(&mut d, 34);
 
-    reel.glide(&mut d, tree("documents.embedding"), 18)
+    reel.glide(&mut d, tree(Doc::Vector("documents.embedding".into())), 18)
         .rest(&mut d, 4)
         .tap(&mut d)
         .rest(&mut d, 30);
@@ -1247,7 +1247,7 @@ fn audit_header_count_shortfall_is_reported() {
     });
     d.type_text(&spec.passphrase);
     d.click_id(egui::Id::new(("btn", "Unlock")));
-    d.click_id(egui::Id::new(("tree", "Security")));
+    d.click_id(egui::Id::new(("tree", Doc::Security)));
 
     let audit = d
         .state()
@@ -1629,11 +1629,57 @@ fn clicking_demo_vault_opens_it() {
     assert_eq!(s.docs.len(), 1);
 }
 
+#[test]
+fn same_named_objects_and_tabs_have_independent_controls() {
+    let mut d = workspace(|_| {});
+    d.apply(Action::OpenDoc(Doc::Query))
+        .apply(Action::EditQuery(
+            "CREATE TABLE episodic (id INTEGER PRIMARY KEY);".into(),
+        ))
+        .apply(Action::RunQuery);
+    let table = Doc::Table("episodic".into());
+    let region = Doc::Region("episodic".into());
+    d.click_id(egui::Id::new(("tree", &table)));
+    assert_eq!(d.state().active_doc(), Some(&table));
+    assert!(d
+        .state()
+        .browse
+        .as_ref()
+        .is_some_and(|b| b.table == "episodic" && b.rows.is_ok()));
+    d.click_id(egui::Id::new(("tree", &region)));
+    assert_eq!(d.state().active_doc(), Some(&region));
+
+    let named = Doc::Table(Doc::Security.title());
+    d.apply(Action::OpenDoc(named.clone()))
+        .apply(Action::OpenDoc(Doc::Security));
+    d.click_id(egui::Id::new(("tab", &named)));
+    assert_eq!(d.state().active_doc(), Some(&named));
+    d.click_id(egui::Id::new(("tab", Doc::Security)));
+    assert_eq!(d.state().active_doc(), Some(&Doc::Security));
+}
+
+#[test]
+fn the_palette_opens_a_vector_sample() {
+    let mut d = workspace(|_| {});
+    d.apply(Action::TogglePalette);
+    for c in "documents.embedding".chars() {
+        d.harness.state_mut().perform(Action::PaletteChar(c));
+    }
+    d.apply(Action::PaletteRun);
+    assert_eq!(
+        d.state().active_doc(),
+        Some(&Doc::Vector("documents.embedding".into()))
+    );
+    assert!(!d.state().vault.as_ref().unwrap().vectors[0]
+        .points
+        .is_empty());
+}
+
 /// Selecting a sidebar region opens it as a document and focuses it.
 #[test]
 fn clicking_a_region_opens_a_document() {
     let mut d = workspace(|_| {});
-    d.click_id(egui::Id::new(("tree", "semantic")));
+    d.click_id(egui::Id::new(("tree", Doc::Region("semantic".into()))));
     let s = d.state();
     let opened = Doc::Region("semantic".into());
     assert!(
@@ -2983,14 +3029,15 @@ fn tabs_never_run_under_the_pinned_tab() {
     d.apply(Action::OpenDoc(Doc::Security));
     d.shot("29-many-tabs");
 
-    let titles: Vec<String> = d.state().docs.iter().map(|doc| doc.title()).collect();
-    let rects: Vec<(String, egui::Rect)> = titles
+    let rects: Vec<(String, egui::Rect)> = d
+        .state()
+        .docs
         .iter()
-        .filter_map(|t| {
+        .filter_map(|doc| {
             d.harness
                 .ctx
-                .read_response(egui::Id::new(("tab", t.as_str())))
-                .map(|r| (t.clone(), r.rect))
+                .read_response(egui::Id::new(("tab", doc)))
+                .map(|r| (doc.title(), r.rect))
         })
         .collect();
 
@@ -3028,7 +3075,7 @@ fn tabs_never_run_under_the_pinned_tab() {
     let on_screen = d
         .harness
         .ctx
-        .read_response(egui::Id::new(("tab", focused.as_str())))
+        .read_response(egui::Id::new(("tab", &d.state().docs[last])))
         .is_some();
     assert!(
         on_screen,

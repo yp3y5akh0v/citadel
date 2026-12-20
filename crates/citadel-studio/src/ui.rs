@@ -212,11 +212,11 @@ pub fn button(ui: &mut Ui, rect: Rect, btn: Btn<'_>, p: &Palette) -> Response {
 pub fn tab(
     ui: &mut Ui,
     rect: Rect,
+    id: Id,
     label: &str,
     active: bool,
     p: &Palette,
 ) -> (Response, Response) {
-    let id = Id::new(("tab", label));
     let response = ui.interact(rect, id, Sense::click());
     let close_rect = Rect::from_center_size(
         egui::pos2(rect.right() - 16.0, rect.center().y),
@@ -315,12 +315,13 @@ pub fn tab(
 pub fn tree_row(
     ui: &mut Ui,
     rect: Rect,
+    id: Id,
     label: &str,
     meta: Option<&str>,
     selected: bool,
     p: &Palette,
 ) -> Response {
-    let response = ui.interact(rect, Id::new(("tree", label)), Sense::click());
+    let response = ui.interact(rect, id, Sense::click());
     let painter = ui.painter();
 
     let fill = if selected {

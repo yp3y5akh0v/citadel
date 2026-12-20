@@ -15,8 +15,10 @@ pub struct Studio {
     pub effects: Effects,
     /// Lazily started engine thread.
     engine: Option<Handle>,
-    /// In-flight page request, used to suppress duplicate requests across frames.
-    loading: Option<(String, Option<citadel_mem::AtomId>)>,
+    /// Each background reader allows one outstanding request. A vault refresh
+    /// can overtake the reply, even if the replacement has identical names.
+    loading: Option<u64>,
+    browsing: Option<u64>,
     inflight_query: Option<QueryRequest>,
     vector_requests: std::collections::VecDeque<(u64, String, String)>,
     close_after_discard: bool,
@@ -140,14 +142,10 @@ impl eframe::App for Studio {
         }
         while let Some(reply) = self.engine.as_mut().and_then(Handle::poll) {
             let stopped = matches!(reply, Reply::Stopped(_));
-            if stopped || matches!(reply, Reply::Atoms { .. }) {
-                self.loading = None;
-            }
             if let Some(action) = self.received(reply) {
                 state::apply(&mut self.state, action);
             }
             if stopped {
-                self.engine = None;
                 break;
             }
         }
@@ -184,13 +182,18 @@ impl eframe::App for Studio {
 const BROWSE_LIMIT: usize = 2_000;
 
 impl Studio {
+    fn engine_stopped(&mut self, error: crate::engine::StudioError) -> Action {
+        self.engine = None;
+        self.inflight_query = None;
+        self.loading = None;
+        self.browsing = None;
+        self.vector_requests.clear();
+        Action::EngineStopped(error)
+    }
+
     fn received(&mut self, reply: Reply) -> Option<Action> {
         Some(match reply {
-            Reply::Stopped(error) => {
-                self.inflight_query = None;
-                self.vector_requests.clear();
-                Action::EngineStopped(error)
-            }
+            Reply::Stopped(error) => self.engine_stopped(error),
             Reply::Opened(opened) => Action::VaultOpened(opened),
             Reply::Closed => Action::VaultClosed,
             Reply::Checked(facts) => Action::IntegrityChecked(facts),
@@ -207,6 +210,9 @@ impl Studio {
                 refreshed,
             },
             Reply::Browsed { table, rows } => {
+                if self.browsing.take()? != self.state.vault_revision {
+                    return None;
+                }
                 Action::TableBrowsed(Box::new(state::Browsed { table, rows: *rows }))
             }
             Reply::VectorSampled {
@@ -228,7 +234,12 @@ impl Studio {
                     sample,
                 }
             }
-            Reply::Atoms { region, page } => Action::AtomsLoaded { region, page },
+            Reply::Atoms { region, page } => {
+                if self.loading.take()? != self.state.vault_revision {
+                    return None;
+                }
+                Action::AtomsLoaded { region, page }
+            }
             Reply::Verified {
                 region,
                 asked,
@@ -417,10 +428,7 @@ impl Studio {
                 busy
             }
             Ok(false) => None,
-            Err(error) => {
-                self.engine = None;
-                Some(Action::EngineStopped(error))
-            }
+            Err(error) => Some(self.engine_stopped(error)),
         }
     }
 
@@ -456,20 +464,21 @@ impl Studio {
             action
         };
         if matches!(action, Action::ConfirmDiscardQuery) {
-            let destination = self.state.query_discard.take();
+            let Some(destination) = self.state.query_discard.take() else {
+                return;
+            };
             self.state.discard_query_edits();
             match destination {
-                Some(QueryDiscard::CloseVault) => action = Action::CloseVault,
-                Some(QueryDiscard::Exit) => {
+                QueryDiscard::CloseVault => action = Action::CloseVault,
+                QueryDiscard::Exit => {
                     self.close_after_discard = true;
                     return;
                 }
-                Some(QueryDiscard::OpenDemoVault) => action = Action::OpenDemoVault,
-                Some(QueryDiscard::OpenRecent(path)) => action = Action::OpenRecent(path),
-                Some(QueryDiscard::ChooseVaultToOpen) => action = Action::ChooseVaultToOpen,
-                Some(QueryDiscard::BeginCreate) => action = Action::BeginCreate,
-                Some(QueryDiscard::BeginImport) => action = Action::BeginImport,
-                None => return,
+                QueryDiscard::OpenDemoVault => action = Action::OpenDemoVault,
+                QueryDiscard::OpenRecent(path) => action = Action::OpenRecent(path),
+                QueryDiscard::ChooseVaultToOpen => action = Action::ChooseVaultToOpen,
+                QueryDiscard::BeginCreate => action = Action::BeginCreate,
+                QueryDiscard::BeginImport => action = Action::BeginImport,
             }
         }
         if matches!(action, Action::CloseVault) && self.state.close_vault_blocker().is_some() {
@@ -504,27 +513,22 @@ impl Studio {
         let Some(Doc::Table(name)) = self.state.active_doc() else {
             return;
         };
-        if self.state.browse.as_ref().is_some_and(|b| &b.table == name) {
+        if self.browsing.is_some() || self.state.browse.as_ref().is_some_and(|b| &b.table == name) {
             return;
         }
-        let table = name.clone();
-        self.state.browse = Some(state::Browsed {
-            table: table.clone(),
-            rows: Ok(citadel_sql::QueryResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-            }),
+        self.browsing = Some(self.state.vault_revision);
+        self.background(Command::Browse {
+            table: name.clone(),
+            limit: BROWSE_LIMIT,
         });
-        let sent = self
-            .engine
-            .get_or_insert_with(Handle::spawn)
-            .send_background(Command::Browse {
-                table,
-                limit: BROWSE_LIMIT,
-            });
-        if let Err(error) = sent {
-            self.engine = None;
-            state::apply(&mut self.state, Action::EngineStopped(error));
+    }
+
+    /// A channel failure invalidates all requests and the session that owned them.
+    fn background(&mut self, command: Command) {
+        let engine = self.engine.get_or_insert_with(Handle::spawn);
+        if let Err(error) = engine.send_background(command) {
+            let stopped = self.engine_stopped(error);
+            state::apply(&mut self.state, stopped);
         }
     }
 
@@ -554,30 +558,9 @@ impl Studio {
                 column: column.clone(),
             },
         );
-        let sent = self
-            .engine
-            .get_or_insert_with(Handle::spawn)
-            .send_background(Command::SampleVector {
-                table: table.clone(),
-                column: column.clone(),
-            });
-        match sent {
-            Ok(()) => self
-                .vector_requests
-                .push_back((vault_revision, table, column)),
-            Err(error) => {
-                state::apply(
-                    &mut self.state,
-                    Action::VectorSampled {
-                        vault_revision,
-                        table,
-                        column,
-                        sample: Box::new(Err(error)),
-                    },
-                );
-                self.engine = None;
-            }
-        }
+        self.vector_requests
+            .push_back((vault_revision, table.clone(), column.clone()));
+        self.background(Command::SampleVector { table, column });
     }
 
     /// Fetch the focused region incrementally as the selection approaches the held page.
@@ -595,26 +578,21 @@ impl Studio {
         if region.exhausted {
             return;
         }
-        let held = region.atoms.len() as u64;
         const LOOKAHEAD: usize = 100;
-        if held > 0 && self.state.selected_row + LOOKAHEAD < region.atoms.len() {
+        let end = self
+            .state
+            .scroll_row
+            .saturating_add(self.state.visible_rows);
+        if end.max(self.state.selected_row).saturating_add(LOOKAHEAD) < region.atoms.len() {
             return;
         }
         let after = region.next_after_id;
         let name = region.name().to_owned();
-        self.loading = Some((name.clone(), after));
-        let sent = self
-            .engine
-            .get_or_insert_with(Handle::spawn)
-            .send_background(Command::Atoms {
-                region: name,
-                after,
-            });
-        if let Err(error) = sent {
-            self.loading = None;
-            self.engine = None;
-            state::apply(&mut self.state, Action::EngineStopped(error));
-        }
+        self.loading = Some(self.state.vault_revision);
+        self.background(Command::Atoms {
+            region: name,
+            after,
+        });
     }
 
     /// Route keyboard input exclusively to the open palette.
@@ -876,6 +854,44 @@ fn start() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_confirmation_cannot_wipe_the_editor() {
+        let mut studio = Studio::default();
+        studio.perform(Action::EditQuery("select 42".into()));
+        studio.perform(Action::ConfirmDiscardQuery);
+        assert_eq!(studio.state.query, "select 42");
+        assert!(studio.state.query_dirty);
+    }
+
+    #[test]
+    fn a_vault_refresh_retires_outstanding_background_reads() {
+        let mut studio = Studio::default();
+        studio.browsing = Some(studio.state.vault_revision);
+        studio.loading = Some(studio.state.vault_revision);
+        studio.state.vault_revision += 1;
+        let rows = citadel_sql::QueryResult {
+            columns: vec![],
+            rows: vec![],
+        };
+        let page = crate::engine::memory::AtomPage {
+            atoms: vec![],
+            next_after_id: None,
+        };
+        assert!(studio
+            .received(Reply::Browsed {
+                table: "notes".into(),
+                rows: Box::new(Ok(rows))
+            })
+            .is_none());
+        assert!(studio
+            .received(Reply::Atoms {
+                region: "notes".into(),
+                page: Box::new(Ok(page))
+            })
+            .is_none());
+        assert!(studio.browsing.is_none() && studio.loading.is_none());
+    }
 
     fn wait_for_engine(engine: &mut Handle) -> Reply {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);

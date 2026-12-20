@@ -147,6 +147,7 @@ pub(super) fn objects(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Acti
                     let row = ui::tree_row(
                         ui,
                         r,
+                        egui::Id::new(("tree", &entry.doc)),
                         &entry.label,
                         entry.meta.as_deref(),
                         is_open(entry, state),
@@ -222,11 +223,7 @@ fn compact_mark(group: &Group, entry: &Entry, ordinal: usize) -> String {
 fn chip(ui: &mut Ui, r: Rect, entry: &Entry, mark: String, state: &State, out: &mut Vec<Action>) {
     let p = &state.palette;
     let on = is_open(entry, state);
-    let response = ui.interact(
-        r,
-        egui::Id::new(("rail", &entry.label)),
-        egui::Sense::click(),
-    );
+    let response = ui.interact(r, egui::Id::new(("rail", &entry.doc)), egui::Sense::click());
     if on || response.hovered() {
         ui.painter().rect_filled(
             r,

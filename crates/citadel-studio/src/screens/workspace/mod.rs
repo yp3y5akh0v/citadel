@@ -173,6 +173,7 @@ fn tab(ui: &mut Ui, r: Rect, i: usize, state: &State, out: &mut Vec<Action>) {
     let (focus, close) = ui::tab(
         ui,
         r,
+        egui::Id::new(("tab", &state.docs[i])),
         &state.docs[i].title(),
         i == state.active,
         &state.palette,

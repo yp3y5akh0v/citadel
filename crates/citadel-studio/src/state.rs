@@ -578,7 +578,7 @@ pub enum QueryDiscard {
 }
 
 /// What a document tab shows.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Doc {
     Region(String),
     Table(String),
@@ -814,6 +814,15 @@ pub fn commands(state: &State) -> Vec<Command> {
                 Group::GoTo,
                 format!("{} rows", crate::widgets::thousands(table.rows)),
                 Action::OpenDoc(Doc::Table(table.name.clone())),
+            );
+        }
+        for vector in &vault.vectors {
+            let name = vector.qualified();
+            push(
+                format!("Open vector: {name}"),
+                Group::GoTo,
+                format!("{}d", vector.dim),
+                Action::OpenDoc(Doc::Vector(name)),
             );
         }
         push(
@@ -1375,15 +1384,9 @@ impl State {
         self.query_notice = None;
         self.query_discard = None;
         self.query_revision = self.query_revision.wrapping_add(1);
-        self.selected_row = 0;
-        self.scroll_row = 0;
-        self.pane_scroll = 0.0;
+        self.reset_document_view();
         self.page_checked = PageCheck::default();
-        self.camera = Camera::default();
-        self.selected_point = None;
         self.grid_tab = GridTab::Data;
-        self.fixture_row_count = 0;
-        self.visible_rows = 0;
         self.revealed = None;
         self.passphrase.clear();
         self.unlock = UnlockStage::Ready;
@@ -1426,13 +1429,7 @@ impl State {
         self.browse = None;
         self.integrity = IntegrityState::None;
         self.page_checked = PageCheck::default();
-        self.selected_row = 0;
-        self.scroll_row = 0;
-        self.pane_scroll = 0.0;
-        self.fixture_row_count = 0;
-        self.visible_rows = 0;
-        self.camera = Camera::default();
-        self.selected_point = None;
+        self.reset_document_view();
         self.maintenance_error = None;
         self.maintenance = Maintenance::Idle;
         self.maintenance_region = None;
@@ -1633,7 +1630,22 @@ impl State {
         }
     }
 
+    /// The reported viewport and point index belong to the document that painted them.
+    fn reset_document_view(&mut self) {
+        self.selected_row = 0;
+        self.scroll_row = 0;
+        self.pane_scroll = 0.0;
+        self.fixture_row_count = 0;
+        self.visible_rows = 0;
+        self.camera = Camera::default();
+        self.selected_point = None;
+    }
+
     fn open_or_focus(&mut self, doc: Doc) {
+        self.route = Route::Workspace;
+        if self.active_doc() == Some(&doc) {
+            return;
+        }
         if let Some(i) = self.docs.iter().position(|d| *d == doc) {
             self.active = i;
         } else {
@@ -1648,9 +1660,7 @@ impl State {
             self.docs.insert(insert_at, doc);
             self.active = insert_at;
         }
-        self.route = Route::Workspace;
-        self.selected_row = 0;
-        self.scroll_row = 0;
+        self.reset_document_view();
     }
 }
 
@@ -1779,8 +1789,9 @@ pub fn apply(state: &mut State, action: Action) {
                 }
             }
             state.result = QueryState::Done { request, run };
-            state.selected_row = 0;
-            state.scroll_row = 0;
+            if state.active_doc() == Some(&Doc::Query) {
+                state.reset_document_view();
+            }
         }
         Action::ImportFinished(mutation) => {
             state.result = QueryState::None;
@@ -2036,10 +2047,9 @@ pub fn apply(state: &mut State, action: Action) {
         Action::SetArgon2Profile(profile) => state.new_vault.profile = profile,
         Action::OpenDoc(doc) => state.open_or_focus(doc),
         Action::FocusDoc(i) => {
-            if i < state.docs.len() {
+            if i < state.docs.len() && i != state.active {
                 state.active = i;
-                state.selected_row = 0;
-                state.scroll_row = 0;
+                state.reset_document_view();
             }
         }
         Action::CloseDoc(i) => {
@@ -2048,11 +2058,10 @@ pub fn apply(state: &mut State, action: Action) {
                 // Preserve focus when removing a tab before the active one.
                 if i < state.active {
                     state.active -= 1;
-                } else {
+                } else if i == state.active {
                     state.active = state.active.min(state.docs.len().saturating_sub(1));
+                    state.reset_document_view();
                 }
-                state.selected_row = 0;
-                state.scroll_row = 0;
                 if state.docs.is_empty() {
                     state.route = Route::Home;
                 }
@@ -2095,9 +2104,10 @@ pub fn apply(state: &mut State, action: Action) {
         }
         Action::CancelForget => state.forget_prompt = None,
         Action::TableBrowsed(browsed) => {
-            state.browse = Some(*browsed);
-            state.selected_row = 0;
-            state.scroll_row = 0;
+            if matches!(state.active_doc(), Some(Doc::Table(name)) if name == &browsed.table) {
+                state.browse = Some(*browsed);
+                state.reset_document_view();
+            }
         }
         Action::BeginVectorSample {
             vault_revision,
@@ -2398,6 +2408,36 @@ mod reducer_tests {
     use citadel_mem::types::ERASURE_SCOPE_CAVEAT;
     use citadel_mem::{EmbeddingMetric, ErasureReceipt, SlotErasure};
     use std::sync::OnceLock;
+
+    #[test]
+    fn only_changing_documents_invalidates_the_active_view() {
+        let mut s = State::default();
+        apply(&mut s, Action::OpenDoc(Doc::Query));
+        let region = Doc::Region("notes".into());
+        apply(&mut s, Action::OpenDoc(region.clone()));
+        s.selected_row = 14;
+        s.scroll_row = 10;
+        s.visible_rows = 6;
+        apply(&mut s, Action::FocusDoc(1));
+        apply(&mut s, Action::OpenDoc(region));
+        apply(&mut s, Action::CloseDoc(0));
+        apply(
+            &mut s,
+            Action::TableBrowsed(Box::new(Browsed {
+                table: "notes".into(),
+                rows: Err(error("late browse reply")),
+            })),
+        );
+        assert_eq!((s.selected_row, s.scroll_row, s.visible_rows), (14, 10, 6));
+        assert!(s.browse.is_none());
+        apply(&mut s, Action::OpenDoc(Doc::Vector("a.v".into())));
+        assert_eq!((s.selected_row, s.scroll_row, s.visible_rows), (0, 0, 0));
+        s.selected_point = Some(11);
+        s.camera.zoom = 4.0;
+        apply(&mut s, Action::OpenDoc(Doc::Vector("b.v".into())));
+        assert_eq!(s.selected_point, None);
+        assert_eq!(s.camera, Camera::default());
+    }
 
     fn vault_facts() -> crate::engine::VaultFacts {
         static FACTS: OnceLock<crate::engine::VaultFacts> = OnceLock::new();

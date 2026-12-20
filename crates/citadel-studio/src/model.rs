@@ -175,7 +175,15 @@ impl VectorColumn {
     }
 
     pub fn qualified(&self) -> String {
-        format!("{}.{}", self.table, self.column)
+        // Keep the document key unambiguous even for delimited SQL identifiers.
+        fn component(name: &str) -> std::borrow::Cow<'_, str> {
+            if name.contains(['.', '"']) {
+                format!("\"{}\"", name.replace('"', "\"\"")).into()
+            } else {
+                name.into()
+            }
+        }
+        format!("{}.{}", component(&self.table), component(&self.column))
     }
 
     pub fn sampled(&self) -> bool {
@@ -563,6 +571,15 @@ impl Vault {
 #[cfg(test)]
 mod vector_tests {
     use super::*;
+
+    #[test]
+    fn qualified_names_distinguish_dotted_identifiers() {
+        let name = |table, column| VectorColumn::unloaded(table, column, 3, 0).qualified();
+        assert_eq!(name("docs", "embedding"), "docs.embedding");
+        assert_eq!(name("docs.v1", "embedding"), "\"docs.v1\".embedding");
+        assert_eq!(name("docs", "v1.embedding"), "docs.\"v1.embedding\"");
+        assert_eq!(name("a\"b", "v"), "\"a\"\"b\".v");
+    }
 
     #[test]
     fn a_vector_descriptor_retains_no_points_until_its_sample_arrives() {
