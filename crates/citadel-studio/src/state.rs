@@ -691,6 +691,7 @@ pub enum Action {
     ConfirmForget,
     SetGridTab(GridTab),
     ShowTableStructure(bool),
+    ShowDetails(bool),
     PrepareTableQuery,
     CycleDensity,
     ToggleTheme,
@@ -837,6 +838,8 @@ pub struct State {
     pub revealed: Option<SecretField>,
     pub docs: Vec<Doc>,
     pub active: usize,
+    /// None follows the active document's default for the available space.
+    pub(crate) details: Option<bool>,
     pub selected_row: usize,
     pub scroll_row: usize,
     pub grid_tab: GridTab,
@@ -1110,6 +1113,7 @@ impl Default for State {
             revealed: None,
             docs: Vec::new(),
             active: 0,
+            details: None,
             selected_row: 1,
             scroll_row: 0,
             grid_tab: GridTab::Data,
@@ -1646,6 +1650,7 @@ impl State {
         self.find = None;
         self.grid_tab = GridTab::Data;
         self.table_structure = false;
+        self.details = None;
         self.selected_row = 0;
         self.scroll_row = 0;
         self.pane_scroll = 0.0;
@@ -2414,6 +2419,11 @@ pub fn apply(state: &mut State, action: Action) {
                 state.find = None;
             }
             state.grid_tab = tab;
+        }
+        Action::ShowDetails(visible) => {
+            if state.route == Route::Workspace {
+                state.details = Some(visible);
+            }
         }
         Action::ShowTableStructure(on) => {
             if matches!(state.active_doc(), Some(Doc::Table(_))) {

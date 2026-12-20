@@ -4886,6 +4886,65 @@ fn memory_text_and_evidence_are_usable_without_losing_selection() {
 }
 
 #[test]
+fn inspect_and_copy_one_untruncated_sql_field_from_a_table_and_query() {
+    use egui::Id;
+    let mut d = workspace(|s| {
+        citadel_studio::state::apply(s, Action::ToggleTheme);
+        citadel_studio::state::apply(s, Action::OpenDoc(Doc::Table("customers".into())));
+    });
+    let button = |key: &str| Id::new(("btn", key));
+    let column = |i: usize| Id::new(("sql-field", i));
+    let row = Id::new(("row", 2usize));
+    let at = d.rect_of(row).center();
+    d.press_at(at);
+    d.harness.step();
+    d.press_at(at);
+    d.settle();
+    assert_eq!(d.state().selected_row, 2);
+    assert!(
+        d.harness.ctx.read_response(column(1)).is_some(),
+        "a double click should open the field list"
+    );
+    d.click_id(column(1));
+    let name = d
+        .state()
+        .browse
+        .as_ref()
+        .unwrap()
+        .rows
+        .as_ref()
+        .unwrap()
+        .rows[2][1]
+        .to_string();
+    assert_eq!(d.click_for_copy(button("copy-field")), name);
+    d.shot("84-table-field");
+    d.click_id(button("toggle-inspector"));
+    assert!(d.harness.ctx.read_response(button("copy-field")).is_none());
+    let text = format!("{}\n{}", "Café river ".repeat(870), "last character 界");
+    d.apply(Action::OpenDoc(Doc::Query))
+        .apply(Action::EditQuery(format!(
+            "SELECT 'short', '{text}' AS contents;"
+        )))
+        .apply(Action::RunQuery);
+    d.click_id(button("toggle-inspector")).click_id(column(1));
+    assert_eq!(d.click_for_copy(button("copy-field")), text);
+    d.shot("85-long-field");
+}
+
+#[test]
+fn compact_memory_details_are_available_by_request() {
+    use egui::Id;
+    let mut d = sized_workspace(900., 540., |s| s.selected_row = 2);
+    let button = |key: &str| Id::new(("btn", key));
+    let memory = d.state().visible_atoms().unwrap()[2].text.clone();
+    d.click_id(button("toggle-inspector"));
+    assert_eq!(d.click_for_copy(button("copy-memory")), memory);
+    d.shot("86-compact-details");
+    d.click_id(button("toggle-explorer"));
+    assert!(d.harness.ctx.read_response(button("copy-memory")).is_none());
+}
+
+#[test]
 fn inspect_columns_draft_and_run_from_a_table() {
     use egui::Id;
     use egui_kittest::kittest::Queryable;

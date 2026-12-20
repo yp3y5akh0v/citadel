@@ -39,6 +39,9 @@ fn report_grid(event: crate::grid::Event, out: &mut Vec<Action>) {
     if let Some(i) = event.clicked.or(event.selected_to) {
         out.push(Action::SelectRow(i));
     }
+    if event.inspect {
+        out.push(Action::ShowDetails(true));
+    }
     out.push(Action::ReportWindow {
         visible: event.visible,
         total: event.total,

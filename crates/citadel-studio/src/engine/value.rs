@@ -79,6 +79,40 @@ impl Cell {
     }
 }
 
+/// Limit layout work even when the selected value is much larger than the grid.
+/// Copy uses the complete engine display and is formatted only on demand.
+pub(crate) fn detail(value: &Value) -> (String, bool) {
+    use std::fmt::{self, Write};
+    const LIMIT: usize = 8192;
+    #[derive(Default)]
+    struct Prefix(String);
+    impl fmt::Write for Prefix {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let end = s.floor_char_boundary(LIMIT - self.0.len());
+            self.0.push_str(&s[..end]);
+            if end < s.len() {
+                Err(fmt::Error)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    // Blob display materializes the hex encoding before the formatter runs.
+    if let Value::Blob(bytes) = value {
+        if bytes.len() > (LIMIT - 3) / 2 {
+            let mut text = String::with_capacity(LIMIT);
+            text.push_str("X'");
+            for b in &bytes[..(LIMIT - 2) / 2] {
+                write!(&mut text, "{b:02X}").unwrap();
+            }
+            return (text, true);
+        }
+    }
+    let mut prefix = Prefix::default();
+    let clipped = write!(&mut prefix, "{value}").is_err();
+    (prefix.0, clipped)
+}
+
 /// Clipboard text uses the full engine display of each value. Double quotes
 /// protect tabs, returns and embedded quotes. Only a database NULL is emitted
 /// as bare NULL, including when a text cell contains that exact word.
@@ -174,6 +208,23 @@ mod tests {
             let full = value.to_string();
             assert_eq!(rendered.text, &full[..MAX.min(full.len())]);
             assert_eq!(rendered.elided, (full.len() > MAX).then_some(full.len()));
+        }
+    }
+
+    #[test]
+    fn field_detail_is_an_exact_utf8_prefix_with_explicit_truncation() {
+        for value in [
+            Value::Text(("x".repeat(8191) + "界").into()),
+            Value::Text("α".repeat(4096).into()),
+            Value::Blob(vec![0xA2; 65536]),
+            Value::Vector(vec![0.121f32; 8192].into()),
+            Value::Null,
+            Value::Integer(-123),
+        ] {
+            let (text, more) = detail(&value);
+            let full = value.to_string();
+            assert_eq!(text, &full[..full.floor_char_boundary(8192)]);
+            assert_eq!(more, full.len() > text.len());
         }
     }
 

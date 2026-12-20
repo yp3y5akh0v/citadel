@@ -352,6 +352,7 @@ fn paint(painter: &Painter, rect: Rect, columns: &[Column], rows: &[Row], view: 
 pub struct Event {
     pub total: usize,
     pub clicked: Option<usize>,
+    pub inspect: bool,
     /// A wheel move that would otherwise leave the selected row off screen moves it to
     /// the nearest visible edge.
     pub selected_to: Option<usize>,
@@ -404,6 +405,7 @@ pub fn show(
         scrolled_to: (first != scroll.first).then_some(first),
         selected_to: (selected != scroll.selected).then_some(selected),
         clicked: None,
+        inspect: false,
     };
     let window: Vec<_> = (first..first.saturating_add(layout.visible).min(count))
         .map(row_at)
@@ -427,6 +429,7 @@ pub fn show(
         }
         if response.clicked() {
             event.clicked = Some(index);
+            event.inspect = response.double_clicked() && !scroll.modal;
         }
         if response.has_focus() {
             focused = Some(r);

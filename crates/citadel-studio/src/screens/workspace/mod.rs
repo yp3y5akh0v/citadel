@@ -4,6 +4,7 @@ mod details;
 mod find;
 mod objects;
 mod region;
+mod row;
 mod table;
 
 use details::atom_inspector;
@@ -29,36 +30,17 @@ struct Panes {
     inspector: f32,
 }
 
-fn panes(body_size: Vec2, wants_inspector: bool) -> Panes {
-    let inspector_full = if wants_inspector && body_size.y >= INSPECTOR_MIN_H {
-        metrics::INSPECTOR_W
+fn panes(body: Vec2, can_inspect: bool, default_open: bool, preference: Option<bool>) -> Panes {
+    let spacious = body.y >= INSPECTOR_MIN_H
+        && body.x >= metrics::SIDEBAR_RAIL_W + metrics::INSPECTOR_W + CENTRE_MIN;
+    let open = can_inspect && preference.unwrap_or(default_open && spacious);
+    let inspector = if open { metrics::INSPECTOR_W } else { 0. };
+    let sidebar = if body.x - metrics::SIDEBAR_W - inspector >= CENTRE_MIN {
+        metrics::SIDEBAR_W
     } else {
-        0.0
+        metrics::SIDEBAR_RAIL_W
     };
-    // Preserve the data pane first; retain the inspector before expanded navigation
-    // because it carries verdict scope.
-    if body_size.x - metrics::SIDEBAR_W - inspector_full >= CENTRE_MIN {
-        return Panes {
-            sidebar: metrics::SIDEBAR_W,
-            inspector: inspector_full,
-        };
-    }
-    if body_size.x - metrics::SIDEBAR_RAIL_W - inspector_full >= CENTRE_MIN {
-        return Panes {
-            sidebar: metrics::SIDEBAR_RAIL_W,
-            inspector: inspector_full,
-        };
-    }
-    if body_size.x - metrics::SIDEBAR_W >= CENTRE_MIN {
-        return Panes {
-            sidebar: metrics::SIDEBAR_W,
-            inspector: 0.0,
-        };
-    }
-    Panes {
-        sidebar: metrics::SIDEBAR_RAIL_W,
-        inspector: 0.0,
-    }
+    Panes { sidebar, inspector }
 }
 
 pub fn workspace(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
@@ -72,17 +54,13 @@ pub fn workspace(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) 
 
     band(ui, s.band, state, out);
 
-    let wants_inspector = matches!(
-        state.active_doc(),
-        Some(Doc::Region(_)) | Some(Doc::Vector(_))
-    );
+    let primary = matches!(state.active_doc(), Some(Doc::Region(_) | Doc::Vector(_)));
+    let can_inspect = s.body.width() >= 900.
+        && s.body.height() >= 320.
+        && (primary || state.grid_data().is_some_and(|data| !data.rows.is_empty()));
     let rail_id = egui::Id::new("narrow-objects");
-    let details_id = egui::Id::new("hide-inspector");
-    let mut lanes = panes(s.body.size(), wants_inspector);
-    let can_inspect = lanes.inspector > 0.;
-    if ui.data(|d| d.get_temp::<bool>(details_id).unwrap_or(false)) {
-        lanes = panes(s.body.size(), false);
-    }
+    let mut lanes = panes(s.body.size(), can_inspect, primary, state.details);
+    let auto_rail = lanes.sidebar == metrics::SIDEBAR_RAIL_W;
     if ui.data(|d| d.get_temp::<bool>(rail_id).unwrap_or(false)) {
         lanes.sidebar = metrics::SIDEBAR_RAIL_W;
     }
@@ -118,8 +96,8 @@ pub fn workspace(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) 
     )
     .clicked()
     {
-        if rail && panes(s.body.size(), lanes.inspector > 0.).sidebar == metrics::SIDEBAR_RAIL_W {
-            ui.data_mut(|d| d.insert_temp(details_id, true));
+        if rail && auto_rail && lanes.inspector > 0. {
+            out.push(Action::ShowDetails(false));
         }
         ui.data_mut(|d| d.insert_temp(rail_id, !rail));
     }
@@ -136,7 +114,9 @@ pub fn workspace(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) 
             ui,
             Rect::from_center_size(toggle.center(), Vec2::splat(32.)),
             "toggle-inspector",
-            if hidden {
+            if hidden && !primary {
+                "Inspect the selected row or double-click a row"
+            } else if hidden {
                 "Show details"
             } else {
                 "Hide details"
@@ -146,7 +126,7 @@ pub fn workspace(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) 
         )
         .clicked()
         {
-            ui.data_mut(|d| d.insert_temp(details_id, !hidden));
+            out.push(Action::ShowDetails(hidden));
         }
         docs.max.x = toggle.left();
     }
@@ -163,7 +143,8 @@ pub fn workspace(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) 
         let insp = inspector(ui.painter(), s.body, p);
         match state.active_doc() {
             Some(Doc::Region(_)) => atom_inspector(ui, insp, state, out),
-            _ => super::vector::inspect(ui, insp, state, out),
+            Some(Doc::Vector(_)) => super::vector::inspect(ui, insp, state, out),
+            _ => row::inspect(ui, insp, state),
         }
         insp.left()
     } else {
