@@ -122,7 +122,7 @@ pub fn pane(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
     if let Some(point) = state.selected_point.and_then(|i| points.get(i)) {
         marker(ui.painter(), plot, state, point);
     }
-    camera_controls(ui, plot, state, points, out);
+    camera_controls(ui, plot, state, column, out);
 
     if !present.is_empty() {
         w::surface(
@@ -179,7 +179,10 @@ pub fn pane(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
     let shown = column.index.count(
         &column.points,
         state.camera.centre - half,
-        state.camera.centre + half,
+        Vec2::new(
+            (state.camera.centre.x + half.x).next_up(),
+            (state.camera.centre.y + half.y).next_up(),
+        ),
     );
     // Distinguish visible points, sampled points and total column rows.
     let counts = if column.sampled() {
@@ -318,9 +321,10 @@ fn camera_controls(
     ui: &mut Ui,
     plot: Rect,
     state: &State,
-    points: &[crate::model::Projected],
+    column: &crate::model::VectorColumn,
     out: &mut Vec<Action>,
 ) {
+    let points = column.points.as_slice();
     // Points at normalized extrema have a visible halo outside the center-mapping rect.
     // Receive pointer input over the full pick radius so those pixels are not dead.
     let response = ui.interact(
@@ -348,7 +352,7 @@ fn camera_controls(
                 (wheel * 0.004).exp(),
             )));
         }
-        if let Some(i) = nearest(plot, camera, points, at) {
+        if let Some(i) = nearest(plot, camera, column, at) {
             let point = points[i];
             let screen = camera.to_screen(plot, egui::vec2(point.x, point.y));
             ui.painter()
@@ -364,7 +368,7 @@ fn camera_controls(
         // Empty-space clicks clear the inspector selection.
         let hit = response
             .interact_pointer_pos()
-            .and_then(|at| nearest(plot, camera, points, at));
+            .and_then(|at| nearest(plot, camera, column, at));
         out.push(Action::SelectPoint(hit));
     }
     if response.double_clicked() {
@@ -451,19 +455,25 @@ fn marker(painter: &Painter, plot: Rect, state: &State, point: &crate::model::Pr
 
 /// The point nearest the pointer, within `PICK_RADIUS`.
 ///
-/// Linear nearest-point search over the bounded display sample.
+/// The index supplies nearby candidates. Resolve ties by original position.
 fn nearest(
     plot: Rect,
     camera: crate::state::Camera,
-    points: &[crate::model::Projected],
+    column: &crate::model::VectorColumn,
     at: Pos2,
 ) -> Option<usize> {
+    let margin = Vec2::splat(PICK_RADIUS + 0.5);
+    let lo = camera.to_projection(plot, at - margin);
+    let hi = camera.to_projection(plot, at + margin);
     let mut best: Option<(usize, f32)> = None;
-    for (i, point) in points.iter().enumerate() {
-        let d = camera
-            .to_screen(plot, egui::vec2(point.x, point.y))
-            .distance_sq(at);
-        if d <= PICK_RADIUS * PICK_RADIUS && best.is_none_or(|(_, b)| d < b) {
+    for i in column.index.candidates(lo, hi) {
+        let point = column.points[i];
+        let screen = camera.to_screen(plot, egui::vec2(point.x, point.y));
+        let d = screen.distance_sq(at);
+        if plot.contains(screen)
+            && d <= PICK_RADIUS * PICK_RADIUS
+            && best.is_none_or(|(j, b)| d < b || (d == b && i < j))
+        {
             best = Some((i, d));
         }
     }

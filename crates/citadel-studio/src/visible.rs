@@ -13,6 +13,7 @@ const MAX_SIDE: usize = 2048;
 pub struct Index {
     side: usize,
     min: Vec2,
+    max: Vec2,
     /// Reciprocal of the cell size, so the hot path multiplies.
     per_unit: Vec2,
     /// Point indices ordered by cell, addressed through `starts`.
@@ -28,11 +29,15 @@ impl Index {
         let side = (points.len() / PER_CELL).isqrt().clamp(1, MAX_SIDE);
         let (min, max) = bounds(points);
         // A degenerate axis would divide by zero; one cell across it is correct.
-        let span = Vec2::new(
-            (max.x - min.x).max(f32::MIN_POSITIVE),
-            (max.y - min.y).max(f32::MIN_POSITIVE),
-        );
-        let per_unit = Vec2::new(side as f32 / span.x, side as f32 / span.y);
+        let scale = |span: f32| {
+            let units = side as f32 / span;
+            if units.is_finite() {
+                units
+            } else {
+                0.
+            }
+        };
+        let per_unit = Vec2::new(scale(max.x - min.x), scale(max.y - min.y));
 
         let cells = side * side;
         let mut counts = vec![0u32; cells];
@@ -71,6 +76,7 @@ impl Index {
         Self {
             side,
             min,
+            max,
             per_unit,
             order,
             starts,
@@ -90,49 +96,58 @@ impl Index {
         }
 
         // Cells lying wholly inside the query, counted from the prefix sums.
-        let ix0 = self.inner_low(lo.x, self.min.x, self.per_unit.x).max(x0);
-        let iy0 = self.inner_low(lo.y, self.min.y, self.per_unit.y).max(y0);
-        let ix1 = self.inner_high(hi.x, self.min.x, self.per_unit.x).min(x1);
-        let iy1 = self.inner_high(hi.y, self.min.y, self.per_unit.y).min(y1);
+        // Always test the cells containing the query endpoints. In
+        // particular the last cell also holds points exactly at max.
+        let ix0 = x0 + usize::from(lo.x > self.min.x);
+        let iy0 = y0 + usize::from(lo.y > self.min.y);
+        let ix1 = x1 - usize::from(hi.x <= self.max.x);
+        let iy1 = y1 - usize::from(hi.y <= self.max.y);
 
         let mut total = 0;
         if ix0 < ix1 && iy0 < iy1 {
             total += self.block(ix0, iy0, ix1, iy1);
         }
 
-        // Every cell the edges cut through, tested point by point.
-        for cy in y0..y1 {
-            let inner_row = iy0 <= cy && cy < iy1;
-            for cx in x0..x1 {
-                if inner_row && ix0 <= cx && cx < ix1 {
-                    continue;
-                }
-                let cell = cy * self.side + cx;
-                let (from, to) = (self.starts[cell] as usize, self.starts[cell + 1] as usize);
-                for &i in &self.order[from..to] {
+        // A strip of cells along a grid row occupies a contiguous slice.
+        // Skip the interior in one step instead of visiting every cell.
+        let edge = |cy: usize, from: usize, to: usize| {
+            let base = cy * self.side;
+            let rows = self.starts[base + from] as usize..self.starts[base + to] as usize;
+            self.order[rows]
+                .iter()
+                .filter(|&&i| {
                     let p = &points[i as usize];
-                    if p.x >= lo.x && p.x < hi.x && p.y >= lo.y && p.y < hi.y {
-                        total += 1;
-                    }
-                }
+                    p.x >= lo.x && p.x < hi.x && p.y >= lo.y && p.y < hi.y
+                })
+                .count() as u32
+        };
+        for cy in y0..y1 {
+            if (iy0..iy1).contains(&cy) && ix0 < ix1 {
+                total += edge(cy, x0, ix0) + edge(cy, ix1, x1);
+            } else {
+                total += edge(cy, x0, x1);
             }
         }
         total
     }
 
-    /// Cell range the query overlaps at all, clamped to the grid.
+    /// Candidate indices for hit testing. A cell can overlap the search
+    /// rectangle without the point itself being inside the pick radius.
+    pub(crate) fn candidates(&self, lo: Vec2, hi: Vec2) -> impl Iterator<Item = usize> + '_ {
+        let (x0, x1) = self.touched(lo.x, hi.x, self.min.x, self.per_unit.x);
+        let (y0, y1) = self.touched(lo.y, hi.y, self.min.y, self.per_unit.y);
+        (y0..y1).flat_map(move |y| {
+            let base = y * self.side;
+            let range = self.starts[base + x0] as usize..self.starts[base + x1] as usize;
+            self.order[range].iter().map(|&index| index as usize)
+        })
+    }
+
+    /// Apply the same monotone cell mapping used at insertion, including
+    /// clamping the maximum to the last cell instead of dropping it.
     fn touched(&self, lo: f32, hi: f32, min: f32, per_unit: f32) -> (usize, usize) {
-        let first = ((lo - min) * per_unit).floor().max(0.0) as usize;
-        let last = ((hi - min) * per_unit).ceil().max(0.0) as usize;
-        (first.min(self.side), last.min(self.side))
-    }
-
-    fn inner_low(&self, lo: f32, min: f32, per_unit: f32) -> usize {
-        (((lo - min) * per_unit).ceil().max(0.0) as usize).min(self.side)
-    }
-
-    fn inner_high(&self, hi: f32, min: f32, per_unit: f32) -> usize {
-        (((hi - min) * per_unit).floor().max(0.0) as usize).min(self.side)
+        let cell = |v: f32| (((v - min) * per_unit) as usize).min(self.side - 1);
+        (cell(lo), cell(hi) + 1)
     }
 
     fn block(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> u32 {
@@ -219,6 +234,55 @@ mod tests {
                     "zoom {zoom}, centre {centre:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_last_cell_respects_half_open_bounds_including_collapsed_axes() {
+        for fixed in [false, true] {
+            let points: Vec<_> = (0..=128)
+                .map(|i| Projected {
+                    x: i as f32 / 128.,
+                    y: if fixed { 0.5 } else { i as f32 / 128. },
+                    evidence: crate::theme::Evidence::NotAttestable,
+                })
+                .collect();
+            let index = Index::build(&points);
+            for (a, b) in [
+                (0., 1.),
+                (1., 1.1),
+                (0., 1f32.next_up()),
+                (0.25, 0.5),
+                (0.5, 0.6),
+                (0.999, 1.),
+            ] {
+                let (lo, hi) = (Vec2::new(a, 0.), Vec2::new(b, 1.1));
+                assert_eq!(
+                    index.count(&points, lo, hi),
+                    brute(&points, lo, hi),
+                    "[{a},{b})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_pick_window_includes_all_hits_and_skips_distant_points() {
+        let points = cloud(20_000);
+        let index = Index::build(&points);
+        for p in points.iter().step_by(193) {
+            let center = Vec2::new(p.x, p.y);
+            let (lo, hi) = (center - Vec2::splat(0.005), center + Vec2::splat(0.005));
+            let candidates: Vec<_> = index.candidates(lo, hi).collect();
+            assert!(candidates.len() < points.len() / 2);
+            let hits = candidates
+                .iter()
+                .filter(|&&i| {
+                    let v = points[i];
+                    v.x >= lo.x && v.x < hi.x && v.y >= lo.y && v.y < hi.y
+                })
+                .count();
+            assert_eq!(hits as u32, brute(&points, lo, hi));
         }
     }
 
