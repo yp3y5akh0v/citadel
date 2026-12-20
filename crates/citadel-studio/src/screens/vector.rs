@@ -1,236 +1,131 @@
-//! Stored vector components zero and one, normalized independently over a bounded sample.
-//!
-//! This is an inspection plot, not a nearest-neighbour or dimensionality-reduction view.
+//! Interactive views of stored components with independently scaled axes.
+mod inspector;
+mod tools;
+pub(crate) use inspector::show as inspect;
 
-use super::*;
+use super::paint_toolbar;
 use crate::fonts::role;
-use crate::rail;
+use crate::model::{VectorColumn, VectorSample};
 use crate::state::{Action, State};
-use crate::theme::{metrics, radius};
+use crate::theme::Evidence;
+use crate::ui::{self, Btn, ButtonKind};
 use crate::widgets as w;
-use egui::{Painter, Pos2, Rect, Ui, Vec2};
+use egui::{pos2, vec2, Align2, Painter, Pos2, Rect, Stroke, Ui, Vec2};
 
-pub fn pane(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
+pub(super) fn pane(ui: &mut Ui, rect: Rect, state: &State, compact: bool, out: &mut Vec<Action>) {
     let p = &state.palette;
     w::fill(ui.painter(), rect, p.ground1);
-
-    // Render the vector column identified by this document tab.
-    let column = match state.active_doc() {
-        Some(crate::state::Doc::Vector(name)) => state
-            .vault()
-            .vectors
-            .iter()
-            .find(|c| &c.qualified() == name),
-        _ => None,
-    };
-
-    let bar = Rect::from_min_size(rect.left_top(), Vec2::new(rect.width(), metrics::TOOLBAR_H));
+    let column = state.vector();
+    let bar = Rect::from_min_size(rect.min, vec2(rect.width(), 56.));
     paint_toolbar(ui.painter(), bar, p);
-    const MAPPING_LABEL: &str = "raw components [0] and [1] · relative to this sample";
-    let mapping = w::elide_galley(
-        ui.painter(),
-        MAPPING_LABEL,
-        role::meta(),
-        (bar.width() - 24.0).max(0.0),
-        p.text3,
-    );
-    let mapping_x = (bar.right() - 12.0 - mapping.size().x).max(bar.left() + 12.0);
-    ui.painter().galley(
-        Pos2::new(mapping_x, bar.center().y - mapping.size().y * 0.5),
-        mapping.clone(),
-        p.text3,
-    );
-    let title = column.map_or_else(|| "no column".to_owned(), |c| c.qualified());
-    let title = w::elide_galley(
-        ui.painter(),
-        &title,
-        role::chrome(),
-        (mapping_x - bar.left() - 24.0).max(0.0),
-        p.text1,
-    );
-    ui.painter().galley(
-        Pos2::new(bar.left() + 12.0, bar.center().y - title.size().y * 0.5),
-        title,
-        p.text1,
-    );
-
-    let canvas = Rect::from_min_max(
-        Pos2::new(rect.left() + 16.0, bar.bottom() + 16.0),
-        Pos2::new(rect.right() - 16.0, rect.bottom() - 16.0),
-    );
-    w::surface(
-        ui.painter(),
-        canvas,
-        p.ground1,
-        Some(p.hairline),
-        radius::CARD,
-    );
+    if let Some(column) = column {
+        tools::toolbar(ui, bar, column, state, out);
+    }
+    let canvas = Rect::from_min_max(bar.left_bottom(), rect.max - vec2(0., 51.));
     if let Some(notice) = sample_notice(column) {
         paint_sample_notice(ui, canvas, &notice, state);
+        if let Some(column) = column.filter(|c| matches!(c.sample, VectorSample::Failed(_))) {
+            let r = Rect::from_center_size(canvas.center() + vec2(0., 82.), vec2(120., 36.));
+            if ui::button(ui, r, Btn::new("Retry", ButtonKind::Outlined), p).clicked() {
+                out.push(Action::PlotComponents(column.axes));
+            }
+        }
         return;
     }
-    let column = column.expect("a ready vector sample has a source column");
-    let points = column.points.as_slice();
-
-    // Show only states represented by this cloud and reserve their legend before mapping
-    // data, so no point can sit behind painted chrome.
-    let present: Vec<crate::theme::Evidence> = rail::ALL
-        .into_iter()
-        .filter(|ev| points.iter().any(|pt| pt.evidence == *ev))
-        .collect();
-    let generic_sql_sample = present == [crate::theme::Evidence::NotAttestable];
-    const LEGEND_PAD: f32 = 12.0;
-    const SWATCH_COL: f32 = 14.0;
-    let swatches = present.iter().any(|ev| ev.colour(p).is_some());
-    let legend_inset = LEGEND_PAD + if swatches { SWATCH_COL } else { 0.0 };
-    let legend_widest = if generic_sql_sample {
-        ui.painter()
-            .layout_no_wrap(
-                "SQL sample · no per-row attestation".to_owned(),
-                role::meta(),
-                p.text2,
-            )
-            .size()
-            .x
-    } else {
-        present
-            .iter()
-            .map(|ev| {
-                ui.painter()
-                    .layout_no_wrap(sample_evidence_label(*ev).to_owned(), role::meta(), p.text2)
-                    .size()
-                    .x
-            })
-            .fold(0.0_f32, f32::max)
-    };
-
-    let legend = Rect::from_min_size(
-        Pos2::new(canvas.left() + 16.0, canvas.top() + 16.0),
-        Vec2::new(
-            legend_inset + legend_widest + LEGEND_PAD,
-            if generic_sql_sample {
-                34.0
-            } else {
-                22.0 * present.len() as f32 + 12.0
-            },
-        ),
+    let c = column.expect("a ready vector column");
+    let plot = projection_rect(canvas, None);
+    axes(ui.painter(), plot, state, c);
+    // Reserve the full picking radius for extrema. Off-screen points must
+    // never draw over the axes or the controls while zoomed.
+    crate::cloud::paint(
+        ui.painter(),
+        plot.expand(PICK_RADIUS),
+        plot,
+        state,
+        &c.points,
     );
-    let plot = projection_rect(canvas, (!present.is_empty()).then_some(legend.bottom()));
-
-    crate::cloud::paint(ui.painter(), canvas, plot, state, &column.points);
-    paint_dimension_axes(ui.painter(), plot, p);
-    if let Some(point) = state.selected_point.and_then(|i| points.get(i)) {
+    if let Some(point) = state.selected_point.and_then(|i| c.points.get(i)) {
         marker(ui.painter(), plot, state, point);
     }
-    camera_controls(ui, plot, state, column, out);
-
-    if !present.is_empty() {
-        w::surface(
+    camera_controls(ui, plot, state, c, out);
+    let foot = Rect::from_min_max(canvas.left_bottom(), rect.max);
+    w::hairline_top(ui.painter(), foot, p.hairline_quiet);
+    let half = Vec2::splat(0.5 / state.camera.zoom);
+    let upper = state.camera.centre + half;
+    let shown = c.index.count(
+        &c.points,
+        state.camera.centre - half,
+        vec2(upper.x.next_up(), upper.y.next_up()),
+    );
+    let total = w::thousands(c.points.len() as u64);
+    let summary = if c.sampled() {
+        format!(
+            "{} visible   ·   {total} vectors from {} rows",
+            w::thousands(shown.into()),
+            w::thousands(c.total)
+        )
+    } else {
+        format!("{} of {total} vectors in view", w::thousands(shown.into()))
+    };
+    let y = foot.center().y;
+    let x = foot.left() + 20.;
+    let selected = state.selected_point.filter(|&i| i < c.points.len());
+    if let Some(i) = selected.filter(|_| compact) {
+        let label = point_summary(c, i).replace('\n', "   ·   ");
+        let g = w::elide_galley(
             ui.painter(),
-            legend,
-            p.ground4,
-            Some(p.hairline_strong),
-            radius::CONTROL,
+            &label,
+            role::body(),
+            foot.width() - 188.,
+            p.text1,
         );
-    }
-    if generic_sql_sample {
-        let label = "SQL sample · no per-row attestation";
-        w::text_left(
-            ui.painter(),
-            Pos2::new(legend.left() + LEGEND_PAD, legend.center().y),
-            label,
-            role::meta(),
-            p.text2,
-        );
-        let response = ui.interact(
-            legend,
-            egui::Id::new("vector_sample_proof_notice"),
-            egui::Sense::hover(),
-        );
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
-        response.on_hover_text(
-            "Generic SQL vector rows do not carry the per-atom MAC needed for a row proof.",
+        ui.painter()
+            .galley(pos2(x, y - g.size().y / 2.), g, p.text1);
+        tools::similar(
+            ui,
+            Rect::from_center_size(pos2(foot.right() - 83., y), vec2(136., 34.)),
+            state,
+            out,
         );
     } else {
-        for (i, ev) in present.into_iter().enumerate() {
-            let ly = legend.top() + 16.0 + i as f32 * 22.0;
-            rail::paint(
+        w::text_left(ui.painter(), pos2(x, y), &summary, role::body(), p.text2);
+        if foot.width() > 660. {
+            w::text_right(
                 ui.painter(),
-                Rect::from_min_size(
-                    Pos2::new(legend.left() + LEGEND_PAD, ly - 7.0),
-                    Vec2::new(3.0, 14.0),
-                ),
-                ev,
-                p,
-                state.ppp,
-            );
-            w::text_left(
-                ui.painter(),
-                Pos2::new(legend.left() + legend_inset, ly),
-                sample_evidence_label(ev),
-                role::meta(),
-                p.text2,
+                pos2(foot.right() - 20., y),
+                "Scroll to zoom   ·   Drag to pan",
+                role::body(),
+                p.text3,
             );
         }
     }
+    if c.evidence == [Evidence::NotAttestable] {
+        w::semantic_status(
+            ui,
+            foot,
+            "vector_sample_proof_notice",
+            "SQL sample · no per-row attestation",
+            false,
+        );
+    }
+    w::semantic_status(ui, foot, "visible-vectors", &summary, false);
+}
 
-    // Visible normalized coordinates are `centre +/- 0.5 / zoom` on each axis.
-    let half = Vec2::splat(0.5 / state.camera.zoom);
-    let shown = column.index.count(
-        &column.points,
-        state.camera.centre - half,
-        Vec2::new(
-            (state.camera.centre.x + half.x).next_up(),
-            (state.camera.centre.y + half.y).next_up(),
+fn point_summary(c: &VectorColumn, i: usize) -> String {
+    let name = inspector::point_name(c, i);
+    match c.raw.get(i) {
+        Some(row) => format!(
+            "{name}\nX [{}]   {}     Y [{}]   {}",
+            c.axes[0], row.xy[0], c.axes[1], row.xy[1]
         ),
-    );
-    // Distinguish visible points, sampled points and total column rows.
-    let counts = if column.sampled() {
-        format!(
-            "{} of {} sampled from {}{}{:.1}x",
-            w::thousands(u64::from(shown)),
-            w::thousands(points.len() as u64),
-            w::thousands(column.total),
-            w::SEP,
-            state.camera.zoom
-        )
-    } else {
-        format!(
-            "{} of {} shown{}{:.1}x",
-            w::thousands(u64::from(shown)),
-            w::thousands(points.len() as u64),
-            w::SEP,
-            state.camera.zoom
-        )
-    };
-    // Size from the rendered count string and anchor to the right edge.
-    const CHIP_PAD: f32 = 10.0;
-    let counts_w = ui
-        .painter()
-        .layout_no_wrap(counts.clone(), role::meta_mono(), p.text1)
-        .size()
-        .x;
-    let chip = Rect::from_min_size(
-        Pos2::new(
-            canvas.right() - 16.0 - counts_w - CHIP_PAD * 2.0,
-            canvas.bottom() - 42.0,
-        ),
-        Vec2::new(counts_w + CHIP_PAD * 2.0, 26.0),
-    );
-    w::surface(
-        ui.painter(),
-        chip,
-        p.ground4,
-        Some(p.hairline_strong),
-        radius::CONTROL,
-    );
-    w::text_left(
-        ui.painter(),
-        Pos2::new(chip.left() + CHIP_PAD, chip.center().y),
-        &counts,
-        role::meta_mono(),
-        p.text1,
-    );
+        None => {
+            let (x, y) = coordinate_values(&c.points[i]);
+            format!(
+                "{name}\n{x}   {y}  ·  {}",
+                sample_evidence_label(c.points[i].evidence)
+            )
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -259,7 +154,7 @@ fn sample_notice(column: Option<&crate::model::VectorColumn>) -> Option<SampleNo
         }
         crate::model::VectorSample::Failed(error) => Some(SampleNotice {
             headline: "Vector sample could not be loaded",
-            detail: format!("{error}. Reopen the vault to retry."),
+            detail: error.to_string(),
             alert: true,
         }),
         crate::model::VectorSample::Ready if column.points.is_empty() && column.total == 0 => {
@@ -357,10 +252,7 @@ fn camera_controls(
             let screen = camera.to_screen(plot, egui::vec2(point.x, point.y));
             ui.painter()
                 .circle_stroke(screen, 8.0, egui::Stroke::new(1.2, state.palette.text2));
-            response.clone().on_hover_text(format!(
-                "{}\nstored components [0] and [1], scaled relative to this sample\nscreen distance is not ANN distance",
-                point.evidence.label()
-            ));
+            response.clone().on_hover_text(point_summary(column, i));
         }
     }
 
@@ -376,10 +268,11 @@ fn camera_controls(
     }
 
     response.widget_info(|| {
+        let axes = if column.axes==[0,1] {"zero and one".to_owned()} else {format!("{} and {}",column.axes[0],column.axes[1])};
         egui::WidgetInfo::labeled(
             egui::WidgetType::Other,
             true,
-            "Raw vector components zero and one, each normalized within this sample. Drag to pan, wheel to zoom, double click to reset.",
+            format!("Raw vector components {axes}, each normalized within this sample. Drag to pan, wheel to zoom, double click to reset."),
         )
     });
     response.ctx.accesskit_node_builder(response.id, |node| {
@@ -387,38 +280,70 @@ fn camera_controls(
     });
 }
 
-fn paint_dimension_axes(painter: &Painter, plot: Rect, p: &crate::theme::Palette) {
-    // The compute shader can extend a point by at most eight physical pixels. Keep the
-    // axes outside that footprint so normalized extrema remain points, not line joints.
-    const CLEARANCE: f32 = 10.0;
-    let bottom_left = plot.left_bottom() + egui::vec2(-CLEARANCE, CLEARANCE);
-    let bottom_right = plot.right_bottom() + egui::vec2(CLEARANCE, CLEARANCE);
-    let top_left = plot.left_top() + egui::vec2(-CLEARANCE, -CLEARANCE);
-    let stroke = egui::Stroke::new(1.0, p.hairline_strong);
-
-    painter.line_segment([bottom_left, bottom_right], stroke);
-    painter.line_segment([top_left, bottom_left], stroke);
-    painter.line_segment([bottom_right, bottom_right - egui::vec2(5.0, 3.0)], stroke);
-    painter.line_segment([bottom_right, bottom_right - egui::vec2(5.0, -3.0)], stroke);
-    painter.line_segment([bottom_left, bottom_left + egui::vec2(-3.0, -5.0)], stroke);
-    painter.line_segment([bottom_left, bottom_left + egui::vec2(3.0, -5.0)], stroke);
-    painter.text(
-        Pos2::new(plot.center().x, bottom_left.y + 5.0),
-        egui::Align2::CENTER_TOP,
-        "stored[0] (relative) →",
-        role::meta(),
-        p.text3,
-    );
-    painter.text(
-        Pos2::new(plot.right(), top_left.y - 5.0),
-        egui::Align2::RIGHT_BOTTOM,
-        "stored[1] (relative) ↓",
-        role::meta(),
-        p.text3,
-    );
+fn format_tick(v: f64) -> String {
+    if v == 0. {
+        return "0".into();
+    }
+    if v.abs() < 0.001 || v.abs() >= 10000. {
+        return format!("{v:.2e}");
+    }
+    format!("{v:.4}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
 }
 
-const PLOT_INSET_X: f32 = 24.0;
+fn axes(painter: &Painter, plot: Rect, state: &State, column: &VectorColumn) {
+    let p = &state.palette;
+    let steps = if plot.width() < 620. { 4 } else { 6 };
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = plot.left() + plot.width() * t;
+        let y = plot.bottom() - plot.height() * t;
+        let line = Stroke::new(
+            1.,
+            if i == 0 {
+                p.hairline_strong
+            } else {
+                p.hairline_quiet
+            },
+        );
+        painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], line);
+        painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], line);
+        let location = state.camera.to_projection(plot, pos2(x, y));
+        let [xr, yr] = column.ranges;
+        if column.raw.is_empty() || xr.low != xr.high || i == steps / 2 {
+            let v = if column.raw.is_empty() {
+                location.x.into()
+            } else {
+                xr.value(location.x)
+            };
+            painter.text(
+                pos2(x, plot.bottom() + 16.),
+                Align2::CENTER_TOP,
+                format_tick(v),
+                role::meta_mono(),
+                p.text3,
+            );
+        }
+        if column.raw.is_empty() || yr.low != yr.high || i == steps / 2 {
+            let v = if column.raw.is_empty() {
+                location.y.into()
+            } else {
+                yr.value(1. - location.y)
+            };
+            painter.text(
+                pos2(plot.left() - 14., y),
+                Align2::RIGHT_CENTER,
+                format_tick(v),
+                role::meta_mono(),
+                p.text3,
+            );
+        }
+    }
+}
+
+const PLOT_INSET_X: f32 = 76.0;
 const PLOT_INSET_TOP: f32 = 28.0;
 const PLOT_INSET_BOTTOM: f32 = 52.0;
 
@@ -478,156 +403,6 @@ fn nearest(
         }
     }
     best.map(|(i, _)| i)
-}
-
-/// Inspect only facts carried by a sampled point.
-pub fn inspector_body(painter: &Painter, insp: Rect, state: &State) {
-    let p = &state.palette;
-    let column = match state.active_doc() {
-        Some(crate::state::Doc::Vector(name)) => state
-            .vault()
-            .vectors
-            .iter()
-            .find(|c| &c.qualified() == name),
-        _ => None,
-    };
-    let Some(column) = column else {
-        inspector_empty(
-            painter,
-            insp,
-            "Point details",
-            "No vector column is open.",
-            p,
-        );
-        return;
-    };
-    if let Some(notice) = sample_notice(Some(column)) {
-        inspector_empty(painter, insp, notice.headline, &notice.detail, p);
-        return;
-    }
-    let Some(i) = state.selected_point else {
-        inspector_empty(
-            painter,
-            insp,
-            "Point details",
-            "Select a dot to inspect its source column, display coordinates, and available evidence.",
-            p,
-        );
-        return;
-    };
-    let Some(point) = column.points.get(i) else {
-        inspector_empty(
-            painter,
-            insp,
-            "Point details",
-            "That point is no longer in the sample.",
-            p,
-        );
-        return;
-    };
-
-    // Sample position is not a source row id.
-    let head = inspector_header(
-        painter,
-        insp,
-        "Sample point",
-        &format!("{} of {}", i + 1, w::thousands(column.points.len() as u64)),
-        p,
-    );
-
-    let mut y = head.bottom() + 22.0;
-    w::text_left(
-        painter,
-        Pos2::new(insp.left() + metrics::PANE_PAD, y),
-        "COLUMN",
-        role::meta(),
-        p.text3,
-    );
-    y += 18.0;
-    let dim = format!("{} dimensions", column.dim);
-    let rows = w::thousands(column.total);
-    y = field_list(
-        painter,
-        Pos2::new(insp.left() + metrics::PANE_PAD, y),
-        &[
-            Field::new("name", &column.qualified()),
-            Field::new("width", &dim),
-            Field::new("rows", &rows),
-        ],
-        insp.width() - metrics::PANE_PAD * 2.0,
-        p,
-    );
-
-    y += 10.0;
-    w::text_left(
-        painter,
-        Pos2::new(insp.left() + metrics::PANE_PAD, y),
-        "COORDINATES",
-        role::meta(),
-        p.text3,
-    );
-    y += 18.0;
-    let (dimension_1, dimension_2) = coordinate_values(point);
-    y = field_list(
-        painter,
-        Pos2::new(insp.left() + metrics::PANE_PAD, y),
-        &[
-            Field::new("stored[0] (relative)", &dimension_1),
-            Field::new("stored[1] (relative)", &dimension_2),
-        ],
-        insp.width() - metrics::PANE_PAD * 2.0,
-        p,
-    );
-
-    y += 10.0;
-    w::text_left(
-        painter,
-        Pos2::new(insp.left() + metrics::PANE_PAD, y),
-        "ROW PROOF",
-        role::meta(),
-        p.text3,
-    );
-    y += 18.0;
-    // `NotAttestable` uses neutral text rather than an evidence colour.
-    let verdict = match point.evidence.colour(p) {
-        Some(ink) => Field::tinted("status", sample_evidence_label(point.evidence), ink),
-        None => Field::new("status", sample_evidence_label(point.evidence)),
-    };
-    y = field_list(
-        painter,
-        Pos2::new(insp.left() + metrics::PANE_PAD, y),
-        &[verdict],
-        insp.width() - metrics::PANE_PAD * 2.0,
-        p,
-    );
-    y += 4.0;
-    let scope = painter.layout(
-        sample_evidence_scope(point.evidence).to_owned(),
-        role::meta(),
-        p.text4,
-        insp.width() - 24.0,
-    );
-    let scope_h = scope.size().y;
-    painter.galley(
-        Pos2::new(insp.left() + metrics::PANE_PAD, y),
-        scope,
-        p.text4,
-    );
-
-    let note = painter.layout(
-        "This raw component plot compares stored vector values [0] and [1]. Each axis is \
-         independently scaled to 0-1 over the bounded sample. It is not PCA or UMAP, and \
-         screen distance is not ANN distance. Stored vectors remain in the engine."
-            .to_owned(),
-        role::meta(),
-        p.text4,
-        insp.width() - 24.0,
-    );
-    painter.galley(
-        Pos2::new(insp.left() + metrics::PANE_PAD, y + scope_h + 14.0),
-        note,
-        p.text4,
-    );
 }
 
 fn coordinate_values(point: &crate::model::Projected) -> (String, String) {
@@ -702,7 +477,6 @@ mod tests {
         let failed = sample_notice(Some(&column)).unwrap();
         assert_eq!(failed.headline, "Vector sample could not be loaded");
         assert!(failed.detail.contains("invalid vector bytes"));
-        assert!(failed.detail.contains("Reopen the vault to retry"));
         assert!(failed.alert);
 
         let empty = crate::model::VectorColumn::new("documents", "embedding", 2, 0, Vec::new());

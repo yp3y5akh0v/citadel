@@ -4899,3 +4899,98 @@ fn overlapping_samples_respect_evidence_on_both_renderers_and_refresh_in_place()
         }
     }
 }
+
+#[test]
+fn a_picked_vector_drafts_a_full_dimension_query_for_its_real_key() {
+    use egui::Id;
+    let id = |s: &str| Id::new(("btn", s));
+    let doc = Doc::Vector("documents.embedding".into());
+    let mut d = workspace(|s| {
+        citadel_studio::state::apply(s, Action::ToggleTheme);
+        citadel_studio::state::apply(s, Action::OpenDoc(doc.clone()));
+    });
+    d.shot("68-vector-light");
+    let plot = d.rect_of(Id::new("vector_canvas")).shrink(7.);
+    let projected = d.state().vector().unwrap().points[7];
+    let at = d
+        .state()
+        .camera
+        .to_screen(plot, egui::vec2(projected.x, projected.y));
+    d.click(at.x, at.y);
+    let index = d.state().selected_point.unwrap();
+    let point = d.state().vector().unwrap().raw[index];
+    let key = point.key.unwrap();
+    let values = format!("{}\t{}", point.xy[0], point.xy[1]);
+    assert_eq!(d.click_for_copy(id("copy-components")), values);
+    d.shot("69-vector-point");
+    d.click_id(id("vector-neighbours"));
+    assert_eq!(d.state().active_doc(), Some(&Doc::Query));
+    assert!(d.state().query.contains(&format!("WHERE \"id\" = {key})")));
+    assert!(!d.state().query_dirty && d.state().result.done().is_none());
+    d.click_id(id("Run"));
+    let run = d.state().result.done().unwrap();
+    assert!(run.failed.is_none(), "{:?}", run.failed);
+    let rows = &run.last_rows().unwrap().rows;
+    assert_eq!(rows.len(), 20);
+    assert!(rows
+        .iter()
+        .all(|row| row[0] != citadel_sql::Value::Integer(key)));
+    let distances = rows
+        .iter()
+        .map(|row| match row[1] {
+            citadel_sql::Value::Real(v) => v,
+            _ => panic!("expected a cosine distance"),
+        })
+        .collect::<Vec<_>>();
+    assert!(distances.windows(2).all(|pair| pair[0] <= pair[1]));
+    d.shot("70-vector-query");
+    d.apply(Action::EditQuery("select 'preserve'".into()));
+    d.apply(Action::OpenDoc(doc));
+    d.apply(Action::SelectPoint(Some(index)));
+    let copy = d.click_for_copy(id("vector-neighbours"));
+    assert!(copy.contains("cosine_distance"));
+    d.apply(Action::PrepareNeighbours);
+    assert_eq!(d.state().query, "select 'preserve'");
+    d.click_id(id("component-x"));
+    d.shot("71-vector-axes");
+    d.click_id(id("component-x-3"));
+    let sample = d.state().vector().unwrap();
+    assert_eq!(sample.axes, [3, 1]);
+    assert_eq!(d.state().selected_point, None);
+    assert_ne!(point.xy[0], sample.raw[index].xy[0]);
+    assert_eq!(point.xy[1], sample.raw[index].xy[1]);
+    assert_eq!(point.key, sample.raw[index].key);
+    d.shot("72-vector-remapped");
+    d.click_id(id("Open source table"));
+    assert_eq!(
+        d.state().active_doc(),
+        Some(&Doc::Table("documents".into()))
+    );
+}
+
+#[test]
+fn large_vector_picker_jumps_to_the_requested_component_only() {
+    use egui::Id;
+    let mut d = workspace(|_| {});
+    let values = "0,".repeat(1535) + "19";
+    let sql = format!("CREATE TABLE wide (id INTEGER PRIMARY KEY, embedding VECTOR(1536));\nINSERT INTO wide VALUES (73, '[{values}]'::VECTOR(1536));");
+    d.apply(Action::OpenDoc(Doc::Query))
+        .apply(Action::EditQuery(sql))
+        .apply(Action::RunQuery)
+        .apply(Action::OpenDoc(Doc::Vector("wide.embedding".into())));
+    d.click_id(Id::new(("btn", "component-x")));
+    d.click_id(Id::new(("component-number", "component-x")));
+    d.type_text("1535");
+    let last = Id::new(("btn", "component-x-1535"));
+    d.rect_of(last);
+    d.shot("73-vector-jump");
+    d.type_text("9");
+    assert!(d.harness.ctx.read_response(last).is_none());
+    assert_eq!(d.state().vector().unwrap().axes, [0, 1]);
+    d.key(egui::Key::Backspace);
+    d.click_id(last);
+    let sample = d.state().vector().unwrap();
+    assert_eq!(sample.axes, [1535, 1]);
+    assert_eq!(sample.raw[0].xy, [19., 0.]);
+    assert_eq!(sample.raw[0].key, Some(73));
+}

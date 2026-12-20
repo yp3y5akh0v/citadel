@@ -580,7 +580,7 @@ impl Studio {
         let Some(Doc::Vector(qualified)) = self.state.active_doc().cloned() else {
             return;
         };
-        let Some((table, column)) = self.state.vault.as_ref().and_then(|vault| {
+        let Some((table, column, total, axes)) = self.state.vault.as_ref().and_then(|vault| {
             vault
                 .vectors
                 .iter()
@@ -588,7 +588,14 @@ impl Studio {
                     vector.qualified() == qualified
                         && vector.sample == crate::model::VectorSample::Unloaded
                 })
-                .map(|vector| (vector.table.clone(), vector.column.clone()))
+                .map(|vector| {
+                    (
+                        vector.table.clone(),
+                        vector.column.clone(),
+                        vector.total,
+                        vector.axes,
+                    )
+                })
         }) else {
             return;
         };
@@ -603,7 +610,12 @@ impl Studio {
         );
         self.vector_requests
             .push_back((vault_revision, table.clone(), column.clone()));
-        self.background(Command::SampleVector { table, column });
+        self.background(Command::SampleVector {
+            total,
+            table,
+            column,
+            axes,
+        });
     }
 
     /// Fetch the focused region incrementally as the selection approaches the held page.

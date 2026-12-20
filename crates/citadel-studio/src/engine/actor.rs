@@ -112,9 +112,14 @@ fn serve(session: &mut Option<Session>, command: Command, token: &citadel::Cance
                 rows: Box::new(rows),
             }
         }
-        Command::SampleVector { table, column } => {
+        Command::SampleVector {
+            total,
+            table,
+            column,
+            axes,
+        } => {
             let sample = match session.as_ref() {
-                Some(session) => sample_vector(session, &table, &column),
+                Some(session) => sample_vector(session, &table, &column, total, axes),
                 None => Err(no_vault("sample a vector column")),
             };
             Reply::VectorSampled {
@@ -203,10 +208,7 @@ fn describe_fresh(session: &mut Session) -> Result<Opened, StudioError> {
 
 /// Compose a bounded table query with a safely quoted identifier.
 pub(super) fn browse_sql(table: &str, limit: usize) -> String {
-    format!(
-        "SELECT * FROM \"{}\" LIMIT {limit}",
-        table.replace('"', "\"\"")
-    )
+    format!("SELECT * FROM {} LIMIT {limit}", super::ident(table))
 }
 
 fn describe_opened(session: &mut Session) -> Result<Opened, StudioError> {
@@ -250,14 +252,22 @@ fn vector_descriptors(tables: &[TableFacts]) -> Vec<VectorFacts> {
                     column: column.name.clone(),
                     dim: u32::from(dim),
                     total: table.rows,
-                    points: Vec::new(),
+                    axes: [0, 1],
+                    key_column: None,
+                    points: Default::default(),
                 })
             })
         })
         .collect()
 }
 
-fn sample_vector(session: &Session, table: &str, column: &str) -> Result<VectorFacts, StudioError> {
+fn sample_vector(
+    session: &Session,
+    table: &str,
+    column: &str,
+    rows: u64,
+    axes: [u16; 2],
+) -> Result<VectorFacts, StudioError> {
     let schema = session.table_schema(table).ok_or_else(|| {
         StudioError::new(
             Kind::Missing,
@@ -273,16 +283,25 @@ fn sample_vector(session: &Session, table: &str, column: &str) -> Result<VectorF
                 format!("column '{table}.{column}' disappeared before its vector sample was read"),
             )
         })?;
-    let rows = count(session, table)?;
-    sample_vectors(session, table, &column, rows)
+    let key = match schema.primary_key_columns.as_slice() {
+        [position] => schema
+            .columns
+            .iter()
+            .find(|c| c.position == *position && c.data_type == citadel_sql::DataType::Integer)
+            .map(|c| c.name.as_str()),
+        _ => None,
+    };
+    sample_vectors(session, table, &column, rows, axes, key)
 }
 
-/// Sample and normalize the first two stored dimensions without fitting a projection model.
+/// Sample two chosen components and optional row keys in the same read.
 fn sample_vectors(
     session: &Session,
     table: &str,
     column: &ColumnFacts,
     rows: u64,
+    axes: [u16; 2],
+    key: Option<&str>,
 ) -> Result<VectorFacts, StudioError> {
     let Some(dim) = column.vector_dim else {
         return Err(StudioError::new(
@@ -290,21 +309,22 @@ fn sample_vectors(
             format!("{table}.{} is not a vector column", column.name),
         ));
     };
-    // A one-dimensional vector has no second axis to plot against.
-    if dim < 2 {
+    if axes[0] == axes[1] || axes.iter().any(|&i| i >= dim) {
         return Err(StudioError::new(
             Kind::Usage,
-            format!("{table}.{} has only one display dimension", column.name),
+            format!("Choose two distinct components of {table}.{}", column.name),
         ));
     }
     let sample_rows = vector_sample_rows(dim);
+    let field = super::ident(&column.name);
+    let pk = key.map_or_else(String::new, |name| format!(", {}", super::ident(name)));
     let sql = format!(
-        "SELECT \"{}\" FROM \"{}\" LIMIT {sample_rows}",
-        column.name.replace('"', "\"\""),
-        table.replace('"', "\"\"")
+        "SELECT {field}{pk} FROM {} WHERE {field} IS NOT NULL LIMIT {sample_rows}",
+        super::ident(table)
     );
-    let raw = session.sample_vector_xy(&sql)?;
-    for (offset, &(x, y)) in raw.iter().enumerate() {
+    let raw = session.sample_vector_xy(&sql, axes, key.is_some())?;
+    for (offset, point) in raw.iter().enumerate() {
+        let [x, y] = point.xy;
         if !x.is_finite() || !y.is_finite() {
             return Err(StudioError::new(
                 Kind::Data,
@@ -321,43 +341,15 @@ fn sample_vectors(
         column: column.name.clone(),
         dim: u32::from(dim),
         total: rows,
-        points: normalise(raw),
+        axes,
+        key_column: key.map(str::to_owned),
+        points: raw.into(),
     })
 }
 
 fn vector_sample_rows(dim: u16) -> usize {
     let row_bytes = usize::from(dim) * std::mem::size_of::<f32>();
     VECTOR_SAMPLE.min(VECTOR_SAMPLE_BYTES / row_bytes).max(1)
-}
-
-/// Normalize into canvas space; a degenerate axis maps to the midpoint.
-fn normalise(points: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
-    let (mut lo_x, mut hi_x) = (f32::INFINITY, f32::NEG_INFINITY);
-    let (mut lo_y, mut hi_y) = (f32::INFINITY, f32::NEG_INFINITY);
-    for &(x, y) in &points {
-        lo_x = lo_x.min(x);
-        hi_x = hi_x.max(x);
-        lo_y = lo_y.min(y);
-        hi_y = hi_y.max(y);
-    }
-    let span = |lo: f32, hi: f32| {
-        let s = hi - lo;
-        if s.is_finite() && s > f32::EPSILON {
-            Some(s)
-        } else {
-            None
-        }
-    };
-    let (sx, sy) = (span(lo_x, hi_x), span(lo_y, hi_y));
-    points
-        .into_iter()
-        .map(|(x, y)| {
-            (
-                sx.map_or(0.5, |s| (x - lo_x) / s),
-                sy.map_or(0.5, |s| (y - lo_y) / s),
-            )
-        })
-        .collect()
 }
 
 fn describe(session: &Session) -> Result<Vec<TableFacts>, StudioError> {
@@ -512,9 +504,37 @@ mod tests {
             vector_dim: Some(8),
         };
 
-        let error = sample_vectors(&session, "documents", &column, 1_500)
+        let error = sample_vectors(&session, "documents", &column, 1_500, [0, 1], None)
             .expect_err("a cancelled on-demand sample must stop");
         assert_eq!(error.kind, Kind::Cancelled);
+    }
+
+    #[test]
+    fn a_sample_keeps_exact_components_and_their_keys_even_across_nulls() {
+        let session = super::super::session::DemoVault::new();
+        let write=session.run(r#"CREATE TABLE "logs" ("number" INTEGER PRIMARY KEY, xyz VECTOR(3));
+            INSERT INTO logs VALUES (77, NULL),(105, '[4,8,-1]'::VECTOR(3)), (42, '[3,8,-1]'::VECTOR(3));"#);
+        assert!(write.failed.is_none(), "{:?}", write.failed);
+        let sample = sample_vector(&session, "logs", "xyz", 3, [2, 0]).unwrap();
+        assert_eq!(sample.points.len(), 2);
+        assert_eq!(sample.key_column.as_deref(), Some("number"));
+        assert!(sample
+            .points
+            .iter()
+            .any(|r| r.key == Some(105) && r.xy == [-1., 4.]));
+        assert!(sample
+            .points
+            .iter()
+            .any(|r| r.key == Some(42) && r.xy == [-1., 3.]));
+        assert!(sample_vector(&session, "logs", "xyz", 3, [2, 2]).is_err());
+        assert!(sample_vector(&session, "logs", "xyz", 3, [0, 3]).is_err());
+        let mut column = crate::model::VectorColumn::unloaded("logs", "xyz", 3, 3);
+        column.install_sample(&sample);
+        let i = column.raw.iter().position(|r| r.key == Some(105)).unwrap();
+        let sql = column.neighbours(i).unwrap();
+        let result = session.query(&sql).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0][0], citadel_sql::Value::Integer(42));
     }
 
     #[test]
@@ -542,7 +562,7 @@ mod tests {
             "open returns metadata, not a sample"
         );
 
-        let error = sample_vector(&session, "bad_vectors", "v")
+        let error = sample_vector(&session, "bad_vectors", "v", descriptor.total, [0, 1])
             .expect_err("opening the vector document reports its own sample failure");
         assert_eq!(error.kind, Kind::Data);
     }
@@ -578,7 +598,7 @@ mod tests {
             vector_dim: Some(2),
         };
 
-        let error = sample_vectors(&session, "bad_vectors", &column, 1)
+        let error = sample_vectors(&session, "bad_vectors", &column, 1, [0, 1], None)
             .expect_err("NaN must not reach the visibility index or WGSL");
         assert_eq!(error.kind, Kind::Data);
         assert!(error.detail.contains("non-finite display coordinate"));

@@ -18,6 +18,10 @@ use citadel_sql::QueryResult;
 pub use error::{Kind, StudioError};
 pub use session::{CreateSpec, Run, Statement};
 
+pub(crate) fn ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 /// Draft only. The editor must never execute this automatically.
 pub(crate) fn starter_sql(table: &str) -> String {
     format!("{};", actor::browse_sql(table, 100))
@@ -56,6 +60,9 @@ pub enum Command {
     SampleVector {
         table: String,
         column: String,
+        /// Row count from the same catalog revision, including nulls.
+        total: u64,
+        axes: [u16; 2],
     },
     Atoms {
         region: String,
@@ -258,16 +265,25 @@ pub struct ColumnFacts {
     pub vector_dim: Option<u16>,
 }
 
-/// Vector-column sample mapped into normalized canvas coordinates.
+/// The actual component values and optional single-column integer primary key.
+/// A sample offset is never a database ID.
+#[derive(Clone, Copy, Debug)]
+pub struct VectorRow {
+    pub xy: [f32; 2],
+    pub key: Option<i64>,
+}
+
+/// Vector descriptor and a bounded sample of two components.
 #[derive(Clone, Debug)]
 pub struct VectorFacts {
     pub table: String,
     pub column: String,
     pub dim: u32,
     pub total: u64,
-    /// Axis-aligned dimensions 0 and 1, normalized across an on-demand sample.
+    pub axes: [u16; 2],
+    pub key_column: Option<String>,
     /// Empty on the catalog-opening path.
-    pub points: Vec<(f32, f32)>,
+    pub points: std::sync::Arc<[VectorRow]>,
 }
 
 /// Actor command paired with the cancellation-token id registered before send.
@@ -785,8 +801,10 @@ mod tests {
 
         handle
             .send_background(Command::SampleVector {
+                total: descriptor.total,
                 table: "documents".into(),
                 column: "embedding".into(),
+                axes: [0, 1],
             })
             .expect("the engine is running");
         let Reply::VectorSampled { sample, .. } = wait(&mut handle) else {

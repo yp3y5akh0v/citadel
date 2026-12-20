@@ -321,20 +321,43 @@ impl Session {
             .with_dependent(|_, conn| conn.query(sql).map_err(IntoStudioError::into_studio))
     }
 
-    /// Consume a Studio-composed vector query row by row, retaining only the two
-    /// coordinates used by the inspection plot.
-    pub(super) fn sample_vector_xy(&self, sql: &str) -> Result<Vec<(f32, f32)>, StudioError> {
+    /// Stream a bounded sample. Keep a key only if selected explicitly with
+    /// the vector. Skipping NULL vectors must never shift a key onto another row.
+    pub(super) fn sample_vector_xy(
+        &self,
+        sql: &str,
+        axes: [u16; 2],
+        keyed: bool,
+    ) -> Result<Vec<super::VectorRow>, StudioError> {
         self.cell.with_dependent(|_, conn| {
             let statement = conn.prepare(sql).map_err(IntoStudioError::into_studio)?;
             let mut rows = statement.query(&[]).map_err(IntoStudioError::into_studio)?;
             let mut sample = Vec::new();
             while let Some(row) = rows.next().map_err(IntoStudioError::into_studio)? {
                 let Some(citadel_sql::Value::Vector(vector)) = row.get(0) else {
-                    continue;
+                    return Err(StudioError::new(
+                        Kind::Data,
+                        "A non-null value in this column is not a vector".to_owned(),
+                    ));
                 };
-                if let Some((&x, &y)) = vector.first().zip(vector.get(1)) {
-                    sample.push((x, y));
-                }
+                let Some((&x, &y)) = vector
+                    .get(usize::from(axes[0]))
+                    .zip(vector.get(usize::from(axes[1])))
+                else {
+                    return Err(StudioError::new(
+                        Kind::Data,
+                        "A stored vector is shorter than its declared dimensions".to_string(),
+                    ));
+                };
+                let key = if keyed {
+                    match row.get(1) {
+                        Some(citadel_sql::Value::Integer(key)) => Some(*key),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                sample.push(super::VectorRow { xy: [x, y], key });
             }
             Ok(sample)
         })

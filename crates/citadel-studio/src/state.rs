@@ -696,6 +696,8 @@ pub enum Action {
     MoveCamera(Camera),
     ResetCamera,
     SelectPoint(Option<usize>),
+    PlotComponents([u16; 2]),
+    PrepareNeighbours,
     RunQuery,
     ExplainQuery,
     QueryStarted(QueryRequest),
@@ -1329,6 +1331,35 @@ impl State {
         } else {
             self.foreground_blocker()
         }
+    }
+
+    pub fn vector(&self) -> Option<&crate::model::VectorColumn> {
+        let Doc::Vector(name) = self.active_doc()? else {
+            return None;
+        };
+        self.vault
+            .as_ref()?
+            .vectors
+            .iter()
+            .find(|v| v.qualified() == *name)
+    }
+
+    fn prepare_query(&mut self, sql: String) {
+        if self.route != Route::Workspace
+            || self.query_dirty
+            || self.query_discard.is_some()
+            || self.query_blocker().is_some()
+        {
+            return;
+        }
+        self.query = sql;
+        self.commit_query_text();
+        self.mark_query_clean();
+        self.query_editor_revision = self.query_editor_revision.wrapping_add(1);
+        self.result = QueryState::None;
+        self.plan = None;
+        self.plan_request = None;
+        self.open_or_focus(Doc::Query);
     }
 
     fn commit_query_text(&mut self) {
@@ -2436,27 +2467,39 @@ pub fn apply(state: &mut State, action: Action) {
             }
         }
         Action::PrepareTableQuery => {
-            if state.route != Route::Workspace
-                || state.query_dirty
-                || state.query_discard.is_some()
-                || state.query_blocker().is_some()
-            {
-                return;
-            }
             let Some(Doc::Table(table)) = state.active_doc() else {
                 return;
             };
-            if !state.vault().tables.iter().any(|t| t.name == *table) {
-                return;
+            if state
+                .vault
+                .as_ref()
+                .is_some_and(|v| v.tables.iter().any(|t| t.name == *table))
+            {
+                state.prepare_query(crate::engine::starter_sql(table));
             }
-            state.query = crate::engine::starter_sql(table);
-            state.commit_query_text();
-            state.mark_query_clean();
-            state.query_editor_revision = state.query_editor_revision.wrapping_add(1);
-            state.result = QueryState::None;
-            state.plan = None;
-            state.plan_request = None;
-            state.open_or_focus(Doc::Query);
+        }
+        Action::PrepareNeighbours => {
+            if let Some(sql) = state
+                .selected_point
+                .and_then(|i| state.vector()?.neighbours(i))
+            {
+                state.prepare_query(sql);
+            }
+        }
+        Action::PlotComponents(axes) => {
+            let Some(Doc::Vector(name)) = state.active_doc().cloned() else {
+                return;
+            };
+            if let Some(column) = state
+                .vault
+                .as_mut()
+                .and_then(|v| v.vectors.iter_mut().find(|c| c.qualified() == name))
+            {
+                if column.request_axes(axes) {
+                    state.selected_point = None;
+                    state.camera = Camera::default();
+                }
+            }
         }
         Action::CycleDensity => {
             state.density = match state.density {

@@ -163,7 +163,7 @@ pub fn workspace(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) 
         let insp = inspector(ui.painter(), s.body, p);
         match state.active_doc() {
             Some(Doc::Region(_)) => atom_inspector(ui, insp, state, out),
-            _ => vector_inspector_pane(ui.painter(), insp, state),
+            _ => super::vector::inspect(ui, insp, state, out),
         }
         insp.left()
     } else {
@@ -181,7 +181,7 @@ pub fn workspace(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) 
         }
         Some(Doc::Security) => super::security::pane(ui, centre, state, out),
         Some(Doc::Query) => super::query::pane(ui, centre, state, out),
-        Some(Doc::Vector(_)) => super::vector::pane(ui, centre, state, out),
+        Some(Doc::Vector(_)) => super::vector::pane(ui, centre, state, lanes.inspector == 0., out),
         Some(Doc::Table(name)) => {
             let name = name.clone();
             table_pane(ui, centre, state, &name, out)
@@ -195,7 +195,8 @@ pub fn workspace(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) 
     }
 }
 
-const TAB_W_MAX: f32 = 200.0;
+const TAB_W_MAX: f32 = 236.0;
+const PINNED_W: f32 = 174.;
 /// Minimum tab width before the strip scrolls to preserve distinguishing title tails.
 const TAB_W_MIN: f32 = 160.0;
 
@@ -211,7 +212,7 @@ fn tabs(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
     let flowing: Vec<usize> = (0..state.docs.len())
         .filter(|i| !state.docs[*i].pinned_right())
         .collect();
-    let right = rect.right() - pinned.len() as f32 * TAB_W_MAX;
+    let right = rect.right() - pinned.len() as f32 * PINNED_W;
     let room = (right - rect.left()).max(0.0);
 
     let width = if flowing.is_empty() {
@@ -236,10 +237,10 @@ fn tabs(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
     }
     let mut px = rect.right();
     for &i in &pinned {
-        px -= TAB_W_MAX;
+        px -= PINNED_W;
         let r = Rect::from_min_size(
             Pos2::new(px, rect.top()),
-            Vec2::new(TAB_W_MAX, rect.height()),
+            Vec2::new(PINNED_W, rect.height()),
         );
         tab(ui, r, i, state, out);
     }
@@ -259,10 +260,6 @@ fn tab(ui: &mut Ui, r: Rect, i: usize, state: &State, out: &mut Vec<Action>) {
     } else if focus.clicked() {
         out.push(Action::FocusDoc(i));
     }
-}
-
-fn vector_inspector_pane(painter: &egui::Painter, insp: Rect, state: &State) {
-    super::vector::inspector_body(painter, insp, state);
 }
 
 fn status(ui: &mut Ui, rect: Rect, state: &State) {

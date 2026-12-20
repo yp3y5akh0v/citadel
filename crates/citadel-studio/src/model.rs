@@ -78,118 +78,8 @@ pub struct Table {
     pub engine_owned: bool,
 }
 
-/// The first two vector dimensions in normalized 0..1 display space.
-///
-/// Screen proximity is not index distance.
-#[derive(Clone, Copy)]
-pub struct Projected {
-    pub x: f32,
-    pub y: f32,
-    pub evidence: Evidence,
-}
-
-/// A vector column, displayed with its qualified `table.column` name.
-#[derive(Clone)]
-pub struct VectorColumn {
-    pub table: String,
-    pub column: String,
-    pub dim: u32,
-    /// How many rows the column holds, against however many were sampled into `points`.
-    pub total: u64,
-    /// Stable normalized sample shared with the GPU callback, which may outlive a frame.
-    pub points: std::sync::Arc<Vec<Projected>>,
-    /// Answers "how many are in view" without walking `points` every frame.
-    pub index: std::sync::Arc<crate::visible::Index>,
-    pub sample: VectorSample,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum VectorSample {
-    Unloaded,
-    Loading,
-    Ready,
-    Failed(crate::engine::StudioError),
-}
-
-impl VectorColumn {
-    /// The index is derived from the points, so the two cannot be set independently and
-    /// fall out of step.
-    pub fn new(table: &str, column: &str, dim: u32, total: u64, points: Vec<Projected>) -> Self {
-        Self {
-            table: table.to_owned(),
-            column: column.to_owned(),
-            dim,
-            total,
-            index: std::sync::Arc::new(crate::visible::Index::build(&points)),
-            points: std::sync::Arc::new(points),
-            sample: VectorSample::Ready,
-        }
-    }
-
-    /// A catalog descriptor whose values have not been read from storage.
-    pub fn unloaded(table: &str, column: &str, dim: u32, total: u64) -> Self {
-        let points = Vec::new();
-        Self {
-            table: table.to_owned(),
-            column: column.to_owned(),
-            dim,
-            total,
-            index: std::sync::Arc::new(crate::visible::Index::build(&points)),
-            points: std::sync::Arc::new(points),
-            sample: VectorSample::Unloaded,
-        }
-    }
-
-    pub fn begin_loading(&mut self) -> bool {
-        if self.sample != VectorSample::Unloaded {
-            return false;
-        }
-        self.sample = VectorSample::Loading;
-        true
-    }
-
-    pub fn install_sample(&mut self, sample: &crate::engine::VectorFacts) -> bool {
-        if self.table != sample.table || self.column != sample.column {
-            return false;
-        }
-        let points: Vec<_> = sample
-            .points
-            .iter()
-            .map(|&(x, y)| Projected {
-                x,
-                y,
-                // SQL samples carry no per-atom proof.
-                evidence: Evidence::NotAttestable,
-            })
-            .collect();
-        self.dim = sample.dim;
-        self.total = sample.total;
-        self.index = std::sync::Arc::new(crate::visible::Index::build(&points));
-        self.points = std::sync::Arc::new(points);
-        self.sample = VectorSample::Ready;
-        true
-    }
-
-    pub fn fail_sample(&mut self, error: crate::engine::StudioError) {
-        self.sample = VectorSample::Failed(error);
-    }
-
-    pub fn qualified(&self) -> String {
-        // Keep the document key unambiguous even for delimited SQL identifiers.
-        fn component(name: &str) -> std::borrow::Cow<'_, str> {
-            if name.contains(['.', '"']) {
-                format!("\"{}\"", name.replace('"', "\"\"")).into()
-            } else {
-                name.into()
-            }
-        }
-        format!("{}.{}", component(&self.table), component(&self.column))
-    }
-
-    pub fn sampled(&self) -> bool {
-        self.sample == VectorSample::Ready && self.points.len() as u64 != self.total
-    }
-}
+mod vector;
+pub use vector::{Projected, Range as ComponentRange, VectorColumn, VectorSample};
 
 /// The platform-native file name used in vault lists.
 pub fn file_name(info: &citadel::VaultInfo) -> String {
@@ -597,7 +487,13 @@ mod vector_tests {
             column: "embedding".into(),
             dim: 1_536,
             total: 10_000,
-            points: vec![(0.25, 0.75)],
+            axes: [0, 1],
+            key_column: None,
+            points: vec![crate::engine::VectorRow {
+                xy: [0.25, 0.75],
+                key: None,
+            }]
+            .into(),
         };
         assert!(column.install_sample(&sample));
         assert_eq!(column.sample, VectorSample::Ready);
@@ -612,7 +508,13 @@ mod vector_tests {
             column: "other".into(),
             dim: 8,
             total: 1,
-            points: vec![(0.0, 1.0)],
+            axes: [0, 1],
+            key_column: None,
+            points: vec![crate::engine::VectorRow {
+                xy: [0.0, 1.0],
+                key: None,
+            }]
+            .into(),
         };
 
         assert!(!column.install_sample(&wrong));
