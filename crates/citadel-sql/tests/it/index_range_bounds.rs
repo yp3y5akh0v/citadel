@@ -14,6 +14,63 @@ fn database() -> Database {
         .unwrap()
 }
 
+#[test]
+fn a_unique_index_charges_only_the_entries_in_the_range() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        .unwrap();
+    conn.execute("CREATE UNIQUE INDEX by_name ON tags (name)")
+        .unwrap();
+    for (id, name) in [(1, "ab"), (2, "ab\0c"), (3, "ac")] {
+        conn.execute_params(
+            "INSERT INTO tags VALUES ($1, $2)",
+            &[Value::Integer(id), Value::Text(name.into())],
+        )
+        .unwrap();
+    }
+    // An entry stores its small integer key in three bytes. The key of
+    // "ab\0c" starts with all the bytes of "ab", but extends its last field.
+    for begin in [None, Some("BEGIN READ ONLY"), Some("BEGIN")] {
+        if let Some(begin) = begin {
+            conn.execute(begin).unwrap();
+        }
+        for (page, expected) in [
+            ("name = 'ab' ORDER BY name LIMIT 8", "ab"),
+            ("name > 'ab' ORDER BY name LIMIT 1", "ab\0c"),
+            ("name <= 'ab' ORDER BY name DESC LIMIT 1", "ab"),
+            ("name = 'ab' ORDER BY name DESC LIMIT 1", "ab"),
+            (
+                "name > 'ab' AND name < 'ac' ORDER BY name DESC LIMIT 8",
+                "ab\0c",
+            ),
+        ] {
+            let sql = format!("SELECT name FROM tags WHERE {page}");
+            let budget = ReadBudget::new(3, 3);
+            let found = conn
+                .query_params_bounded(&sql, &[], &budget)
+                .unwrap_or_else(|err| panic!("{begin:?} {sql}: {err}"));
+            assert_eq!(found.rows, [vec![Value::Text(expected.into())]], "{sql}");
+            assert_eq!(budget.remaining(), 0, "{sql}");
+            let short = ReadBudget::new(3, 2);
+            assert!(
+                conn.query_params_bounded(&sql, &[], &short).is_err(),
+                "{sql}"
+            );
+        }
+        let empty =
+            "SELECT name FROM tags WHERE name > 'ab' AND name <= 'ab' ORDER BY name LIMIT 3";
+        assert!(conn
+            .query_params_bounded(empty, &[], &ReadBudget::new(0, 0))
+            .unwrap()
+            .rows
+            .is_empty());
+        if begin.is_some() {
+            conn.execute("ROLLBACK").unwrap();
+        }
+    }
+}
+
 /// Creates `readings` with an index on `level` and stores `levels` under the ids 0, 1, ..;
 /// a `None` is stored as NULL.
 fn readings(conn: &Connection<'_>, index: &str, levels: &[Option<f64>]) {

@@ -1,13 +1,11 @@
 use citadel::CancelToken;
-use citadel_core::key::prefix_end;
 use citadel_core::Result as StorageResult;
 use citadel_txn::read_txn::ReadView;
 use citadel_txn::write_txn::WriteTxn;
 
 use crate::encoding::{
     components_end, decode_composite_key, decode_key_value, decode_stored_column_raw,
-    encode_composite_key, encode_key_value, key_holds_components, skip_key_value, RawColumn,
-    TAG_NULL,
+    encode_composite_key, encode_key_value, skip_key_value, RawColumn, TAG_NULL,
 };
 use crate::error::{Result, SqlError};
 use crate::eval::{
@@ -240,133 +238,6 @@ impl TableRead for WriteTxn<'_> {
     }
 }
 
-/// The entries an index scan reads: those under `prefix` whose next key component lies
-/// within the scan's range conditions. Keys sort as their values compare, so an entry is
-/// placed by the bytes of its key and is never decoded.
-struct IndexRange<'p> {
-    prefix: &'p [u8],
-    /// The key the scan starts at: the prefix, then the greatest lower bound.
-    start: Vec<u8>,
-    /// Whether that bound leaves its own key out.
-    start_excluded: bool,
-    /// The key of each upper bound, and whether the bound takes in that key.
-    uppers: Vec<(Vec<u8>, bool)>,
-}
-
-/// Where an index entry lies in an `IndexRange`.
-enum Placed {
-    Inside,
-    /// Not in the range, which goes on after it.
-    Before,
-    /// Past the last entry of the range.
-    After,
-}
-
-impl<'p> IndexRange<'p> {
-    fn new(prefix: &'p [u8], range_conds: &[(BinOp, Value)]) -> Self {
-        let mut lower = None;
-        let mut uppers = Vec::new();
-        for (op, bound) in range_conds {
-            let key = encode_key_value(bound);
-            match op {
-                BinOp::Gt => lower = lower.max(Some((key, true))),
-                BinOp::GtEq => lower = lower.max(Some((key, false))),
-                BinOp::Lt => uppers.push((key, false)),
-                BinOp::LtEq => uppers.push((key, true)),
-                _ => {}
-            }
-        }
-        let (lower, start_excluded) = lower.unwrap_or_default();
-        Self {
-            prefix,
-            start: [prefix, lower.as_slice()].concat(),
-            start_excluded,
-            uppers,
-        }
-    }
-
-    /// Where the entry under `key` lies.
-    fn place(&self, key: &[u8]) -> Placed {
-        if !key_holds_components(key, self.prefix) {
-            return Placed::After;
-        }
-        let component = &key[self.prefix.len()..];
-        let past = self.uppers.iter().any(|(bound, inclusive)| {
-            if key_holds_components(component, bound) {
-                !inclusive
-            } else {
-                component > bound.as_slice()
-            }
-        });
-        if past {
-            return Placed::After;
-        }
-        // A NULL passes no bound. It sorts below every key, so only a scan that has no
-        // lower bound meets one.
-        let null = !self.uppers.is_empty() && component.first() == Some(&TAG_NULL);
-        let excluded = self.start_excluded && key_holds_components(key, &self.start);
-        if null || excluded {
-            Placed::Before
-        } else {
-            Placed::Inside
-        }
-    }
-
-    /// The least key that sorts after every entry of the range, if there is one: where a
-    /// backward scan starts. An entry between the range and this key is placed `After`.
-    fn end(&self) -> Option<Vec<u8>> {
-        self.uppers
-            .iter()
-            .filter_map(|(bound, inclusive)| {
-                let key = [self.prefix, bound.as_slice()].concat();
-                if *inclusive {
-                    prefix_end(&key)
-                } else {
-                    Some(key)
-                }
-            })
-            .min()
-            .or_else(|| prefix_end(self.prefix))
-    }
-
-    /// Passes `visit` the entries of the range in `index`: in `order`, from the first up or
-    /// from the last down. After `resume`, the key of an entry of the range, it passes
-    /// those a scan in that order meets behind that entry.
-    fn scan(
-        &self,
-        txn: &mut impl TableRead,
-        index: &[u8],
-        order: ReadOrder,
-        resume: Option<&[u8]>,
-        mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
-    ) -> Result<()> {
-        match order {
-            ReadOrder::Forward => {
-                let start = resume.unwrap_or(&self.start);
-                txn.scan_index_from(index, start, |key, value| match self.place(key) {
-                    Placed::After => Ok(false),
-                    Placed::Before => Ok(true),
-                    Placed::Inside if resume == Some(key) => Ok(true),
-                    Placed::Inside => visit(key, value),
-                })
-            }
-            // From the range's end down, the entries past the range come first and those
-            // before it last.
-            ReadOrder::Backward => {
-                let end = self.end();
-                let end = resume.or(end.as_deref());
-                txn.scan_back(index, &self.start, end, |key, value| {
-                    match self.place(key) {
-                        Placed::After => Ok(true),
-                        Placed::Before => Ok(false),
-                        Placed::Inside => visit(key, value),
-                    }
-                })
-            }
-        }
-    }
-}
-
 /// The order a read takes a plan's rows in: the plan's own, or from its last row down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReadOrder {
@@ -385,11 +256,23 @@ struct IndexKeyBatch {
 
 impl IndexKeyBatch {
     /// Takes the row key of the entry under `index_key`; whether the batch takes more.
-    fn take(&mut self, row_key: Vec<u8>, index_key: &[u8], limit: Option<usize>) -> bool {
+    fn take(
+        &mut self,
+        row_key: Vec<u8>,
+        index_key: &[u8],
+        order: ReadOrder,
+        limit: Option<usize>,
+    ) -> bool {
         self.keys.push(row_key);
         let full = limit.is_some_and(|limit| self.keys.len() >= limit);
         if full {
-            self.resume = Some(index_key.to_vec());
+            // A forward seek includes its start. Appending a zero gives the
+            // least byte string strictly after this complete entry key.
+            let mut next = index_key.to_vec();
+            if order == ReadOrder::Forward {
+                next.push(0);
+            }
+            self.resume = Some(next);
         }
         !full
     }
@@ -404,9 +287,8 @@ fn index_key_components(schema: &TableSchema, index_name: &str, index_columns: &
 }
 
 /// Collect a bounded group of row keys without borrowing the transaction while
-/// their base rows are filtered. The exact index key resumes the same snapshot:
-/// forward, the inclusive seek skips only that previously visited key; backward,
-/// the scan ends before it.
+/// their base rows are filtered. Resume in the same snapshot without reading
+/// or charging for the last entry a second time.
 fn index_key_batch(
     txn: &mut impl TableRead,
     schema: &TableSchema,
@@ -428,14 +310,14 @@ fn index_key_batch(
         unreachable!("index-key collection requires an index scan")
     };
     let num_index_cols = index_key_components(schema, index_name, index_columns);
-    let range = IndexRange::new(prefix, range_conds);
+    let range = KeyRange::for_index(prefix, range_conds);
     let mut batch = IndexKeyBatch {
         keys: Vec::new(),
         resume: None,
     };
-    range.scan(txn, idx_table, order, resume, |key, value| {
+    range.scan_index(txn, idx_table, order, resume, |key, value| {
         let row = row_key(key, value, *is_unique, num_index_cols)?;
-        Ok(batch.take(row, key, limit))
+        Ok(batch.take(row, key, order, limit))
     })?;
     Ok(batch)
 }
@@ -520,7 +402,7 @@ pub(super) fn covered_index_rows(
     let num_pk_cols = pk_cols.len();
     let ncols = table_schema.columns.len();
     let col_map = table_schema.column_map();
-    let range = IndexRange::new(prefix, range_conds);
+    let range = KeyRange::for_index(prefix, range_conds);
     // Output slots per stream position: index components then pk columns.
     let stream_slots: Option<Vec<Vec<usize>>> = emit_direct.map(|order| {
         let mut slots = vec![Vec::new(); num_index_cols + num_pk_cols];
@@ -534,7 +416,7 @@ pub(super) fn covered_index_rows(
     });
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut scan_err: Option<SqlError> = None;
-    range.scan(txn, idx_table, read_order, None, |key, value| {
+    range.scan_index(txn, idx_table, read_order, None, |key, value| {
         let built = (|| -> Result<Vec<Value>> {
             if let (Some(slots), Some(order)) = (&stream_slots, emit_direct) {
                 // One pass over the key/value bytes straight into the output.
@@ -646,9 +528,9 @@ pub(super) fn covered_index_count(
     if idx.kind != IndexKind::BTree {
         return Ok(None);
     }
-    let range = IndexRange::new(prefix, range_conds);
+    let range = KeyRange::for_index(prefix, range_conds);
     let mut count = 0;
-    range.scan(txn, idx_table, ReadOrder::Forward, None, |_key, _value| {
+    range.scan_index(txn, idx_table, ReadOrder::Forward, None, |_key, _value| {
         count += 1;
         Ok(true)
     })?;
@@ -965,6 +847,41 @@ impl KeyRange {
             }
         }
         Self { first, end }
+    }
+
+    /// An upper bound alone still excludes NULL. A scan of the entire
+    /// equality prefix, with no bound on the next column, includes it.
+    fn for_index(prefix: &[u8], range_conds: &[(BinOp, Value)]) -> Self {
+        let mut range = Self::new(prefix, range_conds);
+        if !range_conds.is_empty() && range.first.len() == prefix.len() {
+            range.first.push(TAG_NULL);
+            range.first = components_end(&range.first);
+        }
+        range
+    }
+
+    /// Pass both bounds to storage. In a unique index even the first entry
+    /// outside the range may carry a value that would exhaust a read budget.
+    fn scan_index(
+        &self,
+        txn: &mut impl TableRead,
+        index: &[u8],
+        order: ReadOrder,
+        resume: Option<&[u8]>,
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let end = self.end.as_deref();
+        match order {
+            ReadOrder::Forward => {
+                let start = resume.unwrap_or(&self.first);
+                if end.is_none() {
+                    txn.scan_index_from(index, start, visit)
+                } else {
+                    txn.scan_range(index, start, end, visit)
+                }
+            }
+            ReadOrder::Backward => txn.scan_back(index, &self.first, resume.or(end), visit),
+        }
     }
 
     /// Whether the range goes on to `key`, a key at or after `first`.

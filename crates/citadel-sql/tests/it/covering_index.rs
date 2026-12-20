@@ -522,10 +522,9 @@ fn a_read_for_a_value_ends_before_the_one_that_continues_it_past_a_zero_byte() {
     // The statement after a write reloads the catalog; that scan is no query's.
     conn.query("SELECT id FROM t WHERE id = 1").unwrap();
 
-    // The index read visits the entry of 'ab' and the first entry after it, where it ends.
-    // The read along the key takes the range of the keys that hold 'ab' and visits no other.
+    // Both reads visit only entries whose first component is 'ab'.
     for (sql, rows, visited) in [
-        ("SELECT id + n FROM t WHERE name = $1", 1, 2),
+        ("SELECT id + n FROM t WHERE name = $1", 1, 1),
         ("SELECT part + n FROM parts WHERE name = $1", 2, 2),
     ] {
         let statement = conn.prepare(sql).unwrap();

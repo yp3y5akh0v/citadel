@@ -59,7 +59,7 @@ fn in_key_range(
 /// of the range, as a scan offers them.
 fn in_index_range(prefix: &[Value], conds: &[(BinOp, Value)], values: &[Value]) -> Vec<Value> {
     let prefix_key = encode_composite_key(prefix);
-    let range = IndexRange::new(&prefix_key, conds);
+    let range = KeyRange::for_index(&prefix_key, conds);
     let mut entries: Vec<(Vec<u8>, &Value)> = values
         .iter()
         .enumerate()
@@ -70,15 +70,11 @@ fn in_index_range(prefix: &[Value], conds: &[(BinOp, Value)], values: &[Value]) 
         })
         .collect();
     entries.sort_by(|left, right| left.0.cmp(&right.0));
-    let mut read = Vec::new();
-    for (key, value) in entries.iter().filter(|(key, _)| *key >= range.start) {
-        match range.place(key) {
-            Placed::After => break,
-            Placed::Before => {}
-            Placed::Inside => read.push((*value).clone()),
-        }
-    }
-    read
+    entries
+        .into_iter()
+        .filter(|(key, _)| *key >= range.first && range.reaches(key))
+        .map(|(_, value)| value.clone())
+        .collect()
 }
 
 /// The bounds a plan puts on one key column.
@@ -201,12 +197,12 @@ fn an_index_range_reads_only_the_entries_that_hold_its_prefix() {
     let entries = [("ab", 0), ("ab", 1), ("ab\0", 1), ("abc", 1), ("b", 1)];
     let under = |prefix: &str| -> Vec<(&str, i64)> {
         let prefix = encode_composite_key(&[text(prefix)]);
-        let range = IndexRange::new(&prefix, &[(BinOp::GtEq, i(1))]);
+        let range = KeyRange::for_index(&prefix, &[(BinOp::GtEq, i(1))]);
         entries
             .into_iter()
             .filter(|(first, second)| {
                 let key = encode_composite_key(&[text(first), i(*second)]);
-                key >= range.start && matches!(range.place(&key), Placed::Inside)
+                key >= range.first && range.reaches(&key)
             })
             .collect()
     };
@@ -2297,20 +2293,23 @@ fn an_index_range_ends_at_its_least_upper_bound_or_with_its_prefix() {
         let bound = encode_key_value(&Value::Integer(bound));
         [prefix.as_slice(), bound.as_slice()].concat()
     };
-    let end = |conds: &[(BinOp, Value)]| IndexRange::new(&prefix, conds).end();
-    assert_eq!(end(&[]), prefix_end(&prefix));
-    assert_eq!(end(&[(BinOp::Gt, Value::Integer(3))]), prefix_end(&prefix));
+    let end = |conds: &[(BinOp, Value)]| KeyRange::for_index(&prefix, conds).end;
+    assert_eq!(end(&[]), Some(components_end(&prefix)));
+    assert_eq!(
+        end(&[(BinOp::Gt, Value::Integer(3))]),
+        Some(components_end(&prefix))
+    );
     assert_eq!(end(&[(BinOp::Lt, Value::Integer(5))]), Some(key(5)));
     assert_eq!(
         end(&[(BinOp::LtEq, Value::Integer(5))]),
-        prefix_end(&key(5))
+        Some(components_end(&key(5)))
     );
     assert_eq!(
         end(&[
             (BinOp::Lt, Value::Integer(9)),
             (BinOp::LtEq, Value::Integer(5)),
         ]),
-        prefix_end(&key(5))
+        Some(components_end(&key(5)))
     );
 }
 

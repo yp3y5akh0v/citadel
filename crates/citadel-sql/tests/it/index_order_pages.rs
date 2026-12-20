@@ -103,12 +103,12 @@ fn a_page_in_the_order_of_an_index_range_reads_one_batch_of_its_entries() {
         (492..500).rev(),
         32,
     );
-    // A range of ten entries is read whole, and the entry under its lower bound ends it.
+    // A range of ten entries is read whole, excluding its strict lower bound.
     assert_page(
         &db,
         "rank > 100 AND rank <= 110 AND spare IS NULL ORDER BY rank DESC LIMIT 3 OFFSET 2",
         (106..=108).rev(),
-        11,
+        10,
     );
     // The rest of a condition is tested on the rows the entries name, in their order.
     assert_page(
@@ -124,12 +124,12 @@ fn a_page_in_the_order_of_an_index_range_reads_one_batch_of_its_entries() {
 #[test]
 fn a_page_its_first_batch_does_not_fill_reads_on_from_where_the_batch_ended() {
     let db = database("CREATE INDEX items_rank ON items (rank)", false);
-    // Forward, the next batch starts at the entry the first ended with and reads it again.
+    // Neither direction reads the last entry of the first batch twice.
     assert_page(
         &db,
         "rank >= 100 AND grp = 1 ORDER BY rank LIMIT 12",
         (100..134).step_by(3),
-        65,
+        64,
     );
     // Backward, it ends before that entry.
     assert_page(
@@ -187,14 +187,13 @@ fn a_forward_page_of_columns_its_index_holds_reads_only_its_own_entries() {
     // With no order asked, the entries of one group come in the order of their ids.
     let by_group = database("CREATE INDEX items_grp ON items (grp)", false);
     assert_page(&by_group, "grp = 1 LIMIT 5", (7..92).step_by(21), 5);
-    // No NULL passes a bound: the group's four entries without a rank come first and are
-    // passed by, and the entry of rank 21 ends the read.
+    // Start after the four NULL ranks and end before rank 21.
     let sparse = database("CREATE INDEX items_grp_rank ON items (grp, rank)", true);
     assert_page(
         &sparse,
         "grp = 0 AND rank < 20 ORDER BY rank LIMIT 10",
         (3..20).step_by(3),
-        11,
+        6,
     );
 }
 
@@ -220,12 +219,12 @@ fn a_backward_page_of_columns_its_index_holds_reads_only_its_own_entries() {
         (106..=108).rev(),
         5,
     );
-    // A page longer than its range reads the range and the entry under its lower bound.
+    // A page longer than its range still reads only the range.
     assert_page(
         &ranked,
         "rank > 100 AND rank <= 110 ORDER BY rank DESC LIMIT 20",
         (101..=110).rev(),
-        11,
+        10,
     );
     // The rest of a condition is tested on the entries: eight hold four even ids.
     assert_page(
@@ -241,14 +240,13 @@ fn a_backward_page_of_columns_its_index_holds_reads_only_its_own_entries() {
         (577..=598).rev().step_by(3),
         8,
     );
-    // No NULL passes a bound: the first of the group's entries without a rank, which come
-    // last, ends the read.
+    // The backward read stops before the first NULL rank.
     let sparse = database("CREATE INDEX items_grp_rank ON items (grp, rank)", true);
     assert_page(
         &sparse,
         "grp = 0 AND rank < 20 ORDER BY rank DESC LIMIT 10",
         (3..=18).rev().step_by(3),
-        7,
+        6,
     );
 }
 
@@ -267,14 +265,13 @@ fn an_index_gives_no_order_to_a_page_sorted_by_another_column() {
         (1..23).step_by(3),
         600,
     );
-    // Nor do the entries of one group, which come in the order of their ids: its 200 are
-    // read, and the first entry of the next group ends them.
+    // The entries of one group come in id order, so all 200 have to be read.
     let grouped = database("CREATE INDEX items_grp ON items (grp)", false);
     assert_page(
         &grouped,
         "grp = 1 ORDER BY rank LIMIT 8",
         (1..23).step_by(3),
-        201,
+        200,
     );
 }
 
@@ -356,15 +353,14 @@ fn a_page_takes_index_order_only_where_the_index_puts_its_nulls() {
     // An order, the ranks its page answers and the rows it reads. Where the index puts the
     // NULLs as the order does (first ascending, last descending, which is also where an
     // order puts them unless it says otherwise): the entries of the page itself, which
-    // hold all it reads. Where it does not: the group's 200 entries with the one that ends
-    // them.
+    // hold all it reads. Otherwise all 200 entries in the group are read.
     let pages = [
         ("rank LIMIT 6", nulls_then(&[3, 6]), 6),
         ("rank NULLS FIRST LIMIT 5", nulls_then(&[3]), 5),
         ("rank DESC LIMIT 3", ranked(&[597, 594, 591]), 3),
         ("rank DESC NULLS LAST LIMIT 3", ranked(&[597, 594, 591]), 3),
-        ("rank NULLS LAST LIMIT 3", ranked(&[3, 6, 9]), 201),
-        ("rank DESC NULLS FIRST LIMIT 5", nulls_then(&[597]), 201),
+        ("rank NULLS LAST LIMIT 3", ranked(&[3, 6, 9]), 200),
+        ("rank DESC NULLS FIRST LIMIT 5", nulls_then(&[597]), 200),
     ];
     for (order, expected, scanned) in pages {
         let sql = format!("SELECT rank FROM items WHERE grp = 0 ORDER BY {order}");
