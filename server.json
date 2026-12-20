@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "dev.citadeldb/mcp",
   "title": "Citadel",
-  "description": "Encrypted-first embedded database with vector search and agent memory, exposed as MCP tools",
+  "description": "Model Context Protocol (MCP) server for persistent AI memory in a local Citadel vault",
   "websiteUrl": "https://citadeldb.dev",
   "version": "3.2.0",
   "repository": { "url": "https://github.com/yp3y5akh0v/citadel", "source": "github", "subfolder": "crates/citadel-mcp" },
@@ -17,7 +17,7 @@
       "environmentVariables": [
         {
           "name": "CITADEL_KEY",
-          "description": "Passphrase used to unlock the encrypted Citadel database",
+          "description": "Passphrase for the local Citadel vault",
           "isRequired": true,
           "isSecret": true
         }
@@ -26,14 +26,14 @@
         {
           "type": "named",
           "name": "--db",
-          "description": "Path to the Citadel database/region file",
+          "description": "Path to the Citadel vault file (.cdl)",
           "isRequired": true,
           "format": "filepath"
         },
         {
           "type": "named",
           "name": "--embedder",
-          "description": "Embedder name; use e5-large after running citadeldb-mcp pull e5-large",
+          "description": "Embedding model name. To use e5-large, first run citadeldb-mcp pull e5-large.",
           "isRequired": true
         }
       ]

@@ -4,15 +4,17 @@ build-backend = "maturin"
 
 [project]
 name = "citadeldb-mcp"
-description = "Model Context Protocol server for Citadel: encrypted memory as MCP tools"
+description = "Model Context Protocol (MCP) server for persistent AI memory in a local Citadel vault"
 readme = "../../crates/citadel-mcp/README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 authors = [{ name = "Yuriy Peysakhov" }]
+keywords = ["mcp", "agent-memory", "local-first", "citadel"]
 dynamic = ["version"]
 
 [project.urls]
 Homepage = "https://citadeldb.dev"
+Documentation = "https://citadeldb.dev/integrations/#mcp"
 Repository = "https://github.com/yp3y5akh0v/citadel"
 
 [tool.maturin]

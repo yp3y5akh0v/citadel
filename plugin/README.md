@@ -1,8 +1,9 @@
 # Citadel for Claude Code
 
-The plugin starts the [Citadel MCP server](../crates/citadel-mcp/README.md)
-and provides an [encrypted memory skill](skills/encrypted-memory/SKILL.md).
-Memory is stored in a local encrypted vault.
+Give Claude Code persistent memory in a local Citadel vault. The plugin starts
+the [Citadel MCP server](../crates/citadel-mcp/README.md) and provides an
+[encrypted memory skill](skills/encrypted-memory/SKILL.md) to recall, correct
+and forget facts across sessions.
 
 ## Install
 

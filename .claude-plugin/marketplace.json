@@ -3,7 +3,7 @@
   "owner": {
     "name": "Yuriy Peysakhov"
   },
-  "description": "Citadel plugins for coding agents",
+  "description": "Citadel plugins for Claude Code",
   "plugins": [
     {
       "name": "citadeldb",

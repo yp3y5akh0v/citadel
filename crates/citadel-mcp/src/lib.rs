@@ -1,5 +1,5 @@
-//! Model Context Protocol (MCP) server for Citadel: exposes a [`citadel_mem`] region as
-//! MCP tools over a synchronous JSON-RPC 2.0 stdio transport (no tokio, no SDK).
+//! Model Context Protocol (MCP) server for persistent AI memory in a local Citadel vault.
+//! The server exposes one [`citadel_mem`] region through tools over JSON-RPC 2.0 on stdio.
 
 mod channel;
 mod holder;

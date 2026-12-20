@@ -2,8 +2,9 @@
 
 mcp-name: dev.citadeldb/mcp
 
-Model Context Protocol server for one [Citadel memory region](https://crates.io/crates/citadeldb-mem).
-The server uses JSON-RPC 2.0 over stdio and sends diagnostics to stderr.
+Model Context Protocol (MCP) server for persistent AI memory in a local Citadel vault.
+Each server exposes one [memory region](https://crates.io/crates/citadeldb-mem)
+over JSON-RPC 2.0 on stdio and sends diagnostics to stderr.
 It supports stateless discovery (`2026-07-28`) and initialization
 (`2025-11-25` and `2025-06-18`).
 

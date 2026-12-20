@@ -1,14 +1,13 @@
-//! `citadeldb-mcp`: a stdio MCP server exposing a memory region as tools.
+//! Model Context Protocol (MCP) server for persistent AI memory in a local Citadel vault.
 //!
-//! An MCP client (e.g. Claude Desktop) spawns this binary and talks JSON-RPC
-//! over stdin/stdout; the passphrase is `CITADEL_KEY`, non-protocol output
-//! goes to stderr. The region is encrypted by default (per-atom sealed + crypto
-//! erasure); pass `--region-mode plaintext` to opt out.
+//! An MCP client starts this binary and exchanges JSON-RPC messages over stdio.
+//! Diagnostics go to stderr. The default region mode seals each record with its
+//! own key. `--region-mode plaintext` disables per-record sealing and cryptographic
+//! erasure while retaining database encryption.
 //!
-//! Every server invocation selects an embedder explicitly. The KodamaEmbed embedder
-//! ships in the default build; models are fetched only on request, never
-//! automatically. Use `--embedder mock` only when keyword-only recall is
-//! intentional:
+//! In manual mode, set the vault passphrase in `CITADEL_KEY` and choose an
+//! embedder. Use `--embedder mock` for keyword-only recall. For semantic recall,
+//! download the models before starting the server or provide local checkpoints.
 //!
 //! ```text
 //! citadeldb-mcp pull e5-large              # download to ~/.citadel/models
@@ -16,12 +15,13 @@
 //! citadeldb-mcp --db memory.cdl --embedder e5-large --reranker ms-marco-minilm
 //! ```
 //!
-//! `e5-large` + `ms-marco-minilm` is the highest-recall config. Or
-//! `--model-dir <dir>` for a compatible local checkpoint. Models run on the
-//! processor; `--device auto|cuda[:N]|vulkan[:N]` moves them to a GPU, and
-//! `--precision quantized` runs e5-large's INT8 preset.
+//! Use `--model-dir` and `--reranker-dir` for local checkpoints. Models run on
+//! the CPU by default. `--device auto` tries CUDA, discrete Vulkan and CPU in
+//! order. `--precision quantized` selects the INT8 preset for `e5-large`.
 //!
-//! `citadeldb-mcp managed` serves the folder and passphrase a plugin's options name.
+//! In managed mode, `citadeldb-mcp managed` reads the folder and passphrase
+//! from the plugin options and downloads missing `e5-large` and `ms-marco-minilm`
+//! files automatically.
 //!
 //! Claude Desktop config (claude_desktop_config.json):
 //! ```json
