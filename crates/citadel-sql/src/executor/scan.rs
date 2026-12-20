@@ -1399,6 +1399,8 @@ pub(super) fn collect_rows_with_read_decoded(
             } else {
                 entry_count
             };
+            // A read that ends at a limit keeps no more rows than it.
+            let capacity = limit.map_or(capacity, |limit| limit.min(capacity));
             let mut rows = Vec::with_capacity(capacity);
             let mut scan_err: Option<SqlError> = None;
 
