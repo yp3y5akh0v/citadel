@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/yp3y5akh0v/citadel/HEAD/.github/banner.png" alt="Citadel" width="600">
+  <img src="https://raw.githubusercontent.com/yp3y5akh0v/citadel/HEAD/.github/banner.png" alt="Citadel — SQL, vector search and AI memory" width="800">
 </p>
 
 <p align="center">
@@ -15,10 +15,12 @@
 
 # Citadel
 
-An embedded Rust database for encrypted SQL, key-value storage, vector search
-and persistent agent memory.
+Citadel is a local-first data ecosystem built around an encrypted, embedded
+Rust database. Use SQL, key-value storage, vector search and persistent agent
+memory in one application. Inspect a vault in Citadel Studio or sync changes
+directly between peers.
 
-[Quick start](#quick-start) · [Playground](https://citadeldb.dev/demo/) ·
+[Quick start](#quick-start) · [Docs](https://citadeldb.dev/docs/) · [Playground](https://citadeldb.dev/demo/) ·
 [SQL](#sql) · [Memory](#encrypted-memory-engine) · [Bindings](#language-bindings) ·
 [Benchmarks](#speed-benchmarks) · [Building](#building) · [Security](#security)
 
