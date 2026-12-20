@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/yp3y5akh0v/citadel/HEAD/.github/banner.png" alt="Citadel — SQL, vector search and AI memory" width="800">
+  <img src="https://raw.githubusercontent.com/yp3y5akh0v/citadel/HEAD/.github/banner.png" alt="Citadel — The local-first data ecosystem" width="800">
 </p>
 
 <p align="center">
@@ -15,9 +15,9 @@
 
 # Citadel
 
-Citadel is a local-first data ecosystem built around an encrypted, embedded
-Rust database. Use SQL, key-value storage, vector search and persistent agent
-memory in one application. Inspect a vault in Citadel Studio or sync changes
+Citadel is a local-first data ecosystem that brings SQL, key-value storage,
+vector search and AI memory together in one encrypted database. The database
+runs inside your application. Inspect a vault in Citadel Studio or sync changes
 directly between peers.
 
 [Quick start](#quick-start) · [Docs](https://citadeldb.dev/docs/) · [Playground](https://citadeldb.dev/demo/) ·

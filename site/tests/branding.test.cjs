@@ -13,11 +13,41 @@ function size(png) {
   return png.readUInt32BE(16) + 'x' + png.readUInt32BE(20);
 }
 
-test('the shared crates.io README keeps an absolute banner URL', () => {
+function description(path) {
+  const summary = read(path).toString().match(/^description\s*=\s*"([^"]+)"/m)?.[1];
+  assert.ok(summary, path + ' needs a description');
+  return summary;
+}
+
+test('the shared crates.io README uses the site tagline and an absolute banner URL', () => {
   // citadel/Cargo.toml packages the README from the parent directory.
   const url = 'https://raw.githubusercontent.com/yp3y5akh0v/citadel/HEAD/.github/banner.png';
-  assert.ok(read('README.md').includes('src="' + url + '"'));
+  const config = read('site/config.toml').toString();
+  const tagline = config.match(/^tagline = "([^"]+)"/m)?.[1];
+  assert.ok(tagline, 'site/config.toml defines the Citadel tagline');
+  const readme = read('README.md').toString();
+  const banner = readme.match(/<img\b[^>]+>/)?.[0];
+  assert.ok(banner?.includes('src="' + url + '"'));
+  assert.ok(banner.includes('alt="Citadel — ' + tagline + '"'));
   assert.equal(size(read('.github/banner.png')), '1280x408');
+  const intro = readme.split(/^# Citadel\s*$/m)[1]?.trim().replace(/\s+/g, ' ');
+  assert.ok(intro?.startsWith(description('site/config.toml')),
+    'Keep the README and site introductions in sync');
+});
+
+test('the Python and MCP listings match their Rust packages', () => {
+  assert.equal(description('pyproject.toml'), description('crates/citadel-python/Cargo.toml'));
+  const mcp = description('crates/citadel-mcp/Cargo.toml');
+  assert.equal(description('packaging/citadeldb-mcp/pyproject.toml'), mcp);
+  assert.equal(JSON.parse(read('server.json')).description, mcp);
+});
+
+test('Studio installers use the same summary as the About screen', () => {
+  const studio = description('crates/citadel-studio/Cargo.toml');
+  const desktop = read('packaging/linux/dev.citadeldb.studio.desktop').toString();
+  assert.equal(desktop.match(/^Comment=(.+)$/m)?.[1], studio);
+  assert.ok(read('packaging/linux/build-appimage.sh').includes('<summary>' + studio + '</summary>'));
+  assert.ok(read('packaging/windows/studio.wxs').includes('Description="' + studio + '"'));
 });
 
 test('the sharing image fits the GitHub repository preview', () => {

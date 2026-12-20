@@ -1,6 +1,7 @@
 {% import "macros/ui.html" as ui %}
 {% set release = load_data(path="data/release.json") %}
 {% set home = config.base_url ~ "/" %}
+{% set brand_title = config.title ~ " — " ~ config.extra.tagline %}
 {% set github = config.extra.github %}
 {% set docs = get_url(path="@/docs/_index.md") %}
 {% set download = get_url(path="@/download/_index.md") %}
@@ -26,7 +27,7 @@
   {% set meta_title = term.name %}
   {% set summary = config.description %}
 {% else %}
-  {% set meta_title = "Citadel — The local-first data ecosystem" %}
+  {% set meta_title = brand_title %}
   {% set summary = config.description %}
 {% endif %}
 <!doctype html>
@@ -34,7 +35,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}{{ meta_title }}{% if current_path != "/" %} · Citadel{% endif %}{% endblock %}</title>
+  <title>{% block title %}{{ meta_title }}{% if current_path != "/" %} · {{ config.title }}{% endif %}{% endblock %}</title>
   <meta name="description" content="{% block description %}{{ summary }}{% endblock %}">
   <meta name="theme-color" content="#fcfdfb">
   {% if current_path == "/404.html" %}
@@ -42,10 +43,9 @@
   {% else %}
   {% set preview = get_url(path="social-preview.png", cachebust=true) %}
   {% set preview_size = get_image_metadata(path="static/social-preview.png") %}
-  {% set preview_alt = "Citadel — The local-first data ecosystem" %}
   <link rel="canonical" href="{{ current_url | default(value=home) | safe }}">
   <meta property="og:type" content="{% if page %}article{% else %}website{% endif %}">
-  <meta property="og:site_name" content="Citadel">
+  <meta property="og:site_name" content="{{ config.title }}">
   <meta property="og:title" content="{{ meta_title }}">
   <meta property="og:description" content="{{ summary }}">
   <meta property="og:url" content="{{ current_url | default(value=home) | safe }}">
@@ -53,10 +53,10 @@
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="{{ preview_size.width }}">
   <meta property="og:image:height" content="{{ preview_size.height }}">
-  <meta property="og:image:alt" content="{{ preview_alt }}">
+  <meta property="og:image:alt" content="{{ brand_title }}">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="{{ preview | safe }}">
-  <meta name="twitter:image:alt" content="{{ preview_alt }}">
+  <meta name="twitter:image:alt" content="{{ brand_title }}">
   {% endif %}
   <link rel="icon" href="{{ get_url(path='favicon.ico', cachebust=true) }}" sizes="16x16 32x32 48x48">
   <link rel="icon" type="image/svg+xml" href="{{ get_url(path='citadel.svg', cachebust=true) }}" sizes="any">

@@ -49,6 +49,11 @@ both are absent. The generated package and release metadata are ignored by Git.
 
 ## Brand assets
 
+Set the tagline in [config.toml](config.toml) under `[extra]`. Use it in the
+README banner, its alt text and the social preview. Match the site description
+to the opening sentence of the README. Keep the banner URL absolute
+because the Rust package shares that README.
+
 | Use | Files and sizes in pixels |
 | --- | --- |
 | Citadel logo | [SVG](static/citadel.svg) · [128 PNG](static/logo.png) · [400 PNG](../.github/logo-400.png) |
