@@ -861,8 +861,8 @@ impl BeliefGraph {
         self.update_task(id, &task)
     }
 
-    /// Every `(id, Task)` in the region, ordered by id. Errors if the graph is
-    /// implausibly large (see [`MAX_TASKS`]) rather than truncating.
+    /// Return every `(id, Task)` in the region, ordered by ID.
+    /// Returns [`GraphError::TooLarge`] if the region exceeds the task limit.
     pub fn tasks(&self) -> GraphResult<Vec<(AtomId, Task)>> {
         let hits = self.mem.fetch(&self.region, "task", None, MAX_TASKS + 1)?;
         if hits.len() > MAX_TASKS {

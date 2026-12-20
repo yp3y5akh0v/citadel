@@ -1,6 +1,6 @@
-//! Hand-rolled synchronous MCP server: newline-delimited JSON-RPC 2.0 over stdio plus
-//! the method router. Only protocol messages go to stdout (diagnostics to stderr); one
-//! trusted local client per session. [`dispatch`] is the pure router, [`serve_stdio`] the IO loop.
+//! Synchronous MCP server for one trusted local client per session.
+//! [`serve_stdio`] reads newline-delimited JSON-RPC 2.0 requests and writes
+//! protocol messages to stdout. Diagnostics go to stderr.
 
 mod memory;
 mod resource;

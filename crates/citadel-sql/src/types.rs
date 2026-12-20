@@ -839,10 +839,8 @@ impl Collation {
     /// Fold a value so that plain `Eq` and `Hash` agree with this collation: two values it
     /// calls equal fold to one value.
     ///
-    /// Hashing cannot consult a collation the way an operator does, so grouping and
-    /// deduplicating (through [`group_key`](Self::group_key)) and hash joins need a key that
-    /// already carries it. Index keys fold the same way at write time
-    /// (`encode_key_value_collated_into`), which lets a probe find them.
+    /// Grouping, deduplication and hash joins use the folded value as their
+    /// key. Index writes and lookups apply the same folding rule.
     pub fn fold(self, value: Value) -> Value {
         match (value, self) {
             (Value::Text(text), Self::NoCase | Self::Rtrim) => {

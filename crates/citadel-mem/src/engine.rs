@@ -626,7 +626,7 @@ fn ann_metric(m: EmbeddingMetric) -> Metric {
     }
 }
 
-/// Encrypted-first memory engine over a shared [`Database`].
+/// Manages memory regions in a shared [`Database`].
 pub struct MemoryEngine {
     db: Arc<Database>,
     regions: Arc<Mutex<FxHashMap<String, RegionState>>>,
@@ -11887,14 +11887,10 @@ const OWNED_TABLES: [&str; 6] = [
     "memory_idempotency",
 ];
 
-/// Whether this crate creates and owns `name`.
+/// Returns whether `name` identifies an internal memory table.
 ///
-/// For a caller listing a vault's tables to a person: these are storage behind the memory
-/// API, not tables anyone wrote, and presenting them as the latter offers sealed blobs to
-/// browse and an atoms table's vectors as if they were a column someone chose.
-///
-/// A user table that merely shares the prefix is never claimed - the atoms tables are
-/// PARSED, as [`parse_atoms_table`] does, not prefix-matched.
+/// Use this to hide internal storage when listing user tables. An atoms table
+/// must match the full naming scheme, so user tables can share its prefix.
 pub fn owns_table(name: &str) -> bool {
     OWNED_TABLES.contains(&name) || parse_atoms_table(name).is_some()
 }

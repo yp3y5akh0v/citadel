@@ -1,11 +1,9 @@
 //! Branch (interior) node operations for the B+ tree.
 //!
-//! Branch cell format: `[child: u32][key_len: u16][key_data: var]`
-//! Total cell size: 6 + key_len
-//!
-//! A branch node with n cells has n+1 children:
-//! - cell[i].child handles keys where key[i-1] <= k < key[i] (key[-1] = -∞)
-//! - right_child handles keys where key[n-1] <= k
+//! Each cell stores `[child: u32][key_len: u16][key_data: var]` in `6 + key_len` bytes.
+//! A branch with `n` separator keys has `n + 1` children.
+//! For a lookup key `k`, follow the first cell whose separator is greater
+//! than `k`. If there is no such cell, follow `right_child`.
 
 use crate::page::{checked_cell_offsets, CellDecodeError, CellLayout, CellSpan, Page};
 use citadel_core::types::{PageId, PageType};
@@ -204,21 +202,13 @@ pub fn get_child(page: &Page, child_idx: usize) -> PageId {
     }
 }
 
-/// Insert a separator key and right child into the branch page.
+/// Insert a separator after splitting the child at `child_idx`.
 ///
-/// After a child at `child_idx` splits, we need to insert the separator.
-/// The left child stays at `child_idx`, and we insert (right_child, sep_key).
+/// The new cell pairs `left_child` with `sep_key`. The previous separator
+/// moves one slot to the right and now points to `right_child`. When the
+/// rightmost child splits, the page's rightmost pointer takes `right_child`.
 ///
-/// For child_idx < num_cells:
-///   - old cell[child_idx] had (old_child, old_key)
-///   - We set cell[child_idx] = (left_child, sep_key)
-///   - We insert new cell (right_child, old_key) at child_idx + 1
-///
-/// For child_idx == num_cells (right_child split):
-///   - We append cell (left_child, sep_key)
-///   - We set right_child = right_child
-///
-/// Returns false if not enough space.
+/// Returns `false` if the page lacks space for the new cell and its slot.
 pub fn insert_separator(
     page: &mut Page,
     child_idx: usize,
@@ -255,12 +245,12 @@ pub fn insert_separator(
     true
 }
 
-/// Split a branch page. Returns (separator_key, right_page_cells, right_child).
+/// Compute a branch split without modifying the page.
 ///
-/// The split point is at num_cells / 2.
-/// - Left page keeps cells [0..split_point], right_child = promoted_cell.child
-/// - Promoted: key = cells[split_point].key
-/// - Right page gets cells [split_point+1..n], right_child = old right_child
+/// Returns the middle separator key, the cells after it, the left page's
+/// new rightmost child and the right page's rightmost child, in that order.
+/// The left page keeps the cells before the separator. The promoted cell's
+/// child becomes its rightmost child.
 pub fn split(page: &Page) -> (Vec<u8>, Vec<Vec<u8>>, PageId, PageId) {
     let n = page.num_cells() as usize;
     let split_point = n / 2;

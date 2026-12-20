@@ -248,9 +248,9 @@ impl KodamaEmbedderConfig {
         }
     }
 
-    /// `ibm-granite/granite-embedding-english-r2` (768d, cosine, CLS, no
-    /// prefixes - symmetric, 8192 tokens). ModernBERT + byte-BPE tokenizer: 0% UNK on
-    /// symbol-dense text (Lean) where a BERT vocab maps math symbols to [UNK].
+    /// `ibm-granite/granite-embedding-english-r2` uses CLS pooling and cosine
+    /// similarity with 768 dimensions and an 8192-token limit. Queries and
+    /// documents use the same byte-level BPE tokenizer without prefixes.
     pub fn granite_r2() -> Self {
         Self {
             max_length: 8192,

@@ -9,8 +9,9 @@ use crate::ReadBudget;
 
 /// Lending iterator over `(key, value)` byte pairs for a table scan.
 ///
-/// Created by [`crate::ReadTxn::table_scan_iter`] or [`crate::WriteTxn::table_scan_iter`].
-/// The adapter `T` carries the txn borrow or ownership.
+/// Borrow a transaction with [`ReadTxn::table_scan_iter`](crate::read_txn::ReadTxn::table_scan_iter)
+/// or [`WriteTxn::table_scan_iter`](crate::write_txn::WriteTxn::table_scan_iter).
+/// To transfer ownership, use [`ReadTxn::into_table_scan_iter`](crate::read_txn::ReadTxn::into_table_scan_iter).
 ///
 /// Operation-local scan measurements are captured when the iterator is
 /// constructed and receive its batched count when the iterator is dropped.

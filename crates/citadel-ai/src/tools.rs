@@ -1,9 +1,8 @@
 //! Tool registry, the `Tool` trait, and the built-in memory tools.
 //!
-//! Each tool declares a JSON-Schema [`ToolSpec`] and least-privilege
-//! [`ToolPermissions`]. The opt-in `file-tools`/`command-tool` carry the teeth,
-//! each enforcing its allowlist inside `call`; [`structural_constraints_ok`] is
-//! post-dispatch defense-in-depth.
+//! Each tool declares a [`ToolSpec`] with a JSON schema and [`ToolPermissions`].
+//! The optional file and command tools enforce their allowlists inside `call`.
+//! The runtime also audits structural constraints after dispatch.
 
 use std::path::PathBuf;
 use std::sync::Arc;

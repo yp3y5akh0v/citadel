@@ -311,9 +311,9 @@ impl AtomInput {
     }
 }
 
-/// Recall fusion weights (need not sum to 1); each signal is normalized to
-/// [0,1] first. Weights must be finite, and their positive and negative sums
-/// must remain finite in `f32`.
+/// Weights for combining recall signals after normalization to `[0, 1]`.
+/// Weights need not sum to 1. Each weight and the separate sums of positive
+/// and negative weights must be finite in `f32`.
 #[derive(Debug, Clone, Copy)]
 pub struct FusionWeights {
     pub semantic: f32,
