@@ -8,7 +8,12 @@ use super::error::{Kind, StudioError};
 use super::session::{Run, Session};
 use super::{Answer, ColumnFacts, Command, Mutation, Opened, Reply, TableFacts, VectorFacts, Work};
 
-pub fn run(commands: &Receiver<Work>, replies: &Sender<Answer>, cancel: &super::CancelState) {
+pub fn run(
+    commands: &Receiver<Work>,
+    replies: &Sender<Answer>,
+    cancel: &super::CancelState,
+    wake: impl Fn(),
+) {
     let mut session: Option<Session> = None;
     while let Ok(work) = commands.recv() {
         // Activate the token registered before this command entered the channel.
@@ -21,6 +26,7 @@ pub fn run(commands: &Receiver<Work>, replies: &Sender<Answer>, cancel: &super::
         if replies.send(Answer { id: work.id, reply }).is_err() {
             break;
         }
+        wake();
     }
     drop(session);
 }

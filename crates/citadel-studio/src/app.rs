@@ -22,7 +22,8 @@ pub struct Studio {
     inflight_query: Option<QueryRequest>,
     vector_requests: std::collections::VecDeque<(u64, String, String)>,
     close_after_discard: bool,
-    installed: bool,
+    /// Used to wake the native event loop when a worker finishes.
+    context: Option<egui::Context>,
 }
 
 fn vault_replacement_discard(action: &Action) -> Option<QueryDiscard> {
@@ -87,9 +88,9 @@ impl eframe::App for Studio {
         let rect = ui.max_rect();
         // set_fonts binds at the next begin_frame, so the first frame installs and draws
         // nothing rather than naming families that do not exist yet.
-        if !self.installed {
+        if self.context.is_none() {
             theme::install(ui.ctx(), &self.state.palette);
-            self.installed = true;
+            self.context = Some(ui.ctx().clone());
             ui.ctx().request_repaint();
             return;
         }
@@ -141,11 +142,17 @@ impl eframe::App for Studio {
         window::chrome(ui, rect, band, &self.state.palette);
         window::outline(ui, rect, self.state.palette.hairline);
 
-        // Apply completed work before processing new frame actions.
+        // Changes applied after painting need one more frame. The viewport
+        // measurement is emitted every frame, even while completely idle.
+        let mut changed = out
+            .iter()
+            .any(|a| !matches!(a, Action::ReportWindow { .. }));
         if let Some(done) = self.effects.poll() {
+            changed = true;
             state::apply(&mut self.state, done);
         }
         while let Some(reply) = self.engine.as_mut().and_then(Handle::poll) {
+            changed = true;
             let stopped = matches!(reply, Reply::Stopped(_));
             if let Some(action) = self.received(reply) {
                 state::apply(&mut self.state, action);
@@ -159,14 +166,19 @@ impl eframe::App for Studio {
             self.fetch_browse();
             self.fetch_vector();
         }
-        // Worker channels have no UI wake-up.
-        if self.engine_busy() {
-            ui.ctx().request_repaint();
-        }
 
         let was_light = self.state.light;
         for action in out {
             self.perform(action);
+        }
+        if changed {
+            ui.ctx().request_repaint();
+        }
+        if self.engine_busy() {
+            // Replies wake the event loop directly. A low-frequency fallback
+            // also catches a worker exiting without sending a reply.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
         }
         if self.state.query_editor_revision != editor_revision {
             let old_id = State::query_editor_id_for(editor_revision);
@@ -189,6 +201,21 @@ impl eframe::App for Studio {
 const BROWSE_LIMIT: usize = 2_000;
 
 impl Studio {
+    fn wake(&self) -> impl Fn() + Send + 'static {
+        let context = self.context.clone();
+        move || {
+            if let Some(ctx) = &context {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn engine(&mut self) -> &mut Handle {
+        let wake = self.wake();
+        self.engine
+            .get_or_insert_with(|| Handle::spawn_notifying(wake))
+    }
+
     fn engine_stopped(&mut self, error: crate::engine::StudioError) -> Action {
         self.engine = None;
         self.inflight_query = None;
@@ -431,7 +458,7 @@ impl Studio {
             Command::Close => None,
             _ => Some(Action::EngineBusy(Busy::Opening)),
         };
-        let sent = self.engine.get_or_insert_with(Handle::spawn).send(command);
+        let sent = self.engine().send(command);
         match sent {
             Ok(true) => {
                 self.inflight_query = query_request;
@@ -513,7 +540,7 @@ impl Studio {
         if matches!(action, Action::ChooseAtlas) && !self.state.can_open_atlas() {
             return;
         }
-        let Some(action) = self.effects.run(action) else {
+        let Some(action) = self.effects.run_notifying(action, self.wake()) else {
             return;
         };
         if let Some(action) = self.dispatch(action) {
@@ -541,7 +568,7 @@ impl Studio {
 
     /// A channel failure invalidates all requests and the session that owned them.
     fn background(&mut self, command: Command) {
-        let engine = self.engine.get_or_insert_with(Handle::spawn);
+        let engine = self.engine();
         if let Err(error) = engine.send_background(command) {
             let stopped = self.engine_stopped(error);
             state::apply(&mut self.state, stopped);

@@ -359,13 +359,17 @@ pub struct Handle {
 
 impl Handle {
     pub fn spawn() -> Self {
+        Self::spawn_notifying(|| {})
+    }
+
+    pub(crate) fn spawn_notifying(wake: impl Fn() + Send + 'static) -> Self {
         let (to_engine, commands) = std::sync::mpsc::channel();
         let (replies, from_engine) = std::sync::mpsc::channel();
         let cancel: CancelState = Default::default();
         let worker = std::sync::Arc::clone(&cancel);
         let thread = std::thread::Builder::new()
             .name("citadel-engine".to_owned())
-            .spawn(move || actor::run(&commands, &replies, &worker))
+            .spawn(move || actor::run(&commands, &replies, &worker, wake))
             .expect("spawn the engine thread");
         Self {
             tx: to_engine,
@@ -482,6 +486,20 @@ impl std::fmt::Debug for Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_wakes_the_view_after_each_reply_is_available() {
+        let (send, received) = std::sync::mpsc::channel();
+        let mut handle = Handle::spawn_notifying(move || send.send(()).unwrap());
+        for _ in 0..2 {
+            assert!(handle.send(Command::Close).unwrap());
+            received
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            assert!(matches!(handle.poll(), Some(Reply::Closed)));
+            assert!(!handle.busy());
+        }
+    }
 
     #[test]
     fn integrity_problems_keep_each_errors_tamper_classification() {

@@ -78,6 +78,14 @@ impl Effects {
 
     /// Resolve effect intents and pass other actions through unchanged.
     pub fn run(&mut self, action: Action) -> Option<Action> {
+        self.run_notifying(action, || {})
+    }
+
+    pub(crate) fn run_notifying(
+        &mut self,
+        action: Action,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Option<Action> {
         match action {
             // Reject invalid or locked vaults before asking for a passphrase and running KDF.
             Action::ChooseVaultToOpen => (self.picker)(Ask::ExistingVault).map(|path| {
@@ -116,6 +124,7 @@ impl Effects {
                         .spawn(move || {
                             let graph = crate::atlas::read(&path, &flag).map(Arc::new);
                             let _ = tx.send(Action::AtlasLoaded(graph));
+                            wake();
                         });
                 let worker = match worker {
                     Ok(worker) => worker,
@@ -160,6 +169,7 @@ impl Effects {
                         };
                         // Leaving the screen drops the receiver.
                         let _ = tx.send(Action::SetImportSource(read));
+                        wake();
                     })
                     .expect("spawn the reader");
                 self.reading = Some(Reading {
