@@ -408,7 +408,7 @@ impl Source {
             Self::Read { tables, .. }
                 if tables
                     .iter()
-                    .any(|table| !table.columns.iter().any(|column| column.primary_key)) =>
+                    .any(|table| !table.columns.iter().any(|column| column.key_position > 0)) =>
             {
                 Some("Every source table needs a primary key")
             }

@@ -16,8 +16,8 @@ pub struct Column {
     pub name: String,
     /// Declared schema type, which SQLite does not enforce on stored values.
     pub declared: String,
-    /// Whether the column belongs to the primary key required by CitadelDB.
-    pub primary_key: bool,
+    /// One-based position inside the primary key, or zero for a non-key column.
+    pub key_position: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -51,11 +51,11 @@ pub fn read_cancellable(
     db.progress_handler(1_000, Some(move || cancelled.load(Ordering::Acquire)))
         .map_err(|e| ReadError::Schema(e.to_string()))?;
 
-    // `sqlite_%` is SQLite's bookkeeping; a view has no rows of its own to import.
+    // Only the literal sqlite_ prefix is reserved. In LIKE, '_' would match any character.
     let mut stmt = db
         .prepare(
             "SELECT name FROM sqlite_master \
-             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+             WHERE type = 'table' AND lower(substr(name, 1, 7)) <> 'sqlite_' \
              ORDER BY name",
         )
         .map_err(|e| ReadError::Schema(e.to_string()))?;
@@ -81,14 +81,14 @@ pub fn read_cancellable(
 
 fn columns_of(db: &rusqlite::Connection, table: &str) -> Result<Vec<Column>, ReadError> {
     let mut stmt = db
-        .prepare("SELECT name, type, pk FROM pragma_table_info(?1)")
+        .prepare("SELECT name, type, pk FROM pragma_table_info(?1) ORDER BY cid")
         .map_err(|e| ReadError::Schema(e.to_string()))?;
     let columns = stmt
         .query_map([table], |row| {
             Ok(Column {
                 name: row.get(0)?,
                 declared: row.get(1)?,
-                primary_key: row.get::<_, i64>(2)? > 0,
+                key_position: row.get(2)?,
             })
         })
         .map_err(|e| ReadError::Schema(e.to_string()))?
@@ -146,6 +146,31 @@ mod tests {
                 .map(|c| (c.name.as_str(), c.declared.as_str()))
                 .collect::<Vec<_>>(),
             [("id", "INTEGER"), ("body", "TEXT"), ("ts", "INTEGER")]
+        );
+    }
+
+    #[test]
+    fn composite_key_order_survives_the_schema_preview() {
+        let (_dir, path) = fixture(
+            "keys",
+            "CREATE TABLE things (a TEXT, b INTEGER, PRIMARY KEY (b, a))",
+        );
+        let tables = read(&path).unwrap();
+        assert_eq!(tables[0].columns[0].name, "a");
+        let sql = crate::plan::statements(&tables);
+        assert!(sql.contains("PRIMARY KEY (\"b\", \"a\")"), "{sql}");
+    }
+
+    #[test]
+    fn names_beginning_with_sqlite_without_an_underscore_are_user_tables() {
+        let (_dir, path) = fixture(
+            "prefix",
+            "CREATE TABLE SQLiteData (id INTEGER PRIMARY KEY AUTOINCREMENT);",
+        );
+        let tables = read(&path).unwrap();
+        assert_eq!(
+            tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["SQLiteData"]
         );
     }
 

@@ -66,12 +66,13 @@ pub fn statements(tables: &[SourceTable]) -> String {
     for table in tables {
         out.push('\n');
         out.push_str(&format!("CREATE TABLE {} (\n", quote(&table.name)));
-        let key: Vec<&str> = table
+        // Column declaration order and primary key order are independent.
+        let mut key: Vec<_> = table
             .columns
             .iter()
-            .filter(|c| c.primary_key)
-            .map(|c| c.name.as_str())
+            .filter(|c| c.key_position != 0)
             .collect();
+        key.sort_by_key(|c| c.key_position);
         for (i, column) in table.columns.iter().enumerate() {
             let mapping = affinity(&column.declared);
             let comma = if i + 1 == table.columns.len() && key.is_empty() {
@@ -96,7 +97,7 @@ pub fn statements(tables: &[SourceTable]) -> String {
         }
         // Do not invent a key for a source table that lacks one.
         if !key.is_empty() {
-            let named: Vec<String> = key.iter().map(|c| quote(c)).collect();
+            let named: Vec<String> = key.iter().map(|c| quote(&c.name)).collect();
             out.push_str(&format!("    PRIMARY KEY ({})\n", named.join(", ")));
         }
         out.push_str(");\n");
@@ -127,7 +128,7 @@ mod tests {
                 .map(|(n, d)| Column {
                     name: (*n).to_owned(),
                     declared: (*d).to_owned(),
-                    primary_key: false,
+                    key_position: 0,
                 })
                 .collect(),
         }
@@ -200,7 +201,7 @@ mod tests {
         let hostile = "amount\n); DROP TABLE keep; --";
         let declared = "NUMERIC\r\n); DROP TABLE keep; --";
         let mut source = table("incoming", &[("id", "INTEGER"), (hostile, declared)]);
-        source.columns[0].primary_key = true;
+        source.columns[0].key_position = 1;
 
         let sql = statements(&[source]);
         assert!(

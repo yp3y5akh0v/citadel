@@ -2938,7 +2938,7 @@ fn every_screen_survives_below_the_declared_minimum() {
                 columns: vec![citadel_studio::sqlite::Column {
                     name: "id".into(),
                     declared: "INTEGER".into(),
-                    primary_key: true,
+                    key_position: 1,
                 }],
             }],
         });
