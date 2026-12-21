@@ -174,6 +174,10 @@ test('downloads and API ordering do not invalidate a build, but changed source o
 function checkGuideLinks(output) {
   const read = file => readFileSync(join(output, file), 'utf8');
   const index = read('llms.txt');
+  for (const page of ['index.html', 'docs/index.html', 'integrations/index.html', '404.html']) {
+    const developers = read(page).match(/<h2>Developers<\/h2>([\s\S]*?)<\/div>/)?.[1];
+    assert.match(developers, /<a href="?https:\/\/citadeldb\.dev\/llms\.txt"?>llms\.txt<\/a>/, page);
+  }
   for (const [page, filename] of [['docs', 'citadel-sql.md'], ['integrations', 'citadel-mcp.md']]) {
     const guide = `https://citadeldb.dev/${page}/index.md`;
     const html = read(`${page}/index.html`);
@@ -184,7 +188,7 @@ function checkGuideLinks(output) {
     assert.ok(index.includes(`](${guide})`));
     assert.match(read(`${page}/index.md`), /^# /);
   }
-  assert.doesNotMatch(read('404.html'), /llms\.txt|text\/markdown/);
+  assert.doesNotMatch(read('404.html'), /<link\b[^>]*(?:llms\.txt|text\/markdown)/);
 }
 
 for (const [tag, studio] of [['v2.1.0', false], ['v2.2.0', true]]) {
