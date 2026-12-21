@@ -1,3 +1,8 @@
+{# Encode data for a JSON script element without allowing a closing HTML tag. #}
+{% macro json(value) -%}
+  {{ value | json_encode | replace(from="<", to="\u003c") | safe }}
+{%- endmacro %}
+
 {% macro icon(name, size=20) -%}
 <svg width="{{ size }}" height="{{ size }}" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
   {%- if name == 'arrow' -%}

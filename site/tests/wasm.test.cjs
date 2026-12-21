@@ -56,4 +56,11 @@ test('the browser release runs the rendered playground examples', { skip }, asyn
   assert.deepEqual(plan[0].columns, ['plan']);
   assert.throws(() => execute(db, 'SELECT * FROM guides; DELETE FROM guides;', true), /multiple statements/i);
   assert.equal(db.query('SELECT COUNT(*) FROM guides').rows[0][0], 3);
+
+  const guide = readFileSync(join(output, 'docs/index.md'), 'utf8');
+  const sql = guide.match(/```sql\r?\n([\s\S]*?)```/)?.[1];
+  assert.ok(sql, 'the Markdown guide includes runnable SQL');
+  assert.deepEqual(execute(db, sql).at(-1).rows, [
+    ['Find a document', 0], ['Restore a backup', 1],
+  ]);
 });

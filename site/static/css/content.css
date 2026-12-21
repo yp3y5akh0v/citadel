@@ -36,6 +36,7 @@ main { overflow: clip; }
   color: var(--accent);
 }
 .jump a:hover, .tag:hover { background: var(--glass); border-color: #80a494; }
+.jump a[download], .manual nav a[download] { display: inline-flex; align-items: center; gap: 6px; }
 .page-head > a, .post-head > a { display: inline-block; font-weight: 550; margin-bottom: 22px; }
 .page-head + .block { padding-top: clamp(45px, 5vw, 76px); }
 

@@ -11,6 +11,9 @@
 {% set blog = get_url(path="@/blog/_index.md") %}
 {% set about = get_url(path="@/about/_index.md") %}
 {% set current_path = current_path | default(value="/404.html") %}
+{% if current_path == "/docs/" or current_path == "/integrations/" %}
+  {% set markdown_guide = current_url ~ "index.md" %}
+{% endif %}
 {% if current_path == "/404.html" %}
   {% set meta_title = "Page not found" %}
   {% set summary = "Find Citadel documentation, downloads and examples." %}
@@ -44,6 +47,10 @@
   {% set preview = get_url(path="social-preview.png", cachebust=true) %}
   {% set preview_size = get_image_metadata(path="static/social-preview.png") %}
   <link rel="canonical" href="{{ current_url | default(value=home) | safe }}">
+  <link rel="describedby" href="{{ get_url(path='llms.txt') }}">
+  {% if markdown_guide %}
+  <link rel="alternate" type="text/markdown" href="{{ markdown_guide | safe }}">
+  {% endif %}
   <meta property="og:type" content="{% if page %}article{% else %}website{% endif %}">
   <meta property="og:site_name" content="{{ config.title }}">
   <meta property="og:title" content="{{ meta_title }}">

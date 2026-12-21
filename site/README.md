@@ -41,6 +41,9 @@ both are absent. The generated package and release metadata are ignored by Git.
   `templates/partials/` and `templates/macros/`.
 - `data/examples/` supplies the homepage, guide and SQL playground.
   The playground runs in a worker under `static/js/playground/`.
+- [llms.txt](static/llms.txt) links to the [SQL](static/docs/index.md) and
+  [MCP](static/integrations/index.md) quickstarts and the released API guides
+  on `stable`. Keep the Markdown examples runnable without a model download.
 - Update [SQL benchmark data](data/sql-benchmarks.json) and the
   [README tables](../README.md#speed-benchmarks) together. Tests compare them.
 - `static/css/style.css` defines the shared palette, fonts and garden artwork.

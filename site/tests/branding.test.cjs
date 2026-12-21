@@ -42,6 +42,20 @@ test('the Python and MCP listings match their Rust packages', () => {
   assert.equal(JSON.parse(read('server.json')).description, mcp);
 });
 
+test('the documentation index uses the site description and existing release guides', () => {
+  const index = asset('llms.txt').toString().replaceAll('\r\n', '\n');
+  assert.ok(index.startsWith('# Citadel\n\n> ' + description('site/config.toml') + '\n'));
+  const stable = 'https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/';
+  const links = [...index.matchAll(/^- \[[^\]]+\]\(([^)]+)\)/gm)].map(match => match[1]);
+  assert.equal(new Set(links).size, links.length);
+  assert.ok(links.includes(stable + 'README.md'));
+  for (const url of links) {
+    if (url.startsWith('https://citadeldb.dev/')) continue;
+    assert.ok(url.startsWith(stable), url);
+    assert.ok(read(url.slice(stable.length)).length, url);
+  }
+});
+
 test('Studio installers use the same summary as the About screen', () => {
   const studio = description('crates/citadel-studio/Cargo.toml');
   const desktop = read('packaging/linux/dev.citadeldb.studio.desktop').toString();

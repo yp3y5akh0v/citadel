@@ -1,0 +1,25 @@
+# Citadel
+
+> Citadel is a local-first data ecosystem that brings SQL, key-value storage, vector search and AI memory together in one encrypted database.
+
+## Get started
+
+- [Create and query a vault](https://citadeldb.dev/docs/index.md) — Run a vector search in the SQL shell and read the same data in Python.
+- [Connect an agent](https://citadeldb.dev/integrations/index.md) — Configure an MCP client and check that a memory survives a restart.
+- [Downloads](https://citadeldb.dev/download/) — Get Citadel Studio, the CLI and native libraries for your platform.
+
+## API guides
+
+- [Rust and key-value storage](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/README.md)
+- [SQL](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/crates/citadel-sql/README.md)
+- [Vector search](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/crates/citadel-vector/README.md)
+- [Python](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/python/README.md)
+- [WebAssembly and Node.js](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/crates/citadel-wasm/README.md)
+- [C and C++](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/crates/citadel-ffi/README.md)
+
+## Agent memory
+
+- [Memory regions, retrieval and erasure](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/crates/citadel-mem/README.md)
+- [MCP tools and server settings](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/crates/citadel-mcp/README.md)
+- [Python framework adapters](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/packaging/README.md)
+- [Claude Code plugin](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/plugin/README.md)

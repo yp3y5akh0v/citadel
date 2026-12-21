@@ -171,6 +171,22 @@ test('downloads and API ordering do not invalidate a build, but changed source o
   assert.equal(isCurrent(fixture('v2.3.0').manifest(), hash, SITE_COMMIT, SITE_COMMIT), false);
 });
 
+function checkGuideLinks(output) {
+  const read = file => readFileSync(join(output, file), 'utf8');
+  const index = read('llms.txt');
+  for (const [page, filename] of [['docs', 'citadel-sql.md'], ['integrations', 'citadel-mcp.md']]) {
+    const guide = `https://citadeldb.dev/${page}/index.md`;
+    const html = read(`${page}/index.html`);
+    const links = html.match(/<link\b[^>]+>/g);
+    assert.ok(links.some(tag => tag.includes('describedby') && tag.includes('https://citadeldb.dev/llms.txt')));
+    assert.ok(links.some(tag => tag.includes('alternate') && tag.includes('text/markdown') && tag.includes(guide)));
+    assert.ok(html.match(/<a\b[^>]+>/g).some(tag => tag.includes(guide) && tag.includes(filename)));
+    assert.ok(index.includes(`](${guide})`));
+    assert.match(read(`${page}/index.md`), /^# /);
+  }
+  assert.doesNotMatch(read('404.html'), /llms\.txt|text\/markdown/);
+}
+
 for (const [tag, studio] of [['v2.1.0', false], ['v2.2.0', true]]) {
   test(`Zola renders ${tag} using only available release download URLs`, () => {
     const directory = mkdtempSync(join(tmpdir(), 'citadel-site-release-test-'));
@@ -185,6 +201,13 @@ for (const [tag, studio] of [['v2.1.0', false], ['v2.2.0', true]]) {
       writeManifest(f.manifest(), join(directory, 'data'));
       execFileSync('zola', ['--root', directory, 'build'], { encoding: 'utf8', timeout: 30_000 });
       const homepage = readFileSync(join(directory, 'public/index.html'), 'utf8');
+      const data = homepage.match(/<script type="?application\/ld\+json"?>([\s\S]*?)<\/script>/)?.[1];
+      assert.ok(data, 'the homepage identifies the software release');
+      const site = JSON.parse(data);
+      assert.equal(site.url, 'https://citadeldb.dev/');
+      assert.equal(site.about.version, tag.slice(1));
+      assert.equal(site.about.codeRepository, REPO);
+      checkGuideLinks(join(directory, 'public'));
       assert.ok(homepage.includes('/benchmarks/'));
       assert.ok(!homepage.includes('sqlBenchmarks'));
       const shareTag = homepage.match(/<meta\b[^>]*\bproperty="?og:description"?[^>]*>/)?.[0];

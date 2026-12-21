@@ -5,6 +5,23 @@
 {% block description %}{{ config.description }}{% endblock %}
 
 {% block head %}
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "WebSite",
+  "name": {{ ui::json(value=config.title) }},
+  "url": {{ ui::json(value=home) }},
+  "about": {
+    "@type": "SoftwareSourceCode",
+    "name": {{ ui::json(value=config.title) }},
+    "description": {{ ui::json(value=config.description) }},
+    "codeRepository": {{ ui::json(value=github) }},
+    "programmingLanguage": "Rust",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "version": {{ ui::json(value=release.version) }}
+  }
+}
+</script>
 <link rel="stylesheet" href="{{ get_url(path='css/home.css', cachebust=true) }}">
 {% endblock %}
 
