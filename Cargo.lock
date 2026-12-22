@@ -1008,6 +1008,7 @@ dependencies = [
  "citadeldb-io",
  "citadeldb-page",
  "parking_lot",
+ "rand 0.8.6",
  "rustc-hash 2.1.2",
 ]
 
@@ -1303,6 +1304,7 @@ dependencies = [
  "citadeldb-io",
  "citadeldb-page",
  "parking_lot",
+ "rand 0.8.6",
  "rayon",
  "rustc-hash 2.1.2",
  "zeroize",

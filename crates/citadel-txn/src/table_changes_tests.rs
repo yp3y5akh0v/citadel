@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use citadel_core::{CancelToken, MAX_INLINE_VALUE_SIZE};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::*;
@@ -11,29 +13,13 @@ use crate::write_txn::WriteTxn;
 type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 type Change = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound as u64) as usize
-    }
-
-    /// A value, one in twenty too long for its leaf. Equal ones are drawn again and again.
-    fn value(&mut self) -> Vec<u8> {
-        let length = match self.below(20) {
-            0 => MAX_INLINE_VALUE_SIZE + 1 + self.below(2) * 9_000,
-            _ => self.below(40),
-        };
-        vec![self.below(4) as u8; length]
-    }
+/// A value, one in twenty too long for its leaf. Equal ones are drawn again and again.
+fn value(rng: &mut StdRng) -> Vec<u8> {
+    let length = match rng.gen_range(0..20) {
+        0 => MAX_INLINE_VALUE_SIZE + 1 + rng.gen_range(0..2) * 9_000,
+        _ => rng.gen_range(0..40),
+    };
+    vec![rng.gen_range(0..4); length]
 }
 
 /// The key with a number, of between four and `longest` bytes.
@@ -157,7 +143,7 @@ fn check(a: &mut Taken<'_>, b: &mut Taken<'_>, shape: &str) {
 #[test]
 fn two_snapshots_differ_in_what_a_full_comparison_finds() {
     for seed in 0..9 {
-        let mut rng = Rng(seed);
+        let mut rng = StdRng::seed_from_u64(seed);
         // The longest keys leave room for a few in a page, and make the tree deep.
         let (spread, longest) = [(60, 60), (1_500, 60), (300, 1_900)][seed as usize % 3];
         let manager = table();
@@ -167,23 +153,23 @@ fn two_snapshots_differ_in_what_a_full_comparison_finds() {
             let mut writer = manager.begin_write().unwrap();
             let (count, deletes) = match commit {
                 0 => (spread, 0),
-                _ => ([1, 3, 20, 100][rng.below(4)], rng.below(5)),
+                _ => ([1, 3, 20, 100][rng.gen_range(0..4)], rng.gen_range(0..5)),
             };
             // Keys from everywhere, or neighbours.
-            let run = (rng.below(3) > 0).then(|| rng.below(spread));
+            let run = rng.gen_ratio(2, 3).then(|| rng.gen_range(0..spread));
             for at in 0..count {
                 let number = match run {
                     Some(start) => (start + at) % spread,
-                    None => rng.below(spread),
+                    None => rng.gen_range(0..spread),
                 };
                 let key = key(number, longest);
-                if rng.below(4) < deletes {
+                if rng.gen_range(0..4) < deletes {
                     delete(&mut writer, &mut rows, &key);
                     continue;
                 }
                 let value = match rows.get(&key) {
-                    Some(held) if rng.below(4) == 0 => held.clone(),
-                    _ => rng.value(),
+                    Some(held) if rng.gen_ratio(1, 4) => held.clone(),
+                    _ => value(&mut rng),
                 };
                 put(&mut writer, &mut rows, key, value);
             }
@@ -192,11 +178,11 @@ fn two_snapshots_differ_in_what_a_full_comparison_finds() {
             for then in &mut taken {
                 check(&mut now, then, &format!("seed {seed}, commit {commit}"));
             }
-            if rng.below(2) == 0 {
+            if rng.gen() {
                 taken.push(now);
             }
             if taken.len() > 3 {
-                taken.remove(rng.below(3));
+                taken.remove(rng.gen_range(0..3));
             }
         }
     }

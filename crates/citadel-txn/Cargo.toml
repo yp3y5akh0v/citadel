@@ -27,6 +27,9 @@ rustc-hash = { workspace = true }
 zeroize = { workspace = true }
 rayon = { workspace = true, optional = true }
 
+[dev-dependencies]
+rand = { workspace = true }
+
 [features]
 default = []
 parallel = ["dep:rayon"]

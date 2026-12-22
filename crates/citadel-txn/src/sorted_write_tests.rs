@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
 use citadel_core::MAX_INLINE_VALUE_SIZE;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 use super::*;
 use crate::manager::tests::create_test_manager;
@@ -8,53 +10,37 @@ use crate::manager::tests::create_test_manager;
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 type Write = (Vec<u8>, BatchWrite<Vec<u8>>);
 
-struct Rng(u64);
+/// A value, one in ten too long for its leaf.
+fn value(rng: &mut StdRng) -> Vec<u8> {
+    let length = match rng.gen_range(0..10) {
+        0 => MAX_INLINE_VALUE_SIZE + rng.gen_range(0..9_000),
+        _ => rng.gen_range(0..80),
+    };
+    vec![rng.gen(); length]
+}
 
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound as u64) as usize
-    }
-
-    /// A value, one in ten too long for its leaf.
-    fn value(&mut self) -> Vec<u8> {
-        let length = match self.below(10) {
-            0 => MAX_INLINE_VALUE_SIZE + self.below(9_000),
-            _ => self.below(80),
-        };
-        vec![self.below(256) as u8; length]
-    }
-
-    /// A batch of writes to keys that the table holds or not. A few of its inserts name a key
-    /// that is there.
-    fn batch(&mut self, held: &Model) -> Vec<Write> {
-        let mut keys: Vec<Vec<u8>> = (0..500)
-            .map(|_| (self.below(3_000) as u32).to_be_bytes().to_vec())
-            .collect();
-        keys.sort();
-        keys.dedup();
-        let mut writes = Vec::new();
-        for key in keys {
-            let free = !held.contains_key(&key) || self.below(300) == 0;
-            match self.below(5) {
-                0 | 1 => writes.push((key, BatchWrite::Delete)),
-                2 => writes.push((key, BatchWrite::Put(self.value()))),
-                3 if free => writes.push((key, BatchWrite::Insert(self.value()))),
-                _ => {
-                    writes.push((key.clone(), BatchWrite::Delete));
-                    writes.push((key, BatchWrite::Insert(self.value())));
-                }
+/// A batch of writes to keys that the table holds or not. A few of its inserts name a key that
+/// is there.
+fn batch(rng: &mut StdRng, held: &Model) -> Vec<Write> {
+    let mut keys: Vec<Vec<u8>> = (0..500)
+        .map(|_| rng.gen_range(0..3_000_u32).to_be_bytes().to_vec())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    let mut writes = Vec::new();
+    for key in keys {
+        let free = !held.contains_key(&key) || rng.gen_ratio(1, 300);
+        match rng.gen_range(0..5) {
+            0 | 1 => writes.push((key, BatchWrite::Delete)),
+            2 => writes.push((key, BatchWrite::Put(value(rng)))),
+            3 if free => writes.push((key, BatchWrite::Insert(value(rng)))),
+            _ => {
+                writes.push((key.clone(), BatchWrite::Delete));
+                writes.push((key, BatchWrite::Insert(value(rng))));
             }
         }
-        writes
     }
+    writes
 }
 
 /// Makes the writes of a batch, up to an insert whose key is there.
@@ -89,7 +75,7 @@ fn stored(manager: &TxnManager) -> Model {
 fn batches_leave_what_their_writes_leave_one_by_one_and_no_lost_page() {
     let mut ended_early = 0;
     for seed in 0..5 {
-        let mut rng = Rng(seed);
+        let mut rng = StdRng::seed_from_u64(seed);
         let manager = create_test_manager();
         let mut setup = manager.begin_write().unwrap();
         setup.create_table(b"t").unwrap();
@@ -99,7 +85,7 @@ fn batches_leave_what_their_writes_leave_one_by_one_and_no_lost_page() {
             let shape = format!("seed {seed}, round {round}");
             let mut writer = manager.begin_write().unwrap();
             for _ in 0..3 {
-                let writes = rng.batch(&model);
+                let writes = batch(&mut rng, &model);
                 let taken = writer.table_write_sorted(b"t", &writes).unwrap();
                 assert_eq!(taken, make(&mut model, &writes), "{shape}");
                 ended_early += usize::from(taken.is_some());
