@@ -26,6 +26,7 @@ mod table_writes;
 mod topk;
 pub(crate) mod triggers;
 mod view;
+pub(crate) mod watch;
 mod window;
 pub(crate) mod write;
 pub use ann_persist::AnnSegmentInfo;

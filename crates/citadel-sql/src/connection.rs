@@ -23,6 +23,7 @@ use citadel_txn::write_txn::{WriteTxn, WriteTxnSnapshot};
 
 use crate::error::{Result, SqlError};
 use crate::executor;
+use crate::live::LiveQuery;
 use crate::parser;
 use crate::parser::{BeginAccessMode, Statement, TimezoneValue};
 use crate::prepared::PreparedStatement;
@@ -803,6 +804,21 @@ impl<'a> Connection<'a> {
             return PreparedStatement::new(self, &rewritten);
         }
         PreparedStatement::new(self, sql)
+    }
+
+    /// Follows the answer of a SELECT, see [`LiveQuery`]. Stored rows and `params` have to decide
+    /// the answer alone: a query that also reads the clock, random numbers, session settings or a
+    /// system table is refused.
+    pub fn watch(&self, sql: &str, params: &[Value]) -> Result<LiveQuery<'a>> {
+        let mut inner = self.inner.borrow_mut();
+        let (statement, expected) = inner.get_or_parse(sql)?;
+        if expected != params.len() {
+            return Err(SqlError::ParameterCountMismatch {
+                expected,
+                got: params.len(),
+            });
+        }
+        LiveQuery::open(self.db, &inner.schema, statement, params)
     }
 
     pub fn tables(&self) -> Vec<String> {
