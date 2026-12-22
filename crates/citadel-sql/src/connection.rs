@@ -1934,80 +1934,55 @@ impl<'a> ConnectionInner<'a> {
         Ok(ExecutionResult::Ok)
     }
 
+    /// Begins the savepoints that no write has followed yet. They are the latest ones.
     fn capture_pending_snapshots(&mut self) -> Result<()> {
-        let last_pending = match self
-            .savepoint_stack
-            .iter()
-            .rposition(|e| e.snapshot.is_none())
-        {
-            Some(i) => i,
-            None => return Ok(()),
+        let Some(wtx) = self.active_txn.as_write_mut() else {
+            return Ok(());
         };
-        let wtx = match self.active_txn.as_write_mut() {
-            Some(w) => w,
-            None => return Ok(()),
-        };
-        let wtx_snap = wtx.begin_savepoint()?;
-        let schema_snap = self.schema.save_snapshot();
-        let temp_table_names_len = self.temp_table_names.len();
-
-        for i in 0..last_pending {
-            if self.savepoint_stack[i].snapshot.is_none() {
-                self.savepoint_stack[i].snapshot = Some(SavepointSnapshot {
-                    wtx_snap: wtx_snap.clone(),
-                    schema_snap: schema_snap.clone(),
-                    temp_table_names_len,
-                });
-            }
+        let begun = |savepoint: &SavepointEntry| savepoint.snapshot.is_some();
+        let pending = self.savepoint_stack.iter().rposition(begun);
+        let pending = pending.map_or(0, |begun| begun + 1);
+        for savepoint in &mut self.savepoint_stack[pending..] {
+            savepoint.snapshot = Some(SavepointSnapshot {
+                wtx_snap: wtx.begin_savepoint()?,
+                schema_snap: self.schema.save_snapshot(),
+                temp_table_names_len: self.temp_table_names.len(),
+            });
         }
-        self.savepoint_stack[last_pending].snapshot = Some(SavepointSnapshot {
-            wtx_snap,
-            schema_snap,
-            temp_table_names_len,
-        });
         Ok(())
     }
 
-    fn do_release(&mut self, name: &str) -> Result<ExecutionResult> {
+    /// The place of the latest savepoint with a name.
+    fn find_savepoint(&self, name: &str) -> Result<usize> {
         if !self.active_txn.is_active() {
             return Err(SqlError::NoActiveTransaction);
         }
-
-        let idx = self
-            .savepoint_stack
+        self.savepoint_stack
             .iter()
-            .rposition(|e| e.name == name)
-            .ok_or_else(|| SqlError::SavepointNotFound(name.to_string()))?;
-        self.savepoint_stack.truncate(idx);
+            .rposition(|savepoint| savepoint.name == name)
+            .ok_or_else(|| SqlError::SavepointNotFound(name.to_string()))
+    }
 
+    fn do_release(&mut self, name: &str) -> Result<ExecutionResult> {
+        let at = self.find_savepoint(name)?;
+        let released = self.savepoint_stack.drain(at..).next();
+        let begun = released.and_then(|savepoint| savepoint.snapshot);
+        if let (Some(snapshot), Some(wtx)) = (begun, self.active_txn.as_write_mut()) {
+            wtx.release_savepoint(snapshot.wtx_snap);
+        }
         Ok(ExecutionResult::Ok)
     }
 
     fn do_rollback_to(&mut self, name: &str) -> Result<ExecutionResult> {
-        if !self.active_txn.is_active() {
-            return Err(SqlError::NoActiveTransaction);
-        }
-
-        let idx = self
-            .savepoint_stack
-            .iter()
-            .rposition(|e| e.name == name)
-            .ok_or_else(|| SqlError::SavepointNotFound(name.to_string()))?;
-
-        let snapshot = self.savepoint_stack[idx].snapshot.take();
-        if let Some(snapshot) = snapshot {
-            let wtx = match self.active_txn.as_write_mut() {
-                Some(w) => w,
-                None => return Err(SqlError::NoActiveTransaction),
-            };
-            wtx.restore_snapshot(snapshot.wtx_snap)?;
-            self.schema.restore_snapshot(snapshot.schema_snap);
+        let at = self.find_savepoint(name)?;
+        self.savepoint_stack.truncate(at + 1);
+        let entry = &self.savepoint_stack[at];
+        if let (Some(snapshot), Some(wtx)) = (&entry.snapshot, self.active_txn.as_write_mut()) {
+            wtx.restore_snapshot(snapshot.wtx_snap.clone())?;
+            self.schema.restore_snapshot(snapshot.schema_snap.clone());
             self.temp_table_names
                 .truncate(snapshot.temp_table_names_len);
         }
-
-        self.savepoint_stack.truncate(idx + 1);
-        let entry = self.savepoint_stack.last_mut().unwrap();
         self.session_timezone = entry.timezone.clone();
         if let Some(transaction) = &mut self.transaction_timezone {
             transaction.after_commit = entry.timezone_after_commit.clone();
@@ -3391,6 +3366,24 @@ mod tests {
                 Err(citadel_core::Error::TransactionFailed)
             ));
         }
+    }
+
+    #[test]
+    fn a_connection_does_not_own_a_temp_table_that_a_savepoint_took_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(dir.path());
+        let conn = Connection::open(&db).unwrap();
+        for sql in [
+            "CREATE TEMPORARY TABLE kept (id INTEGER PRIMARY KEY)",
+            "BEGIN",
+            "SAVEPOINT s",
+            "CREATE TEMPORARY TABLE taken_back (id INTEGER PRIMARY KEY)",
+            "ROLLBACK TO s",
+            "COMMIT",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        assert_eq!(conn.inner.borrow().temp_table_names.len(), 1);
     }
 
     #[test]

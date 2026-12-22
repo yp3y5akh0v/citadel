@@ -1,6 +1,6 @@
-use crate::manager::tests::create_test_manager;
+use crate::manager::tests::{create_test_manager, create_test_manager_with_sync};
 use citadel_buffer::cursor::PageMap;
-use citadel_core::types::PageId;
+use citadel_core::types::{PageId, SyncMode};
 
 #[test]
 fn exhaustion_after_cow_rejects_commit_and_savepoint_restores_the_writer() {
@@ -495,14 +495,160 @@ fn nested_savepoints_rollback_inner() {
 }
 
 #[test]
-fn base_txn_id_stays_fixed_across_savepoints() {
-    let mgr = create_test_manager();
-    let mut wtx = mgr.begin_write().unwrap();
-    let base = wtx.base_txn_id();
-    assert_eq!(wtx.txn_id, base);
-    let _snap = wtx.begin_savepoint().unwrap();
-    assert!(wtx.txn_id.as_u64() > base.as_u64());
-    assert_eq!(wtx.base_txn_id(), base);
+fn a_savepoint_that_is_gone_is_not_restored() {
+    for is_released in [false, true] {
+        let manager = create_test_manager();
+        let mut writer = manager.begin_write().unwrap();
+        writer.insert(b"key", b"kept").unwrap();
+        let outer = writer.begin_savepoint().unwrap();
+        writer.insert(b"key", b"taken back").unwrap();
+        let inner = writer.begin_savepoint().unwrap();
+        if is_released {
+            writer.release_savepoint(inner.clone());
+        } else {
+            writer.restore_snapshot(outer.clone()).unwrap();
+        }
+        // Another one begins in its place.
+        writer.begin_savepoint().unwrap();
+        let restored = writer.restore_snapshot(inner.clone());
+        assert!(matches!(restored, Err(Error::TransactionFailed)));
+        assert!(writer.is_poisoned());
+        writer.release_savepoint(inner);
+
+        writer.restore_snapshot(outer).unwrap();
+        writer.commit().unwrap();
+        assert_eq!(
+            manager.begin_read().get(b"key").unwrap(),
+            Some(b"kept".to_vec())
+        );
+    }
+}
+
+/// Without a sync the commit slot can be the only record of where a table is, and a commit drops
+/// the records of dropped tables. One that was first read after the savepoint is not among them.
+#[test]
+fn a_table_read_after_a_savepoint_keeps_its_record_when_the_savepoint_is_restored() {
+    let manager = create_test_manager_with_sync(SyncMode::Off);
+    let mut writer = manager.begin_write().unwrap();
+    for table in [b"read".as_slice(), b"written"] {
+        writer.create_table(table).unwrap();
+        writer.table_insert(table, b"key", b"first").unwrap();
+    }
+    writer.commit().unwrap();
+    // The table moves to another page, and the catalog keeps the page it was on.
+    let mut writer = manager.begin_write().unwrap();
+    writer.table_insert(b"read", b"key", b"latest").unwrap();
+    writer.commit().unwrap();
+
+    let mut writer = manager.begin_write().unwrap();
+    let savepoint = writer.begin_savepoint().unwrap();
+    writer.table_get(b"read", b"key").unwrap();
+    writer.restore_snapshot(savepoint).unwrap();
+    writer.table_insert(b"written", b"key", b"latest").unwrap();
+    writer.commit().unwrap();
+    for table in [b"read".as_slice(), b"written"] {
+        let found = manager.begin_read().table_get(table, b"key").unwrap();
+        assert_eq!(found.as_deref(), Some(b"latest".as_slice()));
+    }
+}
+
+/// Whatever is written, taken back and released in between, the tables hold what they held at the
+/// savepoint that was restored last, plus the changes since. All page ids are accounted for.
+#[test]
+fn savepoints_bring_back_every_table_as_it_was() {
+    use std::collections::BTreeMap;
+
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    type Tables = BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, Vec<u8>>>;
+
+    for seed in 0..12 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let sync_mode = [SyncMode::Off, SyncMode::Full][seed as usize % 2];
+        let manager = create_test_manager_with_sync(sync_mode);
+        let mut tables = Tables::new();
+        for round in 0..4 {
+            let mut writer = manager.begin_write().unwrap();
+            let committed = tables.clone();
+            let mut savepoints = Vec::new();
+            for step in 0..120 {
+                let name = vec![b'a' + rng.gen_range(0..4u8)];
+                match rng.gen_range(0..20) {
+                    0..=12 if tables.contains_key(&name) => {
+                        let table = tables.get_mut(&name).unwrap();
+                        for _ in 0..rng.gen_range(1..40) {
+                            let key = rng.gen_range(0..900u32).to_be_bytes().to_vec();
+                            if rng.gen_ratio(1, 3) {
+                                writer.table_delete(&name, &key).unwrap();
+                                table.remove(&key);
+                            } else {
+                                let long = [80, 9_000][usize::from(rng.gen_ratio(1, 30))];
+                                let value = vec![rng.gen(); rng.gen_range(0..long)];
+                                writer.table_insert(&name, &key, &value).unwrap();
+                                table.insert(key, value);
+                            }
+                        }
+                    }
+                    0..=12 => {
+                        writer.create_table(&name).unwrap();
+                        tables.insert(name, BTreeMap::new());
+                    }
+                    13 if tables.contains_key(&name) => {
+                        writer.drop_table(&name).unwrap();
+                        tables.remove(&name);
+                    }
+                    14..=16 => savepoints.push((writer.begin_savepoint().unwrap(), tables.clone())),
+                    17 | 18 if !savepoints.is_empty() => {
+                        savepoints.truncate(rng.gen_range(1..=savepoints.len()));
+                        let (savepoint, held) = savepoints.last().unwrap();
+                        writer.restore_snapshot(savepoint.clone()).unwrap();
+                        tables = held.clone();
+                    }
+                    19 if !savepoints.is_empty() => {
+                        let released = rng.gen_range(0..savepoints.len());
+                        let (savepoint, _) = savepoints.swap_remove(released);
+                        savepoints.truncate(released);
+                        writer.release_savepoint(savepoint);
+                    }
+                    _ => {}
+                }
+                if step % 10 == 0 {
+                    let found = rows_of(|name, row| writer.table_for_each(name, row));
+                    assert_eq!(found, tables, "seed {seed}, round {round}, step {step}");
+                }
+            }
+            if round == 2 {
+                writer.abort();
+                tables = committed;
+            } else {
+                writer.commit().unwrap();
+            }
+            let mut reader = manager.begin_read();
+            let found = rows_of(|name, row| reader.table_for_each(name, row));
+            assert_eq!(found, tables, "seed {seed}, round {round}");
+            assert!(manager.integrity_check().unwrap().is_ok(), "seed {seed}");
+        }
+    }
+
+    type Visit<'v> = &'v mut dyn FnMut(&[u8], &[u8]) -> citadel_core::Result<()>;
+
+    /// The rows of each table that `scan` finds.
+    fn rows_of(mut scan: impl FnMut(&[u8], Visit<'_>) -> citadel_core::Result<()>) -> Tables {
+        let mut tables = Tables::new();
+        for name in [b"a", b"b", b"c", b"d"] {
+            let mut rows = BTreeMap::new();
+            let found = scan(name, &mut |key, value| {
+                rows.insert(key.to_vec(), value.to_vec());
+                Ok(())
+            });
+            match found {
+                Ok(()) => drop(tables.insert(name.to_vec(), rows)),
+                Err(error) => assert!(matches!(error, Error::TableNotFound(_)), "{error}"),
+            }
+        }
+        tables
+    }
 }
 
 #[test]
@@ -2919,8 +3065,6 @@ mod shared_write_scan {
 
 #[test]
 fn writer_shares_clean_pages_and_transfers_dirty_allocation_at_commit() {
-    use crate::manager::tests::create_test_manager_with_sync;
-    use citadel_core::types::SyncMode;
     use std::sync::Arc;
 
     for sync_mode in [SyncMode::Off, SyncMode::Full] {
@@ -2953,6 +3097,8 @@ fn writer_shares_clean_pages_and_transfers_dirty_allocation_at_commit() {
         let dirty = writer.pages.get_shared(&changed_root).unwrap();
         assert_eq!(Arc::strong_count(dirty), 1);
         let dirty_pointer = Arc::as_ptr(dirty);
+        // Nothing is taken back any more, so no page is copied for the savepoint.
+        writer.begin_savepoint().unwrap();
         writer.commit().unwrap();
 
         let published = manager.fetch_page(changed_root).unwrap();
@@ -2975,41 +3121,39 @@ fn writer_shares_clean_pages_and_transfers_dirty_allocation_at_commit() {
 }
 
 #[test]
-fn unique_writer_page_still_cows_after_reused_savepoint() {
+fn a_reused_savepoint_brings_back_the_version_that_each_page_had() {
     use std::sync::Arc;
 
     let manager = create_test_manager();
     let mut writer = manager.begin_write().unwrap();
     writer.create_table(b"versions").unwrap();
     writer.table_insert(b"versions", b"key", b"before").unwrap();
-    let original_root = writer.named_trees[b"versions".as_slice()].root;
-    let original_pointer = Arc::as_ptr(writer.pages.get_shared(&original_root).unwrap());
-    assert_eq!(
-        Arc::strong_count(writer.pages.get_shared(&original_root).unwrap()),
-        1
-    );
+    let root = writer.named_trees[b"versions".as_slice()].root;
+    let page = |writer: &super::WriteTxn<'_>| Arc::as_ptr(writer.pages.get_shared(&root).unwrap());
+    let original = page(&writer);
     let savepoint = writer.begin_savepoint().unwrap();
     for replacement in [b"after-one".as_slice(), b"after-two"] {
         writer
             .table_insert(b"versions", b"key", replacement)
             .unwrap();
-        let replaced_root = writer.named_trees[b"versions".as_slice()].root;
-        assert_ne!(replaced_root, original_root);
-        assert_eq!(
-            Arc::as_ptr(writer.pages.get_shared(&original_root).unwrap()),
-            original_pointer
-        );
+        let copied = page(&writer);
+        assert_ne!(copied, original);
+        writer.table_insert(b"versions", b"other", b"more").unwrap();
+        assert_eq!(page(&writer), copied, "one copy serves all changes");
+        assert_eq!(writer.named_trees[b"versions".as_slice()].root, root);
+
         writer.restore_snapshot(savepoint.clone()).unwrap();
-        assert!(writer.pages.get_page(&replaced_root).is_none());
+        assert_eq!(page(&writer), original);
         assert_eq!(
             writer.table_get(b"versions", b"key").unwrap().as_deref(),
             Some(b"before".as_slice())
         );
-        assert_eq!(
-            writer.named_trees[b"versions".as_slice()].root,
-            original_root
-        );
+        assert_eq!(writer.table_get(b"versions", b"other").unwrap(), None);
     }
+    writer.release_savepoint(savepoint);
+    writer.table_insert(b"versions", b"last", b"one").unwrap();
+    assert_eq!(page(&writer), original, "no savepoint needs a copy");
+    writer.table_delete(b"versions", b"last").unwrap();
     writer.commit().unwrap();
     assert_eq!(
         manager
@@ -3026,7 +3170,6 @@ fn unique_writer_page_still_cows_after_reused_savepoint() {
 fn index_inserts_preserve_unchanged_owned_branches_savepoints_and_full_merkle() {
     use crate::manager::tests::{test_keys, MemIO};
     use crate::manager::TxnManager;
-    use citadel_core::types::SyncMode;
     use citadel_core::MAX_INLINE_VALUE_SIZE;
     use std::sync::Arc;
 
@@ -3099,7 +3242,12 @@ fn index_inserts_preserve_unchanged_owned_branches_savepoints_and_full_merkle() 
         assert!(!writer
             .table_insert_index(b"index", &key(2), &changed)
             .unwrap());
-        assert_ne!(writer.named_trees[b"index".as_slice()].root, root);
+        for (id, held) in &held_branches {
+            assert!(
+                Arc::ptr_eq(held, writer.pages.get_shared(id).unwrap()),
+                "a change after a savepoint copied more than its leaf"
+            );
+        }
         writer.restore_snapshot(saved).unwrap();
         assert_eq!(writer.named_trees[b"index".as_slice()].root, root);
         assert_eq!(
@@ -3164,7 +3312,6 @@ fn index_inserts_preserve_unchanged_owned_branches_savepoints_and_full_merkle() 
 fn vacant_index_inserts_preserve_overflow_savepoint_snapshot_and_reopen() {
     use crate::manager::tests::{test_keys, MemIO};
     use crate::manager::TxnManager;
-    use citadel_core::types::SyncMode;
     use citadel_core::MAX_INLINE_VALUE_SIZE;
 
     let key = |id: u32| {

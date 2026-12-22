@@ -96,6 +96,7 @@ where
     Ok(truncate_hash(&hasher.finalize()))
 }
 
+/// The pages of transactions from `base_txn_id` on are hashed again.
 pub fn compute_tree_merkle(
     pages: &mut impl MutablePageMap,
     root: PageId,
@@ -116,7 +117,6 @@ fn compute_page_merkle(
         None => return read_clean_hash(page_id),
     };
 
-    // Savepoints bump txn_id mid-txn, so single-value equality won't work here.
     if page.txn_id() < base_txn_id {
         return Ok(page.merkle_hash());
     }

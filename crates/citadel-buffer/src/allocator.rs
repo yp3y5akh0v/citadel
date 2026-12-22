@@ -264,8 +264,7 @@ pub struct PageAllocator {
     ready_to_use: ReadyPages,
     /// Pages freed in the current write transaction.
     freed_this_txn: Vec<PageId>,
-    /// All page IDs allocated this txn (in allocation order). Used to bound
-    /// O(allocated) page-cache cleanup on ROLLBACK TO SAVEPOINT.
+    /// All page IDs allocated this txn (in allocation order).
     allocated_this_txn: Vec<PageId>,
 }
 

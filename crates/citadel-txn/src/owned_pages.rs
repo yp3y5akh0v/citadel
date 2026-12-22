@@ -1,6 +1,5 @@
 //! Page owners retained by a writer, with static map access for tree kernels.
 
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use citadel_buffer::cursor::{MutablePageMap, PageMap};
@@ -8,12 +7,17 @@ use citadel_core::PageId;
 use citadel_page::page::Page;
 use rustc_hash::FxHashMap;
 
+use crate::undo_map::UndoMap;
+
 /// Writer page references plus reusable pointer buckets. Mutable access isolates
 /// shared allocations, but does not allocate a new physical page ID: callers
 /// must retain the existing transaction-ID CoW rule before changing a page.
+///
+/// A mark keeps the version that each page has when it is set. Only pages that
+/// change afterwards are copied.
 #[derive(Default)]
 pub(crate) struct OwnedPages {
-    pages: FxHashMap<PageId, Arc<Page>>,
+    pages: UndoMap<PageId, Arc<Page>>,
 }
 
 impl PageMap for OwnedPages {
@@ -42,9 +46,23 @@ impl MutablePageMap for OwnedPages {
 
 impl OwnedPages {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
+        let pages = FxHashMap::with_capacity_and_hasher(capacity, Default::default());
         Self {
-            pages: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
+            pages: pages.into(),
         }
+    }
+
+    /// The marks of the pages, see [`UndoMap::mark`].
+    pub(crate) fn mark(&mut self) {
+        self.pages.mark();
+    }
+
+    pub(crate) fn go_back(&mut self, mark: usize) {
+        self.pages.go_back(mark);
+    }
+
+    pub(crate) fn forget(&mut self, mark: usize) {
+        self.pages.forget(mark);
     }
 
     #[cfg(test)]
@@ -65,11 +83,7 @@ impl OwnedPages {
         id: PageId,
         load: impl FnOnce() -> Result<Arc<Page>, E>,
     ) -> Result<&Page, E> {
-        let page = match self.pages.entry(id) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(load()?),
-        };
-        Ok(Arc::as_ref(page))
+        self.pages.get_or_try_load(id, load).map(Arc::as_ref)
     }
 
     /// Transfer a complete immutable allocation to the committed pool without
@@ -91,7 +105,7 @@ impl OwnedPages {
     /// writer access goes through `Arc::make_mut`, including for pages whose
     /// physical ID and transaction ID do not change.
     pub(crate) fn snapshot(&self) -> FxHashMap<PageId, Arc<Page>> {
-        self.pages.clone()
+        FxHashMap::clone(&self.pages)
     }
 
     #[cfg(test)]

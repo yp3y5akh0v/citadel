@@ -9,6 +9,7 @@ mod range_scan;
 mod read_budget;
 pub mod read_txn;
 pub mod scan_iter;
+mod undo_map;
 pub mod write_txn;
 
 pub use read_budget::ReadBudget;
