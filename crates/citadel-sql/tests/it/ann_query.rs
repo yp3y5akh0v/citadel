@@ -476,7 +476,12 @@ fn rollback_keeps_cache_intact() {
     conn.execute("BEGIN").unwrap();
     conn.execute("INSERT INTO t VALUES (99, '[0.5, 0.5, 0.0]'::VECTOR(3))")
         .unwrap();
+    conn.execute("DELETE FROM t WHERE id = 1").unwrap();
     conn.execute("ROLLBACK").unwrap();
+    // The next commit invalidates the caches of the tables that are marked as changed.
+    conn.execute("CREATE TABLE other (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO other VALUES (1)").unwrap();
     assert!(
         conn.ann_cache_status("t", "v").unwrap().is_some(),
         "rolled-back DML must not invalidate the cache"

@@ -89,8 +89,19 @@ fn malformed_catalog_record_returns_error_on_connection_open() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let db = database(&path, true);
+        let conn = Connection::open(&db).unwrap();
+        for sql in [
+            "CREATE TABLE healthy(id INTEGER PRIMARY KEY)",
+            "CREATE VIEW healthy_view AS SELECT id FROM healthy",
+            "CREATE TRIGGER healthy_trigger AFTER INSERT ON healthy \
+             BEGIN DELETE FROM healthy WHERE id < 0; END",
+            "CREATE MATERIALIZED VIEW healthy_ids AS SELECT id FROM healthy",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        drop(conn);
+        // The definition that follows it can be read.
         let mut wtx = db.begin_write().unwrap();
-        wtx.create_table(catalog).unwrap();
         let version = if catalog == b"_schema" { 14 } else { 1 };
         wtx.table_insert(catalog, b"bad", &[version]).unwrap();
         wtx.commit().unwrap();
@@ -102,7 +113,8 @@ fn malformed_catalog_record_returns_error_on_connection_open() {
         wtx.table_delete(catalog, b"bad").unwrap();
         wtx.commit().unwrap();
         let conn = Connection::open(&db).unwrap();
-        conn.execute("CREATE TABLE healthy(id INTEGER PRIMARY KEY)")
-            .unwrap();
+        conn.execute("INSERT INTO healthy VALUES (1)").unwrap();
+        let found = conn.query("SELECT id FROM healthy_view").unwrap();
+        assert_eq!(found.rows, [[Value::Integer(1)]]);
     }
 }
