@@ -14,8 +14,8 @@ use super::helpers::{
 use crate::error::{Result, SqlError};
 use crate::types::{IndexDef, IndexKind, TableSchema, Value};
 
-/// A row and the key it is stored under.
-type KeyedRow<'r> = (&'r [Value], &'r [u8]);
+/// The values of a row and the key it is stored under.
+type KeyedRow<'v, 'k> = (&'v [Value], &'k [u8]);
 
 type Write<'r> = (Cow<'r, [u8]>, BatchWrite<Cow<'r, [u8]>>);
 
@@ -41,7 +41,7 @@ impl<'r> TableWrites<'r> {
         }
     }
 
-    pub(super) fn insert(&mut self, (row, key): KeyedRow<'r>) -> Result<()> {
+    pub(super) fn insert(&mut self, (row, key): KeyedRow<'_, 'r>) -> Result<()> {
         let cancel = self.cancel.as_ref();
         check_cancel(cancel)?;
         let value = stored_value(self.table, row, key, &mut self.physical_values)?;
@@ -53,20 +53,25 @@ impl<'r> TableWrites<'r> {
         Ok(())
     }
 
-    pub(super) fn delete(&mut self, (row, key): KeyedRow<'r>) -> Result<()> {
+    /// Of the row only the columns that the indexes read have to be there.
+    pub(super) fn delete(
+        &mut self,
+        (row, key): (&[Value], impl Into<Cow<'r, [u8]>>),
+    ) -> Result<()> {
         let cancel = self.cancel.as_ref();
         check_cancel(cancel)?;
-        self.rows.push((key.into(), BatchWrite::Delete));
+        let key = key.into();
         for index in &mut self.indexes {
-            index.delete((row, key), cancel)?;
+            index.delete((row, &key), cancel)?;
         }
+        self.rows.push((key, BatchWrite::Delete));
         Ok(())
     }
 
     pub(super) fn replace(
         &mut self,
-        (old, old_key): KeyedRow<'r>,
-        (new, key): KeyedRow<'r>,
+        (old, old_key): KeyedRow<'_, 'r>,
+        (new, key): KeyedRow<'_, 'r>,
     ) -> Result<()> {
         let cancel = self.cancel.as_ref();
         check_cancel(cancel)?;
@@ -87,19 +92,38 @@ impl<'r> TableWrites<'r> {
     pub(super) fn write(self, wtx: &mut WriteTxn<'_>) -> Result<()> {
         let cancel = self.cancel.as_ref();
         let rows = in_key_order(self.rows, cancel)?;
-        let indexes = self.indexes.into_iter();
-        let indexes: Vec<IndexWrites> = indexes
-            .map(|index| index.in_key_order(cancel))
-            .collect::<Result<_>>()?;
+        let entries = EntryWrites::sorted(self.indexes, cancel)?;
         let taken = wtx
             .table_write_sorted(self.table.name.as_bytes(), &rows)
             .map_err(SqlError::Storage)?;
         if taken.is_some() {
             return Err(SqlError::DuplicateKey);
         }
+        entries.write(wtx)
+    }
+}
+
+/// The writes to all indexes, ready to follow those to the rows.
+pub(super) struct EntryWrites<'r>(Vec<IndexWrites<'r>>);
+
+impl<'r> EntryWrites<'r> {
+    pub(super) fn sorted(
+        indexes: Vec<IndexWrites<'r>>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Self> {
+        let sorted = |index: IndexWrites<'r>| {
+            let entries = in_key_order(index.entries, cancel)?;
+            Ok(IndexWrites { entries, ..index })
+        };
+        let indexes = indexes.into_iter().map(sorted);
+        Ok(Self(indexes.collect::<Result<_>>()?))
+    }
+
+    pub(super) fn write(self, wtx: &mut WriteTxn<'_>) -> Result<()> {
         #[cfg(test)]
         tests::after_rows();
-        indexes.into_iter().try_for_each(|index| index.write(wtx))
+        let mut indexes = self.0.into_iter();
+        indexes.try_for_each(|index| index.write(wtx))
     }
 }
 
@@ -114,7 +138,8 @@ fn stored_value(
     Ok(value)
 }
 
-struct IndexWrites<'r> {
+/// What a statement does to the entries of one index.
+pub(super) struct IndexWrites<'r> {
     table: &'r TableSchema,
     index: &'r IndexDef,
     entries: Vec<Write<'r>>,
@@ -123,7 +148,7 @@ struct IndexWrites<'r> {
 }
 
 impl<'r> IndexWrites<'r> {
-    fn new(table: &'r TableSchema, index: &'r IndexDef) -> Self {
+    pub(super) fn new(table: &'r TableSchema, index: &'r IndexDef) -> Self {
         Self {
             table,
             index,
@@ -132,24 +157,25 @@ impl<'r> IndexWrites<'r> {
         }
     }
 
-    fn insert(&mut self, row: KeyedRow<'r>, cancel: Option<&CancelToken>) -> Result<()> {
+    fn insert(&mut self, row: KeyedRow<'_, 'r>, cancel: Option<&CancelToken>) -> Result<()> {
         if self.covers(row, cancel)? {
             self.take(row, cancel)?;
         }
         Ok(())
     }
 
-    fn delete(&mut self, row: KeyedRow<'_>, cancel: Option<&CancelToken>) -> Result<()> {
+    fn delete(&mut self, row: KeyedRow<'_, '_>, cancel: Option<&CancelToken>) -> Result<()> {
         if self.covers(row, cancel)? {
             self.give_up(row, cancel)?;
         }
         Ok(())
     }
 
-    fn replace(
+    /// Of both rows only the columns that the index reads have to be there.
+    pub(super) fn replace(
         &mut self,
-        old: KeyedRow<'_>,
-        new: KeyedRow<'r>,
+        old: KeyedRow<'_, '_>,
+        new: KeyedRow<'_, 'r>,
         cancel: Option<&CancelToken>,
     ) -> Result<()> {
         let ((old_row, old_key), (new_row, key)) = (old, new);
@@ -166,11 +192,15 @@ impl<'r> IndexWrites<'r> {
     }
 
     /// Whether the index has entries for a row.
-    fn covers(&self, (row, _): KeyedRow<'_>, cancel: Option<&CancelToken>) -> Result<bool> {
+    fn covers(&self, (row, _): KeyedRow<'_, '_>, cancel: Option<&CancelToken>) -> Result<bool> {
         row_matches_partial_with_cancel(self.index, row, self.table.column_map(), cancel)
     }
 
-    fn give_up(&mut self, (row, key): KeyedRow<'_>, cancel: Option<&CancelToken>) -> Result<()> {
+    fn give_up(
+        &mut self,
+        (row, key): KeyedRow<'_, '_>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
         let (table, index) = (self.table, self.index);
         match index.kind {
             IndexKind::BTree => {
@@ -193,7 +223,7 @@ impl<'r> IndexWrites<'r> {
         Ok(())
     }
 
-    fn take(&mut self, (row, key): KeyedRow<'r>, cancel: Option<&CancelToken>) -> Result<()> {
+    fn take(&mut self, (row, key): KeyedRow<'_, 'r>, cancel: Option<&CancelToken>) -> Result<()> {
         let (table, index) = (self.table, self.index);
         match index.kind {
             IndexKind::BTree => {
@@ -223,11 +253,6 @@ impl<'r> IndexWrites<'r> {
             }
         }
         Ok(())
-    }
-
-    fn in_key_order(self, cancel: Option<&CancelToken>) -> Result<Self> {
-        let entries = in_key_order(self.entries, cancel)?;
-        Ok(Self { entries, ..self })
     }
 
     fn write(self, wtx: &mut WriteTxn<'_>) -> Result<()> {

@@ -85,11 +85,11 @@ pub(crate) fn compile(schema: &SchemaManager, stmt: &Statement) -> Option<Arc<dy
             .map(|c| Arc::new(c) as Arc<dyn CompiledPlan>),
         Statement::Insert(ins) => super::dml::CompiledInsert::try_compile(schema, ins)
             .map(|c| Arc::new(c) as Arc<dyn CompiledPlan>),
-        Statement::Update(upd) => super::write::CompiledUpdate::try_compile(schema, upd)
+        Statement::Update(upd) => super::update::CompiledUpdate::try_compile(schema, upd)
             .ok()
             .flatten()
             .map(|c| Arc::new(c) as Arc<dyn CompiledPlan>),
-        Statement::Delete(del) => super::write::CompiledDelete::try_compile(schema, del)
+        Statement::Delete(del) => super::delete::CompiledDelete::try_compile(schema, del)
             .map(|c| Arc::new(c) as Arc<dyn CompiledPlan>),
         _ => None,
     }

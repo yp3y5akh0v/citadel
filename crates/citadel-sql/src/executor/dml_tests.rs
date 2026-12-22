@@ -5,6 +5,7 @@ use crate::parser::{
     SelectStmt, SetOp, UpdateStmt,
 };
 use crate::types::{Collation, ExecutionResult, QueryResult, Value};
+use citadel_core::MAX_INLINE_VALUE_SIZE;
 
 #[test]
 fn unique_probe_evaluates_expression_key_once_and_keeps_partial_predicate() {
@@ -349,65 +350,24 @@ fn compile_upsert_counter_template(
     CompiledInsert::try_compile(&schema, &stmt).expect("UPSERT must remain preparable")
 }
 
-fn assert_trivial_upsert_patch(assignments: &str) {
-    let compiled = compile_upsert_counter_template(None, assignments);
-    let cache = compiled.cached.as_ref().unwrap();
-    let program = cache
-        .trivial_fast_program
-        .as_ref()
-        .expect("simple PK counters must retain the direct template");
-    assert!(cache.is_trivial_fast);
-    assert!(matches!(&program.on_dup, DupPolicy::Patch(paths) if paths.len() == 1));
-}
-
 #[test]
-fn trivial_upsert_counter_addition_retains_patch() {
-    assert_trivial_upsert_patch("counter = counter + 1");
-}
-
-#[test]
-fn trivial_upsert_counter_subtract_min_retains_patch() {
-    assert_trivial_upsert_patch("counter = counter - -9223372036854775808");
-}
-
-fn assert_generated_upsert_excludes_patch(kind: GeneratedKind) {
-    let compiled = compile_upsert_counter_template(Some(kind), "counter = counter + 1");
-    let cache = compiled.cached.as_ref().unwrap();
-    assert!(!matches!(
-        cache.trivial_fast_program.as_ref().map(|p| &p.on_dup),
-        Some(DupPolicy::Patch(_))
-    ));
-}
-
-#[test]
-fn trivial_upsert_stored_generated_excludes_patch() {
-    assert_generated_upsert_excludes_patch(GeneratedKind::Stored);
-}
-
-#[test]
-fn trivial_upsert_virtual_generated_excludes_patch() {
-    assert_generated_upsert_excludes_patch(GeneratedKind::Virtual);
-}
-
-#[test]
-fn trivial_upsert_duplicate_targets_exclude_fast_paths() {
-    let compiled =
-        compile_upsert_counter_template(None, "counter = counter + 1, counter = counter + 2");
-    let cache = compiled.cached.as_ref().unwrap();
-    let Some(CompiledOnConflict::DoUpdate {
-        assignments,
-        fast_paths,
-        ..
-    }) = cache.on_conflict.as_deref()
-    else {
-        panic!("expected DO UPDATE conflict action");
-    };
-    assert_eq!(assignments.len(), 2);
-    assert!(fast_paths.is_none());
-    assert!(!matches!(
-        cache.trivial_fast_program.as_ref().map(|p| &p.on_dup),
-        Some(DupPolicy::Patch(_))
-    ));
+fn an_upsert_by_key_retains_the_direct_template_unless_it_moves_the_key() {
+    for (generated, assignments, direct) in [
+        (None, "counter = counter + 1", true),
+        (None, "counter = counter - -9223372036854775808", true),
+        (None, "counter = counter + excluded.counter", true),
+        (None, "counter = counter + 1, counter = counter + 2", true),
+        (None, "counter = counter * 2 WHERE counter < $2", true),
+        (Some(GeneratedKind::Stored), "counter = counter + 1", true),
+        (None, "id = id + 100", false),
+    ] {
+        let compiled = compile_upsert_counter_template(generated, assignments);
+        let cache = compiled.cached.as_ref().unwrap();
+        let on_dup = cache.trivial_fast_program.as_ref().map(|p| &p.on_dup);
+        let changes = matches!(on_dup, Some(DupPolicy::Change(_)));
+        assert_eq!(changes, direct, "{generated:?}: {assignments}");
+        assert_eq!(cache.is_trivial_fast, direct, "{assignments}");
+    }
 }
 
 #[test]
@@ -786,16 +746,12 @@ fn insert_scratch_bounds_upsert_retention_on_return_error_panic_and_reentry() {
     for outcome in 0..3 {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             with_insert_scratch(|bufs| -> Result<()> {
-                bufs.upsert_value_buf
-                    .resize(citadel_core::MAX_INLINE_VALUE_SIZE * 3, 0x5a);
+                bufs.update.row.resize(MAX_INLINE_VALUE_SIZE * 3, 0x5a);
                 with_insert_scratch(|nested| {
-                    assert!(nested.upsert_value_buf.is_empty());
-                    nested.upsert_value_buf.resize(8, 0xa5);
+                    assert!(nested.update.row.is_empty());
+                    nested.update.row.resize(8, 0xa5);
                 });
-                assert_eq!(
-                    bufs.upsert_value_buf.len(),
-                    citadel_core::MAX_INLINE_VALUE_SIZE * 3
-                );
+                assert_eq!(bufs.update.row.len(), MAX_INLINE_VALUE_SIZE * 3);
                 match outcome {
                     0 => Ok(()),
                     1 => Err(SqlError::IntegerOverflow),
@@ -808,7 +764,7 @@ fn insert_scratch_bounds_upsert_retention_on_return_error_panic_and_reentry() {
             1 => assert!(matches!(result, Ok(Err(SqlError::IntegerOverflow)))),
             _ => assert!(result.is_err()),
         }
-        INSERT_SCRATCH.with(|slot| assert_eq!(slot.borrow().upsert_value_buf.capacity(), 0));
+        INSERT_SCRATCH.with(|slot| assert_eq!(slot.borrow().update.row.capacity(), 0));
     }
 }
 
@@ -834,15 +790,15 @@ fn prepared_mixed_upsert_reuses_inline_patch_buffer_and_preserves_fallbacks() {
         .prepare("INSERT INTO t VALUES($1,1,12) ON CONFLICT(id) DO UPDATE SET c=c+1,d=d+2")
         .unwrap();
     INSERT_SCRATCH.with(|slot| {
-        slot.borrow_mut().upsert_value_buf = Vec::with_capacity(64);
+        slot.borrow_mut().update.row = Vec::with_capacity(64);
     });
-    let allocation = INSERT_SCRATCH.with(|slot| slot.borrow().upsert_value_buf.as_ptr());
+    let allocation = INSERT_SCRATCH.with(|slot| slot.borrow().update.row.as_ptr());
     conn.execute("BEGIN").unwrap();
     for id in 0..100 {
         mixed.execute(&[i(id)]).unwrap();
         INSERT_SCRATCH.with(|slot| {
             assert_eq!(
-                slot.borrow().upsert_value_buf.as_ptr(),
+                slot.borrow().update.row.as_ptr(),
                 allocation,
                 "inline allocation changed while processing row {id}"
             );
@@ -850,8 +806,8 @@ fn prepared_mixed_upsert_reuses_inline_patch_buffer_and_preserves_fallbacks() {
     }
     INSERT_SCRATCH.with(|slot| {
         let scratch = slot.borrow();
-        assert_eq!(scratch.upsert_value_buf.as_ptr(), allocation);
-        assert!(scratch.upsert_value_buf.capacity() <= citadel_core::MAX_INLINE_VALUE_SIZE);
+        assert_eq!(scratch.update.row.as_ptr(), allocation);
+        assert!(scratch.update.row.capacity() <= MAX_INLINE_VALUE_SIZE);
     });
     conn.execute("COMMIT").unwrap();
     let rows = conn.query("SELECT id,c,d FROM t ORDER BY id").unwrap().rows;
@@ -909,17 +865,17 @@ fn prepared_text_key_upsert_retains_fused_scratch_across_null_and_savepoint() {
     let nullable = Value::Text("nullable".into());
     let fresh = Value::Text("fresh".into());
     INSERT_SCRATCH.with(|slot| {
-        slot.borrow_mut().upsert_value_buf = Vec::with_capacity(64);
+        slot.borrow_mut().update.row = Vec::with_capacity(64);
     });
-    let allocation = INSERT_SCRATCH.with(|slot| slot.borrow().upsert_value_buf.as_ptr());
+    let allocation = INSERT_SCRATCH.with(|slot| slot.borrow().update.row.as_ptr());
     let assert_buffer = |expected: &Value| {
         INSERT_SCRATCH.with(|slot| {
             let bufs = slot.borrow();
-            assert_eq!(bufs.upsert_value_buf.as_ptr(), allocation);
+            assert_eq!(bufs.update.row.as_ptr(), allocation);
             // Contents prove that the general TEXT-key route actually used the
             // retained buffer; pointer equality alone would also pass if unused.
             assert_eq!(
-                crate::encoding::decode_columns(&bufs.upsert_value_buf, &[0])
+                crate::encoding::decode_columns(&bufs.update.row, &[0])
                     .unwrap()
                     .as_slice(),
                 std::slice::from_ref(expected)
@@ -995,10 +951,10 @@ fn text_key_upsert_scratch_handles_schema_expansion_and_interpreted_replacement(
     let expanded_allocation = INSERT_SCRATCH.with(|slot| {
         let bufs = slot.borrow();
         assert_eq!(
-            crate::encoding::decode_columns(&bufs.upsert_value_buf, &[0, 1]).unwrap(),
+            crate::encoding::decode_columns(&bufs.update.row, &[0, 1]).unwrap(),
             [i(6), i(7)]
         );
-        bufs.upsert_value_buf.as_ptr()
+        bufs.update.row.as_ptr()
     });
     assert_eq!(
         arithmetic
@@ -1008,7 +964,7 @@ fn text_key_upsert_scratch_handles_schema_expansion_and_interpreted_replacement(
         [vec![i(6), i(7)]]
     );
     INSERT_SCRATCH.with(|slot| {
-        assert_eq!(slot.borrow().upsert_value_buf.as_ptr(), expanded_allocation);
+        assert_eq!(slot.borrow().update.row.as_ptr(), expanded_allocation);
     });
     let replacement = conn
         .prepare("INSERT INTO ct(k,c) VALUES($1,$2) ON CONFLICT(k) DO UPDATE SET c=excluded.c RETURNING old.c,new.c,d")

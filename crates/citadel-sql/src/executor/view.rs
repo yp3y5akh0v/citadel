@@ -87,6 +87,54 @@ pub(super) fn exec_view_write(
     result
 }
 
+/// The columns of a view and those of its rows that a statement names to change them.
+pub(super) fn rows_of_view(
+    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
+    schema: &SchemaManager,
+    view: &str,
+    aliases: &[String],
+    where_clause: &Option<Expr>,
+) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
+    let select = SelectStmt {
+        columns: vec![SelectColumn::AllColumns],
+        from: view.to_string(),
+        from_alias: None,
+        from_subquery: None,
+        from_args: None,
+        from_json_table: None,
+        joins: vec![],
+        distinct: false,
+        where_clause: where_clause.clone(),
+        order_by: vec![],
+        limit: None,
+        offset: None,
+        group_by: vec![],
+        having: None,
+    };
+    let query = SelectQuery {
+        ctes: vec![],
+        recursive: false,
+        body: QueryBody::Select(Box::new(select)),
+    };
+    let ExecutionResult::Query(found) = super::exec_select_query_in_txn(wtx, schema, &query)?
+    else {
+        return Err(SqlError::InvalidValue(
+            "view query did not return results".into(),
+        ));
+    };
+    let columns = if aliases.is_empty() {
+        found.columns
+    } else {
+        aliases.to_vec()
+    };
+    if found.rows.iter().any(|row| row.len() != columns.len()) {
+        return Err(SqlError::Unsupported(
+            "view source row width does not match column aliases".into(),
+        ));
+    }
+    Ok((columns, found.rows))
+}
+
 /// A view's rows keep the collations of the columns its query selected, so reading a NOCASE
 /// column through a view compares the way reading it directly does.
 fn view_rows(schema: &SchemaManager, sq: &SelectQuery, qr: QueryResult) -> CteRows {

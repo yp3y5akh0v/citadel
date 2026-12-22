@@ -232,7 +232,7 @@ pub(super) fn try_fuse_cte(sq: &SelectQuery) -> Option<QueryBody> {
     Some(QueryBody::Select(Box::new(fused)))
 }
 
-fn reads_qualified_column(expr: &Expr) -> bool {
+pub(super) fn reads_qualified_column(expr: &Expr) -> bool {
     let mut found = false;
     crate::parser::visit_expr(expr, &mut |node| {
         found |= matches!(node, Expr::QualifiedColumn { .. })

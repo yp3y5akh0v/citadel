@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 pub use compact_str::CompactString;
 
-use crate::parser::Expr;
+use crate::eval::referenced_columns;
+use crate::parser::{Expr, GeneratedKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataType {
@@ -909,6 +910,11 @@ impl ColumnDef {
     pub(crate) fn key_collation(&self) -> Collation {
         self.collation.for_keys_of(self.data_type)
     }
+
+    /// Whether the column is in no stored row, but computed when it is read.
+    pub(crate) fn is_virtual(&self) -> bool {
+        self.generated_kind == Some(GeneratedKind::Virtual)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1054,6 +1060,22 @@ impl IndexDef {
             kind,
             ann_filter_cols: Vec::new(),
         }
+    }
+
+    /// The expressions among its keys, and its predicate.
+    pub(crate) fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        let of_keys = self.keys.iter().filter_map(|key| match key {
+            IndexKey::Column { .. } => None,
+            IndexKey::Expr { expr, .. } => Some(expr),
+        });
+        of_keys.chain(&self.predicate_expr)
+    }
+
+    /// The columns that its keys and its predicate read.
+    pub(crate) fn read_columns(&self, columns: &[ColumnDef]) -> Vec<usize> {
+        let read = |expr| referenced_columns(expr, columns);
+        let of_keys = self.columns_vec().into_iter().map(usize::from);
+        of_keys.chain(self.expressions().flat_map(read)).collect()
     }
 
     /// Expression keys are skipped (positions only come from `IndexKey::Column`).
@@ -1870,6 +1892,30 @@ impl TableSchema {
 
     pub fn has_checks(&self) -> bool {
         !self.check_constraints.is_empty() || self.columns.iter().any(|c| c.check_expr.is_some())
+    }
+
+    /// The CHECK constraints, each with the name that a violation gives.
+    pub(crate) fn checks(&self) -> impl Iterator<Item = (&str, &Expr)> {
+        let of_columns = self.columns.iter().filter_map(|column| {
+            let name = column.check_name.as_deref().unwrap_or(&column.name);
+            Some((name, column.check_expr.as_ref()?))
+        });
+        let of_table = self.check_constraints.iter().map(|check| {
+            let name = check.name.as_deref().unwrap_or(&check.sql);
+            (name, &check.expr)
+        });
+        of_columns.chain(of_table)
+    }
+
+    /// The place of a column in the stored row. None for a column of the primary key and for
+    /// one that is computed when it is read.
+    pub(crate) fn stored_slot(&self, column: usize) -> Option<usize> {
+        if self.columns[column].is_virtual() {
+            return None;
+        }
+        let mut stored = self.non_pk_idx_cache.iter();
+        let position = stored.position(|&stored| stored == column)?;
+        Some(self.encoding_positions_cache[position] as usize)
     }
 
     /// Only an ANN index owns a persisted segment; non-ANN tables skip the purge.

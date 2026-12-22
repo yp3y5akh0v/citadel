@@ -550,10 +550,10 @@ fn execute_trigger_body(
                 super::dml::exec_insert_in_admitted_txn(wtx, schema, ins, &[])?;
             }
             Statement::Update(upd) => {
-                super::write::exec_update_in_txn(wtx, schema, upd)?;
+                super::exec_update_in_txn(wtx, schema, upd)?;
             }
             Statement::Delete(del) => {
-                super::write::exec_delete_in_txn(wtx, schema, del)?;
+                super::exec_delete_in_txn(wtx, schema, del)?;
             }
             Statement::Select(sq) => {
                 super::cte::exec_select_query_in_txn(wtx, schema, sq)?;

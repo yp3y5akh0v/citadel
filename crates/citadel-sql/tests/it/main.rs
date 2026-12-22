@@ -128,6 +128,7 @@ mod reindex;
 mod result_cache;
 mod returning;
 mod returning_torture;
+mod row_changes;
 mod row_count_boundary;
 mod savepoint_torture;
 mod savepoints;

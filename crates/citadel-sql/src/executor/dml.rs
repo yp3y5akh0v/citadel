@@ -8,7 +8,7 @@ use rustc_hash::FxHashMap;
 
 use crate::encoding::{encode_composite_key_into, encode_row_into};
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, is_truthy, ColumnMap, EvalCtx};
+use crate::eval::{eval_expr, is_truthy, with_scoped_params, ColumnMap, EvalCtx};
 use crate::parser::*;
 use crate::types::*;
 
@@ -17,6 +17,8 @@ use crate::schema::SchemaManager;
 use super::compile::CompiledPlan;
 use super::fk::NewReferences;
 use super::helpers::*;
+use super::row_editor::RowEditor;
+use super::row_update::{RowUpdate, RowUpdater, UpdateScratch};
 use super::triggers::{FireEvent, FiredTriggers};
 use super::{CteContext, CteRows};
 
@@ -1118,7 +1120,8 @@ struct InsertBufs {
     value_buf: Vec<u8>,
     col_indices: Vec<usize>,
     fk_key_buf: Vec<u8>,
-    upsert_value_buf: Vec<u8>,
+    /// For changing the row that is in conflict with the one to insert.
+    update: UpdateScratch,
 }
 
 impl InsertBufs {
@@ -1131,23 +1134,20 @@ impl InsertBufs {
             value_buf: Vec::with_capacity(256),
             col_indices: Vec::new(),
             fk_key_buf: Vec::with_capacity(64),
-            upsert_value_buf: Vec::new(),
+            update: UpdateScratch::default(),
         }
     }
 }
 
 thread_local! {
     static INSERT_SCRATCH: RefCell<InsertBufs> = RefCell::new(InsertBufs::new());
-    static UPSERT_SCRATCH: RefCell<UpsertBufs> = RefCell::new(UpsertBufs::new());
 }
 
 fn with_insert_scratch<R>(f: impl FnOnce(&mut InsertBufs) -> R) -> R {
     struct Guard<'a>(std::cell::RefMut<'a, InsertBufs>);
     impl Drop for Guard<'_> {
         fn drop(&mut self) {
-            if self.0.upsert_value_buf.capacity() > citadel_core::MAX_INLINE_VALUE_SIZE {
-                self.0.upsert_value_buf = Vec::new();
-            }
+            self.0.update.shrink();
         }
     }
     INSERT_SCRATCH.with(|slot| match slot.try_borrow_mut() {
@@ -1160,26 +1160,6 @@ fn with_insert_scratch<R>(f: impl FnOnce(&mut InsertBufs) -> R) -> R {
             f(&mut local)
         }
     })
-}
-
-pub(super) struct UpsertBufs {
-    old_row: Vec<Value>,
-    new_row: Vec<Value>,
-    value_values: Vec<Value>,
-    new_value_buf: Vec<u8>,
-    materializer: UpdateRowMaterializer,
-}
-
-impl UpsertBufs {
-    pub(super) fn new() -> Self {
-        Self {
-            old_row: Vec::new(),
-            new_row: Vec::new(),
-            value_values: Vec::new(),
-            new_value_buf: Vec::with_capacity(256),
-            materializer: UpdateRowMaterializer::default(),
-        }
-    }
 }
 
 pub(crate) fn exec_insert_in_admitted_txn(
@@ -1303,16 +1283,8 @@ fn exec_insert_in_txn_impl(
         }
         return Err(SqlError::CannotModifyView(stmt.table.clone()));
     }
-    if schema.get_matview(&view_lookup_key).is_some() {
-        return Err(SqlError::CannotModifyView(format!(
-            "materialized view '{}' is read-only — use REFRESH MATERIALIZED VIEW",
-            stmt.table
-        )));
-    }
 
-    let table_schema = schema
-        .get(&stmt.table)
-        .ok_or_else(|| SqlError::TableNotFound(stmt.table.clone()))?;
+    let table_schema = writable_table(schema, &stmt.table)?;
     let strict = table_schema.is_strict();
     if table_schema.has_ann_index() {
         super::ann_persist::purge_segment(wtx, &table_schema.name)?;
@@ -1448,7 +1420,7 @@ fn exec_insert_in_txn_impl(
 
     let compiled_conflict: Option<Arc<CompiledOnConflict>> = match (cache, &stmt.on_conflict) {
         (Some(c), Some(_)) if c.on_conflict.is_some() => c.on_conflict.clone(),
-        (_, Some(oc)) => Some(Arc::new(compile_on_conflict(oc, table_schema)?)),
+        (_, Some(oc)) => Some(Arc::new(compile_on_conflict(schema, oc, table_schema)?)),
         (_, None) => None,
     };
 
@@ -1512,14 +1484,16 @@ fn exec_insert_in_txn_impl(
     }
 
     let mut conflict_updates = match compiled_conflict.as_deref() {
-        Some(CompiledOnConflict::DoUpdate { assignments, .. }) => {
-            Some(super::row_mutation::ConflictUpdates::begin(
-                wtx,
-                schema,
-                table_schema,
-                assignments.iter().map(|(i, _)| *i),
-            )?)
-        }
+        Some(CompiledOnConflict::DoUpdate {
+            assignments,
+            update: None,
+            ..
+        }) => Some(super::row_mutation::ConflictUpdates::begin(
+            wtx,
+            schema,
+            table_schema,
+            assignments.iter().map(|(i, _)| *i),
+        )?),
         _ => None,
     };
     let mut references = NewReferences::new(table_schema, plain_insert && !fired.any_row());
@@ -1784,11 +1758,7 @@ fn exec_insert_in_txn_impl(
                 }
             }
             Some(oc) => {
-                let oc_ref: &CompiledOnConflict = oc;
-                let needs_row = upsert_needs_row(oc_ref, table_schema)
-                    || conflict_updates
-                        .as_ref()
-                        .is_some_and(|updates| !updates.can_fuse());
+                let needs_row = has_indices || conflict_updates.is_some();
                 if needs_row {
                     restore_insert_row(
                         table_schema,
@@ -1797,19 +1767,37 @@ fn exec_insert_in_txn_impl(
                         &mut bufs.row,
                     );
                 }
-                let outcome = apply_insert_with_conflict(
-                    wtx,
-                    conflict_updates.as_mut(),
-                    table_schema,
-                    &bufs.key_buf,
-                    &bufs.value_buf,
-                    &mut bufs.upsert_value_buf,
-                    &bufs.row,
-                    oc_ref,
-                    row_col_map.unwrap(),
-                    cancel.as_ref(),
-                    stmt.returning.is_some(),
-                )?;
+                let proposed = ProposedRow {
+                    values: &bufs.row,
+                    key: &bufs.key_buf,
+                    stored: &bufs.value_buf,
+                };
+                let returning = stmt.returning.is_some();
+                let outcome = match oc.as_ref() {
+                    CompiledOnConflict::DoUpdate {
+                        target,
+                        update: Some(update),
+                        ..
+                    } => insert_or_change(
+                        wtx,
+                        table_schema,
+                        target,
+                        update,
+                        proposed,
+                        &mut bufs.update,
+                        returning,
+                    )?,
+                    on_conflict => apply_insert_with_conflict(
+                        wtx,
+                        conflict_updates.as_mut(),
+                        table_schema,
+                        proposed,
+                        on_conflict,
+                        row_col_map.unwrap(),
+                        cancel.as_ref(),
+                        returning,
+                    )?,
+                };
                 match outcome {
                     InsertRowOutcome::Inserted => {
                         references.stored(wtx, undecided, &bufs.key_buf);
@@ -1956,12 +1944,12 @@ struct TrivialFastProgram {
     on_dup: DupPolicy,
 }
 
-/// PK-dup policy: Error = plain INSERT, Skip = DO NOTHING, Patch = DO UPDATE.
+/// PK-dup policy: Error = plain INSERT, Skip = DO NOTHING, Change = DO UPDATE.
 #[derive(Clone)]
 enum DupPolicy {
     Error,
     Skip,
-    Patch(Vec<DoUpdateFastPath>),
+    Change(Arc<RowUpdate>),
 }
 
 /// A foreign-key existence check encodable straight from bound params.
@@ -2170,10 +2158,11 @@ fn build_trivial_fast_program(
         }
         Some(CompiledOnConflict::DoUpdate {
             target: ConflictKind::PrimaryKey,
-            where_clause: None,
-            fast_paths: Some(fps),
+            update: Some(update),
             ..
-        }) => DupPolicy::Patch(fps.clone()),
+        }) if ts.indices.is_empty() && ts.foreign_keys.is_empty() => {
+            DupPolicy::Change(Arc::clone(update))
+        }
         _ => return None,
     };
 
@@ -2394,8 +2383,7 @@ fn build_trivial_fast_program(
     })
 }
 
-#[derive(Clone)]
-pub(super) enum CompiledOnConflict {
+enum CompiledOnConflict {
     DoNothing {
         target: Option<ConflictKind>,
     },
@@ -2403,42 +2391,13 @@ pub(super) enum CompiledOnConflict {
         target: ConflictKind,
         assignments: Vec<(usize, Expr)>,
         where_clause: Option<Expr>,
-        fast_paths: Option<Vec<DoUpdateFastPath>>,
+        /// None if the row engine has to carry the update out.
+        update: Option<Arc<RowUpdate>>,
     },
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct DoUpdateFastPath {
-    col_idx: usize,
-    phys_idx: usize,
-    arithmetic: IntPatchArithmetic,
-}
-
-#[derive(Clone, Copy)]
-enum IntPatchArithmetic {
-    Add(i64),
-    Sub(i64),
-}
-
-impl IntPatchArithmetic {
-    fn eval(self, value: i64) -> Result<Value> {
-        let result = match self {
-            Self::Add(rhs) => value.checked_add(rhs),
-            Self::Sub(rhs) => value.checked_sub(rhs),
-        };
-        checked_integer_value(result)
-    }
-
-    fn parts(self) -> (BinOp, Value) {
-        match self {
-            Self::Add(rhs) => (BinOp::Add, Value::Integer(rhs)),
-            Self::Sub(rhs) => (BinOp::Sub, Value::Integer(rhs)),
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
-pub(super) enum ConflictKind {
+enum ConflictKind {
     PrimaryKey,
     UniqueIndex { index_idx: usize },
 }
@@ -2502,32 +2461,137 @@ fn set_equal(a: &[u16], b: &[u16]) -> bool {
     a_sorted == b_sorted
 }
 
-pub(super) enum InsertRowOutcome {
+enum InsertRowOutcome {
     Inserted,
     Updated { rows: Option<UpsertRows> },
     Skipped,
 }
 
+type UpsertRows = (Vec<Value>, Vec<Value>);
+
+/// A row that an INSERT proposes.
+#[derive(Clone, Copy)]
+struct ProposedRow<'r> {
+    values: &'r [Value],
+    key: &'r [u8],
+    stored: &'r [u8],
+}
+
+/// Inserts a row, or changes the one that it is in conflict with. The update reaches nothing but
+/// that row and its index entries.
+fn insert_or_change(
+    wtx: &mut WriteTxn<'_>,
+    table: &TableSchema,
+    target: &ConflictKind,
+    update: &RowUpdate,
+    proposed: ProposedRow<'_>,
+    scratch: &mut UpdateScratch,
+    returning: bool,
+) -> Result<InsertRowOutcome> {
+    let name = table.name.as_bytes();
+    let cancel = wtx.cancel_token().cloned();
+    let cancel = cancel.as_ref();
+    let index = match target {
+        ConflictKind::PrimaryKey => table.primary_key_equality_index(),
+        ConflictKind::UniqueIndex { index_idx } => Some(*index_idx),
+    };
+    let found = match index {
+        Some(index) => find_unique_index_pk(wtx, table, index, proposed.values, proposed.key)?,
+        None => None,
+    };
+    let UpdateScratch {
+        row,
+        values,
+        editor,
+        expander,
+        ..
+    } = scratch;
+    let mut updater = RowUpdater::new(update, table, cancel.cloned(), values);
+    let mut rows = None;
+    let mut change = |key, row: &mut Vec<u8>| -> Result<bool> {
+        updater.propose(proposed.key, proposed.stored)?;
+        if let Some(expanded) = expander.expand(table, key, row, cancel)? {
+            *row = expanded;
+        }
+        let old = returning
+            .then(|| decode_full_row_with_cancel(table, key, row, cancel))
+            .transpose()?;
+        if !updater.change(key, &mut RowEditor::new(row, editor))? {
+            return Ok(false);
+        }
+        check_sizes(key.len(), row.len())?;
+        if let Some(old) = old {
+            rows = Some((old, decode_full_row_with_cancel(table, key, row, cancel)?));
+        }
+        Ok(true)
+    };
+    let outcome = if let Some(key) = &found {
+        let mut old = wtx
+            .table_get(name, key)
+            .map_err(SqlError::Storage)?
+            .ok_or_else(|| {
+                SqlError::InvalidValue("primary row missing for DO UPDATE target".into())
+            })?;
+        if change(key, &mut old)? {
+            wtx.table_insert(name, key, &old)
+                .map_err(SqlError::Storage)?;
+            UpsertOutcome::Updated
+        } else {
+            UpsertOutcome::Skipped
+        }
+    } else if index.is_some() {
+        let is_new = wtx
+            .table_insert_if_absent(name, proposed.key, proposed.stored)
+            .map_err(SqlError::Storage)?;
+        if !is_new {
+            return Err(SqlError::DuplicateKey);
+        }
+        UpsertOutcome::Inserted
+    } else {
+        let on_conflict = |mut row| -> Result<UpsertAction> {
+            Ok(if change(proposed.key, &mut row)? {
+                UpsertAction::Replace(row)
+            } else {
+                UpsertAction::Skip
+            })
+        };
+        wtx.table_upsert_with_owned_buffer(name, proposed.key, proposed.stored, row, on_conflict)?
+    };
+    match outcome {
+        UpsertOutcome::Inserted => {
+            if !table.indices.is_empty() {
+                insert_index_entries(wtx, table, proposed.values, proposed.key)?;
+            }
+            Ok(InsertRowOutcome::Inserted)
+        }
+        UpsertOutcome::Updated => {
+            updater.finish(wtx)?;
+            Ok(InsertRowOutcome::Updated { rows })
+        }
+        UpsertOutcome::Skipped => Ok(InsertRowOutcome::Skipped),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-#[inline]
-pub(super) fn apply_insert_with_conflict(
+fn apply_insert_with_conflict(
     wtx: &mut WriteTxn<'_>,
     updates: Option<&mut super::row_mutation::ConflictUpdates<'_>>,
     table_schema: &TableSchema,
-    key_buf: &[u8],
-    value_buf: &[u8],
-    upsert_value_buf: &mut Vec<u8>,
-    row: &[Value],
+    proposed: ProposedRow<'_>,
     on_conflict: &CompiledOnConflict,
     col_map: &ColumnMap,
     cancel: Option<&citadel::CancelToken>,
     capture_returning: bool,
 ) -> Result<InsertRowOutcome> {
     let table_bytes = table_schema.name.as_bytes();
+    let ProposedRow {
+        values: row,
+        key: key_buf,
+        stored: value_buf,
+    } = proposed;
 
     // An explicit arbiter selects the row before unrelated proposed values
-    // are inserted. Its UPDATE must then satisfy all constraints on the final
-    // row. The unindexed Binary-PK path below keeps its fused storage operation.
+    // are inserted. Its UPDATE must then satisfy all constraints on the final row.
     let target = match on_conflict {
         CompiledOnConflict::DoNothing { target } => target.as_ref(),
         CompiledOnConflict::DoUpdate { target, .. } => Some(target),
@@ -2572,34 +2636,6 @@ pub(super) fn apply_insert_with_conflict(
             } else {
                 InsertRowOutcome::Skipped
             });
-        }
-    }
-
-    if let CompiledOnConflict::DoUpdate {
-        target: ConflictKind::PrimaryKey,
-        assignments,
-        where_clause,
-        fast_paths,
-    } = on_conflict
-    {
-        if can_fuse_do_update(table_schema, assignments)
-            && updates.as_ref().is_some_and(|updates| updates.can_fuse())
-        {
-            return apply_do_update_fused(
-                wtx,
-                table_schema,
-                table_bytes,
-                key_buf,
-                value_buf,
-                upsert_value_buf,
-                row,
-                assignments,
-                where_clause.as_ref(),
-                col_map,
-                fast_paths.as_deref(),
-                cancel,
-                capture_returning,
-            );
         }
     }
 
@@ -2720,245 +2756,6 @@ pub(super) fn apply_insert_with_conflict(
                 }
             }
         }
-    }
-}
-
-#[inline]
-fn apply_fast_path_patch(
-    schema: &TableSchema,
-    key: &[u8],
-    old_bytes: Vec<u8>,
-    fast_paths: &[DoUpdateFastPath],
-    cancel: Option<&citadel::CancelToken>,
-    captured: Option<&RefCell<Option<UpsertRows>>>,
-) -> Result<UpsertAction> {
-    use crate::encoding::{
-        decode_column_with_offset, patch_at_offset, patch_row_column, RawColumn,
-    };
-
-    let normalized = UPSERT_SCRATCH.with(|slot| {
-        slot.borrow_mut()
-            .materializer
-            .expand(schema, key, &old_bytes, cancel)
-    })?;
-    let old_row = captured
-        .map(|_| {
-            decode_full_row_with_cancel(
-                schema,
-                key,
-                normalized.as_deref().unwrap_or(&old_bytes),
-                cancel,
-            )
-        })
-        .transpose()?;
-    let mut bytes = normalized.unwrap_or(old_bytes);
-    let mut scratch = Vec::new();
-    let mut null_violation = None;
-    for fp in fast_paths {
-        // Admission permits distinct targets that each read only their own old value.
-        let (old, offset) = decode_column_with_offset(&bytes, fp.phys_idx)?;
-        let value = match old {
-            RawColumn::Integer(i) => fp.arithmetic.eval(i)?,
-            RawColumn::Null => Value::Null,
-            _ => {
-                let decoded = crate::encoding::decode_columns(&bytes, &[fp.phys_idx])?;
-                let (op, rhs) = fp.arithmetic.parts();
-                let value = crate::eval::eval_binary_op_with_cancel(&decoded[0], op, &rhs, cancel)?;
-                coerce_for_column(value, &schema.columns[fp.col_idx], schema.is_strict())?
-            }
-        };
-        let col = &schema.columns[fp.col_idx];
-        if value.is_null() && !col.nullable && null_violation.is_none() {
-            null_violation = Some(&col.name);
-        }
-        // NULL arithmetic preserves the existing bitmap and has no cell to patch.
-        // Keep constraint validation above, then avoid rebuilding identical bytes.
-        if value.is_null() && matches!(old, RawColumn::Null) {
-            continue;
-        }
-        if !patch_at_offset(&mut bytes, offset, &value)? {
-            scratch.clear();
-            patch_row_column(&bytes, fp.phys_idx, &value, &mut scratch)?;
-            std::mem::swap(&mut bytes, &mut scratch);
-        }
-    }
-    if let Some(name) = null_violation {
-        return Err(SqlError::NotNullViolation(name.clone()));
-    }
-    check_sizes(key.len(), bytes.len())?;
-    if let (Some(captured), Some(old)) = (captured, old_row) {
-        let new = decode_full_row_with_cancel(schema, key, &bytes, cancel)?;
-        *captured.borrow_mut() = Some((old, new));
-    }
-    Ok(UpsertAction::Replace(bytes))
-}
-
-type UpsertRows = (Vec<Value>, Vec<Value>);
-
-fn upsert_needs_row(oc: &CompiledOnConflict, ts: &TableSchema) -> bool {
-    if !ts.indices.is_empty() {
-        return true;
-    }
-    match oc {
-        CompiledOnConflict::DoNothing { .. } => false,
-        CompiledOnConflict::DoUpdate { fast_paths, .. } => fast_paths.is_none(),
-    }
-}
-
-fn can_fuse_do_update(ts: &TableSchema, assignments: &[(usize, Expr)]) -> bool {
-    if !ts.indices.is_empty() {
-        return false;
-    }
-    if !ts.foreign_keys.is_empty() {
-        return false;
-    }
-    if ts.columns.iter().any(|c| c.generated_kind.is_some()) {
-        return false;
-    }
-    let pk = ts.pk_indices();
-    !assignments.iter().any(|(ci, _)| pk.contains(ci))
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn apply_do_update_fused(
-    wtx: &mut WriteTxn<'_>,
-    table_schema: &TableSchema,
-    table_bytes: &[u8],
-    key_buf: &[u8],
-    value_buf: &[u8],
-    upsert_value_buf: &mut Vec<u8>,
-    proposed_row: &[Value],
-    assignments: &[(usize, Expr)],
-    where_clause: Option<&Expr>,
-    col_map: &ColumnMap,
-    fast_paths: Option<&[DoUpdateFastPath]>,
-    cancel: Option<&citadel::CancelToken>,
-    capture_returning: bool,
-) -> Result<InsertRowOutcome> {
-    let non_pk = table_schema.non_pk_indices();
-    let enc_pos = table_schema.encoding_positions();
-    let phys_count = table_schema.physical_non_pk_count();
-    let dropped = table_schema.dropped_non_pk_slots();
-    let has_checks = table_schema.has_checks();
-    let captured = RefCell::new(None);
-
-    let outcome = wtx.table_upsert_with_owned_buffer::<_, SqlError>(
-        table_bytes,
-        key_buf,
-        value_buf,
-        upsert_value_buf,
-        |old_bytes| {
-            if let Some(fps) = fast_paths {
-                return apply_fast_path_patch(
-                    table_schema,
-                    key_buf,
-                    old_bytes,
-                    fps,
-                    cancel,
-                    capture_returning.then_some(&captured),
-                );
-            }
-            UPSERT_SCRATCH.with(|slot| {
-                let mut bufs = slot.borrow_mut();
-                let UpsertBufs {
-                    old_row,
-                    new_row,
-                    value_values,
-                    new_value_buf,
-                    ..
-                } = &mut *bufs;
-
-                old_row.clear();
-                old_row.resize(table_schema.columns.len(), Value::Null);
-                decode_full_row_into_with_cancel(
-                    table_schema,
-                    key_buf,
-                    &old_bytes,
-                    old_row,
-                    cancel,
-                )?;
-
-                if let Some(w) = where_clause {
-                    let ctx = EvalCtx::with_excluded(col_map, old_row, col_map, proposed_row)
-                        .with_cancel(cancel);
-                    let result = eval_expr(w, &ctx)?;
-                    if result.is_null() || !is_truthy(&result) {
-                        return Ok(UpsertAction::Skip);
-                    }
-                }
-
-                new_row.clear();
-                new_row.extend_from_slice(old_row);
-                for (col_idx, expr) in assignments {
-                    let ctx = EvalCtx::with_excluded(col_map, old_row, col_map, proposed_row)
-                        .with_cancel(cancel);
-                    let val = eval_expr(expr, &ctx)?;
-                    let col = &table_schema.columns[*col_idx];
-                    new_row[*col_idx] = coerce_for_column(val, col, table_schema.is_strict())?;
-                }
-
-                for (assigned_idx, _) in assignments {
-                    let col = &table_schema.columns[*assigned_idx];
-                    if !col.nullable && new_row[col.position as usize].is_null() {
-                        return Err(SqlError::NotNullViolation(col.name.clone()));
-                    }
-                }
-                if has_checks {
-                    for col in &table_schema.columns {
-                        if let Some(ref check) = col.check_expr {
-                            let ctx = EvalCtx::new(col_map, new_row).with_cancel(cancel);
-                            let result = eval_expr(check, &ctx)?;
-                            if !is_truthy(&result) && !result.is_null() {
-                                let name = col.check_name.as_deref().unwrap_or(&col.name);
-                                return Err(SqlError::CheckViolation(name.to_string()));
-                            }
-                        }
-                    }
-                    for tc in &table_schema.check_constraints {
-                        let ctx = EvalCtx::new(col_map, new_row).with_cancel(cancel);
-                        let result = eval_expr(&tc.expr, &ctx)?;
-                        if !is_truthy(&result) && !result.is_null() {
-                            let name = tc.name.as_deref().unwrap_or(&tc.sql);
-                            return Err(SqlError::CheckViolation(name.to_string()));
-                        }
-                    }
-                }
-
-                value_values.clear();
-                value_values.resize(phys_count, Value::Null);
-                for &slot in dropped {
-                    value_values[slot as usize] = Value::Null;
-                }
-                for (j, &i) in non_pk.iter().enumerate() {
-                    value_values[enc_pos[j] as usize] = new_row[i].clone();
-                }
-                new_value_buf.clear();
-                crate::encoding::encode_row_into(value_values, new_value_buf);
-
-                check_sizes(key_buf.len(), new_value_buf.len())?;
-
-                if capture_returning {
-                    *captured.borrow_mut() = Some((old_row.clone(), new_row.clone()));
-                }
-                Ok(UpsertAction::Replace(new_value_buf.clone()))
-            })
-        },
-    )?;
-
-    match outcome {
-        UpsertOutcome::Inserted => Ok(InsertRowOutcome::Inserted),
-        UpsertOutcome::Updated => {
-            let rows = if capture_returning {
-                Some(captured.into_inner().ok_or_else(|| {
-                    SqlError::InvalidValue("DO UPDATE produced no captured rows".into())
-                })?)
-            } else {
-                None
-            };
-            Ok(InsertRowOutcome::Updated { rows })
-        }
-        UpsertOutcome::Skipped => Ok(InsertRowOutcome::Skipped),
     }
 }
 
@@ -3090,57 +2887,28 @@ fn apply_do_update_with_old_row(
     })
 }
 
-fn detect_fast_paths(
-    ts: &TableSchema,
-    assignments: &[(usize, Expr)],
-) -> Option<Vec<DoUpdateFastPath>> {
-    if !can_fuse_do_update(ts, assignments) || ts.has_checks() {
-        return None;
-    }
-    let non_pk = ts.non_pk_indices();
-    let enc_pos = ts.encoding_positions();
-    let mut out: Vec<DoUpdateFastPath> = Vec::with_capacity(assignments.len());
-    for (col_idx, expr) in assignments {
-        if out.iter().any(|p| p.col_idx == *col_idx) {
-            return None;
+/// The column that each assignment of a SET list changes, by position.
+pub(super) fn resolve_assignments(
+    table: &TableSchema,
+    set_list: &[(String, Expr)],
+) -> Result<Vec<(usize, Expr)>> {
+    let resolve = |(name, expr): &(String, Expr)| {
+        let column = table
+            .column_index(name)
+            .ok_or_else(|| SqlError::ColumnNotFound(name.clone()))?;
+        if table.columns[column].generated_kind.is_some() {
+            return Err(SqlError::CannotUpdateGeneratedColumn(name.clone()));
         }
-        let col = &ts.columns[*col_idx];
-        if col.data_type != DataType::Integer {
-            return None;
-        }
-        let nonpk_order = non_pk.iter().position(|&i| i == *col_idx)?;
-        let phys_idx = enc_pos[nonpk_order] as usize;
-
-        if let Expr::BinaryOp { left, op, right } = expr {
-            if !matches!(op, BinOp::Add | BinOp::Sub) {
-                return None;
-            }
-            let reads_target =
-                matches!(left.as_ref(), Expr::Column(n) if n.eq_ignore_ascii_case(&col.name));
-            if !reads_target {
-                return None;
-            }
-            if let Expr::Literal(Value::Integer(n)) = right.as_ref() {
-                let arithmetic = if matches!(op, BinOp::Sub) {
-                    IntPatchArithmetic::Sub(*n)
-                } else {
-                    IntPatchArithmetic::Add(*n)
-                };
-                out.push(DoUpdateFastPath {
-                    col_idx: *col_idx,
-                    phys_idx,
-                    arithmetic,
-                });
-                continue;
-            }
-            return None;
-        }
-        return None;
-    }
-    Some(out)
+        Ok((column, expr.clone()))
+    };
+    set_list.iter().map(resolve).collect()
 }
 
-fn compile_on_conflict(oc: &OnConflictClause, ts: &TableSchema) -> Result<CompiledOnConflict> {
+fn compile_on_conflict(
+    schema: &SchemaManager,
+    oc: &OnConflictClause,
+    ts: &TableSchema,
+) -> Result<CompiledOnConflict> {
     let target = oc
         .target
         .as_ref()
@@ -3155,28 +2923,13 @@ fn compile_on_conflict(oc: &OnConflictClause, ts: &TableSchema) -> Result<Compil
             let target = target.ok_or_else(|| {
                 SqlError::Plan("ON CONFLICT without target requires DO NOTHING".into())
             })?;
-            let compiled_assignments: Vec<(usize, Expr)> = assignments
-                .iter()
-                .map(|(name, expr)| {
-                    let col_idx = ts
-                        .column_index(name)
-                        .ok_or_else(|| SqlError::ColumnNotFound(name.clone()))?;
-                    if ts.columns[col_idx].generated_kind.is_some() {
-                        return Err(SqlError::CannotUpdateGeneratedColumn(name.clone()));
-                    }
-                    Ok((col_idx, expr.clone()))
-                })
-                .collect::<Result<_>>()?;
-            let fast_paths = if where_clause.is_none() {
-                detect_fast_paths(ts, &compiled_assignments)
-            } else {
-                None
-            };
+            let assignments = resolve_assignments(ts, assignments)?;
+            let update = RowUpdate::compile(schema, ts, &assignments, where_clause.as_ref());
             Ok(CompiledOnConflict::DoUpdate {
                 target,
-                assignments: compiled_assignments,
+                assignments,
                 where_clause: where_clause.clone(),
-                fast_paths,
+                update: update.map(Arc::new),
             })
         }
     }
@@ -3266,31 +3019,21 @@ fn exec_insert_trivial_fast(
         }
     }
 
-    if let DupPolicy::Patch(fps) = &prog.on_dup {
-        let cancel = wtx.cancel_token().cloned();
-        let outcome = wtx.table_upsert_with_owned_buffer::<_, SqlError>(
-            table_lower.as_bytes(),
-            &bufs.key_buf,
-            &bufs.value_buf,
-            &mut bufs.upsert_value_buf,
-            |old_bytes| {
-                let table_schema = schema
-                    .get(table_lower)
-                    .ok_or_else(|| SqlError::TableNotFound(table_lower.into()))?;
-                apply_fast_path_patch(
-                    table_schema,
-                    &bufs.key_buf,
-                    old_bytes,
-                    fps,
-                    cancel.as_ref(),
-                    None,
-                )
-            },
-        )?;
-        return Ok(Some(match outcome {
-            UpsertOutcome::Inserted | UpsertOutcome::Updated => ExecutionResult::RowsAffected(1),
-            UpsertOutcome::Skipped => ExecutionResult::RowsAffected(0),
-        }));
+    if let DupPolicy::Change(update) = &prog.on_dup {
+        let table = schema
+            .get(table_lower)
+            .ok_or_else(|| SqlError::TableNotFound(table_lower.into()))?;
+        let proposed = ProposedRow {
+            values: &[],
+            key: &bufs.key_buf,
+            stored: &bufs.value_buf,
+        };
+        let (target, scratch) = (&ConflictKind::PrimaryKey, &mut bufs.update);
+        let outcome = with_scoped_params(params, || {
+            insert_or_change(wtx, table, target, update, proposed, scratch, false)
+        })?;
+        let written = !matches!(outcome, InsertRowOutcome::Skipped);
+        return Ok(Some(ExecutionResult::RowsAffected(written.into())));
     }
 
     let is_new = wtx
@@ -3300,7 +3043,7 @@ fn exec_insert_trivial_fast(
         return match &prog.on_dup {
             DupPolicy::Error => Err(SqlError::DuplicateKey),
             DupPolicy::Skip => Ok(Some(ExecutionResult::RowsAffected(0))),
-            DupPolicy::Patch(_) => unreachable!("handled above"),
+            DupPolicy::Change(_) => unreachable!("handled above"),
         };
     }
 
@@ -3397,7 +3140,7 @@ impl CompiledInsert {
             let on_conflict = stmt
                 .on_conflict
                 .as_ref()
-                .map(|oc| compile_on_conflict(oc, ts))
+                .map(|oc| compile_on_conflict(schema, oc, ts))
                 .transpose()
                 .ok()?
                 .map(Arc::new);
@@ -3508,10 +3251,6 @@ impl CompiledInsert {
                 && row_fully_overwritten
                 && single_int_pk
                 && !super::triggers::has_insert_triggers(schema, &ts.name)
-                // Only DO UPDATE needs UPDATE triggers and parent FK actions.
-                && (!matches!(on_conflict.as_deref(), Some(CompiledOnConflict::DoUpdate { .. }))
-                    || (!super::triggers::has_update_triggers(schema, &ts.name)
-                        && schema.child_fks_for(&ts.name).is_empty()))
                 && generated_fast_evals
                     .iter()
                     .all(|fe| !matches!(fe, FastGenEval::None));
@@ -3618,10 +3357,10 @@ impl CompiledPlan for CompiledInsert {
             )),
             ActiveTxnRef::Write(outer) => match self.cached.as_ref() {
                 Some(c) if c.is_trivial_fast => {
-                    // Patch mutates existing rows: mark like every DO UPDATE path.
+                    // A conflict changes a stored row: mark like every DO UPDATE path.
                     if matches!(
                         c.trivial_fast_program.as_ref().map(|p| &p.on_dup),
-                        Some(DupPolicy::Patch(_))
+                        Some(DupPolicy::Change(_))
                     ) {
                         schema.mark_dml(&self.table_lower);
                     }

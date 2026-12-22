@@ -2105,15 +2105,15 @@ mod tests {
             conn.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
         // In each table something depends on a. Only the last two have it depend on any change.
-        for (table, skips_for_b) in [
-            ("checked", true),
-            ("parent", true),
-            ("child", true),
-            ("indexed", true),
-            ("triggered", false),
-            ("defaults", false),
+        for (table, skips_for_a, skips_for_b) in [
+            ("checked", true, true),
+            ("parent", false, true),
+            ("child", false, true),
+            ("indexed", true, true),
+            ("triggered", false, false),
+            ("defaults", false, false),
         ] {
-            for (column, expected) in [("a", false), ("b", skips_for_b)] {
+            for (column, expected) in [("a", skips_for_a), ("b", skips_for_b)] {
                 let sql = format!("UPDATE {table} SET {column}={column}+$1 WHERE id=$2");
                 assert_eq!(compiled_skips_context(&conn, &sql), expected, "{sql}");
             }

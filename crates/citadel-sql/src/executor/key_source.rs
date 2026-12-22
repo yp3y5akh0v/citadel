@@ -84,6 +84,17 @@ impl KeySource {
         Self::find(table, condition, column_of).filter(|source| source.is_whole_condition)
     }
 
+    /// The same for the WHERE clause of a statement on this table alone.
+    pub(super) fn of_statement(table: &TableSchema, where_clause: &Option<Expr>) -> Option<Self> {
+        let column_of = |expr: &Expr| match expr {
+            Expr::Column(name) | Expr::QualifiedColumn { column: name, .. } => {
+                table.column_index(name)
+            }
+            _ => None,
+        };
+        Self::find_alone(table, where_clause.as_ref()?, column_of)
+    }
+
     /// Puts the stored form of the key into `key`. False if the key alone cannot tell which rows
     /// have one of the values, as for a fraction or a NULL.
     pub(super) fn encode_into(&self, table: &TableSchema, key: &mut Vec<u8>) -> Result<bool> {

@@ -1479,7 +1479,7 @@ impl RowTest<'_> {
 /// Visits the stored rows `plan` names that pass `where_clause`, the condition the plan was
 /// made for. A row is tested as it is read, so one that fails costs no copy and no more
 /// decoding than its test.
-fn visit_passing_rows(
+pub(super) fn visit_passing_rows(
     txn: &mut impl TableRead,
     schema: &TableSchema,
     plan: &ScanPlan,

@@ -212,10 +212,6 @@ impl<'a> ConflictUpdates<'a> {
         })
     }
 
-    pub(super) fn can_fuse(&self) -> bool {
-        self.target.sets_off_nothing()
-    }
-
     pub(super) fn apply(
         &mut self,
         wtx: &mut WriteTxn<'_>,
