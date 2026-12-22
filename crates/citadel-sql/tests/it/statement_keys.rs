@@ -2,6 +2,7 @@
 //! rows a statement leaves, not the order in which it reaches them.
 
 use citadel::{Argon2Profile, Database, DatabaseBuilder};
+use citadel_core::MAX_KEY_SIZE;
 use citadel_sql::{Connection, ExecutionResult, SqlError, TableSchema, Value};
 
 fn database<S: AsRef<str>>(setup: &[S]) -> Database {
@@ -705,4 +706,38 @@ fn a_statement_refused_before_its_first_write_leaves_the_transaction_open() {
         rows(&conn, "SELECT id, p, label FROM nodes ORDER BY label"),
         "1,3,a 2,1,b 3,2,c"
     );
+}
+
+#[test]
+fn a_key_or_an_index_entry_that_is_too_long_is_found_before_the_first_write() {
+    let db = database(&[
+        "CREATE TABLE plain (id TEXT PRIMARY KEY)",
+        "INSERT INTO plain VALUES ('1')",
+        "CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, words TSVECTOR)",
+        "CREATE INDEX t_a ON t (a)",
+        "CREATE UNIQUE INDEX t_b ON t (b)",
+        "CREATE INDEX t_words ON t USING fts (words)",
+        "INSERT INTO t VALUES ('1', 'a', 'b', TO_TSVECTOR('x')), ('2', 'c', 'd', TO_TSVECTOR('y'))",
+    ]);
+    let conn = Connection::open(&db).unwrap();
+    let stored = || ["plain", "t"].map(|table| rows(&conn, &format!("SELECT * FROM {table}")));
+    let before = stored();
+    let long = Value::Text("z".repeat(MAX_KEY_SIZE).into());
+    conn.execute("BEGIN").unwrap();
+    for sql in [
+        "UPDATE plain SET id = $1",
+        "UPDATE t SET a = $1 WHERE id = '2'",
+        "UPDATE t SET b = $1 WHERE id = '2'",
+        "UPDATE t SET words = TO_TSVECTOR($1) WHERE id = '2'",
+    ] {
+        let error = conn
+            .execute_params(sql, std::slice::from_ref(&long))
+            .unwrap_err();
+        assert!(
+            matches!(error, SqlError::KeyTooLarge { .. }),
+            "{sql}: {error:?}"
+        );
+        assert_eq!(stored(), before, "{sql}");
+    }
+    conn.execute("COMMIT").unwrap();
 }

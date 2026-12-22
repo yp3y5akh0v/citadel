@@ -22,6 +22,7 @@ mod result_cache;
 mod row_mutation;
 mod scan;
 mod select;
+mod table_writes;
 mod topk;
 pub(crate) mod triggers;
 mod view;

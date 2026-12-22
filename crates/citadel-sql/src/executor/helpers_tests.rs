@@ -103,6 +103,19 @@ fn i(n: i64) -> Value {
 }
 
 #[test]
+fn a_key_and_a_value_may_be_as_long_as_storage_holds() {
+    assert!(check_sizes(MAX_KEY_SIZE, MAX_VALUE_SIZE).is_ok());
+    assert!(matches!(
+        check_sizes(MAX_KEY_SIZE + 1, 0),
+        Err(SqlError::KeyTooLarge { size, max }) if size == max + 1
+    ));
+    assert!(matches!(
+        check_sizes(0, MAX_VALUE_SIZE + 1),
+        Err(SqlError::RowTooLarge { size, max }) if size == max + 1
+    ));
+}
+
+#[test]
 fn interval_columns_keyed_by_length_sort_on_the_flat_path() {
     let mut columns = cols(&[("id", DataType::Integer), ("v", DataType::Interval)]);
     columns[1].collation = Collation::IntervalLength;
@@ -349,7 +362,7 @@ fn implicit_text_match_observes_cancellation_inside_vectorization() {
 }
 
 #[test]
-fn cancelled_fts_value_update_cannot_commit_a_partial_index_change() {
+fn cancelled_fts_value_update_leaves_row_and_index_as_they_were() {
     use citadel::{Argon2Profile, CancelToken, DatabaseBuilder};
 
     let dir = tempfile::tempdir().unwrap();
@@ -371,8 +384,8 @@ fn cancelled_fts_value_update_cannot_commit_a_partial_index_change() {
     db.set_cancel(Some(token.clone()));
     let replacement = "replacement ".repeat(CANCEL_CHECK_INTERVAL * 4);
     let error = {
-        // The old index value is extracted first. The hook trips only after
-        // that deletion and the base-row update, inside the replacement text.
+        // The old index value is extracted first. The hook trips inside the
+        // replacement text, and nothing is written before both are known.
         let _cancel = crate::fts::cancel_tokenize_after(token, CANCEL_CHECK_INTERVAL + 64);
         conn.execute_params(
             "UPDATE docs SET body = $1 WHERE id = 1",
@@ -385,16 +398,10 @@ fn cancelled_fts_value_update_cannot_commit_a_partial_index_change() {
         SqlError::Storage(citadel_core::Error::Interrupted)
     ));
 
-    // A cleared handle token cannot make the interrupted transaction
-    // committable again.
     db.set_cancel(None);
-    let commit_error = conn
-        .execute("COMMIT")
-        .expect_err("the partially updated transaction remained committable");
-    assert!(matches!(
-        commit_error,
-        SqlError::Storage(citadel_core::Error::Interrupted)
-    ));
+    conn.execute("INSERT INTO docs VALUES (2, 'later')")
+        .expect("the interrupted statement had written nothing");
+    conn.execute("COMMIT").unwrap();
     drop(conn);
 
     let conn = crate::Connection::open(&db).unwrap();

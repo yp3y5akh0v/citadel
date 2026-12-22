@@ -11,6 +11,8 @@ use crate::types::{
     Collation, ColumnDef, DataType, ExecutionResult, MatviewDef, TableSchema, Value,
 };
 
+use super::table_writes::TableWrites;
+
 pub(super) fn exec_create_matview_in_txn(
     wtx: &mut WriteTxn<'_>,
     schema: &mut SchemaManager,
@@ -287,8 +289,6 @@ pub(super) fn exec_refresh_matview_in_txn(
                     index,
                 )?;
             }
-            #[cfg(test)]
-            mutation_tests::after_removal();
             populate_backing_table(wtx, &backing, &rows)?;
             if had_rows {
                 check_inbound_references(wtx, schema, &backing)?;
@@ -411,22 +411,18 @@ fn populate_backing_table(
     backing: &TableSchema,
     rows: &[Vec<Value>],
 ) -> Result<()> {
-    let mut key_buf = Vec::with_capacity(32);
-    let mut value_buf = Vec::with_capacity(256);
+    let mut keys = Vec::with_capacity(rows.len());
     for row in rows {
         super::helpers::check_cancel(wtx.cancel_token())?;
-        let pk_val = row_primary_key(backing, row)?;
-        encode_pk_key(pk_val, &mut key_buf);
-        crate::encoding::encode_row_into(&row[1..], &mut value_buf);
-        if !wtx
-            .table_insert(backing.name.as_bytes(), &key_buf, &value_buf)
-            .map_err(SqlError::Storage)?
-        {
-            return Err(SqlError::DuplicateKey);
-        }
-        super::helpers::insert_index_entries(wtx, backing, row, &key_buf)?;
+        let mut key = Vec::new();
+        encode_pk_key(row_primary_key(backing, row)?, &mut key);
+        keys.push(key);
     }
-    Ok(())
+    let mut writes = TableWrites::new(backing, wtx.cancel_token().cloned());
+    for (row, key) in rows.iter().zip(&keys) {
+        writes.insert((row, key))?;
+    }
+    writes.write(wtx)
 }
 
 fn mark_backing_changed(
@@ -493,9 +489,7 @@ fn diff_merge_concurrent(
         }
     }
 
-    // Preserve unchanged rows and their index entries. Retain the old image for
-    // changed rows so every obsolete UNIQUE value is removed before any final
-    // value is inserted (a valid swap must not fail on an intermediate state).
+    // Preserve unchanged rows and their index entries.
     let mut changes = Vec::new();
     let mut decode_error = None;
     wtx.table_scan_from(backing.name.as_bytes(), b"", |key, value| {
@@ -522,37 +516,17 @@ fn diff_merge_concurrent(
     }
 
     mark_backing_changed(wtx, schema, backing)?;
+    let mut writes = TableWrites::new(backing, wtx.cancel_token().cloned());
     for (key, old, replacement) in &changes {
-        super::helpers::check_cancel(wtx.cancel_token())?;
-        super::helpers::delete_index_entries(wtx, backing, old, key)?;
-        if replacement.is_none() {
-            wtx.table_delete(backing.name.as_bytes(), key)
-                .map_err(SqlError::Storage)?;
+        match replacement {
+            Some(new) => writes.replace((old, key), (new, key))?,
+            None => writes.delete((old, key))?,
         }
     }
-    #[cfg(test)]
-    mutation_tests::after_removal();
-    let mut value_buf = Vec::new();
-    for (key, _, replacement) in &changes {
-        if let Some(row) = replacement {
-            super::helpers::check_cancel(wtx.cancel_token())?;
-            crate::encoding::encode_row_into(&row[1..], &mut value_buf);
-            wtx.table_insert(backing.name.as_bytes(), key, &value_buf)
-                .map_err(SqlError::Storage)?;
-            super::helpers::insert_index_entries(wtx, backing, row, key)?;
-        }
+    for (key, row) in &new_by_key {
+        writes.insert((row, key))?;
     }
-    for (key, row) in new_by_key {
-        super::helpers::check_cancel(wtx.cancel_token())?;
-        crate::encoding::encode_row_into(&row[1..], &mut value_buf);
-        if !wtx
-            .table_insert(backing.name.as_bytes(), &key, &value_buf)
-            .map_err(SqlError::Storage)?
-        {
-            return Err(SqlError::DuplicateKey);
-        }
-        super::helpers::insert_index_entries(wtx, backing, row, &key)?;
-    }
+    writes.write(wtx)?;
     if !changes.is_empty() {
         check_inbound_references(wtx, schema, backing)?;
     }

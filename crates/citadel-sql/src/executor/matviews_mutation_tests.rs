@@ -1,16 +1,7 @@
 use super::*;
+use crate::executor::table_writes::tests::run_after_rows;
 use crate::Connection;
 use citadel::{Argon2Profile, DatabaseBuilder};
-
-thread_local! {
-    static AFTER_REMOVAL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-}
-
-pub(super) fn after_removal() {
-    if let Some(hook) = AFTER_REMOVAL.with(|slot| slot.borrow_mut().take()) {
-        hook();
-    }
-}
 
 fn database() -> Database {
     DatabaseBuilder::new("")
@@ -53,13 +44,9 @@ fn cancelled_or_panicking_refresh_restores_all_trees_and_caller_writer() {
             let marker = wtx.mutation_marker();
             let token = citadel::CancelToken::new();
             wtx.set_cancel(Some(token.clone()));
-            AFTER_REMOVAL.with(|slot| {
-                *slot.borrow_mut() = Some(Box::new(move || {
-                    if panic {
-                        panic!("injected matview failure after index removal");
-                    }
-                    token.cancel();
-                }))
+            run_after_rows(move || {
+                assert!(!panic, "injected matview failure after the rows");
+                token.cancel();
             });
             let stmt = RefreshMatviewStmt {
                 name: "mv".into(),
