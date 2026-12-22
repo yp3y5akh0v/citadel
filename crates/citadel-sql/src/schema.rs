@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 
 use crate::error::{Result, SqlError};
 use crate::system_tables::{self, VirtualTable};
-use crate::types::{ForeignKeySchemaEntry, TableSchema, ViewDef};
+use crate::types::{ForeignKeySchemaEntry, MatviewDef, TableSchema, TriggerDef, ViewDef};
 
 /// Reverse FK index (parent -> [(child table, fk idx)]), tagged with its generation.
 type FkChildrenCache = std::cell::RefCell<Option<(u64, FxHashMap<String, Vec<(String, usize)>>)>>;
@@ -102,6 +102,26 @@ fn catalog_stamps(txn: &mut impl CatalogReader) -> Result<CatalogStamps> {
     Ok(stamps)
 }
 
+/// Visits every definition in a catalog. A database that never had one has no such table.
+fn for_each_definition<T>(
+    txn: &mut impl CatalogReader,
+    catalog: &[u8],
+    parse: impl Fn(&[u8]) -> Result<T>,
+    mut visit: impl FnMut(T),
+) -> Result<()> {
+    let mut parsed = Ok(());
+    let scan = txn.scan(catalog, &mut |_, stored| {
+        if parsed.is_ok() {
+            parsed = parse(stored).map(&mut visit);
+        }
+        Ok(())
+    });
+    match scan {
+        Ok(()) | Err(citadel_core::Error::TableNotFound(_)) => parsed,
+        Err(error) => Err(error.into()),
+    }
+}
+
 // A writer can prove the local schema and catalog roots before its commit
 // generation is known. Keep that proof distinct from an unbound cache.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -167,18 +187,25 @@ impl Drop for TransitionGuard {
     }
 }
 
-/// Manages table schemas in memory, backed by the `_schema` table.
-pub struct SchemaManager {
+/// The definitions that DDL changes, by lowercase name.
+#[derive(Clone, Default)]
+struct Catalogs {
     tables: FxHashMap<String, TableSchema>,
     views: FxHashMap<String, ViewDef>,
-    virtual_tables: FxHashMap<String, VirtualTableEntry>,
     /// Within a `(target, timing, event)` group, triggers fire in name order.
-    triggers: FxHashMap<String, Vec<crate::types::TriggerDef>>,
+    triggers: FxHashMap<String, Vec<TriggerDef>>,
     /// Matview catalog. Backing table shares the matview's name in `tables`; this map
     /// also gates DML rejection (matviews are read-only outside REFRESH).
-    matviews: FxHashMap<String, crate::types::MatviewDef>,
+    matviews: FxHashMap<String, MatviewDef>,
     /// Maps user-typed TEMP name to prefixed storage name (`__temp_<conn_id>_<name>`).
     temp_aliases: FxHashMap<String, String>,
+}
+
+/// Manages table schemas in memory, backed by the `_schema` table.
+pub struct SchemaManager {
+    /// Shared with the snapshots taken since the last change.
+    catalogs: Arc<Catalogs>,
+    virtual_tables: FxHashMap<String, VirtualTableEntry>,
     /// Each entry is leaked once via `Box::leak` so `get()` can hand out a `&TableSchema`
     /// from inside `&self` methods. Bounded by `(active triggers × transition aliases)`.
     transition_schemas: std::cell::RefCell<FxHashMap<String, &'static TableSchema>>,
@@ -227,11 +254,7 @@ pub struct DmlDirty {
 
 #[derive(Clone)]
 pub struct SchemaSnapshot {
-    tables: FxHashMap<String, TableSchema>,
-    views: FxHashMap<String, ViewDef>,
-    triggers: FxHashMap<String, Vec<crate::types::TriggerDef>>,
-    matviews: FxHashMap<String, crate::types::MatviewDef>,
-    temp_aliases: FxHashMap<String, String>,
+    catalogs: Arc<Catalogs>,
     dml_dirty_tables: FxHashSet<String>,
     dml_append_tables: FxHashMap<String, i64>,
     generation: u64,
@@ -249,12 +272,8 @@ pub(crate) struct DmlSnapshot {
 impl SchemaManager {
     pub fn empty() -> Self {
         Self {
-            tables: FxHashMap::default(),
-            views: FxHashMap::default(),
+            catalogs: Arc::default(),
             virtual_tables: FxHashMap::default(),
-            triggers: FxHashMap::default(),
-            matviews: FxHashMap::default(),
-            temp_aliases: FxHashMap::default(),
             transition_schemas: std::cell::RefCell::new(FxHashMap::default()),
             generation: 0,
             catalog_origin: None,
@@ -318,23 +337,30 @@ impl SchemaManager {
         self.dml_append_tables.borrow_mut().clear();
     }
 
+    /// The definitions to change. Those that a snapshot still shares are copied first.
+    fn catalogs_mut(&mut self) -> &mut Catalogs {
+        Arc::make_mut(&mut self.catalogs)
+    }
+
     pub fn register_temp_alias(&mut self, user_name: &str, prefixed_name: String) {
-        self.temp_aliases
+        self.catalogs_mut()
+            .temp_aliases
             .insert(user_name.to_ascii_lowercase(), prefixed_name);
         self.generation += 1;
     }
 
     pub fn unregister_temp_alias(&mut self, user_name: &str) -> Option<String> {
         let lower = user_name.to_ascii_lowercase();
-        let removed = self.temp_aliases.remove(&lower);
-        if removed.is_some() {
-            self.generation += 1;
+        if !self.catalogs.temp_aliases.contains_key(&lower) {
+            return None;
         }
-        removed
+        self.generation += 1;
+        self.catalogs_mut().temp_aliases.remove(&lower)
     }
 
     pub fn temp_alias_iter(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
-        self.temp_aliases
+        self.catalogs
+            .temp_aliases
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
     }
@@ -343,15 +369,15 @@ impl SchemaManager {
     ///
     /// They live only in memory, so a reload would otherwise hide this connection's
     /// TEMP tables while their rows stay on disk under the prefixed name.
-    /// Carry the prior schema's TEMP aliases onto a freshly loaded one.
     ///
     /// An alias whose backing table is absent from the reload is dropped: a TEMP
     /// table created in a rolled-back transaction has no physical table, and
     /// keeping its alias would make that name permanently unusable.
     pub fn adopt_temp_aliases(&mut self, prior: &SchemaManager) {
         for (name, prefixed) in prior.temp_alias_iter() {
-            if self.tables.contains_key(&prefixed.to_ascii_lowercase()) {
-                self.temp_aliases
+            if self.get_by_storage_name(prefixed).is_some() {
+                self.catalogs_mut()
+                    .temp_aliases
                     .insert(name.to_string(), prefixed.to_string());
             }
         }
@@ -359,7 +385,7 @@ impl SchemaManager {
 
     pub fn resolve_temp(&self, name: &str) -> String {
         let lower = name.to_ascii_lowercase();
-        if let Some(prefixed) = self.temp_aliases.get(&lower) {
+        if let Some(prefixed) = self.catalogs.temp_aliases.get(&lower) {
             return prefixed.clone();
         }
         name.to_string()
@@ -417,141 +443,38 @@ impl SchemaManager {
         generation: Option<u64>,
     ) -> Result<Self> {
         let stamps = catalog_stamps(txn)?;
-        let mut tables = FxHashMap::default();
-        let mut parse_err: Option<crate::error::SqlError> = None;
-        let scan_result = txn.scan(SCHEMA_TABLE, &mut |_key, value| {
-            match TableSchema::deserialize(value) {
-                Ok(schema) => {
-                    tables.insert(schema.name.clone(), schema);
-                }
-                Err(e) => {
-                    parse_err = Some(e);
-                }
-            }
-            Ok(())
-        });
+        let mut catalogs = Catalogs::default();
+        for_each_definition(txn, SCHEMA_TABLE, TableSchema::deserialize, |table| {
+            catalogs.tables.insert(table.name.clone(), table);
+        })?;
+        for_each_definition(txn, VIEWS_TABLE, ViewDef::deserialize, |view| {
+            catalogs.views.insert(view.name.clone(), view);
+        })?;
+        // Their names are the keys, so they come in the order in which they fire.
+        for_each_definition(txn, TRIGGERS_TABLE, TriggerDef::deserialize, |trigger| {
+            let target = trigger.target.to_ascii_lowercase();
+            catalogs.triggers.entry(target).or_default().push(trigger);
+        })?;
+        for_each_definition(txn, MATVIEWS_TABLE, MatviewDef::deserialize, |view| {
+            catalogs
+                .matviews
+                .insert(view.name.to_ascii_lowercase(), view);
+        })?;
 
-        match scan_result {
-            Ok(()) => {}
-            Err(citadel_core::Error::TableNotFound(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
-        if let Some(e) = parse_err {
-            return Err(e);
-        }
-
-        let mut views = FxHashMap::default();
-        let mut view_err: Option<crate::error::SqlError> = None;
-        let view_scan = txn.scan(VIEWS_TABLE, &mut |_key, value| {
-            match ViewDef::deserialize(value) {
-                Ok(vd) => {
-                    views.insert(vd.name.clone(), vd);
-                }
-                Err(e) => {
-                    view_err = Some(e);
-                }
-            }
-            Ok(())
-        });
-
-        match view_scan {
-            Ok(()) => {}
-            Err(citadel_core::Error::TableNotFound(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
-        if let Some(e) = view_err {
-            return Err(e);
-        }
-
-        let mut triggers: FxHashMap<String, Vec<crate::types::TriggerDef>> = FxHashMap::default();
-        let mut trig_err: Option<crate::error::SqlError> = None;
-        let trig_scan = txn.scan(TRIGGERS_TABLE, &mut |_key, value| {
-            match crate::types::TriggerDef::deserialize(value) {
-                Ok(td) => {
-                    triggers
-                        .entry(td.target.to_ascii_lowercase())
-                        .or_default()
-                        .push(td);
-                }
-                Err(e) => {
-                    trig_err = Some(e);
-                }
-            }
-            Ok(())
-        });
-        match trig_scan {
-            Ok(()) => {}
-            Err(citadel_core::Error::TableNotFound(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
-        if let Some(e) = trig_err {
-            return Err(e);
-        }
-        // PG-faithful: triggers fire in name order within a (target, timing, event) group.
-        for v in triggers.values_mut() {
-            v.sort_by(|a, b| a.name.cmp(&b.name));
-        }
-
-        let mut matviews: FxHashMap<String, crate::types::MatviewDef> = FxHashMap::default();
-        let mut mv_err: Option<crate::error::SqlError> = None;
-        let mv_scan = txn.scan(MATVIEWS_TABLE, &mut |_key, value| {
-            match crate::types::MatviewDef::deserialize(value) {
-                Ok(mv) => {
-                    matviews.insert(mv.name.to_ascii_lowercase(), mv);
-                }
-                Err(e) => {
-                    mv_err = Some(e);
-                }
-            }
-            Ok(())
-        });
-        match mv_scan {
-            Ok(()) => {}
-            Err(citadel_core::Error::TableNotFound(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
-        if let Some(e) = mv_err {
-            return Err(e);
-        }
-
-        let legacy_volatile_definition = tables
-            .values()
-            .find_map(TableSchema::volatile_persisted_expression);
-        let missing_primary_key_index = tables
-            .values()
-            .find(|table| {
-                !table.primary_key_has_binary_collation()
-                    && table.primary_key_equality_index().is_none()
-            })
-            .map(|table| table.name.clone());
-        let mut mgr = Self {
-            tables,
-            views,
-            virtual_tables: FxHashMap::default(),
-            triggers,
-            matviews,
-            temp_aliases: FxHashMap::default(),
-            transition_schemas: std::cell::RefCell::new(FxHashMap::default()),
-            generation: 0,
+        let mut schema = Self {
+            catalogs: Arc::new(catalogs),
             catalog_origin: Some(txn.manager_id()),
             catalog_stamps: Some(stamps),
             catalog_binding: Some(CatalogBinding {
                 commit_generation: generation,
                 local_generation: 0,
             }),
-            legacy_volatile_definition,
-            missing_primary_key_index,
-            missing_foreign_key_index: None,
             sql_caches,
-            dml_dirty_tables: std::cell::RefCell::new(FxHashSet::default()),
-            dml_append_tables: std::cell::RefCell::new(FxHashMap::default()),
-            fk_children_cache: std::cell::RefCell::new(None),
-            trigger_conditions: std::cell::RefCell::default(),
-            trigger_bodies: std::cell::RefCell::default(),
+            ..Self::empty()
         };
-        mgr.refresh_table_invariants();
-        system_tables::register_builtins(&mut mgr);
-        Ok(mgr)
+        schema.refresh_table_invariants();
+        system_tables::register_builtins(&mut schema);
+        Ok(schema)
     }
 
     /// Admit an immutable read snapshot before compiling or executing SQL.
@@ -632,6 +555,13 @@ impl SchemaManager {
         Ok(())
     }
 
+    /// Whether the definitions are still those of the commit that was admitted last.
+    pub(crate) fn is_as_committed(&self) -> bool {
+        self.catalog_binding.is_some_and(|binding| {
+            binding.commit_generation.is_some() && binding.local_generation == self.generation
+        })
+    }
+
     /// Publish only the generation returned by this admitted writer's commit.
     /// A later concurrent commit must still differ when its snapshot is admitted.
     pub(crate) fn bind_committed_catalog(&mut self, manager_id: u64, generation: u64) {
@@ -692,16 +622,16 @@ impl SchemaManager {
 
     fn catalog_records(&self) -> Result<[std::collections::BTreeMap<String, Vec<u8>>; 4]> {
         let mut records: [std::collections::BTreeMap<String, Vec<u8>>; 4] = Default::default();
-        for (name, table) in &self.tables {
+        for (name, table) in &self.catalogs.tables {
             records[0].insert(name.clone(), table.try_serialize()?);
         }
-        for (name, view) in &self.views {
+        for (name, view) in &self.catalogs.views {
             records[1].insert(name.clone(), view.try_serialize()?);
         }
-        for trigger in self.triggers.values().flatten() {
+        for trigger in self.all_triggers() {
             records[2].insert(trigger.name.clone(), trigger.try_serialize()?);
         }
-        for (name, view) in &self.matviews {
+        for (name, view) in &self.catalogs.matviews {
             records[3].insert(name.clone(), view.try_serialize()?);
         }
         Ok(records)
@@ -807,31 +737,37 @@ impl SchemaManager {
     /// Look up a resolved physical table name.
     /// Catalog-wide operations must not apply TEMP or view shadowing again.
     pub(crate) fn get_by_storage_name(&self, name: &str) -> Option<&TableSchema> {
-        self.tables.get(lower_cow(name).as_ref())
+        self.catalogs.tables.get(lower_cow(name).as_ref())
     }
 
     /// Resolution precedence: transition > matview > temp alias > base table.
     fn get_lower(&self, lower: &str) -> Option<&TableSchema> {
+        let Catalogs {
+            tables,
+            matviews,
+            temp_aliases,
+            ..
+        } = self.catalogs.as_ref();
         if let Some(prefixed) = transition_table_lookup(lower) {
-            if let Some(s) = self.tables.get(&prefixed) {
+            if let Some(s) = tables.get(&prefixed) {
                 return Some(s);
             }
             if let Some(&leaked) = self.transition_schemas.borrow().get(&prefixed) {
                 return Some(leaked);
             }
         }
-        if !self.matviews.is_empty() {
-            if let Some(mv) = self.matviews.get(lower) {
-                return self.tables.get(&mv.backing_table);
+        if !matviews.is_empty() {
+            if let Some(mv) = matviews.get(lower) {
+                return tables.get(&mv.backing_table);
             }
         }
-        if !self.temp_aliases.is_empty() {
-            if let Some(prefixed) = self.temp_aliases.get(lower) {
-                return self.tables.get(prefixed);
+        if !temp_aliases.is_empty() {
+            if let Some(prefixed) = temp_aliases.get(lower) {
+                return tables.get(prefixed);
             }
         }
         // Table keys are registered lowercase; one canonical probe suffices.
-        self.tables.get(lower)
+        tables.get(lower)
     }
 
     pub fn register_transition_schema(&self, storage_name: String, schema: TableSchema) {
@@ -854,10 +790,16 @@ impl SchemaManager {
     }
 
     fn contains_lower(&self, lower: &str) -> bool {
+        let Catalogs {
+            tables,
+            matviews,
+            temp_aliases,
+            ..
+        } = self.catalogs.as_ref();
         transition_table_lookup(lower).is_some()
-            || (!self.matviews.is_empty() && self.matviews.contains_key(lower))
-            || (!self.temp_aliases.is_empty() && self.temp_aliases.contains_key(lower))
-            || self.tables.contains_key(lower)
+            || (!matviews.is_empty() && matviews.contains_key(lower))
+            || (!temp_aliases.is_empty() && temp_aliases.contains_key(lower))
+            || tables.contains_key(lower)
     }
 
     /// A false result proves schema-directed evaluation cannot observe an
@@ -880,12 +822,11 @@ impl SchemaManager {
     }
 
     fn refresh_table_invariants(&mut self) {
-        self.legacy_volatile_definition = self
-            .tables
+        let tables = &self.catalogs.tables;
+        self.legacy_volatile_definition = tables
             .values()
             .find_map(TableSchema::volatile_persisted_expression);
-        self.missing_primary_key_index = self
-            .tables
+        self.missing_primary_key_index = tables
             .values()
             .find(|table| {
                 !table.primary_key_has_binary_collation()
@@ -904,14 +845,14 @@ impl SchemaManager {
 
     pub fn register(&mut self, schema: TableSchema) {
         let lower = schema.name.to_ascii_lowercase();
-        self.tables.insert(lower, schema);
+        self.catalogs_mut().tables.insert(lower, schema);
         self.refresh_table_invariants();
         self.generation += 1;
     }
 
     pub fn remove(&mut self, name: &str) -> Option<TableSchema> {
         let lower = name.to_ascii_lowercase();
-        let result = self.tables.remove(&lower);
+        let result = self.catalogs_mut().tables.remove(&lower);
         if result.is_some() {
             self.refresh_table_invariants();
             self.generation += 1;
@@ -920,33 +861,26 @@ impl SchemaManager {
     }
 
     pub fn table_names(&self) -> Vec<&str> {
-        self.tables.keys().map(|s| s.as_str()).collect()
+        self.catalogs.tables.keys().map(|s| s.as_str()).collect()
     }
 
     pub fn all_schemas(&self) -> impl Iterator<Item = &TableSchema> {
-        self.tables.values()
+        self.catalogs.tables.values()
     }
 
     pub fn get_view(&self, name: &str) -> Option<&ViewDef> {
-        if let Some(v) = self.views.get(name) {
-            return Some(v);
-        }
-        if name.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.views.get(&name.to_ascii_lowercase())
-        } else {
-            None
-        }
+        self.catalogs.views.get(lower_cow(name).as_ref())
     }
 
     pub fn register_view(&mut self, view: ViewDef) {
         let lower = view.name.to_ascii_lowercase();
-        self.views.insert(lower, view);
+        self.catalogs_mut().views.insert(lower, view);
         self.generation += 1;
     }
 
     pub fn remove_view(&mut self, name: &str) -> Option<ViewDef> {
         let lower = name.to_ascii_lowercase();
-        let result = self.views.remove(&lower);
+        let result = self.catalogs_mut().views.remove(&lower);
         if result.is_some() {
             self.generation += 1;
         }
@@ -954,23 +888,21 @@ impl SchemaManager {
     }
 
     pub fn view_names(&self) -> Vec<&str> {
-        self.views.keys().map(|s| s.as_str()).collect()
+        self.catalogs.views.keys().map(|s| s.as_str()).collect()
     }
 
-    pub fn triggers_for(&self, target: &str) -> &[crate::types::TriggerDef] {
-        if self.triggers.is_empty() {
+    pub fn triggers_for(&self, target: &str) -> &[TriggerDef] {
+        let triggers = &self.catalogs.triggers;
+        if triggers.is_empty() {
             return &[];
         }
-        // Keys are stored lowercased; skip the alloc when target already is.
-        if !target.bytes().any(|b| b.is_ascii_uppercase()) {
-            return self.triggers.get(target).map_or(&[], |v| v.as_slice());
-        }
-        let key = target.to_ascii_lowercase();
-        self.triggers.get(&key).map_or(&[], |v| v.as_slice())
+        triggers
+            .get(lower_cow(target).as_ref())
+            .map_or(&[], |group| group.as_slice())
     }
 
-    pub fn all_triggers(&self) -> impl Iterator<Item = &crate::types::TriggerDef> + '_ {
-        self.triggers.values().flatten()
+    pub fn all_triggers(&self) -> impl Iterator<Item = &TriggerDef> + '_ {
+        self.catalogs.triggers.values().flatten()
     }
 
     /// A trigger's WHEN condition, parsed from its stored SQL once in a schema generation.
@@ -992,18 +924,18 @@ impl SchemaManager {
         )
     }
 
-    pub fn register_trigger(&mut self, trig: crate::types::TriggerDef) {
+    pub fn register_trigger(&mut self, trig: TriggerDef) {
         let target = trig.target.to_ascii_lowercase();
-        let bucket = self.triggers.entry(target).or_default();
+        let bucket = self.catalogs_mut().triggers.entry(target).or_default();
         bucket.push(trig);
         bucket.sort_by(|a, b| a.name.cmp(&b.name));
         self.generation += 1;
     }
 
-    pub fn remove_trigger(&mut self, name: &str) -> Option<crate::types::TriggerDef> {
+    pub fn remove_trigger(&mut self, name: &str) -> Option<TriggerDef> {
         let lower = name.to_ascii_lowercase();
         let mut result = None;
-        for bucket in self.triggers.values_mut() {
+        for bucket in self.catalogs_mut().triggers.values_mut() {
             if let Some(pos) = bucket
                 .iter()
                 .position(|t| t.name.eq_ignore_ascii_case(&lower))
@@ -1019,18 +951,19 @@ impl SchemaManager {
     }
 
     /// Caller is responsible for dropping the returned triggers' on-disk catalog rows.
-    pub fn remove_triggers_for(&mut self, target: &str) -> Vec<crate::types::TriggerDef> {
+    pub fn remove_triggers_for(&mut self, target: &str) -> Vec<TriggerDef> {
         let key = target.to_ascii_lowercase();
-        let removed = self.triggers.remove(&key).unwrap_or_default();
+        let removed = self.catalogs_mut().triggers.remove(&key);
+        let removed = removed.unwrap_or_default();
         if !removed.is_empty() {
             self.generation += 1;
         }
         removed
     }
 
-    pub fn find_trigger(&self, name: &str) -> Option<(&str, &crate::types::TriggerDef)> {
+    pub fn find_trigger(&self, name: &str) -> Option<(&str, &TriggerDef)> {
         let lower = name.to_ascii_lowercase();
-        for (target, bucket) in &self.triggers {
+        for (target, bucket) in &self.catalogs.triggers {
             if let Some(t) = bucket.iter().find(|t| t.name.eq_ignore_ascii_case(&lower)) {
                 return Some((target.as_str(), t));
             }
@@ -1040,7 +973,7 @@ impl SchemaManager {
 
     pub fn set_trigger_enabled(&mut self, name: &str, enabled: bool) -> bool {
         let lower = name.to_ascii_lowercase();
-        for bucket in self.triggers.values_mut() {
+        for bucket in self.catalogs_mut().triggers.values_mut() {
             if let Some(t) = bucket
                 .iter_mut()
                 .find(|t| t.name.eq_ignore_ascii_case(&lower))
@@ -1055,7 +988,7 @@ impl SchemaManager {
 
     pub fn set_all_triggers_enabled(&mut self, target: &str, enabled: bool) -> usize {
         let key = target.to_ascii_lowercase();
-        let bucket = match self.triggers.get_mut(&key) {
+        let bucket = match self.catalogs_mut().triggers.get_mut(&key) {
             Some(b) => b,
             None => return 0,
         };
@@ -1079,7 +1012,7 @@ impl SchemaManager {
 
     pub fn save_trigger(
         wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-        trig: &crate::types::TriggerDef,
+        trig: &TriggerDef,
     ) -> Result<()> {
         let data = trig.try_serialize()?;
         Self::ensure_triggers_table(wtx)?;
@@ -1125,28 +1058,27 @@ impl SchemaManager {
         }
     }
 
-    pub fn get_matview(&self, name: &str) -> Option<&crate::types::MatviewDef> {
-        let lower = name.to_ascii_lowercase();
-        self.matviews.get(&lower)
+    pub fn get_matview(&self, name: &str) -> Option<&MatviewDef> {
+        self.catalogs.matviews.get(lower_cow(name).as_ref())
     }
 
     pub fn matview_names(&self) -> Vec<&str> {
-        self.matviews.keys().map(|s| s.as_str()).collect()
+        self.catalogs.matviews.keys().map(|s| s.as_str()).collect()
     }
 
-    pub fn all_matviews(&self) -> impl Iterator<Item = &crate::types::MatviewDef> + '_ {
-        self.matviews.values()
+    pub fn all_matviews(&self) -> impl Iterator<Item = &MatviewDef> + '_ {
+        self.catalogs.matviews.values()
     }
 
-    pub fn register_matview(&mut self, mv: crate::types::MatviewDef) {
+    pub fn register_matview(&mut self, mv: MatviewDef) {
         let lower = mv.name.to_ascii_lowercase();
-        self.matviews.insert(lower, mv);
+        self.catalogs_mut().matviews.insert(lower, mv);
         self.generation += 1;
     }
 
-    pub fn remove_matview(&mut self, name: &str) -> Option<crate::types::MatviewDef> {
+    pub fn remove_matview(&mut self, name: &str) -> Option<MatviewDef> {
         let lower = name.to_ascii_lowercase();
-        let removed = self.matviews.remove(&lower);
+        let removed = self.catalogs_mut().matviews.remove(&lower);
         if removed.is_some() {
             self.generation += 1;
         }
@@ -1163,7 +1095,7 @@ impl SchemaManager {
 
     pub fn save_matview(
         wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-        mv: &crate::types::MatviewDef,
+        mv: &MatviewDef,
     ) -> Result<()> {
         let data = mv.try_serialize()?;
         Self::ensure_matviews_table(wtx)?;
@@ -1195,7 +1127,7 @@ impl SchemaManager {
         children
             .iter()
             .map(|(child, fk_idx)| {
-                let schema = self.tables.get(child).expect("cached child table exists");
+                let schema = &self.catalogs.tables[child];
                 (schema.name.as_str(), &schema.foreign_keys[*fk_idx])
             })
             .collect()
@@ -1208,7 +1140,7 @@ impl SchemaManager {
             return;
         }
         let mut map: FxHashMap<String, Vec<(String, usize)>> = FxHashMap::default();
-        for (child_name, schema) in &self.tables {
+        for (child_name, schema) in &self.catalogs.tables {
             for (fk_idx, fk) in schema.foreign_keys.iter().enumerate() {
                 map.entry(fk.foreign_table.clone())
                     .or_default()
@@ -1248,11 +1180,7 @@ impl SchemaManager {
 
     pub fn save_snapshot(&self) -> SchemaSnapshot {
         SchemaSnapshot {
-            tables: self.tables.clone(),
-            views: self.views.clone(),
-            triggers: self.triggers.clone(),
-            matviews: self.matviews.clone(),
-            temp_aliases: self.temp_aliases.clone(),
+            catalogs: Arc::clone(&self.catalogs),
             dml_dirty_tables: self.dml_dirty_tables.borrow().clone(),
             dml_append_tables: self.dml_append_tables.borrow().clone(),
             generation: self.generation,
@@ -1286,12 +1214,11 @@ impl SchemaManager {
         self.catalog_origin = snap.catalog_origin;
         self.catalog_stamps = snap.catalog_stamps;
         self.catalog_binding = snap.catalog_binding;
-        self.tables = snap.tables;
-        self.refresh_table_invariants();
-        self.views = snap.views;
-        self.triggers = snap.triggers;
-        self.matviews = snap.matviews;
-        self.temp_aliases = snap.temp_aliases;
+        // Definitions that did not change are still those of the snapshot.
+        if !Arc::ptr_eq(&self.catalogs, &snap.catalogs) {
+            self.catalogs = snap.catalogs;
+            self.refresh_table_invariants();
+        }
         *self.dml_dirty_tables.borrow_mut() = snap.dml_dirty_tables;
         *self.dml_append_tables.borrow_mut() = snap.dml_append_tables;
     }

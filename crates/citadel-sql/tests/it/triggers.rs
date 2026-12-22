@@ -377,6 +377,7 @@ fn update_of_columns_narrows_firing() {
     assert_eq!(p2.query_collect(&[]).unwrap().rows[0][0], Value::Integer(1));
 }
 
+/// Names are the same in any case, so their order does not depend on it either.
 #[test]
 fn triggers_fire_in_name_order() {
     let dir = tempfile::tempdir().unwrap();
@@ -386,28 +387,23 @@ fn triggers_fire_in_name_order() {
         .unwrap();
     conn.execute("CREATE TABLE log (id INTEGER PRIMARY KEY, who TEXT)")
         .unwrap();
-    conn.execute(
-        "CREATE TRIGGER z_last AFTER INSERT ON t FOR EACH ROW \
-         BEGIN INSERT INTO log VALUES (3, 'z'); END",
-    )
-    .unwrap();
-    conn.execute(
-        "CREATE TRIGGER a_first AFTER INSERT ON t FOR EACH ROW \
-         BEGIN INSERT INTO log VALUES (1, 'a'); END",
-    )
-    .unwrap();
-    conn.execute(
-        "CREATE TRIGGER m_middle AFTER INSERT ON t FOR EACH ROW \
-         BEGIN INSERT INTO log VALUES (2, 'm'); END",
-    )
-    .unwrap();
-    conn.execute("INSERT INTO t VALUES (1)").unwrap();
-    let p = conn.prepare("SELECT who FROM log ORDER BY id").unwrap();
-    let r = p.query_collect(&[]).unwrap();
-    assert_eq!(r.rows.len(), 3);
-    assert_eq!(r.rows[0][0], Value::Text("a".into()));
-    assert_eq!(r.rows[1][0], Value::Text("m".into()));
-    assert_eq!(r.rows[2][0], Value::Text("z".into()));
+    for name in ["Zebra", "apple", "Mango"] {
+        conn.execute(&format!(
+            "CREATE TRIGGER {name} AFTER INSERT ON t FOR EACH ROW \
+             BEGIN INSERT INTO log SELECT COUNT(*), '{name}' FROM log; END"
+        ))
+        .unwrap();
+    }
+    let in_order = ["apple", "Mango", "Zebra"].map(|name| [Value::Text(name.into())]);
+    // The other connection reads the triggers from storage.
+    let other = Connection::open(&db).unwrap();
+    for (id, conn) in [(1, &conn), (2, &other)] {
+        conn.execute("DELETE FROM log").unwrap();
+        conn.execute(&format!("INSERT INTO t VALUES ({id})"))
+            .unwrap();
+        let fired = conn.query("SELECT who FROM log ORDER BY id").unwrap();
+        assert_eq!(fired.rows, in_order);
+    }
 }
 
 #[test]

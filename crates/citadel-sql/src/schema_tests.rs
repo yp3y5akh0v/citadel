@@ -2,6 +2,14 @@ use super::*;
 use crate::parser::{TriggerEvent, TriggerGranularity, TriggerTiming};
 use crate::types::TriggerDef;
 
+fn database() -> Database {
+    citadel::DatabaseBuilder::new("")
+        .passphrase(b"schema-tests")
+        .argon2_profile(citadel::Argon2Profile::Iot)
+        .create_in_memory()
+        .unwrap()
+}
+
 fn sample_trigger(name: &str, target: &str) -> TriggerDef {
     TriggerDef {
         name: name.into(),
@@ -136,6 +144,19 @@ fn restore_snapshot_without_changes_keeps_generation() {
 }
 
 #[test]
+fn a_snapshot_shares_the_catalogs_until_they_change() {
+    let mut schema = SchemaManager::empty();
+    schema.register_trigger(sample_trigger("first", "users"));
+    let snapshot = schema.save_snapshot();
+    assert!(Arc::ptr_eq(&schema.catalogs, &snapshot.catalogs));
+
+    schema.register_trigger(sample_trigger("second", "users"));
+    assert_eq!(schema.triggers_for("users").len(), 2);
+    schema.restore_snapshot(snapshot);
+    assert_eq!(schema.triggers_for("users").len(), 1);
+}
+
+#[test]
 fn bump_generation_past_is_strictly_greater() {
     let mut s = SchemaManager::empty();
     let base = s.generation();
@@ -185,11 +206,7 @@ fn a_new_generation_drops_the_trigger_sql_parsed_before_it() {
 fn own_commit_binding_keeps_exact_generation_and_external_ddl_is_admitted() {
     use crate::connection::Connection;
     use crate::types::Value;
-    let db = citadel::DatabaseBuilder::new("")
-        .passphrase(b"catalog-commit-binding")
-        .argon2_profile(citadel::Argon2Profile::Iot)
-        .create_in_memory()
-        .unwrap();
+    let db = database();
     let conn = Connection::open(&db).unwrap();
     conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, value INTEGER)")
         .unwrap();
@@ -248,7 +265,26 @@ fn commit_binding_does_not_bless_unbound_local_definitions_or_other_owner() {
     });
     schema.bind_committed_catalog(8, 11);
     assert_eq!(schema.catalog_binding.unwrap().commit_generation, Some(10));
+    assert!(schema.is_as_committed());
     schema.bump_generation_past(schema.generation);
     schema.bind_committed_catalog(7, 12);
     assert_eq!(schema.catalog_binding.unwrap().commit_generation, Some(10));
+    assert!(!schema.is_as_committed());
+}
+
+#[test]
+fn a_restored_snapshot_brings_back_which_index_is_missing() {
+    let db = database();
+    crate::connection::Connection::open(&db)
+        .unwrap()
+        .execute("CREATE TABLE t (id TEXT COLLATE NOCASE PRIMARY KEY)")
+        .unwrap();
+    let mut schema = SchemaManager::load(&db).unwrap();
+    let complete = schema.save_snapshot();
+    let mut table = schema.get("t").unwrap().clone();
+    table.indices.clear();
+    schema.register(table);
+    assert_eq!(schema.missing_constraint_index(), Some("t"));
+    schema.restore_snapshot(complete);
+    assert_eq!(schema.missing_constraint_index(), None);
 }

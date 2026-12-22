@@ -1162,13 +1162,7 @@ impl<'a> ConnectionInner<'a> {
             match commit {
                 Ok(()) => Ok(results),
                 Err(e) => {
-                    // Past the current generation, not merely reloaded: the batch's
-                    // schema edits were just rolled back, and plans compiled against
-                    // them are still cached under their original generation.
-                    let mut fresh = SchemaManager::load_ignoring_cancel(db)?;
-                    fresh.bump_generation_past(self.schema.generation());
-                    fresh.adopt_temp_aliases(&self.schema);
-                    self.schema = fresh;
+                    self.restore_committed_schema(db)?;
                     Err(e)
                 }
             }
@@ -1198,15 +1192,28 @@ impl<'a> ConnectionInner<'a> {
         self.txn_start_ts = None;
     }
 
+    /// Takes back what a transaction that did not commit changed in the schema. Without DDL
+    /// that is nothing, and the plans compiled against the schema stay valid.
+    fn restore_committed_schema(&mut self, db: &Database) -> Result<()> {
+        if self.schema.is_as_committed() {
+            self.schema.clear_dml_dirty();
+            return Ok(());
+        }
+        // Past the current generation: plans compiled against the definitions that go
+        // away are still cached under it.
+        let mut fresh = SchemaManager::load_ignoring_cancel(db)?;
+        fresh.bump_generation_past(self.schema.generation());
+        fresh.adopt_temp_aliases(&self.schema);
+        self.schema = fresh;
+        Ok(())
+    }
+
     fn abort_active_txn(&mut self, db: &'a Database) {
         if let ActiveTxn::Write(wtx) = self.active_txn.take() {
             (*wtx).abort();
         }
-        if let Ok(mut fresh) = SchemaManager::load_ignoring_cancel(db) {
-            fresh.bump_generation_past(self.schema.generation());
-            fresh.adopt_temp_aliases(&self.schema);
-            self.schema = fresh;
-        }
+        // The next statement loads a schema that cannot be read now.
+        let _ = self.restore_committed_schema(db);
         self.finish_timezone_transaction(false);
         self.reset_txn_state();
         try_drain_deferred_temp_drops(db);
@@ -1812,35 +1819,20 @@ impl<'a> ConnectionInner<'a> {
                 match outcome {
                     Ok(()) => Ok(ExecutionResult::Ok),
                     Err(e) => {
-                        // Past the current generation: transactional schema
-                        // edits were just rolled back, and plans compiled
-                        // against them are still cached under the generation
-                        // they were written at.
-                        let mut fresh = SchemaManager::load_ignoring_cancel(db)?;
-                        fresh.bump_generation_past(self.schema.generation());
-                        fresh.adopt_temp_aliases(&self.schema);
-                        self.schema = fresh;
+                        self.restore_committed_schema(db)?;
                         Err(e)
                     }
                 }
             }
             Statement::Rollback => {
-                let reload = match self.active_txn.take() {
+                match self.active_txn.take() {
                     ActiveTxn::None => return Err(SqlError::NoActiveTransaction),
-                    ActiveTxn::Write(wtx) => {
-                        (*wtx).abort();
-                        Some(SchemaManager::load_ignoring_cancel(db))
-                    }
-                    ActiveTxn::Read(_rtx) => None,
-                };
+                    ActiveTxn::Write(wtx) => (*wtx).abort(),
+                    ActiveTxn::Read(_) => {}
+                }
                 self.finish_timezone_transaction(false);
                 self.reset_txn_state();
-                if let Some(reload) = reload {
-                    let mut fresh = reload?;
-                    fresh.bump_generation_past(self.schema.generation());
-                    fresh.adopt_temp_aliases(&self.schema);
-                    self.schema = fresh;
-                }
+                self.restore_committed_schema(db)?;
                 Ok(ExecutionResult::Ok)
             }
             Statement::Savepoint(name) => self.do_savepoint(name),
@@ -3297,6 +3289,48 @@ mod tests {
         conn.execute("INSERT INTO sort_sink VALUES (2)").unwrap();
         let rows = conn.query("SELECT id FROM sort_sink").unwrap().rows;
         assert_eq!(rows, vec![vec![Value::Integer(2)]]);
+    }
+
+    /// Each new generation makes all cached plans compile again.
+    #[test]
+    fn only_ddl_gives_a_schema_that_is_rolled_back_a_new_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(dir.path());
+        let conn = Connection::open(&db).unwrap();
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
+            "INSERT INTO t VALUES (1, 10)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let state = || {
+            let inner = conn.inner.borrow();
+            (inner.schema.generation(), inner.schema.has_dml_dirty())
+        };
+        for (sql, is_ddl) in [
+            ("SELECT * FROM t", false),
+            ("INSERT INTO t VALUES (2, 20)", false),
+            ("UPDATE t SET a = a + 1", false),
+            ("DELETE FROM t WHERE id = 1", false),
+            ("CREATE TABLE u (id INTEGER PRIMARY KEY)", true),
+            ("CREATE TEMPORARY TABLE u (id INTEGER PRIMARY KEY)", true),
+            ("CREATE INDEX of_a ON t (a)", true),
+            ("CREATE VIEW u AS SELECT a FROM t", true),
+            ("CREATE MATERIALIZED VIEW u AS SELECT a FROM t", true),
+            ("ALTER TABLE t ADD COLUMN b INTEGER DEFAULT 3", true),
+            ("ALTER TABLE t RENAME TO u", true),
+            ("DROP TABLE t", true),
+        ] {
+            let before = state();
+            for sql in ["BEGIN", sql, "ROLLBACK"] {
+                conn.execute(sql).unwrap();
+            }
+            assert_eq!(state() != before, is_ddl, "{sql}");
+            assert!(conn.query("SELECT * FROM u").is_err(), "{sql}");
+            let rows = conn.query("SELECT * FROM t").unwrap();
+            assert_eq!(rows.columns, ["id", "a"], "{sql}");
+            assert_eq!(rows.rows, [[Value::Integer(1), Value::Integer(10)]]);
+        }
     }
 
     #[test]
