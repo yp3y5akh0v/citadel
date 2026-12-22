@@ -230,9 +230,11 @@ pub fn search(page: &Page, search_key: &[u8]) -> Result<u16, u16> {
 /// keys either find the key or bound the remaining binary search.
 pub fn search_with_hint(page: &Page, search_key: &[u8], position: u16) -> Result<u16, u16> {
     let count = page.num_cells();
-    if position >= count || count <= 1 {
-        return search_range(page, search_key, 0, count);
-    }
+    let Some(last) = count.checked_sub(1) else {
+        return Err(0);
+    };
+    // A key behind all others belongs next to the last one.
+    let position = position.min(last);
     match search_key.cmp(read_key(page, position)) {
         std::cmp::Ordering::Equal => Ok(position),
         std::cmp::Ordering::Less => {

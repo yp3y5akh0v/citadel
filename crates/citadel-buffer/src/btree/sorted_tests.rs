@@ -221,6 +221,31 @@ fn a_run_of_keys_behind_all_others_fills_its_leaves() {
     );
 }
 
+/// Only behind the last leaf of the tree is a key the start of a longer run.
+#[test]
+fn a_key_behind_a_full_leaf_in_the_middle_splits_it_in_halves() {
+    let mut pages = Pages::default();
+    let mut alloc = PageAllocator::new(0);
+    let mut tree = BTree::new(&mut pages, &mut alloc, TxnId(1)).unwrap();
+    let mut writer = SortedWriter::new(&mut tree, &mut pages, &mut alloc, TxnId(1), walk(8));
+    for number in 0..2_000_u32 {
+        let key = (number * 2).to_be_bytes();
+        writer.put(&key, ValueType::Inline, &[7; 20]).unwrap();
+    }
+    let (_, first) = walk(8)(&mut pages, tree.root, b"").unwrap();
+    let full = pages[&first].num_cells();
+    let mut behind = leaf_node::read_key(&pages[&first], full - 1).to_vec();
+    behind.push(0);
+
+    let mut writer = SortedWriter::new(&mut tree, &mut pages, &mut alloc, TxnId(1), walk(8));
+    writer.put(&behind, ValueType::Inline, &[7; 20]).unwrap();
+    for key in [b"".as_slice(), behind.as_slice()] {
+        let (_, half) = walk(8)(&mut pages, tree.root, key).unwrap();
+        let cells = pages[&half].num_cells();
+        assert!(cells > full / 3, "{cells} of {full} cells");
+    }
+}
+
 #[test]
 fn a_batch_walks_once_to_each_leaf_behind_the_one_it_starts_at() {
     let mut rng = Rng(13);
