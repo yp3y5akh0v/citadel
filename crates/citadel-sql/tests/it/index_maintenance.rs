@@ -1,5 +1,7 @@
 //! Whatever is written, each index holds what building it from the rows would put there.
 
+use std::ops::Range;
+
 use citadel::{Argon2Profile, Database, DatabaseBuilder};
 use citadel_sql::{Connection, SqlError, TableSchema, Value};
 use rand::rngs::StdRng;
@@ -9,6 +11,10 @@ use rand::{Rng, SeedableRng};
 struct Table {
     name: &'static str,
     columns: &'static str,
+    /// The columns that are not generated.
+    written: &'static str,
+    /// A column that is added when there are rows already, and the rest of its definition.
+    added: Option<(&'static str, &'static str)>,
     /// The kind of each index, and what it says behind the name of the table.
     indexes: &'static [(&'static str, &'static str)],
 }
@@ -16,8 +22,12 @@ struct Table {
 const ITEMS: Table = Table {
     name: "items",
     columns: "id INTEGER PRIMARY KEY, code INTEGER, owner INTEGER, name TEXT, amount INTEGER, \
-              note TEXT, tags JSONB",
+              note TEXT, tags JSONB, share INTEGER GENERATED ALWAYS AS (amount / 10) STORED",
+    written: "id, code, owner, name, amount, note, tags",
+    added: Some(("rank", "INTEGER DEFAULT 5")),
     indexes: &[
+        ("INDEX", "(rank)"),
+        ("INDEX", "(share)"),
         ("INDEX", "(owner)"),
         ("UNIQUE INDEX", "(code)"),
         ("UNIQUE INDEX", "(name COLLATE NOCASE)"),
@@ -34,6 +44,8 @@ const PARTS: Table = Table {
     name: "parts",
     columns: "id INTEGER PRIMARY KEY, label TEXT, \
               item INTEGER REFERENCES items (id) ON UPDATE CASCADE ON DELETE CASCADE",
+    written: "id, label, item",
+    added: None,
     indexes: &[
         ("INDEX", "(item, label)"),
         ("UNIQUE INDEX", "(label, item)"),
@@ -43,6 +55,8 @@ const PARTS: Table = Table {
 const DOCUMENTS: Table = Table {
     name: "documents",
     columns: "id INTEGER PRIMARY KEY, body TEXT",
+    written: "id, body",
+    added: None,
     indexes: &[("INDEX", "USING fts (body)")],
 };
 
@@ -51,17 +65,32 @@ impl Table {
         run(conn, &format!("CREATE TABLE {name} ({})", self.columns));
     }
 
+    fn add_column(&self, conn: &Connection<'_>, table: &str) {
+        if let Some((name, definition)) = self.added {
+            let sql = format!("ALTER TABLE {table} ADD COLUMN {name} {definition}");
+            run(conn, &sql);
+        }
+    }
+
     fn create_index(&self, conn: &Connection<'_>, table: &str, at: usize) {
         let (kind, rest) = self.indexes[at];
         let sql = format!("CREATE {kind} {table}_{at} ON {table} {rest}");
         run(conn, &sql);
     }
 
+    /// `INSERT INTO` this table, up to its rows.
+    fn insert(&self) -> String {
+        format!("INSERT INTO {} ({})", self.name, self.written)
+    }
+
     fn check(&self, db: &Database, conn: &Connection<'_>, context: &str) {
         run(conn, "DROP TABLE IF EXISTS rebuilt");
         self.create(conn, "rebuilt");
-        let copy = format!("INSERT INTO rebuilt SELECT * FROM {}", self.name);
-        run(conn, &copy);
+        self.add_column(conn, "rebuilt");
+        let added = self.added.map(|(name, _)| name);
+        let columns = Vec::from_iter([self.written].into_iter().chain(added)).join(", ");
+        let copy = format!("INSERT INTO rebuilt ({columns}) SELECT {columns} FROM ");
+        run(conn, &(copy + self.name));
         for (at, (kind, rest)) in self.indexes.iter().enumerate() {
             self.create_index(conn, "rebuilt", at);
             let (kept, built) = (entries(db, self.name, at), entries(db, "rebuilt", at));
@@ -127,10 +156,10 @@ fn row(rng: &mut StdRng, id: usize, code: usize) -> String {
     format!("({id}, {})", values.join(", "))
 }
 
-fn some_rows(rng: &mut StdRng) -> String {
+fn some_rows(rng: &mut StdRng, ids: Range<usize>, codes: Range<usize>) -> String {
     let count = rng.gen_range(1..40);
     let mut any_row = |_| {
-        let (id, code) = (rng.gen_range(0..2_000), rng.gen_range(0..20_000));
+        let (id, code) = (rng.gen_range(ids.clone()), rng.gen_range(codes.clone()));
         row(rng, id, code)
     };
     let rows: Vec<String> = (0..count).map(&mut any_row).collect();
@@ -138,7 +167,8 @@ fn some_rows(rng: &mut StdRng) -> String {
 }
 
 /// The new values that an UPDATE may give each column.
-const CHANGES: [(&str, &[&str]); 7] = [
+const CHANGES: [(&str, &[&str]); 8] = [
+    ("rank", &["rank + 1", "9", "NULL"]),
     ("id", &["id + 1", "id + 1000", "-id - 1"]),
     ("code", &["code + 2", "code + 5000", "NULL"]),
     ("owner", &["owner + 1", "7", "NULL"]),
@@ -158,36 +188,52 @@ fn assignments(rng: &mut StdRng) -> String {
     changes.join(", ")
 }
 
-fn predicate(rng: &mut StdRng) -> String {
+fn key_range(rng: &mut StdRng) -> String {
     let from = rng.gen_range(-300..900);
-    match rng.gen_range(0..7) {
-        0 => format!("id = {from}"),
-        1 | 2 => format!("id BETWEEN {from} AND {}", from + rng.gen_range(1..400)),
-        3 => format!("owner = {}", rng.gen_range(0..13)),
-        4 => format!("code > {}", from * 3),
-        5 => "amount > 50".into(),
+    format!("id BETWEEN {from} AND {}", from + rng.gen_range(1..400))
+}
+
+fn predicate(rng: &mut StdRng) -> String {
+    match rng.gen_range(0..9) {
+        0..=2 => format!("id = {}", rng.gen_range(0..300)),
+        3 | 4 => key_range(rng),
+        5 => format!("owner = {}", rng.gen_range(0..13)),
+        6 => format!("code > {}", rng.gen_range(-900..2_700)),
+        7 => "amount > 50".into(),
         _ => "id % 3 = 0".into(),
     }
 }
 
 fn statement(rng: &mut StdRng) -> String {
-    match rng.gen_range(0..10) {
-        0 => format!("INSERT INTO items VALUES {}", some_rows(rng)),
+    let insert = ITEMS.insert();
+    match rng.gen_range(0..14) {
+        0 => format!("{insert} VALUES {}", some_rows(rng, 0..2_000, 0..20_000)),
         1 => format!(
-            "INSERT INTO items VALUES {} ON CONFLICT DO NOTHING",
-            some_rows(rng)
+            "{insert} VALUES {} ON CONFLICT DO NOTHING",
+            some_rows(rng, 0..2_000, 0..20_000)
         ),
         2 => format!(
-            "INSERT INTO items VALUES {} ON CONFLICT (id) DO UPDATE \
+            "{insert} VALUES {} ON CONFLICT (id) DO UPDATE \
              SET owner = excluded.owner, amount = items.amount + 1, note = excluded.note",
-            some_rows(rng)
+            some_rows(rng, 0..2_000, 0..20_000)
         ),
-        3 => format!(
-            "INSERT INTO items SELECT id + 5000, code + 50000, owner, name || id, amount, note, \
-             tags FROM items WHERE {}",
+        3 | 4 => format!(
+            "{insert} VALUES {} ON CONFLICT (code) DO UPDATE SET {} WHERE items.amount > 20",
+            some_rows(rng, 10_000..90_000, 0..600),
+            assignments(rng)
+        ),
+        5 => format!(
+            "{insert} SELECT id + 5000, code + 50000, owner, name || id, amount, note, tags \
+             FROM items WHERE {}",
             predicate(rng)
         ),
-        4 | 5 => format!("DELETE FROM items WHERE {}", predicate(rng)),
+        6 | 7 => format!("DELETE FROM items WHERE {}", predicate(rng)),
+        // The rows would stay as long as they are, were it not for the index.
+        8 | 9 => {
+            let column = ["owner", "rank"].choose(rng).unwrap();
+            let range = key_range(rng);
+            format!("UPDATE items SET {column} = {column} + 1 WHERE {range}")
+        }
         _ => format!(
             "UPDATE items SET {} WHERE {}",
             assignments(rng),
@@ -227,16 +273,17 @@ fn indexes_hold_what_building_them_from_the_rows_gives() {
         let tables = &[ITEMS, PARTS][..1 + seed as usize % 2];
         for table in tables {
             table.create(&conn, table.name);
-            (0..table.indexes.len()).for_each(|at| table.create_index(&conn, table.name, at));
         }
         let first: Vec<String> = (0..300).map(|id| row(&mut rng, id, id * 2)).collect();
-        run(
-            &conn,
-            &format!("INSERT INTO items VALUES {}", first.join(", ")),
-        );
+        let first = format!("{} VALUES {}", ITEMS.insert(), first.join(", "));
+        run(&conn, &first);
         if tables.len() == 2 {
             let parts = "SELECT id, 'part' || id % 40, id FROM items WHERE id % 4 > 0";
-            run(&conn, &format!("INSERT INTO parts {parts}"));
+            run(&conn, &format!("{} {parts}", PARTS.insert()));
+        }
+        for table in tables {
+            table.add_column(&conn, table.name);
+            (0..table.indexes.len()).for_each(|at| table.create_index(&conn, table.name, at));
         }
         for round in 0..8 {
             let count = rng.gen_range(1..4);

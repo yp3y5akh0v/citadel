@@ -10,56 +10,55 @@ const SCHEMA: &[&str] = &[
      raised INTEGER GENERATED ALWAYS AS (base + 1) STORED, CHECK (low < high))",
     "CREATE TABLE children (id INTEGER PRIMARY KEY, code INTEGER REFERENCES t(code))",
     "CREATE INDEX by_indexed ON t (indexed)",
-    "CREATE INDEX by_part ON t (id) WHERE filtered = 1",
+    "CREATE INDEX by_part ON t (plain) WHERE filtered = 1",
     "CREATE INDEX by_folded ON t (LOWER(folded))",
     "CREATE INDEX by_raised ON t (raised)",
 ];
 
-fn reached(statements: &[&str], table: &str, columns: &[&str]) -> bool {
+#[test]
+fn a_change_reaches_what_reads_its_columns() {
     let db = citadel::DatabaseBuilder::new("")
         .passphrase(b"changed-columns")
         .argon2_profile(citadel::Argon2Profile::Iot)
         .create_in_memory()
         .unwrap();
     let connection = crate::Connection::open(&db).unwrap();
-    for sql in statements {
+    for sql in SCHEMA {
         connection
             .execute(sql)
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
     }
     drop(connection);
     let schema = SchemaManager::load(&db).unwrap();
-    let table = schema.get(table).unwrap();
-    let assigned = columns.iter().map(|name| table.column_index(name).unwrap());
-    ChangedColumns::new(table, assigned).reach_beyond_the_row()
-}
-
-#[test]
-fn only_columns_that_something_depends_on_reach_beyond_the_row() {
-    for (columns, expected) in [
-        (&["plain"][..], false),
-        (&["source"], false),
-        (&["plain", "source"], false),
-        (&["id"], true),
-        (&["indexed"], true),
-        (&["plain", "indexed"], true),
-        (&["filtered"], true),
-        (&["folded"], true),
-        (&["code"], true),
-        (&["checked"], true),
-        (&["low"], true),
-        (&["high"], true),
-        (&["parent"], true),
-        (&["base"], true),
+    let table = schema.get("t").unwrap();
+    for (columns, reached) in [
+        (&["source"][..], ""),
+        (&["id"], "keys"),
+        (&["parent"], "keys, an index"),
+        (&["code"], "keys, an index"),
+        (&["indexed"], "an index"),
+        (&["plain"], "an index"),
+        (&["filtered"], "an index"),
+        (&["folded"], "an index"),
+        (&["base"], "an index"),
+        (&["checked"], "a check"),
+        (&["low"], "a check"),
+        (&["high"], "a check"),
+        (&["source", "id"], "keys"),
+        (&["source", "indexed", "low"], "an index, a check"),
     ] {
-        assert_eq!(reached(SCHEMA, "t", columns), expected, "{columns:?}");
+        let assigned = columns.iter().map(|name| table.column_index(name).unwrap());
+        let changed = ChangedColumns::new(table, assigned);
+        let mut indexes = table.indices.iter();
+        let mut checks = table.checks();
+        let found: Vec<&str> = [
+            ("keys", changed.reach_keys(&schema)),
+            ("an index", indexes.any(|index| changed.reach_index(index))),
+            ("a check", checks.any(|(_, expr)| changed.are_read_by(expr))),
+        ]
+        .into_iter()
+        .filter_map(|(what, reached)| reached.then_some(what))
+        .collect();
+        assert_eq!(found.join(", "), reached, "{columns:?}");
     }
-}
-
-#[test]
-fn every_change_reaches_a_vector_index() {
-    let table = "CREATE TABLE t (id INTEGER PRIMARY KEY, plain INTEGER, v VECTOR(3))";
-    let index = "CREATE INDEX by_v ON t USING ann (v)";
-    assert!(!reached(&[table], "t", &["plain"]));
-    assert!(reached(&[table, index], "t", &["plain"]));
 }

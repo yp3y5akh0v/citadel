@@ -3,7 +3,7 @@ use citadel_core::{MAX_KEY_SIZE, MAX_VALUE_SIZE};
 use crate::encoding::{
     decode_column_raw, decode_columns, decode_columns_into, decode_composite_key, decode_key_value,
     decode_pk_integer, decode_pk_into, decode_row_into, decode_row_push, key_holds_components,
-    row_non_pk_count, ProjectedOffsetPlan,
+    row_non_pk_count, ProjectedOffsetPlan, RowLayout,
 };
 pub(crate) use crate::parser::expr_display_name;
 #[cfg(test)]
@@ -15,6 +15,7 @@ use crate::eval::{
     InputResolver,
 };
 use crate::parser::*;
+use crate::schema::SchemaManager;
 use crate::types::*;
 
 use super::projection::projection_column_names;
@@ -473,6 +474,9 @@ pub(super) fn coerce_for_column(value: Value, col: &ColumnDef, strict: bool) -> 
 #[inline]
 fn coerce_for_type(value: Value, data_type: DataType, strict: bool) -> Result<Value> {
     let got = value.data_type();
+    if got == data_type {
+        return Ok(value);
+    }
     let coerced = if strict {
         value.strict_coerce(data_type)
     } else {
@@ -1018,6 +1022,11 @@ impl PartialDecodeCtx {
         row: &mut Vec<Value>,
         cancel: Option<&citadel::CancelToken>,
     ) -> Result<()> {
+        self.reset(row);
+        self.decode_additional_into_with_cancel(key, value, row, cancel)
+    }
+
+    fn reset(&self, row: &mut Vec<Value>) {
         if row.len() != self.num_cols {
             row.clear();
             row.resize(self.num_cols, Value::Null);
@@ -1026,8 +1035,23 @@ impl PartialDecodeCtx {
                 row[p] = Value::Null;
             }
         }
+    }
 
-        self.decode_additional_into_with_cancel(key, value, row, cancel)
+    /// The same for a row that has all of its columns. The layout keeps where they are.
+    pub(super) fn decode_located_into(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        layout: &mut RowLayout,
+        row: &mut Vec<Value>,
+        cancel: Option<&citadel::CancelToken>,
+    ) -> Result<()> {
+        self.reset(row);
+        self.decode_key_into(key, row)?;
+        for (&slot, &column) in self.nonpk_targets.iter().zip(&self.nonpk_schema) {
+            row[column] = layout.column_value(value, slot)?;
+        }
+        self.materialize_virtuals(row, cancel)
     }
 
     pub(super) fn decode_additional_into_with_cancel(
@@ -1037,16 +1061,7 @@ impl PartialDecodeCtx {
         row: &mut [Value],
         cancel: Option<&citadel::CancelToken>,
     ) -> Result<()> {
-        if self.pk_positions.len() == 1 && self.num_pk_cols == 1 {
-            let (_, schema_col) = self.pk_positions[0];
-            let (v, _) = decode_key_value(key)?;
-            row[schema_col] = v;
-        } else if !self.pk_positions.is_empty() {
-            let mut pk_values = decode_composite_key(key, self.num_pk_cols)?;
-            for &(pk_pos, schema_col) in &self.pk_positions {
-                row[schema_col] = std::mem::take(&mut pk_values[pk_pos]);
-            }
-        }
+        self.decode_key_into(key, row)?;
 
         if !self.nonpk_targets.is_empty() {
             decode_columns_into(value, &self.nonpk_targets, &self.nonpk_schema, row)?;
@@ -1065,6 +1080,20 @@ impl PartialDecodeCtx {
             self.materialize_virtuals(row, cancel)?;
         }
 
+        Ok(())
+    }
+
+    fn decode_key_into(&self, key: &[u8], row: &mut [Value]) -> Result<()> {
+        if self.pk_positions.len() == 1 && self.num_pk_cols == 1 {
+            let (_, schema_col) = self.pk_positions[0];
+            let (v, _) = decode_key_value(key)?;
+            row[schema_col] = v;
+        } else if !self.pk_positions.is_empty() {
+            let mut pk_values = decode_composite_key(key, self.num_pk_cols)?;
+            for &(pk_pos, schema_col) in &self.pk_positions {
+                row[schema_col] = std::mem::take(&mut pk_values[pk_pos]);
+            }
+        }
         Ok(())
     }
 
@@ -1276,6 +1305,42 @@ pub(super) fn encode_stored_row(
     crate::encoding::encode_row(physical_values)
 }
 
+/// The table that a statement names to change its rows.
+pub(super) fn writable_table<'s>(schema: &'s SchemaManager, name: &str) -> Result<&'s TableSchema> {
+    let stored_name = name.to_ascii_lowercase();
+    if schema.get_matview(&stored_name).is_some() {
+        return Err(SqlError::CannotModifyView(format!(
+            "materialized view '{name}' is read-only — use REFRESH MATERIALIZED VIEW"
+        )));
+    }
+    schema
+        .get(&stored_name)
+        .ok_or_else(|| SqlError::TableNotFound(name.into()))
+}
+
+/// The rows for which a condition holds, each with its key.
+pub(super) fn filter_keyed_rows(
+    rows: Vec<(Vec<u8>, Vec<Value>)>,
+    where_clause: &Option<Expr>,
+    col_map: &ColumnMap,
+    cancel: Option<&citadel::CancelToken>,
+) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
+    let Some(where_expr) = where_clause else {
+        return Ok(rows);
+    };
+    let mut kept = Vec::with_capacity(rows.len());
+    for row in rows {
+        let value = eval_expr(
+            where_expr,
+            &EvalCtx::new(col_map, &row.1).with_cancel(cancel),
+        )?;
+        if is_truthy(&value) {
+            kept.push(row);
+        }
+    }
+    Ok(kept)
+}
+
 /// Refuses a key or a value of more bytes than storage can hold.
 pub(super) fn check_sizes(key: usize, value: usize) -> Result<()> {
     if key > MAX_KEY_SIZE {
@@ -1293,15 +1358,15 @@ pub(super) fn check_sizes(key: usize, value: usize) -> Result<()> {
     Ok(())
 }
 
-/// Reusable buffers for materializing pre-ALTER rows before byte-level UPDATE.
+/// Gives rows from before a column was added their values of it. Reused from row to row.
 #[derive(Default)]
-pub(super) struct UpdateRowMaterializer {
+pub(super) struct RowExpander {
     logical_row: Vec<Value>,
     physical_values: Vec<Value>,
 }
 
-impl UpdateRowMaterializer {
-    /// Materialize missing columns; full-width rows need no allocation.
+impl RowExpander {
+    /// None for a row that has all of its columns.
     pub(super) fn expand(
         &mut self,
         schema: &TableSchema,

@@ -1,11 +1,8 @@
 use super::*;
-use crate::encoding::encode_row;
-use crate::parser::{
-    BinOp, DerivedTable, Expr, JoinClause, JoinType, SelectColumn, SelectStmt, TableRef,
-};
-use crate::schema::SchemaManager;
-use crate::types::{Collation, ColumnDef, DataType, TableSchema, Value};
+use crate::encoding::{encode_composite_key, encode_row};
+use crate::types::{Collation, ColumnDef, DataType, IndexDef, IndexKind, TableCheckDef};
 use citadel::Database;
+use citadel_core::MAX_INLINE_VALUE_SIZE;
 
 fn col(name: &str, dt: DataType, nullable: bool) -> ColumnDef {
     ColumnDef {
@@ -42,245 +39,16 @@ fn schema(name: &str, cs: Vec<ColumnDef>, pk: Vec<u16>) -> TableSchema {
     TableSchema::new(name.into(), cs, pk, vec![], vec![], vec![])
 }
 
-fn empty_select() -> SelectStmt {
-    SelectStmt {
-        columns: vec![SelectColumn::AllColumns],
-        from: "t".into(),
-        from_alias: None,
-        from_subquery: None,
-        from_args: None,
-        from_json_table: None,
-        joins: vec![],
-        distinct: false,
-        where_clause: None,
-        order_by: vec![],
-        limit: None,
-        offset: None,
-        group_by: vec![],
-        having: None,
-    }
-}
-
-#[test]
-fn is_fixed_width_type_integer_real_boolean() {
-    assert!(is_fixed_width_type(DataType::Integer));
-    assert!(is_fixed_width_type(DataType::Real));
-    assert!(is_fixed_width_type(DataType::Boolean));
-}
-
-#[test]
-fn is_fixed_width_type_datetime_kinds() {
-    assert!(is_fixed_width_type(DataType::Date));
-    assert!(is_fixed_width_type(DataType::Time));
-    assert!(is_fixed_width_type(DataType::Timestamp));
-    assert!(is_fixed_width_type(DataType::Interval));
-}
-
-#[test]
-fn is_fixed_width_type_text_and_blob_are_variable_width() {
-    assert!(!is_fixed_width_type(DataType::Text));
-    assert!(!is_fixed_width_type(DataType::Blob));
-}
-
-#[test]
-fn pk_range_patch_safe_all_fixed_width_non_null() {
-    let set_cols = vec![col("v", DataType::Integer, false)];
-    let gen_cols = vec![col("g", DataType::Real, false)];
-    assert!(pk_range_patch_safe(&set_cols, &gen_cols));
-}
-
-#[test]
-fn pk_range_patch_safe_text_column_makes_unsafe() {
-    let set_cols = vec![col("v", DataType::Text, false)];
-    let gen_cols: Vec<ColumnDef> = vec![];
-    assert!(!pk_range_patch_safe(&set_cols, &gen_cols));
-}
-
-#[test]
-fn pk_range_patch_safe_nullable_column_makes_unsafe() {
-    let set_cols = vec![col("v", DataType::Integer, true)];
-    let gen_cols: Vec<ColumnDef> = vec![];
-    assert!(!pk_range_patch_safe(&set_cols, &gen_cols));
-}
-
-#[test]
-fn coerce_update_value_null_into_nullable_column_ok() {
-    let c = col("v", DataType::Integer, true);
-    for strict in [false, true] {
-        let v = coerce_update_value(Value::Null, &c, strict).unwrap();
-        assert!(matches!(v, Value::Null));
-    }
-}
-
-#[test]
-fn coerce_update_value_null_into_not_null_column_errors() {
-    let c = col("v", DataType::Integer, false);
-    for strict in [false, true] {
-        assert!(matches!(
-            coerce_update_value(Value::Null, &c, strict),
-            Err(SqlError::NotNullViolation(_))
-        ));
-    }
-}
-
-#[test]
-fn coerce_update_value_int_to_real_succeeds() {
-    let c = col("v", DataType::Real, false);
-    for strict in [false, true] {
-        let v = coerce_update_value(i(7), &c, strict).unwrap();
-        assert!(matches!(v, Value::Real(7.0)));
-    }
-}
-
-#[test]
-fn detect_fast_eval_int_set_literal() {
-    let e = Expr::Literal(i(5));
-    assert!(matches!(detect_fast_eval(&e, "v"), FastEval::IntSet(5)));
-}
-
-#[test]
-fn detect_fast_eval_int_add() {
-    let e = Expr::BinaryOp {
-        left: Box::new(Expr::Column("v".into())),
-        op: BinOp::Add,
-        right: Box::new(Expr::Literal(i(3))),
-    };
-    assert!(matches!(detect_fast_eval(&e, "v"), FastEval::IntAdd(3)));
-}
-
-#[test]
-fn detect_fast_eval_int_sub_only_on_col_left() {
-    let e = Expr::BinaryOp {
-        left: Box::new(Expr::Column("v".into())),
-        op: BinOp::Sub,
-        right: Box::new(Expr::Literal(i(2))),
-    };
-    assert!(matches!(detect_fast_eval(&e, "v"), FastEval::IntSub(2)));
-}
-
-#[test]
-fn detect_fast_eval_int_mul_either_side() {
-    let lhs = Expr::BinaryOp {
-        left: Box::new(Expr::Column("v".into())),
-        op: BinOp::Mul,
-        right: Box::new(Expr::Literal(i(4))),
-    };
-    assert!(matches!(detect_fast_eval(&lhs, "v"), FastEval::IntMul(4)));
-    let rhs = Expr::BinaryOp {
-        left: Box::new(Expr::Literal(i(4))),
-        op: BinOp::Mul,
-        right: Box::new(Expr::Column("v".into())),
-    };
-    assert!(matches!(detect_fast_eval(&rhs, "v"), FastEval::IntMul(4)));
-}
-
-#[test]
-fn detect_fast_eval_non_matching_returns_none() {
-    let e = Expr::BinaryOp {
-        left: Box::new(Expr::Column("v".into())),
-        op: BinOp::Div,
-        right: Box::new(Expr::Literal(i(2))),
-    };
-    assert!(matches!(detect_fast_eval(&e, "v"), FastEval::None));
-}
-
-#[test]
-fn detect_pk_lookup_fast_eq_literal() {
-    let ts = schema("t", vec![col("id", DataType::Integer, false)], vec![0]);
-    let w = Some(Expr::BinaryOp {
-        left: Box::new(Expr::Column("id".into())),
-        op: BinOp::Eq,
-        right: Box::new(Expr::Literal(i(7))),
-    });
-    assert!(detect_pk_lookup_fast(&w, &ts).is_some());
-}
-
-#[test]
-fn detect_pk_lookup_fast_not_eq_returns_none() {
-    let ts = schema("t", vec![col("id", DataType::Integer, false)], vec![0]);
-    let w = Some(Expr::BinaryOp {
-        left: Box::new(Expr::Column("id".into())),
-        op: BinOp::Lt,
-        right: Box::new(Expr::Literal(i(7))),
-    });
-    assert!(detect_pk_lookup_fast(&w, &ts).is_none());
-}
-
-#[test]
-fn detect_pk_lookup_fast_no_where_clause_none() {
-    let ts = schema("t", vec![col("id", DataType::Integer, false)], vec![0]);
-    assert!(detect_pk_lookup_fast(&None, &ts).is_none());
-}
-
-#[test]
-fn detect_pk_lookup_fast_composite_pk_none() {
-    let ts = schema(
-        "t",
-        vec![
-            col("a", DataType::Integer, false),
-            col("b", DataType::Integer, false),
-        ],
-        vec![0, 1],
-    );
-    let w = Some(Expr::BinaryOp {
-        left: Box::new(Expr::Column("a".into())),
-        op: BinOp::Eq,
-        right: Box::new(Expr::Literal(i(1))),
-    });
-    assert!(detect_pk_lookup_fast(&w, &ts).is_none());
-}
-
-fn derived(alias: &str) -> Box<DerivedTable> {
-    Box::new(DerivedTable {
-        query: Box::new(crate::parser::SelectQuery {
-            ctes: vec![],
-            body: crate::parser::QueryBody::Select(Box::new(empty_select())),
-            recursive: false,
-        }),
-        alias: alias.into(),
-        lateral: false,
-    })
-}
-
-#[test]
-fn has_derived_in_stmt_from_subquery() {
-    let mut s = empty_select();
-    s.from_subquery = Some(derived("d"));
-    assert!(has_derived_in_stmt(&s));
-}
-
-#[test]
-fn has_derived_in_stmt_join_subquery() {
-    let mut s = empty_select();
-    s.joins.push(JoinClause {
-        join_type: JoinType::Inner,
-        table: TableRef {
-            name: "t".into(),
-            alias: None,
-            args: None,
-        },
-        subquery: Some(derived("d")),
-        on_clause: None,
-    });
-    assert!(has_derived_in_stmt(&s));
-}
-
-#[test]
-fn has_derived_in_stmt_plain_select_false() {
-    let s = empty_select();
-    assert!(!has_derived_in_stmt(&s));
-}
-
 #[test]
 fn compile_update_unknown_table_errors() {
     let mgr = SchemaManager::empty();
-    let upd = crate::parser::UpdateStmt {
+    let upd = UpdateStmt {
         table: "missing".into(),
         assignments: vec![("v".into(), Expr::Literal(i(1)))],
         where_clause: None,
         returning: None,
     };
-    assert!(compile_update_impl(&mgr, &upd).is_err());
+    assert!(CompiledUpdate::try_compile(&mgr, &upd).is_err());
 }
 
 fn update_database() -> Database {
@@ -434,101 +202,6 @@ fn compiled_update_rhs_simultaneous_uses_old_values_and_generated_uses_new_value
                 ],
                 "not null: {not_null}; explicit transaction: {explicit}"
             );
-        }
-    }
-}
-
-fn arithmetic_update_target(
-    op: BinOp,
-    operand: i64,
-    parameter: bool,
-    commuted: bool,
-) -> CompiledTarget {
-    let column = Expr::Column("v".into());
-    let operand = if parameter {
-        Expr::Parameter(1)
-    } else {
-        Expr::Literal(i(operand))
-    };
-    let (left, right) = if commuted {
-        (operand, column)
-    } else {
-        (column, operand)
-    };
-    let expr = Expr::BinaryOp {
-        left: Box::new(left),
-        op,
-        right: Box::new(right),
-    };
-    CompiledTarget {
-        schema_idx: 0,
-        phys_idx: 0,
-        fast_eval: detect_fast_eval(&expr, "v"),
-        expr,
-        col: col("v", DataType::Integer, true),
-    }
-}
-
-#[test]
-fn compiled_update_fast_arithmetic_overflow_matches_generic() {
-    let columns = vec![col("v", DataType::Integer, true)];
-    let col_map = ColumnMap::new(&columns);
-    for (op, operand, overflowing, boundary) in [
-        (BinOp::Add, 1, i64::MAX, i64::MAX - 1),
-        (BinOp::Sub, 1, i64::MIN, i64::MIN + 1),
-        (BinOp::Mul, 2, i64::MAX, i64::MAX / 2),
-    ] {
-        for parameter in [false, true] {
-            for commuted in [false, true] {
-                if commuted && op == BinOp::Sub {
-                    continue;
-                }
-                let target = arithmetic_update_target(op, operand, parameter, commuted);
-                assert!(!matches!(&target.fast_eval, FastEval::None));
-                crate::eval::with_scoped_params(&[i(operand)], || {
-                    let row = [i(overflowing)];
-                    assert!(matches!(
-                        eval_expr(&target.expr, &EvalCtx::new(&col_map, &row)),
-                        Err(SqlError::IntegerOverflow)
-                    ));
-                    assert!(
-                        matches!(
-                            compiled_target_eval(&target, &row, &col_map, None),
-                            Err(SqlError::IntegerOverflow)
-                        ),
-                        "operator: {op:?}; parameter: {parameter}; commuted: {commuted}"
-                    );
-                    for value in [
-                        i(boundary),
-                        Value::Null,
-                        Value::Real(1.5),
-                        Value::Text("not numeric".into()),
-                    ] {
-                        let row = [value];
-                        let generic = eval_expr(&target.expr, &EvalCtx::new(&col_map, &row));
-                        let compiled = compiled_target_eval(&target, &row, &col_map, None);
-                        assert_eq!(
-                            compiled.map_err(|error| error.to_string()),
-                            generic.map_err(|error| error.to_string()),
-                            "operator: {op:?}; parameter: {parameter}; commuted: {commuted}"
-                        );
-                    }
-                });
-                if parameter {
-                    for operand in [Value::Null, Value::Real(1.5), Value::Text("bad".into())] {
-                        crate::eval::with_scoped_params(&[operand], || {
-                            let row = [i(5)];
-                            let generic = eval_expr(&target.expr, &EvalCtx::new(&col_map, &row));
-                            let compiled = compiled_target_eval(&target, &row, &col_map, None);
-                            assert_eq!(
-                                compiled.map_err(|error| error.to_string()),
-                                generic.map_err(|error| error.to_string()),
-                                "non-integer parameter; operator: {op:?}; commuted: {commuted}"
-                            );
-                        });
-                    }
-                }
-            }
         }
     }
 }
@@ -726,9 +399,9 @@ fn compiled_update_returning_relocates_generated_columns_after_row_rebuilds() {
                     .rows,
                 vec![expected],
             );
-            UPDATE_SCRATCH.with(|slot| {
+            SCRATCH.with(|scratch| {
                 assert!(
-                    slot.borrow().value_buf.capacity() <= citadel_core::MAX_INLINE_VALUE_SIZE,
+                    scratch.borrow().row.capacity() <= MAX_INLINE_VALUE_SIZE,
                     "a large replacement must not remain in the retained point buffer"
                 );
             });
@@ -738,73 +411,6 @@ fn compiled_update_returning_relocates_generated_columns_after_row_rebuilds() {
             conn.execute("COMMIT").unwrap();
         }
     }
-}
-
-#[test]
-fn compiled_update_nullable_patch_eligibility_is_narrow_and_runtime_bound() {
-    for op in [BinOp::Add, BinOp::Sub, BinOp::Mul] {
-        for parameter in [false, true] {
-            for commuted in [false, true] {
-                let target = arithmetic_update_target(op, 2, parameter, commuted);
-                crate::eval::with_scoped_params(&[i(2)], || {
-                    assert_eq!(
-                        compiled_target_patch_safe(&target),
-                        !(commuted && op == BinOp::Sub),
-                        "operator: {op:?}; parameter: {parameter}; commuted: {commuted}"
-                    );
-                });
-                if parameter {
-                    for value in [Value::Null, Value::Real(2.0), Value::Text("2".into())] {
-                        crate::eval::with_scoped_params(&[value], || {
-                            assert!(!compiled_target_patch_safe(&target));
-                        });
-                    }
-                    crate::eval::with_scoped_params(&[], || {
-                        assert!(!compiled_target_patch_safe(&target));
-                    });
-                }
-            }
-        }
-    }
-
-    for fast_eval in [
-        FastEval::None,
-        FastEval::IntSet(2),
-        FastEval::IntSetParam(1),
-    ] {
-        let mut target = arithmetic_update_target(BinOp::Add, 2, false, false);
-        target.fast_eval = fast_eval;
-        crate::eval::with_scoped_params(&[i(2)], || {
-            assert!(!compiled_target_patch_safe(&target));
-        });
-    }
-    for data_type in [DataType::Real, DataType::Boolean, DataType::Text] {
-        let mut target = arithmetic_update_target(BinOp::Add, 2, false, false);
-        target.col.data_type = data_type;
-        assert!(!compiled_target_patch_safe(&target));
-    }
-    let mut target = arithmetic_update_target(BinOp::Add, 2, false, false);
-    target.col.default_expr = Some(Expr::Literal(i(3)));
-    assert!(compiled_target_patch_safe(&target));
-    target.col.nullable = false;
-    assert!(compiled_target_patch_safe(&target));
-    for expr in [
-        Expr::Literal(Value::Text("7".into())),
-        Expr::Literal(Value::Real(7.0)),
-        Expr::Literal(Value::Null),
-        Expr::BinaryOp {
-            left: Box::new(Expr::Literal(i(3))),
-            op: BinOp::Add,
-            right: Box::new(Expr::Literal(i(4))),
-        },
-    ] {
-        target.col.default_expr = Some(expr);
-        assert!(!compiled_target_patch_safe(&target));
-        assert!(!pk_range_patch_safe(std::slice::from_ref(&target.col), &[]));
-    }
-    target.col.nullable = true;
-    target.col.default_expr = Some(Expr::Literal(Value::Null));
-    assert!(compiled_target_patch_safe(&target));
 }
 
 #[test]
@@ -1298,9 +904,8 @@ fn compiled_update_repeated_target_keeps_final_null_assignment() {
 fn update_scratch_releases_oversized_value_buffers_on_return_error_and_panic() {
     for outcome in 0..3 {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            with_update_scratch(|bufs| -> Result<()> {
-                bufs.value_buf
-                    .resize(citadel_core::MAX_INLINE_VALUE_SIZE * 3, 0x5a);
+            with_scratch(|scratch| -> Result<()> {
+                scratch.row.resize(MAX_INLINE_VALUE_SIZE * 3, 0x5a);
                 match outcome {
                     0 => Ok(()),
                     1 => Err(SqlError::InvalidValue("rejected large replacement".into())),
@@ -1315,28 +920,26 @@ fn update_scratch_releases_oversized_value_buffers_on_return_error_and_panic() {
             2 => assert!(result.is_err()),
             _ => unreachable!(),
         }
-        UPDATE_SCRATCH.with(|slot| {
-            assert_eq!(slot.borrow().value_buf.capacity(), 0);
-        });
+        SCRATCH.with(|scratch| assert_eq!(scratch.borrow().row.capacity(), 0));
     }
 }
 
 #[test]
 fn update_scratch_releases_rewrite_buffers_after_success_error_and_panic() {
     let original = encode_row(&[Value::Text("small".into())]);
-    let large = Value::Text("x".repeat(citadel_core::MAX_INLINE_VALUE_SIZE * 3).into());
+    let large = Value::Text("x".repeat(MAX_INLINE_VALUE_SIZE * 3).into());
     for outcome in 0..3 {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            with_update_scratch(|bufs| -> Result<()> {
-                *bufs = UpdateBufs::new();
-                bufs.value_buf.extend_from_slice(&original);
-                let mut row = UpdateValue::growable(&mut bufs.value_buf, &mut bufs.row_layout);
-                row.patch(0, &large, &mut bufs.patch_buf)?;
-                row.patch(0, &Value::Text("small".into()), &mut bufs.patch_buf)?;
-                assert_eq!(bufs.value_buf, original);
+            with_scratch(|scratch| -> Result<()> {
+                *scratch = UpdateScratch::default();
+                scratch.row.extend_from_slice(&original);
+                let mut row = RowEditor::new(&mut scratch.row, &mut scratch.editor);
+                row.patch(0, &large)?;
+                row.patch(0, &Value::Text("small".into()))?;
+                assert_eq!(scratch.row, original);
                 // Rewriting the large row back to a small one swaps the large
-                // allocation into patch scratch, where the guard must release it.
-                assert!(bufs.patch_buf.capacity() > citadel_core::MAX_INLINE_VALUE_SIZE);
+                // allocation into the scratch, where the guard must release it.
+                assert!(scratch.editor.rebuilt.capacity() > MAX_INLINE_VALUE_SIZE);
                 match outcome {
                     0 => Ok(()),
                     1 => Err(SqlError::InvalidValue("rejected after rewrite".into())),
@@ -1351,122 +954,15 @@ fn update_scratch_releases_rewrite_buffers_after_success_error_and_panic() {
             2 => assert!(result.is_err()),
             _ => unreachable!(),
         }
-        UPDATE_SCRATCH.with(|slot| assert_eq!(slot.borrow().patch_buf.capacity(), 0));
+        SCRATCH.with(|scratch| assert_eq!(scratch.borrow().editor.rebuilt.capacity(), 0));
     }
 
-    let retained = with_update_scratch(|bufs| {
-        bufs.patch_buf.reserve(64);
-        (bufs.patch_buf.as_ptr(), bufs.patch_buf.capacity())
+    let place = |rebuilt: &Vec<u8>| (rebuilt.as_ptr(), rebuilt.capacity());
+    let retained = with_scratch(|scratch| {
+        scratch.editor.rebuilt.reserve(64);
+        place(&scratch.editor.rebuilt)
     });
-    UPDATE_SCRATCH.with(|slot| {
-        let bufs = slot.borrow();
-        assert_eq!(
-            (bufs.patch_buf.as_ptr(), bufs.patch_buf.capacity()),
-            retained
-        );
-    });
-}
-
-#[test]
-fn truncate_returning_admits_each_materialized_value_once_before_mutation() {
-    use citadel::{Argon2Profile, DatabaseBuilder};
-    let dir = tempfile::tempdir().unwrap();
-    let db = DatabaseBuilder::new(dir.path().join("returning-budget.db"))
-        .passphrase(b"returning-budget")
-        .argon2_profile(Argon2Profile::Iot)
-        .create()
-        .unwrap();
-    let conn = crate::Connection::open(&db).unwrap();
-    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT)")
-        .unwrap();
-    let insert = conn.prepare("INSERT INTO t VALUES($1,$2)").unwrap();
-    for id in 0..3 {
-        insert
-            .execute(&[i(id), Value::Text("x".repeat(12_000).into())])
-            .unwrap();
-    }
-    let schema = SchemaManager::load(&db).unwrap();
-    let stmt = DeleteStmt {
-        table: "t".into(),
-        where_clause: None,
-        returning: Some(vec![SelectColumn::AllColumns]),
-    };
-    let mut max = 0;
-    let mut total = 0;
-    db.begin_read()
-        .table_for_each(b"t", |_, value| {
-            max = max.max(value.len());
-            total += value.len();
-            Ok(())
-        })
-        .unwrap();
-    for allowance in [total - 1, total] {
-        let mut writer = db.begin_write().unwrap();
-        let budget = citadel_txn::ReadBudget::new(max, allowance);
-        writer.set_read_budget(Some(budget.clone()));
-        let marker = writer.mutation_marker();
-        let result = exec_delete_in_txn(&mut writer, &schema, &stmt);
-        if allowance < total {
-            assert!(matches!(
-                result,
-                Err(SqlError::Storage(
-                    citadel_core::Error::ReadBudgetExceeded { .. }
-                ))
-            ));
-            assert!(!writer.mutated_since(marker));
-            assert!(!writer.is_poisoned());
-        } else {
-            let ExecutionResult::Query(result) = result.unwrap() else {
-                panic!("missing RETURNING result")
-            };
-            assert_eq!(result.rows.len(), 3);
-            assert_eq!(budget.remaining(), 0);
-            assert_eq!(writer.table_entry_count(b"t").unwrap(), 0);
-        }
-        // Dropping restores each attempt, including the successful truncate.
-    }
-    assert_eq!(
-        conn.query("SELECT COUNT(*) FROM t").unwrap().rows,
-        [vec![i(3)]]
-    );
-    assert!(db.manager().integrity_check().unwrap().is_ok());
-}
-
-#[test]
-fn truncate_returning_checks_the_requested_fk_name_before_alias_resolution() {
-    use citadel::{Argon2Profile, DatabaseBuilder};
-    let dir = tempfile::tempdir().unwrap();
-    let db = DatabaseBuilder::new(dir.path().join("returning-alias.db"))
-        .passphrase(b"returning-alias")
-        .argon2_profile(Argon2Profile::Iot)
-        .create()
-        .unwrap();
-    let conn = crate::Connection::open(&db).unwrap();
-    conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
-        .unwrap();
-    conn.execute("CREATE TABLE child(id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id))")
-        .unwrap();
-    conn.execute("CREATE TABLE temp_parent(id INTEGER PRIMARY KEY)")
-        .unwrap();
-    let mut schema = SchemaManager::load(&db).unwrap();
-    schema.register_temp_alias("parent", "temp_parent".into());
-    let table = schema.get("parent").unwrap();
-    assert_eq!(table.name, "temp_parent");
-    assert!(schema.child_fks_for(&table.name).is_empty());
-    assert!(!schema.child_fks_for("parent").is_empty());
-    let stmt = DeleteStmt {
-        table: "parent".into(),
-        where_clause: None,
-        returning: Some(vec![SelectColumn::AllColumns]),
-    };
-    let mut writer = db.begin_write().unwrap();
-    let marker = writer.mutation_marker();
-    assert!(
-        try_truncate_delete(&mut writer, &schema, table, "parent", &stmt)
-            .unwrap()
-            .is_none()
-    );
-    assert!(!writer.mutated_since(marker));
+    SCRATCH.with(|scratch| assert_eq!(place(&scratch.borrow().editor.rebuilt), retained));
 }
 
 #[test]
@@ -1514,14 +1010,34 @@ fn update_context_proof_checks_nested_and_hidden_expressions() {
     else {
         panic!("expected UPDATE");
     };
-    assert!(update_schema_and_expressions_context_free(&table, &stmt));
+    let context_free = |table: &TableSchema| {
+        let plan = UpdatePlan::compile(&SchemaManager::empty(), table, &stmt).unwrap();
+        plan.unwrap().session_context_free
+    };
+    assert!(context_free(&table));
     table.columns[1].default_expr = Some(crate::parser::parse_sql_expr("DATE($1)").unwrap());
-    assert!(!update_schema_and_expressions_context_free(&table, &stmt));
+    assert!(!context_free(&table));
     table.columns[1].default_expr = None;
     // Legacy catalog expressions also fail the temporal proof, even though
     // current persistent-expression DDL rejects this generated definition.
     table.columns[1].generated_expr = Some(crate::parser::parse_sql_expr("CURRENT_DATE").unwrap());
-    assert!(!update_schema_and_expressions_context_free(&table, &stmt));
+    assert!(!context_free(&table));
+    table.columns[1].generated_expr = None;
+    let of_session = crate::parser::parse_sql_expr("a > 0 OR CURRENT_DATE IS NULL").unwrap();
+    table.check_constraints = vec![TableCheckDef {
+        name: None,
+        expr: of_session.clone(),
+        sql: String::new(),
+    }];
+    assert!(!context_free(&table));
+    table.check_constraints.clear();
+    let sql = Some(String::new());
+    let kind = IndexKind::BTree;
+    let partial = |expr| {
+        IndexDef::from_column_lists("p".into(), vec![0], vec![], false, sql, Some(expr), kind)
+    };
+    table.indices = vec![partial(of_session)];
+    assert!(!context_free(&table));
 }
 
 #[test]
