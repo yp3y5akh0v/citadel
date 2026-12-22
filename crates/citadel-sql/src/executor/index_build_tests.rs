@@ -1,5 +1,5 @@
 use super::*;
-use crate::encoding::encode_row;
+use crate::encoding::{encode_composite_key, encode_row};
 use crate::parser::{parse_sql_expr, GeneratedKind};
 use crate::types::{Collation, ColumnDef};
 
@@ -70,12 +70,9 @@ fn predicate_and_key_share_one_missing_default_evaluation() {
     let row = vec![Value::Integer(1), expected];
     assert_eq!(
         entries[0].key,
-        encode_index_key_with_schema_and_cancel(&index, &row, &row[..1], &table, None).unwrap()
+        encode_index_key_with_schema_and_cancel(&index, &row, &key, &table, None).unwrap()
     );
-    assert_eq!(
-        entries[0].value,
-        encode_index_value(&index, &row, &row[..1])
-    );
+    assert_eq!(entries[0].value, index_entry_value(&index, &row, &key));
     assert!(!token.is_cancelled());
 }
 

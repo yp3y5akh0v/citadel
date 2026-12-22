@@ -29,14 +29,15 @@ fn unique_probe_evaluates_expression_key_once_and_keeps_partial_predicate() {
     // second evaluation would hit the sixth step and cancel the request.
     let _hook = crate::fts::cancel_tokenize_after(token.clone(), 6);
     let row = [i(2), Value::Text("word".into()), i(1)];
+    let row_key = encode_composite_key(&row[..1]);
     assert_eq!(
-        find_unique_index_pk(&mut wtx, &table, 0, &row, &row[..1]).unwrap(),
+        find_unique_index_pk(&mut wtx, &table, 0, &row, &row_key).unwrap(),
         Some(encode_composite_key(&[i(1)]))
     );
     assert!(!token.is_cancelled());
     let excluded = [i(2), Value::Text("word".into()), i(0)];
     assert!(
-        find_unique_index_pk(&mut wtx, &table, 0, &excluded, &excluded[..1])
+        find_unique_index_pk(&mut wtx, &table, 0, &excluded, &row_key)
             .unwrap()
             .is_none()
     );
@@ -65,8 +66,9 @@ fn unique_probe_propagates_expression_cancellation() {
     wtx.set_cancel(Some(token.clone()));
     let _hook = crate::fts::cancel_tokenize_after(token, 1);
     let row = [i(2), Value::Text("word".into())];
+    let row_key = encode_composite_key(&row[..1]);
     assert!(matches!(
-        find_unique_index_pk(&mut wtx, &table, 0, &row, &row[..1]),
+        find_unique_index_pk(&mut wtx, &table, 0, &row, &row_key),
         Err(SqlError::Storage(citadel_core::Error::Interrupted))
     ));
 }
