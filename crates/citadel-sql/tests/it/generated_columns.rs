@@ -1438,6 +1438,42 @@ fn virtual_select_index_and_prefix_scans_skip_unused_columns() {
     });
 }
 
+/// A VIRTUAL column is in no stored row, and still no row may leave it NULL.
+#[test]
+fn an_update_checks_a_virtual_column_that_must_not_be_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, \
+         g INTEGER NOT NULL GENERATED ALWAYS AS (a * 2) VIRTUAL)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO t (id, a, b) VALUES (1, 1, 1), (2, 2, 2)")
+        .unwrap();
+    let all = "SELECT * FROM t ORDER BY id";
+    let before = query(&conn, all).rows;
+    for change in [
+        "UPDATE t SET a = NULL WHERE id = 1",
+        "UPDATE t SET a = NULL WHERE id BETWEEN 1 AND 2",
+        "UPDATE t SET a = NULL WHERE b = 2",
+        "UPDATE t SET b = 3, a = NULL",
+        "UPDATE t SET a = a + NULL WHERE id = 2",
+        "INSERT INTO t (id, a) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET a = NULL",
+    ] {
+        for prepared in [false, true] {
+            let error = execute_generated(&conn, change, &[], prepared).unwrap_err();
+            assert!(
+                matches!(error, SqlError::NotNullViolation(ref name) if name == "g"),
+                "prepared={prepared}: {change}: {error:?}"
+            );
+            assert_eq!(query(&conn, all).rows, before, "{change}");
+        }
+    }
+    let harmless = "UPDATE t SET b = NULL WHERE id = 1";
+    assert_eq!(execute_generated(&conn, harmless, &[], true).unwrap(), 1);
+}
+
 #[test]
 fn virtual_select_defaults_apply_only_to_requested_missing_values() {
     let dir = tempfile::tempdir().unwrap();
