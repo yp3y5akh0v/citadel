@@ -1,7 +1,7 @@
 //! The columns a statement can change, and what depends on them beside the rows.
 
 use crate::eval::referenced_columns;
-use crate::parser::Expr;
+use crate::parser::{Expr, GeneratedKind};
 use crate::types::{IndexDef, IndexKey, TableSchema};
 
 /// The columns an UPDATE assigns, and those generated from them.
@@ -53,11 +53,16 @@ impl<'a> ChangedColumns<'a> {
         index.keys.iter().any(read) || predicate.is_some_and(|expr| self.are_read_by(expr))
     }
 
-    /// Whether the key of a row, an index, a CHECK or a reference depends on them. A reference
-    /// always has an index on its own columns, and one or the primary key on those it names. A
-    /// vector index is stored for the table as a whole and does not outlive any change of it.
+    /// Whether the key of a row, an index, a CHECK or a reference depends on them, or a column
+    /// that is computed when it is read and must not be NULL. A reference always has an index on
+    /// its own columns, and one or the primary key on those it names. A vector index is stored
+    /// for the table as a whole and does not outlive any change of it.
     pub(super) fn reach_beyond_the_row(&self) -> bool {
         let table = self.table;
+        let mut computed = table.columns.iter().filter(|column| {
+            let computed = column.generated_kind == Some(GeneratedKind::Virtual);
+            computed && !column.nullable
+        });
         let of_table = table.check_constraints.iter().map(|check| &check.expr);
         let of_columns = table.columns.iter().filter_map(|c| c.check_expr.as_ref());
         let mut checks = of_columns.chain(of_table);
@@ -65,6 +70,7 @@ impl<'a> ChangedColumns<'a> {
             || self.include_any(table.pk_indices().iter().copied())
             || table.indices.iter().any(|index| self.reach_index(index))
             || checks.any(|expr| self.are_read_by(expr))
+            || computed.any(|column| self.changed[column.position as usize])
     }
 }
 
