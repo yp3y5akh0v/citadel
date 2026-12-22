@@ -1,0 +1,163 @@
+//! Queries whose answer is followed. An answer is kept with the snapshot it was read from. The
+//! next look compares that snapshot with the latest one, in the tables that the query reads, and
+//! runs the query again only if a row that differs between them can matter.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use citadel::Database;
+use citadel_txn::read_txn::ReadTxn;
+
+use crate::error::{Result, SqlError};
+use crate::eval::with_scoped_params;
+use crate::executor::execute_with_admitted_read;
+use crate::executor::watch::WatchedTable;
+use crate::parser::Statement;
+use crate::schema::SchemaManager;
+use crate::types::{ExecutionResult, QueryResult, Value};
+
+/// A SELECT whose answer is followed, made by [`Connection::watch`](crate::Connection::watch).
+///
+/// It sees what any connection has committed, and nothing that an open transaction still holds.
+/// The snapshot of the last look stays pinned: pages freed by later commits are not used again
+/// before the next look.
+pub struct LiveQuery<'a> {
+    db: &'a Database,
+    schema: SchemaManager,
+    statement: Arc<Statement>,
+    params: Vec<Value>,
+    tables: Vec<WatchedTable>,
+    /// The generation of the schema that `tables` were found in.
+    tables_of: u64,
+    seen: ReadTxn<'a>,
+    answer: QueryResult,
+}
+
+impl<'a> LiveQuery<'a> {
+    /// `session` lends the names of its temporary tables.
+    pub(crate) fn open(
+        db: &'a Database,
+        session: &SchemaManager,
+        statement: Arc<Statement>,
+        params: &[Value],
+    ) -> Result<Self> {
+        let mut seen = latest(db);
+        let mut schema = SchemaManager::load_with_read(db, &mut seen)?;
+        schema.adopt_temp_aliases(session);
+        let answer = answer(&mut seen, &schema, &statement, params)?;
+        Ok(Self {
+            db,
+            tables: tables(&schema, &statement)?,
+            tables_of: schema.generation(),
+            schema,
+            statement,
+            params: params.to_vec(),
+            seen,
+            answer,
+        })
+    }
+
+    /// The answer as of the last look.
+    pub fn answer(&self) -> &QueryResult {
+        &self.answer
+    }
+
+    /// Looks at what was committed since the last look. Returns the answer if it has changed.
+    pub fn poll(&mut self) -> Result<Option<&QueryResult>> {
+        Ok(self.look()?.then_some(&self.answer))
+    }
+
+    /// Waits until the answer changes and returns it, or None after `timeout`.
+    pub fn wait(&mut self, timeout: Duration) -> Result<Option<&QueryResult>> {
+        let deadline = Instant::now().checked_add(timeout);
+        while !self.look()? {
+            let left = deadline.map_or(Duration::MAX, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            if left.is_zero() {
+                return Ok(None);
+            }
+            let seen = self.seen.commit_generation();
+            self.db.manager().wait_for_commit(seen, left);
+        }
+        Ok(Some(&self.answer))
+    }
+
+    /// Returns whether the answer has changed.
+    fn look(&mut self) -> Result<bool> {
+        let mut now = latest(self.db);
+        if now.commit_generation() == self.seen.commit_generation() {
+            return Ok(false);
+        }
+        self.schema.admit_read(self.db, &mut now)?;
+        let redefined = self.schema.generation() != self.tables_of;
+        if !redefined && !self.can_differ(&mut now)? {
+            self.seen = now;
+            return Ok(false);
+        }
+        let answer = answer(&mut now, &self.schema, &self.statement, &self.params)?;
+        if redefined {
+            self.tables = tables(&self.schema, &self.statement)?;
+            self.tables_of = self.schema.generation();
+        }
+        let changed = !same(&answer, &self.answer);
+        self.seen = now;
+        self.answer = answer;
+        Ok(changed)
+    }
+
+    /// Whether a row that matters differs between the last snapshot and this one.
+    fn can_differ(&mut self, now: &mut ReadTxn<'_>) -> Result<bool> {
+        let mut concerned = false;
+        for table in &self.tables {
+            now.table_changes_since(&mut self.seen, table.name.as_bytes(), |row| {
+                // If the condition fails on a row, running the query tells how.
+                let concerns = with_scoped_params(&self.params, || table.concerns(&row));
+                concerned = concerns.unwrap_or(true);
+                Ok(!concerned)
+            })
+            .map_err(SqlError::Storage)?;
+            if concerned {
+                break;
+            }
+        }
+        Ok(concerned)
+    }
+}
+
+fn latest(db: &Database) -> ReadTxn<'_> {
+    let mut snapshot = db.begin_read();
+    snapshot.set_cancel(db.cancel_token());
+    snapshot
+}
+
+fn tables(schema: &SchemaManager, statement: &Statement) -> Result<Vec<WatchedTable>> {
+    match statement {
+        Statement::Select(query) => WatchedTable::of(schema, query),
+        _ => Err(SqlError::Unsupported(
+            "watching a statement other than SELECT".into(),
+        )),
+    }
+}
+
+fn answer(
+    snapshot: &mut ReadTxn<'_>,
+    schema: &SchemaManager,
+    statement: &Statement,
+    params: &[Value],
+) -> Result<QueryResult> {
+    let run = || execute_with_admitted_read(snapshot, schema, statement, params);
+    match with_scoped_params(params, run)? {
+        ExecutionResult::Query(answer) => Ok(answer),
+        other => unreachable!("a read gave {other:?} for an answer"),
+    }
+}
+
+fn same(a: &QueryResult, b: &QueryResult) -> bool {
+    let same_row = |(a, b): (&Vec<Value>, &Vec<Value>)| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.bit_eq(b))
+    };
+    a.columns == b.columns
+        && a.rows.len() == b.rows.len()
+        && a.rows.iter().zip(&b.rows).all(same_row)
+}

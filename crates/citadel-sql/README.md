@@ -16,11 +16,39 @@ cargo add citadeldb citadeldb-sql
 | Limit storage reads | `query_params_bounded` with a shared `ReadBudget` |
 | Reuse a statement | `prepare` with `$1`, `$2` and subsequent parameters |
 | Run a script | `execute_script` returns `completed` results and an optional `error` |
+| Follow an answer | `watch` returns a `LiveQuery` with `answer`, `poll` and `wait` |
 
 A read budget can span multiple queries. Storage checks the row size before
 allocating an overflow buffer. A prepared read uses the active transaction
 or opens a read snapshot for that execution. The connection recompiles the
 statement if its schema generation has changed.
+
+## Live queries
+
+`watch` follows the answer of a `SELECT` through the commits of every connection.
+
+```rust
+let mut open = conn.watch("SELECT id, total FROM orders WHERE state = $1", &[state])?;
+render(open.answer());
+loop {
+    if let Some(answer) = open.wait(Duration::from_secs(30))? {
+        render(answer);
+    }
+}
+```
+
+- `poll` returns the answer if a commit has changed it. `wait` blocks until one
+  does or the time is up.
+- A look compares two snapshots of each table that the query reads. Its cost
+  follows the rows that changed, not the size of the table. Writers keep no log
+  and run no trigger for it.
+- A query on one table runs again only if a changed row meets its `WHERE`
+  condition before or after the change, and differs in a column that the query
+  reads. In a query on several tables any changed row counts.
+- Stored rows and parameters have to decide the answer alone. A query that reads
+  the clock, random numbers, session settings or a system table is refused.
+- The snapshot of the last look stays pinned. Space that later commits free is
+  used again after the next look.
 
 ## Indexes and pagination
 

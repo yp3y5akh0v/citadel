@@ -178,13 +178,21 @@ fn value_fits(root: &Value, remaining: &mut usize) -> bool {
 /// only when the statement is a pure read whose result is a function of
 /// (statement, params, commit generation).
 pub(super) fn is_result_cacheable(schema: &SchemaManager, sq: &SelectQuery) -> bool {
-    cacheable_query(&mut WalkCtx::new(schema), sq)
+    tables_read(schema, sq).is_some()
+}
+
+/// The stored tables that a pure read reads, those behind its views included.
+/// None for any other statement.
+pub(super) fn tables_read(schema: &SchemaManager, sq: &SelectQuery) -> Option<FxHashSet<String>> {
+    let mut ctx = WalkCtx::new(schema);
+    cacheable_query(&mut ctx, sq).then_some(ctx.tables)
 }
 
 struct WalkCtx<'a> {
     schema: &'a SchemaManager,
     seen_views: FxHashSet<String>,
     cte_names: FxHashSet<String>,
+    tables: FxHashSet<String>,
 }
 
 impl<'a> WalkCtx<'a> {
@@ -193,6 +201,7 @@ impl<'a> WalkCtx<'a> {
             schema,
             seen_views: FxHashSet::default(),
             cte_names: FxHashSet::default(),
+            tables: FxHashSet::default(),
         }
     }
 }
@@ -375,6 +384,7 @@ fn cacheable_table_ref(ctx: &mut WalkCtx<'_>, name: &str) -> bool {
         return false;
     }
     if let Some(ts) = ctx.schema.get(&lower) {
+        ctx.tables.insert(ts.name.clone());
         return cacheable_table_materialization(ctx, ts);
     }
     if let Some(view) = ctx.schema.get_view(&lower) {
@@ -393,9 +403,10 @@ fn cacheable_table_ref(ctx: &mut WalkCtx<'_>, name: &str) -> bool {
         ctx.cte_names = outer_ctes;
         return cacheable;
     }
-    if ctx.schema.get_matview(&lower).is_some() {
+    if let Some(matview) = ctx.schema.get_matview(&lower) {
         // Matview reads hit its materialized backing table; refreshes commit
         // and bump the generation.
+        ctx.tables.insert(matview.backing_table.clone());
         return true;
     }
     // Unknown source: let execution fail/behave without the cache.

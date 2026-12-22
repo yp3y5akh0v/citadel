@@ -97,6 +97,7 @@ mod lateral;
 mod lateral_torture;
 mod lazy_default_coercion;
 mod literal_normalization;
+mod live_queries;
 mod matview_indexes;
 mod matviews;
 mod mutation_identity;

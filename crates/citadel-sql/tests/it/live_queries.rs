@@ -1,0 +1,332 @@
+//! A followed query tells of every change of its answer and of nothing else, and does not run
+//! for a change that cannot matter to it.
+
+use std::time::Duration;
+
+use citadel::{Argon2Profile, Database, DatabaseBuilder};
+use citadel_sql::{Connection, LiveQuery, SqlError, Value};
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::{Rng, SeedableRng};
+
+fn database(setup: &[&str]) -> Database {
+    let db = DatabaseBuilder::new("")
+        .passphrase(b"live-queries")
+        .argon2_profile(Argon2Profile::Iot)
+        .create_in_memory()
+        .unwrap();
+    let conn = Connection::open(&db).unwrap();
+    for sql in setup {
+        run(&conn, sql);
+    }
+    drop(conn);
+    db
+}
+
+fn run(conn: &Connection<'_>, sql: &str) {
+    conn.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// The rows of an answer, their values parted by commas and the rows by spaces.
+fn show(rows: &[Vec<Value>]) -> String {
+    let row = |row: &Vec<Value>| {
+        let values: Vec<String> = row.iter().map(ToString::to_string).collect();
+        values.join(",")
+    };
+    rows.iter().map(row).collect::<Vec<_>>().join(" ")
+}
+
+fn changed(query: &mut LiveQuery<'_>) -> Option<String> {
+    query.poll().unwrap().map(|answer| show(&answer.rows))
+}
+
+const ACCOUNTS: [&str; 3] = [
+    "CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner INTEGER, balance INTEGER, note TEXT)",
+    "CREATE INDEX by_owner ON accounts (owner)",
+    "INSERT INTO accounts VALUES (1, 7, 10, 'a'), (2, 8, 20, 'b'), (3, 7, 30, 'c')",
+];
+
+#[test]
+fn only_a_row_that_matters_changes_an_answer() {
+    let db = database(&ACCOUNTS);
+    let conn = Connection::open(&db).unwrap();
+    let sql = "SELECT id, balance FROM accounts WHERE owner = $1 ORDER BY id";
+    let mut query = conn.watch(sql, &[Value::Integer(7)]).unwrap();
+    assert_eq!(show(&query.answer().rows), "1,10 3,30");
+    assert_eq!(changed(&mut query), None);
+    for (sql, expected) in [
+        ("INSERT INTO accounts VALUES (4, 8, 40, 'd')", None),
+        ("UPDATE accounts SET balance = 21 WHERE id = 2", None),
+        ("UPDATE accounts SET note = 'z'", None),
+        (
+            "UPDATE accounts SET balance = 11 WHERE id = 1",
+            Some("1,11 3,30"),
+        ),
+        (
+            "UPDATE accounts SET owner = 7 WHERE id = 2",
+            Some("1,11 2,21 3,30"),
+        ),
+        (
+            "UPDATE accounts SET owner = 9 WHERE id = 1",
+            Some("2,21 3,30"),
+        ),
+        ("DELETE FROM accounts WHERE owner <> 7", None),
+        ("UPDATE accounts SET balance = balance", None),
+        ("DELETE FROM accounts WHERE id = 3", Some("2,21")),
+        ("CREATE TABLE other (id INTEGER PRIMARY KEY)", None),
+        (
+            "INSERT INTO accounts VALUES (3, 7, 5, NULL)",
+            Some("2,21 3,5"),
+        ),
+    ] {
+        run(&conn, sql);
+        assert_eq!(changed(&mut query).as_deref(), expected, "{sql}");
+        assert_eq!(changed(&mut query), None, "{sql}, again");
+    }
+}
+
+#[test]
+fn a_change_that_cannot_matter_is_told_from_the_few_rows_it_touches() {
+    let db = database(&ACCOUNTS[..1]);
+    let conn = Connection::open(&db).unwrap();
+    run(&conn, "BEGIN");
+    let insert = conn
+        .prepare("INSERT INTO accounts VALUES ($1, $1 % 10, 0, 'n')")
+        .unwrap();
+    for id in 0..20_000 {
+        insert.execute(&[Value::Integer(id)]).unwrap();
+    }
+    run(&conn, "COMMIT");
+    // Without an index on balance the query reads the whole table.
+    let sql = "SELECT COUNT(*), SUM(id) FROM accounts WHERE balance > $1";
+    let mut query = conn.watch(sql, &[Value::Integer(100)]).unwrap();
+    for (sql, expected) in [
+        ("UPDATE accounts SET balance = 50 WHERE id = 777", None),
+        (
+            "UPDATE accounts SET balance = 500 WHERE id = 777",
+            Some("1,777"),
+        ),
+        ("UPDATE accounts SET note = 'z' WHERE id = 777", None),
+    ] {
+        run(&conn, sql);
+        let before = db.manager().rows_scanned();
+        assert_eq!(changed(&mut query).as_deref(), expected, "{sql}");
+        let read = db.manager().rows_scanned() - before;
+        let whole_table = read >= 20_000;
+        assert_eq!(whole_table, expected.is_some(), "{sql}: {read} rows read");
+        assert!(whole_table || (1..1_000).contains(&read), "{sql}: {read}");
+    }
+}
+
+#[test]
+fn an_answer_follows_commits_and_not_open_transactions() {
+    let db = database(&ACCOUNTS);
+    let (reader, writer) = (
+        Connection::open(&db).unwrap(),
+        Connection::open(&db).unwrap(),
+    );
+    let mut query = reader
+        .watch("SELECT SUM(balance) FROM accounts", &[])
+        .unwrap();
+    run(&writer, "BEGIN");
+    run(&writer, "UPDATE accounts SET balance = 0");
+    assert_eq!(changed(&mut query), None);
+    run(&writer, "ROLLBACK");
+    assert_eq!(changed(&mut query), None);
+    run(&writer, "BEGIN");
+    run(&writer, "UPDATE accounts SET balance = 1");
+    run(&writer, "COMMIT");
+    assert_eq!(changed(&mut query).as_deref(), Some("3"));
+}
+
+#[test]
+fn waiting_ends_with_the_change_or_with_the_time() {
+    let db = database(&ACCOUNTS);
+    let conn = Connection::open(&db).unwrap();
+    let mut query = conn
+        .watch("SELECT balance FROM accounts WHERE id = 1", &[])
+        .unwrap();
+    assert!(query.wait(Duration::from_millis(5)).unwrap().is_none());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let writer = Connection::open(&db).unwrap();
+            for sql in [
+                "UPDATE accounts SET balance = 99 WHERE id = 2",
+                "INSERT INTO accounts VALUES (9, 9, 9, 'i')",
+                "UPDATE accounts SET balance = 11 WHERE id = 1",
+            ] {
+                std::thread::sleep(Duration::from_millis(10));
+                run(&writer, sql);
+            }
+        });
+        let answer = query.wait(Duration::from_secs(60)).unwrap().unwrap();
+        assert_eq!(show(&answer.rows), "11");
+    });
+}
+
+#[test]
+fn a_query_follows_its_tables_through_new_definitions() {
+    let db = database(&ACCOUNTS);
+    let conn = Connection::open(&db).unwrap();
+    let sql = "SELECT * FROM accounts WHERE id = 1";
+    let mut query = conn.watch(sql, &[]).unwrap();
+    run(&conn, "ALTER TABLE accounts ADD level INTEGER DEFAULT 5");
+    assert_eq!(changed(&mut query).as_deref(), Some("1,7,10,a,5"));
+    assert_eq!(query.answer().columns.len(), 5);
+    run(&conn, "DROP INDEX by_owner");
+    assert_eq!(changed(&mut query), None);
+    run(&conn, "UPDATE accounts SET level = 6 WHERE id = 1");
+    assert_eq!(changed(&mut query).as_deref(), Some("1,7,10,a,6"));
+    run(&conn, "DROP TABLE accounts");
+    for _ in 0..2 {
+        assert!(matches!(query.poll(), Err(SqlError::TableNotFound(_))));
+    }
+    run(&conn, "CREATE TABLE accounts (id INTEGER PRIMARY KEY)");
+    run(&conn, "INSERT INTO accounts VALUES (1)");
+    assert_eq!(changed(&mut query).as_deref(), Some("1"));
+}
+
+#[test]
+fn only_an_answer_that_rows_decide_can_be_followed() {
+    let db = database(&ACCOUNTS);
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "SELECT CURRENT_TIMESTAMP",
+        "SELECT id FROM accounts WHERE balance > random()",
+        "DELETE FROM accounts",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+    ] {
+        let refused = conn.watch(sql, &[]).err();
+        assert!(
+            matches!(refused, Some(SqlError::Unsupported(_))),
+            "{sql}: {refused:?}"
+        );
+    }
+    let missing = conn.watch("SELECT id FROM accounts WHERE id = $1", &[]);
+    assert!(matches!(
+        missing.err(),
+        Some(SqlError::ParameterCountMismatch {
+            expected: 1,
+            got: 0
+        })
+    ));
+    let unknown = conn.watch("SELECT id FROM nothing", &[]);
+    assert!(matches!(unknown.err(), Some(SqlError::TableNotFound(_))));
+    assert_eq!(conn.query("SELECT id FROM accounts").unwrap().rows.len(), 3);
+}
+
+#[test]
+fn a_query_follows_a_temporary_table_of_its_session() {
+    let db = database(&[]);
+    let conn = Connection::open(&db).unwrap();
+    run(&conn, "CREATE TEMP TABLE t (id INTEGER PRIMARY KEY)");
+    let mut query = conn.watch("SELECT COUNT(*) FROM t", &[]).unwrap();
+    run(&conn, "INSERT INTO t VALUES (1), (2)");
+    assert_eq!(changed(&mut query).as_deref(), Some("2"));
+}
+
+fn shop() -> Database {
+    let db = database(&[
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, city INTEGER, age INTEGER)",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, person INTEGER, amount INTEGER, state TEXT)",
+        "CREATE INDEX people_city ON people (city)",
+        "CREATE INDEX orders_person ON orders (person, amount)",
+        "CREATE VIEW open_orders AS SELECT id, person, amount FROM orders WHERE state = 'open'",
+        "CREATE MATERIALIZED VIEW totals AS SELECT person, SUM(amount) AS total FROM orders \
+         GROUP BY person",
+    ]);
+    let conn = Connection::open(&db).unwrap();
+    for id in 1..=60 {
+        let (city, age) = (id % 5, id * 7 % 90);
+        let person = format!("INSERT INTO people VALUES ({id}, 'p{id}', {city}, {age})");
+        run(&conn, &person);
+    }
+    for id in 1..=200 {
+        let (person, amount) = (id % 60 + 1, id * 13 % 100);
+        let state = ["open", "done", "done"][id % 3];
+        let order = format!("INSERT INTO orders VALUES ({id}, {person}, {amount}, '{state}')");
+        run(&conn, &order);
+    }
+    run(&conn, "REFRESH MATERIALIZED VIEW totals");
+    drop(conn);
+    db
+}
+
+const QUERIES: [&str; 16] = [
+    "SELECT * FROM people WHERE city = 2 ORDER BY id",
+    "SELECT name FROM people WHERE age BETWEEN 20 AND 40 ORDER BY age, id",
+    "SELECT COUNT(*) FROM people",
+    "SELECT COUNT(*), MAX(age) FROM people WHERE city IN (1, 3)",
+    "SELECT city, AVG(age) FROM people GROUP BY city HAVING COUNT(*) > 11 ORDER BY city",
+    "SELECT id, amount FROM orders WHERE state = 'open' ORDER BY amount DESC, id LIMIT 5",
+    "SELECT id FROM orders ORDER BY amount, id LIMIT 3 OFFSET 2",
+    "SELECT DISTINCT state FROM orders ORDER BY state",
+    "SELECT p.name, o.amount FROM people p JOIN orders o ON o.person = p.id \
+     WHERE p.city = 1 AND o.amount > 80 ORDER BY o.id",
+    "SELECT p.id, COUNT(o.id) FROM people p LEFT JOIN orders o ON o.person = p.id \
+     AND o.state = 'open' WHERE p.age > 80 GROUP BY p.id ORDER BY p.id",
+    "SELECT id FROM people WHERE EXISTS (SELECT 1 FROM orders WHERE person = people.id \
+     AND amount > 95) ORDER BY id",
+    "SELECT SUM(amount) FROM open_orders WHERE person < 30",
+    "WITH big AS (SELECT person FROM orders WHERE amount > 90) \
+     SELECT COUNT(*) FROM people WHERE id IN (SELECT person FROM big)",
+    "SELECT id, SUM(amount) OVER (ORDER BY id) FROM orders WHERE person = 4 ORDER BY id",
+    "SELECT id FROM people WHERE city = 0 UNION SELECT id FROM orders WHERE amount = 7 ORDER BY 1",
+    "SELECT total FROM totals WHERE person = 9",
+];
+
+fn change(rng: &mut StdRng) -> String {
+    let (id, other) = (rng.gen_range(1..70), rng.gen_range(1..230));
+    let (small, large) = (rng.gen_range(0..6), rng.gen_range(0..100));
+    let state = ["'open'", "'done'", "NULL"].choose(rng).unwrap();
+    match rng.gen_range(0..12) {
+        0 => format!("UPDATE people SET age = {large} WHERE id = {id}"),
+        1 => format!("UPDATE people SET city = {small} WHERE id = {id}"),
+        2 => format!("UPDATE people SET name = name || '!' WHERE id = {id}"),
+        3 => format!("DELETE FROM people WHERE id = {id}"),
+        4 => format!(
+            "INSERT INTO people VALUES ({id}, 'n{id}', {small}, {large}) \
+             ON CONFLICT (id) DO UPDATE SET age = excluded.age"
+        ),
+        5 => format!("UPDATE orders SET amount = {large} WHERE id = {other}"),
+        6 => format!("UPDATE orders SET state = {state} WHERE id = {other}"),
+        7 => format!("UPDATE orders SET person = {id} WHERE id = {other}"),
+        8 => format!("DELETE FROM orders WHERE id = {other}"),
+        9 => format!(
+            "INSERT INTO orders VALUES ({other}, {id}, {large}, {state}) ON CONFLICT DO NOTHING"
+        ),
+        10 => format!("UPDATE orders SET amount = amount + 1 WHERE person = {id}"),
+        _ => "REFRESH MATERIALIZED VIEW totals".into(),
+    }
+}
+
+#[test]
+fn followed_queries_agree_with_asking_again_after_every_commit() {
+    let mut changes = 0;
+    for seed in 0..4 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let db = shop();
+        let conn = Connection::open(&db).unwrap();
+        let ask = |sql: &str| show(&conn.query(sql).unwrap().rows);
+        let mut followed: Vec<_> = QUERIES
+            .iter()
+            .map(|sql| (*sql, conn.watch(sql, &[]).unwrap(), ask(sql)))
+            .collect();
+        for round in 0..60 {
+            run(&conn, "BEGIN");
+            let made: Vec<String> = (0..rng.gen_range(1..4)).map(|_| change(&mut rng)).collect();
+            made.iter().for_each(|sql| run(&conn, sql));
+            run(&conn, "COMMIT");
+            for (sql, query, known) in &mut followed {
+                let shape = format!("seed {seed}, round {round}: {made:?}\n{sql}");
+                let now = ask(sql);
+                let expected = (now != *known).then(|| now.clone());
+                assert_eq!(changed(query), expected, "{shape}");
+                assert_eq!(show(&query.answer().rows), now, "{shape}");
+                changes += usize::from(expected.is_some());
+                *known = now;
+            }
+        }
+    }
+    assert!((200..3_000).contains(&changes), "{changes} of 3,840");
+}
