@@ -1,15 +1,14 @@
 use citadel::CancelToken;
 use citadel_txn::write_txn::WriteTxn;
 
-use crate::encoding::encode_composite_key;
 use crate::error::{Result, SqlError};
 use crate::eval::{referenced_columns, ColumnMap};
 use crate::types::{DataType, IndexDef, IndexKey, IndexKind, InvertedKind, TableSchema, Value};
 
 use super::helpers::{
-    build_inverted_key, check_cancel, encode_index_key_with_schema_and_cancel, encode_index_value,
-    extract_inverted_entries_with_values_and_cancel, row_matches_partial_with_cancel,
-    PartialDecodeCtx,
+    build_inverted_key, check_cancel, encode_index_key_with_schema_and_cancel,
+    extract_inverted_entries_with_values_and_cancel, index_entry_value,
+    row_matches_partial_with_cancel, PartialDecodeCtx,
 };
 
 type ScanRow<'a> = dyn FnMut(&[u8], &[u8]) -> citadel_core::Result<bool> + 'a;
@@ -20,7 +19,7 @@ pub(super) struct IndexEntry {
 }
 
 pub(super) struct InvertedRow {
-    primary_key: Vec<u8>,
+    key: Vec<u8>,
     value: Value,
 }
 
@@ -38,7 +37,6 @@ pub(super) struct IndexBuildPlan<'a> {
     index: &'a IndexDef,
     predicate: Option<(PartialDecodeCtx, &'a ColumnMap)>,
     keys: PartialDecodeCtx,
-    pk_columns: &'a [usize],
     inverted: Option<(usize, InvertedKind)>,
     cancel: Option<&'a CancelToken>,
 }
@@ -51,8 +49,7 @@ impl<'a> IndexBuildPlan<'a> {
     ) -> Result<Self> {
         check_cancel(cancel)?;
         let inverted = validate_inverted_key(schema, index)?;
-        let pk_columns = schema.pk_indices();
-        let mut needed = pk_columns.to_vec();
+        let mut needed = Vec::new();
         for key in &index.keys {
             match key {
                 IndexKey::Column { idx, .. } => needed.push(*idx as usize),
@@ -80,7 +77,6 @@ impl<'a> IndexBuildPlan<'a> {
             index,
             predicate,
             keys,
-            pk_columns,
             inverted,
             cancel,
         })
@@ -97,7 +93,6 @@ impl<'a> IndexBuildPlan<'a> {
         scan: impl FnOnce(&mut ScanRow<'_>) -> citadel_core::Result<()>,
     ) -> Result<IndexEntries> {
         let mut row = Vec::new();
-        let mut pk = Vec::with_capacity(self.pk_columns.len());
         let mut entries = match self.inverted {
             Some((column, kind)) => IndexEntries::Inverted {
                 column,
@@ -108,7 +103,7 @@ impl<'a> IndexBuildPlan<'a> {
         };
         let mut error = None;
         scan(
-            &mut |key, value| match self.collect_row(key, value, &mut row, &mut pk, &mut entries) {
+            &mut |key, value| match self.collect_row(key, value, &mut row, &mut entries) {
                 Ok(()) => Ok(true),
                 Err(err) => {
                     error = Some(err);
@@ -129,7 +124,6 @@ impl<'a> IndexBuildPlan<'a> {
         key: &[u8],
         value: &[u8],
         row: &mut Vec<Value>,
-        pk: &mut Vec<Value>,
         entries: &mut IndexEntries,
     ) -> Result<()> {
         check_cancel(self.cancel)?;
@@ -141,13 +135,11 @@ impl<'a> IndexBuildPlan<'a> {
         }
         self.keys
             .decode_into_with_cancel(key, value, row, self.cancel)?;
-        pk.clear();
-        pk.extend(self.pk_columns.iter().map(|&column| row[column].clone()));
         match entries {
             IndexEntries::Inverted { column, rows, .. } => {
                 if !row[*column].is_null() {
                     rows.push(InvertedRow {
-                        primary_key: encode_composite_key(pk),
+                        key: key.to_vec(),
                         value: std::mem::take(&mut row[*column]),
                     });
                 }
@@ -156,11 +148,11 @@ impl<'a> IndexBuildPlan<'a> {
                 key: encode_index_key_with_schema_and_cancel(
                     self.index,
                     row,
-                    pk,
+                    key,
                     self.schema,
                     self.cancel,
                 )?,
-                value: encode_index_value(self.index, row, pk),
+                value: index_entry_value(self.index, row, key).to_vec(),
             }),
         }
         Ok(())
@@ -197,7 +189,7 @@ impl<'a> IndexBuildPlan<'a> {
                     overflows += u64::from(inverted.overflowed);
                     for (entry, value) in inverted.entries {
                         check_cancel(self.cancel)?;
-                        let key = build_inverted_key(&entry, &row.primary_key);
+                        let key = build_inverted_key(&entry, &row.key);
                         wtx.table_insert_index(table, &key, &value)
                             .map_err(SqlError::Storage)?;
                     }

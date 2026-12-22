@@ -1,7 +1,7 @@
 use crate::encoding::{
     decode_column_raw, decode_columns, decode_columns_into, decode_composite_key, decode_key_value,
-    decode_pk_integer, decode_pk_into, decode_row_into, decode_row_push, encode_composite_key,
-    key_holds_components, row_non_pk_count, ProjectedOffsetPlan,
+    decode_pk_integer, decode_pk_into, decode_row_into, decode_row_push, key_holds_components,
+    row_non_pk_count, ProjectedOffsetPlan,
 };
 pub(crate) use crate::parser::expr_display_name;
 #[cfg(test)]
@@ -2464,23 +2464,23 @@ pub(super) fn infer_expr_type(expr: &Expr, columns: &[ColumnDef]) -> DataType {
 pub(super) fn encode_index_key_with_schema_and_cancel(
     idx: &IndexDef,
     row: &[Value],
-    pk_values: &[Value],
+    row_key: &[u8],
     schema: &TableSchema,
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    encode_index_key_into_with_schema_and_cancel(idx, row, pk_values, schema, &mut buf, cancel)?;
+    encode_index_key_into_with_schema_and_cancel(idx, row, row_key, schema, &mut buf, cancel)?;
     Ok(buf)
 }
 
 /// Encode once and return whether a UNIQUE key contains NULL (and therefore
-/// carries a physical-PK suffix rather than identifying a uniqueness conflict).
+/// ends with the row's stored key rather than identifying a uniqueness conflict).
 /// Pure columns are borrowed directly; expression errors and cancellation are
 /// propagated from the required schema-bound evaluator.
 pub(super) fn encode_index_key_into_with_schema_and_cancel(
     idx: &IndexDef,
     row: &[Value],
-    pk_values: &[Value],
+    row_key: &[u8],
     schema: &TableSchema,
     buf: &mut Vec<u8>,
     cancel: Option<&citadel::CancelToken>,
@@ -2497,9 +2497,7 @@ pub(super) fn encode_index_key_into_with_schema_and_cancel(
             encode_index_key_component(value, idx.collation_at(i), buf);
         }
         if !idx.unique || any_null {
-            for value in pk_values {
-                crate::encoding::encode_key_value_into(value, buf);
-            }
+            buf.extend_from_slice(row_key);
         }
         return Ok(any_null);
     }
@@ -2509,9 +2507,7 @@ pub(super) fn encode_index_key_into_with_schema_and_cancel(
         encode_index_key_component(value, idx.collation_at(i), buf);
     }
     if !idx.unique || any_null {
-        for value in pk_values {
-            crate::encoding::encode_key_value_into(value, buf);
-        }
+        buf.extend_from_slice(row_key);
     }
     Ok(any_null)
 }
@@ -2525,7 +2521,7 @@ fn encode_index_key_component(value: &Value, coll: Collation, buf: &mut Vec<u8>)
     }
 }
 
-pub(super) fn materialize_index_key_values_with_cancel(
+fn materialize_index_key_values_with_cancel(
     idx: &IndexDef,
     row: &[Value],
     schema: &TableSchema,
@@ -2546,18 +2542,18 @@ pub(super) fn materialize_index_key_values_with_cancel(
         .collect()
 }
 
-pub(super) fn encode_index_value(idx: &IndexDef, row: &[Value], pk_values: &[Value]) -> Vec<u8> {
-    if idx.unique {
-        let indexed_values: Vec<Value> = idx
-            .column_positions_iter()
-            .map(|col_idx| row[col_idx as usize].clone())
-            .collect();
-        let any_null = indexed_values.iter().any(|v| v.is_null());
-        if !any_null {
-            return encode_composite_key(pk_values);
-        }
+fn indexes_null_column(idx: &IndexDef, row: &[Value]) -> bool {
+    idx.column_positions_iter()
+        .any(|column| row[column as usize].is_null())
+}
+
+/// A unique entry stores the key of its row; every other entry ends its own key with it.
+pub(super) fn index_entry_value<'k>(idx: &IndexDef, row: &[Value], row_key: &'k [u8]) -> &'k [u8] {
+    if idx.unique && !indexes_null_column(idx, row) {
+        row_key
+    } else {
+        &[]
     }
-    vec![]
 }
 
 pub(super) fn index_conflict_error(table: &TableSchema, index: &IndexDef) -> SqlError {
@@ -2585,7 +2581,7 @@ pub(super) fn insert_index_entries(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     table_schema: &TableSchema,
     row: &[Value],
-    pk_values: &[Value],
+    row_key: &[u8],
 ) -> Result<()> {
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
@@ -2603,31 +2599,24 @@ pub(super) fn insert_index_entries(
                 fill_idx_table_name(&mut table_buf, &table_schema.name, &idx.name);
 
                 if let crate::types::IndexKind::Inverted(inv_kind) = idx.kind {
-                    insert_inverted_entries(wtx, idx, inv_kind, row, pk_values, &table_buf)?;
+                    insert_inverted_entries(wtx, idx, inv_kind, row, row_key, &table_buf)?;
                     continue;
                 }
 
                 encode_index_key_into_with_schema_and_cancel(
                     idx,
                     row,
-                    pk_values,
+                    row_key,
                     table_schema,
                     &mut key_buf,
                     cancel,
                 )?;
-                let value = encode_index_value(idx, row, pk_values);
-
                 let is_new = wtx
-                    .table_insert_index(&table_buf, &key_buf, &value)
+                    .table_insert_index(&table_buf, &key_buf, index_entry_value(idx, row, row_key))
                     .map_err(SqlError::Storage)?;
 
-                if idx.unique && !is_new {
-                    let any_null = idx
-                        .column_positions_iter()
-                        .any(|c| row[c as usize].is_null());
-                    if !any_null {
-                        return Err(index_conflict_error(table_schema, idx));
-                    }
+                if idx.unique && !is_new && !indexes_null_column(idx, row) {
+                    return Err(index_conflict_error(table_schema, idx));
                 }
             }
             Ok(())
@@ -2635,11 +2624,11 @@ pub(super) fn insert_index_entries(
     })
 }
 
-pub(crate) fn build_inverted_key(entry_bytes: &[u8], row_pk_encoded: &[u8]) -> Vec<u8> {
-    let mut k = Vec::with_capacity(entry_bytes.len() + 1 + row_pk_encoded.len());
+pub(crate) fn build_inverted_key(entry_bytes: &[u8], row_key: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(entry_bytes.len() + 1 + row_key.len());
     k.extend_from_slice(entry_bytes);
     k.push(0x1F);
-    k.extend_from_slice(row_pk_encoded);
+    k.extend_from_slice(row_key);
     k
 }
 
@@ -2872,7 +2861,7 @@ fn insert_inverted_entries(
     idx: &IndexDef,
     kind: crate::types::InvertedKind,
     row: &[Value],
-    pk_values: &[Value],
+    row_key: &[u8],
     idx_table: &[u8],
 ) -> Result<()> {
     let col_idx = idx.column_positions_iter().next().ok_or_else(|| {
@@ -2884,12 +2873,11 @@ fn insert_inverted_entries(
     }
     let cancel = wtx.cancel_token().cloned();
     let entries = extract_inverted_entries_with_values_and_cancel(value, kind, cancel.as_ref())?;
-    let pk_encoded = crate::encoding::encode_composite_key(pk_values);
     if entries.overflowed {
         adjust_fts_overflows(wtx, idx_table, true)?;
     }
     for (entry, val_bytes) in entries.entries {
-        let full_key = build_inverted_key(&entry, &pk_encoded);
+        let full_key = build_inverted_key(&entry, row_key);
         wtx.table_insert(idx_table, &full_key, &val_bytes)
             .map_err(SqlError::Storage)?;
     }
@@ -2900,7 +2888,7 @@ pub(super) fn insert_index_entries_or_fetch(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     table_schema: &TableSchema,
     row: &[Value],
-    pk_values: &[Value],
+    row_key: &[u8],
     inserted_keys: &mut Vec<(usize, Vec<u8>)>,
 ) -> Result<Option<usize>> {
     let cancel = wtx.cancel_token().cloned();
@@ -2920,19 +2908,13 @@ pub(super) fn insert_index_entries_or_fetch(
             continue;
         }
         let idx_table = TableSchema::index_table_name(&table_schema.name, &idx.name);
-        let key =
-            encode_index_key_with_schema_and_cancel(idx, row, pk_values, table_schema, cancel)?;
-        let value = encode_index_value(idx, row, pk_values);
+        let key = encode_index_key_with_schema_and_cancel(idx, row, row_key, table_schema, cancel)?;
+        let value = index_entry_value(idx, row, row_key);
 
         if idx.unique {
-            let indexed_values: Vec<Value> = idx
-                .column_positions_iter()
-                .map(|col_idx| row[col_idx as usize].clone())
-                .collect();
-            let any_null = indexed_values.iter().any(|v| v.is_null());
-            if any_null {
+            if indexes_null_column(idx, row) {
                 let is_new = wtx
-                    .table_insert(&idx_table, &key, &value)
+                    .table_insert(&idx_table, &key, value)
                     .map_err(SqlError::Storage)?;
                 if is_new {
                     inserted_keys.push((i, key));
@@ -2940,7 +2922,7 @@ pub(super) fn insert_index_entries_or_fetch(
                 continue;
             }
             match wtx
-                .table_insert_or_fetch(&idx_table, &key, &value)
+                .table_insert_or_fetch(&idx_table, &key, value)
                 .map_err(SqlError::Storage)?
             {
                 citadel_txn::write_txn::InsertOutcome::Inserted => {
@@ -2951,14 +2933,14 @@ pub(super) fn insert_index_entries_or_fetch(
                 }
             }
         } else {
-            wtx.table_insert(&idx_table, &key, &value)
+            wtx.table_insert(&idx_table, &key, value)
                 .map_err(SqlError::Storage)?;
             inserted_keys.push((i, key));
         }
     }
     for (idx, kind) in inverted {
         let idx_table = TableSchema::index_table_name(&table_schema.name, &idx.name);
-        insert_inverted_entries(wtx, idx, kind, row, pk_values, &idx_table)?;
+        insert_inverted_entries(wtx, idx, kind, row, row_key, &idx_table)?;
     }
     Ok(None)
 }
@@ -2966,7 +2948,7 @@ pub(super) fn insert_index_entries_or_fetch(
 pub(super) fn undo_partial_insert(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     table_schema: &TableSchema,
-    primary_key: &[u8],
+    row_key: &[u8],
     inserted_keys: &[(usize, Vec<u8>)],
 ) -> Result<()> {
     for (i, key) in inserted_keys.iter().rev() {
@@ -2975,7 +2957,7 @@ pub(super) fn undo_partial_insert(
         wtx.table_delete(&idx_table, key)
             .map_err(SqlError::Storage)?;
     }
-    wtx.table_delete(table_schema.name.as_bytes(), primary_key)
+    wtx.table_delete(table_schema.name.as_bytes(), row_key)
         .map_err(SqlError::Storage)?;
     Ok(())
 }
@@ -2984,7 +2966,7 @@ pub(super) fn delete_index_entries(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     table_schema: &TableSchema,
     row: &[Value],
-    pk_values: &[Value],
+    row_key: &[u8],
 ) -> Result<()> {
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
@@ -2995,7 +2977,7 @@ pub(super) fn delete_index_entries(
                 continue;
             }
         }
-        delete_index_entry(wtx, table_schema, idx, row, pk_values)?;
+        delete_index_entry(wtx, table_schema, idx, row, row_key)?;
     }
     Ok(())
 }
@@ -3005,16 +2987,16 @@ pub(super) fn delete_index_entry(
     table_schema: &TableSchema,
     idx: &IndexDef,
     row: &[Value],
-    pk_values: &[Value],
+    row_key: &[u8],
 ) -> Result<()> {
     let idx_table = TableSchema::index_table_name(&table_schema.name, &idx.name);
     if let IndexKind::Inverted(kind) = idx.kind {
-        return delete_inverted_entries(wtx, idx, kind, row, pk_values, &idx_table);
+        return delete_inverted_entries(wtx, idx, kind, row, row_key, &idx_table);
     }
     let key = encode_index_key_with_schema_and_cancel(
         idx,
         row,
-        pk_values,
+        row_key,
         table_schema,
         wtx.cancel_token(),
     )?;
@@ -3028,29 +3010,26 @@ pub(super) fn insert_index_entry(
     table_schema: &TableSchema,
     idx: &IndexDef,
     row: &[Value],
-    pk_values: &[Value],
+    row_key: &[u8],
 ) -> Result<()> {
     let idx_table = TableSchema::index_table_name(&table_schema.name, &idx.name);
     if let IndexKind::Inverted(kind) = idx.kind {
-        return insert_inverted_entries(wtx, idx, kind, row, pk_values, &idx_table);
+        return insert_inverted_entries(wtx, idx, kind, row, row_key, &idx_table);
     }
-    let key = encode_index_key_with_schema_and_cancel(
+    let mut key = Vec::new();
+    let contains_null = encode_index_key_into_with_schema_and_cancel(
         idx,
         row,
-        pk_values,
+        row_key,
         table_schema,
+        &mut key,
         wtx.cancel_token(),
     )?;
-    let value = encode_index_value(idx, row, pk_values);
     let inserted = wtx
-        .table_insert_index(&idx_table, &key, &value)
+        .table_insert_index(&idx_table, &key, index_entry_value(idx, row, row_key))
         .map_err(SqlError::Storage)?;
-    if idx.unique && !inserted {
-        let values =
-            materialize_index_key_values_with_cancel(idx, row, table_schema, wtx.cancel_token())?;
-        if !values.iter().any(Value::is_null) {
-            return Err(index_conflict_error(table_schema, idx));
-        }
+    if idx.unique && !inserted && !contains_null {
+        return Err(index_conflict_error(table_schema, idx));
     }
     Ok(())
 }
@@ -3060,7 +3039,7 @@ fn delete_inverted_entries(
     idx: &IndexDef,
     kind: crate::types::InvertedKind,
     row: &[Value],
-    pk_values: &[Value],
+    row_key: &[u8],
     idx_table: &[u8],
 ) -> Result<()> {
     let col_idx = idx.column_positions_iter().next().ok_or_else(|| {
@@ -3072,12 +3051,11 @@ fn delete_inverted_entries(
     }
     let cancel = wtx.cancel_token().cloned();
     let entries = extract_inverted_entries_with_cancel(value, kind, cancel.as_ref())?;
-    let pk_encoded = crate::encoding::encode_composite_key(pk_values);
     if entries.overflowed {
         adjust_fts_overflows(wtx, idx_table, false)?;
     }
     for entry in entries.entries {
-        let full_key = build_inverted_key(&entry, &pk_encoded);
+        let full_key = build_inverted_key(&entry, row_key);
         wtx.table_delete(idx_table, &full_key)
             .map_err(SqlError::Storage)?;
     }

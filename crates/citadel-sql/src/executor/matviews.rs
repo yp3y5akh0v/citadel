@@ -424,7 +424,7 @@ fn populate_backing_table(
         {
             return Err(SqlError::DuplicateKey);
         }
-        super::helpers::insert_index_entries(wtx, backing, row, std::slice::from_ref(pk_val))?;
+        super::helpers::insert_index_entries(wtx, backing, row, &key_buf)?;
     }
     Ok(())
 }
@@ -524,7 +524,7 @@ fn diff_merge_concurrent(
     mark_backing_changed(wtx, schema, backing)?;
     for (key, old, replacement) in &changes {
         super::helpers::check_cancel(wtx.cancel_token())?;
-        super::helpers::delete_index_entries(wtx, backing, old, &old[..1])?;
+        super::helpers::delete_index_entries(wtx, backing, old, key)?;
         if replacement.is_none() {
             wtx.table_delete(backing.name.as_bytes(), key)
                 .map_err(SqlError::Storage)?;
@@ -539,7 +539,7 @@ fn diff_merge_concurrent(
             crate::encoding::encode_row_into(&row[1..], &mut value_buf);
             wtx.table_insert(backing.name.as_bytes(), key, &value_buf)
                 .map_err(SqlError::Storage)?;
-            super::helpers::insert_index_entries(wtx, backing, row, &row[..1])?;
+            super::helpers::insert_index_entries(wtx, backing, row, key)?;
         }
     }
     for (key, row) in new_by_key {
@@ -551,7 +551,7 @@ fn diff_merge_concurrent(
         {
             return Err(SqlError::DuplicateKey);
         }
-        super::helpers::insert_index_entries(wtx, backing, row, &row[..1])?;
+        super::helpers::insert_index_entries(wtx, backing, row, &key)?;
     }
     if !changes.is_empty() {
         check_inbound_references(wtx, schema, backing)?;

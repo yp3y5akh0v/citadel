@@ -1805,7 +1805,7 @@ fn exec_insert_in_txn_impl(
                         &mut bufs.row,
                     );
                     if has_indices {
-                        insert_index_entries(wtx, table_schema, &bufs.row, &bufs.pk_values)?;
+                        insert_index_entries(wtx, table_schema, &bufs.row, &bufs.key_buf)?;
                     }
                 }
                 if capture_insert_row {
@@ -1858,7 +1858,6 @@ fn exec_insert_in_txn_impl(
                     &bufs.value_buf,
                     &mut bufs.upsert_value_buf,
                     &bufs.row,
-                    &bufs.pk_values,
                     oc_ref,
                     row_col_map.unwrap(),
                     cancel.as_ref(),
@@ -2570,7 +2569,6 @@ pub(super) fn apply_insert_with_conflict(
     value_buf: &[u8],
     upsert_value_buf: &mut Vec<u8>,
     row: &[Value],
-    pk_values: &[Value],
     on_conflict: &CompiledOnConflict,
     col_map: &ColumnMap,
     cancel: Option<&citadel::CancelToken>,
@@ -2590,8 +2588,7 @@ pub(super) fn apply_insert_with_conflict(
         ConflictKind::UniqueIndex { index_idx } => Some(*index_idx),
     });
     if let Some(index_idx) = index_target {
-        if let Some(existing_pk) =
-            find_unique_index_pk(wtx, table_schema, index_idx, row, pk_values)?
+        if let Some(existing_pk) = find_unique_index_pk(wtx, table_schema, index_idx, row, key_buf)?
         {
             return match on_conflict {
                 CompiledOnConflict::DoNothing { .. } => Ok(InsertRowOutcome::Skipped),
@@ -2671,7 +2668,7 @@ pub(super) fn apply_insert_with_conflict(
                 wtx,
                 table_schema,
                 row,
-                pk_values,
+                key_buf,
                 &mut inserted_keys,
             )? {
                 None => Ok(InsertRowOutcome::Inserted),
@@ -2710,7 +2707,7 @@ pub(super) fn apply_insert_with_conflict(
                                 table_schema,
                                 conflicting_idx,
                                 row,
-                                pk_values,
+                                key_buf,
                             )?
                             .ok_or_else(|| {
                                 SqlError::InvalidValue(
@@ -3031,7 +3028,7 @@ fn find_unique_index_pk(
     table_schema: &TableSchema,
     index_idx: usize,
     row: &[Value],
-    pk_values: &[Value],
+    row_key: &[u8],
 ) -> Result<Option<Vec<u8>>> {
     let idx = &table_schema.indices[index_idx];
     if !row_matches_partial_with_cancel(idx, row, table_schema.column_map(), wtx.cancel_token())? {
@@ -3041,7 +3038,7 @@ fn find_unique_index_pk(
     let contains_null = encode_index_key_into_with_schema_and_cancel(
         idx,
         row,
-        pk_values,
+        row_key,
         table_schema,
         &mut key,
         wtx.cancel_token(),

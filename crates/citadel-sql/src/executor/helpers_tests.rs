@@ -1,4 +1,5 @@
 use super::*;
+use crate::encoding::encode_composite_key;
 use crate::eval::ColumnMap;
 use crate::parser::{BinOp, Expr, GeneratedKind, OrderByItem, SelectColumn};
 use crate::types::{Collation, ColumnDef, DataType, IndexDef, IndexKey, TableSchema, Value};
@@ -133,18 +134,19 @@ fn unique_encoder_reports_null_and_retains_exact_collated_keys() {
         None,
         crate::types::IndexKind::BTree,
     );
+    let row_key = encode_composite_key(&[i(7)]);
     for body in [Value::Text("MiXeD".into()), Value::Null] {
         let row = [i(7), body];
         let mut expected = Vec::new();
         crate::encoding::encode_key_value_collated_into(&row[1], Collation::NoCase, &mut expected);
         if row[1].is_null() {
-            crate::encoding::encode_key_value_into(&row[0], &mut expected);
+            expected.extend_from_slice(&row_key);
         }
         let mut encoded = vec![0xff];
         let null = encode_index_key_into_with_schema_and_cancel(
             &index,
             &row,
-            &row[..1],
+            &row_key,
             &table,
             &mut encoded,
             None,
@@ -175,11 +177,12 @@ fn unique_expression_encoder_reports_evaluated_null_and_errors() {
         ann_filter_cols: Vec::new(),
     };
     let row = [i(7), Value::Text("text".into())];
+    let row_key = encode_composite_key(&row[..1]);
     let mut encoded = Vec::new();
     let null = encode_index_key_into_with_schema_and_cancel(
         &index("NULLIF(body,'text')"),
         &row,
-        &row[..1],
+        &row_key,
         &table,
         &mut encoded,
         None,
@@ -190,7 +193,7 @@ fn unique_expression_encoder_reports_evaluated_null_and_errors() {
     assert!(encode_index_key_into_with_schema_and_cancel(
         &index("CAST(body AS INTEGER)"),
         &row,
-        &row[..1],
+        &row_key,
         &table,
         &mut encoded,
         None
@@ -1016,7 +1019,7 @@ fn partial_virtual_decode_matches_full_decode_for_nested_dependencies() {
 
 #[test]
 fn decoding_an_old_row_passes_cancellation_to_its_default_expression() {
-    use crate::encoding::{encode_composite_key, encode_row};
+    use crate::encoding::encode_row;
 
     let mut search = col("search", DataType::TsVector);
     search.position = 1;

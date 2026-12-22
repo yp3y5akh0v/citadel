@@ -2,7 +2,7 @@
 
 use citadel_txn::write_txn::WriteTxn;
 
-use crate::encoding::encode_composite_key;
+use crate::encoding::{encode_composite_key, encode_composite_key_from_indices};
 use crate::error::{Result, SqlError};
 use crate::eval::{eval_expr, is_truthy, EvalCtx};
 use crate::parser::{Expr, ReferentialAction, SelectColumn, TriggerTiming, UpdateStmt};
@@ -555,20 +555,15 @@ fn apply_row(
             row.new.as_deref(),
         )?;
     }
-    let old_pk: Vec<Value> = table
-        .pk_indices()
-        .iter()
-        .map(|&i| row.old[i].clone())
-        .collect();
     match &row.new {
         None => {
-            delete_index_entries(wtx, table, &row.old, &old_pk)?;
+            delete_index_entries(wtx, table, &row.old, &row.key)?;
             wtx.table_delete(table.name.as_bytes(), &row.key)
                 .map_err(SqlError::Storage)?;
         }
         Some(new) => {
-            let new_pk: Vec<Value> = table.pk_indices().iter().map(|&i| new[i].clone()).collect();
-            let new_key = encode_composite_key(&new_pk);
+            let mut new_key = Vec::new();
+            encode_composite_key_from_indices(&table.primary_key_columns, new, &mut new_key);
             if new_key.len() > citadel_core::MAX_KEY_SIZE {
                 return Err(SqlError::KeyTooLarge {
                     size: new_key.len(),
@@ -602,7 +597,7 @@ fn apply_row(
                 .collect::<Result<Vec<_>>>()?;
             for (index, &(delete, _)) in table.indices.iter().zip(&actions) {
                 if delete {
-                    delete_index_entry(wtx, table, index, &row.old, &old_pk)?;
+                    delete_index_entry(wtx, table, index, &row.old, &row.key)?;
                 }
             }
             if pk_changed {
@@ -617,7 +612,7 @@ fn apply_row(
             }
             for (index, &(_, insert)) in table.indices.iter().zip(&actions) {
                 if insert {
-                    insert_index_entry(wtx, table, index, new, &new_pk)?;
+                    insert_index_entry(wtx, table, index, new, &new_key)?;
                 }
             }
         }
