@@ -1776,18 +1776,7 @@ fn exec_insert_in_txn_impl(
             None => encode_row_into(&bufs.value_values, &mut bufs.value_buf),
         }
 
-        if bufs.key_buf.len() > citadel_core::MAX_KEY_SIZE {
-            return Err(SqlError::KeyTooLarge {
-                size: bufs.key_buf.len(),
-                max: citadel_core::MAX_KEY_SIZE,
-            });
-        }
-        if bufs.value_buf.len() > citadel_core::MAX_VALUE_SIZE {
-            return Err(SqlError::RowTooLarge {
-                size: bufs.value_buf.len(),
-                max: citadel_core::MAX_VALUE_SIZE,
-            });
-        }
+        check_sizes(bufs.key_buf.len(), bufs.value_buf.len())?;
 
         match compiled_conflict.as_ref() {
             None => {
@@ -2836,12 +2825,7 @@ fn apply_fast_path_patch(
     if let Some(name) = null_violation {
         return Err(SqlError::NotNullViolation(name.clone()));
     }
-    if bytes.len() > citadel_core::MAX_VALUE_SIZE {
-        return Err(SqlError::RowTooLarge {
-            size: bytes.len(),
-            max: citadel_core::MAX_VALUE_SIZE,
-        });
-    }
+    check_sizes(key.len(), bytes.len())?;
     if let (Some(captured), Some(old)) = (captured, old_row) {
         let new = decode_full_row_with_cancel(schema, key, &bytes, cancel)?;
         *captured.borrow_mut() = Some((old, new));
@@ -2992,12 +2976,7 @@ fn apply_do_update_fused(
                 new_value_buf.clear();
                 crate::encoding::encode_row_into(value_values, new_value_buf);
 
-                if new_value_buf.len() > citadel_core::MAX_VALUE_SIZE {
-                    return Err(SqlError::RowTooLarge {
-                        size: new_value_buf.len(),
-                        max: citadel_core::MAX_VALUE_SIZE,
-                    });
-                }
+                check_sizes(key_buf.len(), new_value_buf.len())?;
 
                 if capture_returning {
                     *captured.borrow_mut() = Some((old_row.clone(), new_row.clone()));

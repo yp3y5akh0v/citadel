@@ -1,3 +1,5 @@
+use citadel_core::{MAX_KEY_SIZE, MAX_VALUE_SIZE};
+
 use crate::encoding::{
     decode_column_raw, decode_columns, decode_columns_into, decode_composite_key, decode_key_value,
     decode_pk_integer, decode_pk_into, decode_row_into, decode_row_push, key_holds_components,
@@ -1270,6 +1272,23 @@ pub(super) fn encode_stored_row(
         }
     }
     crate::encoding::encode_row(physical_values)
+}
+
+/// Refuses a key or a value of more bytes than storage can hold.
+pub(super) fn check_sizes(key: usize, value: usize) -> Result<()> {
+    if key > MAX_KEY_SIZE {
+        return Err(SqlError::KeyTooLarge {
+            size: key,
+            max: MAX_KEY_SIZE,
+        });
+    }
+    if value > MAX_VALUE_SIZE {
+        return Err(SqlError::RowTooLarge {
+            size: value,
+            max: MAX_VALUE_SIZE,
+        });
+    }
+    Ok(())
 }
 
 /// Reusable buffers for materializing pre-ALTER rows before byte-level UPDATE.
@@ -2664,30 +2683,27 @@ pub(super) fn truncate_index(
     Ok(())
 }
 
-fn adjust_fts_overflows(
+/// Counts documents that enter or leave the index with overflowing positions.
+pub(super) fn adjust_fts_overflows(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     table: &[u8],
-    insert: bool,
+    change: i64,
 ) -> Result<()> {
+    if change == 0 {
+        return Ok(());
+    }
     let Some(count) = wtx
         .table_get(table, INVERTED_META)
         .map_err(SqlError::Storage)?
     else {
         return Ok(());
     };
-    let change = |n: u64| {
-        if insert {
-            n.checked_add(1)
-        } else {
-            n.checked_sub(1)
-        }
-    };
     let next = count
         .as_slice()
         .try_into()
         .ok()
         .map(u64::from_le_bytes)
-        .and_then(change);
+        .and_then(|n| n.checked_add_signed(change));
     if let Some(next) = next {
         wtx.table_insert(table, INVERTED_META, &next.to_le_bytes())
             .map_err(SqlError::Storage)?;
@@ -2856,6 +2872,50 @@ fn extract_fts_lexemes_with_positions(
     })
 }
 
+fn inverted_value<'r>(idx: &IndexDef, row: &'r [Value]) -> Result<Option<&'r Value>> {
+    let column = idx.column_positions_iter().next().ok_or_else(|| {
+        SqlError::Unsupported("inverted index requires at least one column key".into())
+    })?;
+    let value = &row[column as usize];
+    Ok((!value.is_null()).then_some(value))
+}
+
+/// The keys of a row's postings, with those that only an older index wrote.
+pub(super) fn posting_keys(
+    idx: &IndexDef,
+    kind: crate::types::InvertedKind,
+    row: &[Value],
+    row_key: &[u8],
+    cancel: Option<&citadel::CancelToken>,
+) -> Result<Postings<Vec<u8>>> {
+    let Some(value) = inverted_value(idx, row)? else {
+        return Ok(Postings::plain(Vec::new()));
+    };
+    let mut postings = extract_inverted_entries_with_cancel(value, kind, cancel)?;
+    for entry in &mut postings.entries {
+        *entry = build_inverted_key(entry, row_key);
+    }
+    Ok(postings)
+}
+
+/// A row's postings: their keys and the positions stored with them.
+pub(super) fn postings(
+    idx: &IndexDef,
+    kind: crate::types::InvertedKind,
+    row: &[Value],
+    row_key: &[u8],
+    cancel: Option<&citadel::CancelToken>,
+) -> Result<Postings<(Vec<u8>, Vec<u8>)>> {
+    let Some(value) = inverted_value(idx, row)? else {
+        return Ok(Postings::plain(Vec::new()));
+    };
+    let mut postings = extract_inverted_entries_with_values_and_cancel(value, kind, cancel)?;
+    for (entry, _) in &mut postings.entries {
+        *entry = build_inverted_key(entry, row_key);
+    }
+    Ok(postings)
+}
+
 fn insert_inverted_entries(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     idx: &IndexDef,
@@ -2864,21 +2924,10 @@ fn insert_inverted_entries(
     row_key: &[u8],
     idx_table: &[u8],
 ) -> Result<()> {
-    let col_idx = idx.column_positions_iter().next().ok_or_else(|| {
-        SqlError::Unsupported("inverted index requires at least one column key".into())
-    })? as usize;
-    let value = &row[col_idx];
-    if value.is_null() {
-        return Ok(());
-    }
-    let cancel = wtx.cancel_token().cloned();
-    let entries = extract_inverted_entries_with_values_and_cancel(value, kind, cancel.as_ref())?;
-    if entries.overflowed {
-        adjust_fts_overflows(wtx, idx_table, true)?;
-    }
-    for (entry, val_bytes) in entries.entries {
-        let full_key = build_inverted_key(&entry, row_key);
-        wtx.table_insert(idx_table, &full_key, &val_bytes)
+    let postings = postings(idx, kind, row, row_key, wtx.cancel_token())?;
+    adjust_fts_overflows(wtx, idx_table, i64::from(postings.overflowed))?;
+    for (key, positions) in postings.entries {
+        wtx.table_insert(idx_table, &key, &positions)
             .map_err(SqlError::Storage)?;
     }
     Ok(())
@@ -2962,106 +3011,6 @@ pub(super) fn undo_partial_insert(
     Ok(())
 }
 
-pub(super) fn delete_index_entries(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    table_schema: &TableSchema,
-    row: &[Value],
-    row_key: &[u8],
-) -> Result<()> {
-    let cancel = wtx.cancel_token().cloned();
-    let cancel = cancel.as_ref();
-    let col_map = any_partial_index(table_schema).then(|| table_schema.column_map());
-    for idx in &table_schema.indices {
-        if let Some(cm) = col_map.as_ref() {
-            if !row_matches_partial_with_cancel(idx, row, cm, cancel)? {
-                continue;
-            }
-        }
-        delete_index_entry(wtx, table_schema, idx, row, row_key)?;
-    }
-    Ok(())
-}
-
-pub(super) fn delete_index_entry(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    table_schema: &TableSchema,
-    idx: &IndexDef,
-    row: &[Value],
-    row_key: &[u8],
-) -> Result<()> {
-    let idx_table = TableSchema::index_table_name(&table_schema.name, &idx.name);
-    if let IndexKind::Inverted(kind) = idx.kind {
-        return delete_inverted_entries(wtx, idx, kind, row, row_key, &idx_table);
-    }
-    let key = encode_index_key_with_schema_and_cancel(
-        idx,
-        row,
-        row_key,
-        table_schema,
-        wtx.cancel_token(),
-    )?;
-    wtx.table_delete(&idx_table, &key)
-        .map_err(SqlError::Storage)?;
-    Ok(())
-}
-
-pub(super) fn insert_index_entry(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    table_schema: &TableSchema,
-    idx: &IndexDef,
-    row: &[Value],
-    row_key: &[u8],
-) -> Result<()> {
-    let idx_table = TableSchema::index_table_name(&table_schema.name, &idx.name);
-    if let IndexKind::Inverted(kind) = idx.kind {
-        return insert_inverted_entries(wtx, idx, kind, row, row_key, &idx_table);
-    }
-    let mut key = Vec::new();
-    let contains_null = encode_index_key_into_with_schema_and_cancel(
-        idx,
-        row,
-        row_key,
-        table_schema,
-        &mut key,
-        wtx.cancel_token(),
-    )?;
-    let inserted = wtx
-        .table_insert_index(&idx_table, &key, index_entry_value(idx, row, row_key))
-        .map_err(SqlError::Storage)?;
-    if idx.unique && !inserted && !contains_null {
-        return Err(index_conflict_error(table_schema, idx));
-    }
-    Ok(())
-}
-
-fn delete_inverted_entries(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    idx: &IndexDef,
-    kind: crate::types::InvertedKind,
-    row: &[Value],
-    row_key: &[u8],
-    idx_table: &[u8],
-) -> Result<()> {
-    let col_idx = idx.column_positions_iter().next().ok_or_else(|| {
-        SqlError::Unsupported("inverted index requires at least one column key".into())
-    })? as usize;
-    let value = &row[col_idx];
-    if value.is_null() {
-        return Ok(());
-    }
-    let cancel = wtx.cancel_token().cloned();
-    let entries = extract_inverted_entries_with_cancel(value, kind, cancel.as_ref())?;
-    if entries.overflowed {
-        adjust_fts_overflows(wtx, idx_table, false)?;
-    }
-    for entry in entries.entries {
-        let full_key = build_inverted_key(&entry, row_key);
-        wtx.table_delete(idx_table, &full_key)
-            .map_err(SqlError::Storage)?;
-    }
-    Ok(())
-}
-
 pub(super) fn index_columns_changed(
     idx: &IndexDef,
     old_row: &[Value],
@@ -3080,17 +3029,7 @@ pub(super) fn index_columns_changed(
     })
 }
 
-/// NULL or eval errors -> false (treated as predicate-false).
-pub(super) fn row_matches_partial(idx: &IndexDef, row: &[Value], col_map: &ColumnMap) -> bool {
-    let Some(expr) = idx.predicate_expr.as_ref() else {
-        return true;
-    };
-    match crate::eval::eval_expr(expr, &EvalCtx::new(col_map, row)) {
-        Ok(v) => is_truthy(&v),
-        Err(_) => false,
-    }
-}
-
+/// Whether an index holds a row. A partial one leaves out the rows its predicate is not true for.
 pub(super) fn row_matches_partial_with_cancel(
     idx: &IndexDef,
     row: &[Value],
@@ -3098,7 +3037,7 @@ pub(super) fn row_matches_partial_with_cancel(
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<bool> {
     let Some(expr) = idx.predicate_expr.as_ref() else {
-        return Ok(row_matches_partial(idx, row, col_map));
+        return Ok(true);
     };
     Ok(is_truthy(&crate::eval::eval_expr(
         expr,
@@ -3111,54 +3050,6 @@ pub(super) fn any_partial_index(table_schema: &TableSchema) -> bool {
         .indices
         .iter()
         .any(|idx| idx.predicate_sql.is_some())
-}
-
-/// 4-quadrant decision for UPDATE on a partial index.
-/// Returns (should_delete_old_entry, should_insert_new_entry).
-pub(super) fn partial_idx_update_actions(
-    idx: &IndexDef,
-    old_row: &[Value],
-    new_row: &[Value],
-    cols_changed: bool,
-    pk_changed: bool,
-    col_map: Option<&ColumnMap>,
-) -> (bool, bool) {
-    let key_changed = cols_changed || pk_changed;
-    let Some(cm) = col_map.filter(|_| idx.predicate_expr.is_some()) else {
-        return (key_changed, key_changed);
-    };
-    let old_match = row_matches_partial(idx, old_row, cm);
-    let new_match = row_matches_partial(idx, new_row, cm);
-    let del = old_match && (key_changed || !new_match);
-    let ins = new_match && (key_changed || !old_match);
-    (del, ins)
-}
-
-pub(super) fn partial_idx_update_actions_with_cancel(
-    idx: &IndexDef,
-    old_row: &[Value],
-    new_row: &[Value],
-    cols_changed: bool,
-    pk_changed: bool,
-    col_map: Option<&ColumnMap>,
-    cancel: Option<&citadel::CancelToken>,
-) -> Result<(bool, bool)> {
-    let key_changed = cols_changed || pk_changed;
-    let Some(cm) = col_map.filter(|_| idx.predicate_expr.is_some()) else {
-        return Ok(partial_idx_update_actions(
-            idx,
-            old_row,
-            new_row,
-            cols_changed,
-            pk_changed,
-            col_map,
-        ));
-    };
-    let old_match = row_matches_partial_with_cancel(idx, old_row, cm, cancel)?;
-    let new_match = row_matches_partial_with_cancel(idx, new_row, cm, cancel)?;
-    let del = old_match && (key_changed || !new_match);
-    let ins = new_match && (key_changed || !old_match);
-    Ok((del, ins))
 }
 
 /// Child-row hits from an FK index scan; all key bytes share one arena.

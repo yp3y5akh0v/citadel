@@ -10,6 +10,10 @@ use citadel_page::{branch_node, leaf_node};
 #[cfg(test)]
 use rustc_hash::FxHashMap;
 
+mod sorted;
+
+pub use sorted::{LeafPath, OldValue, SortedWriter};
+
 /// B+ tree metadata. Pages stored externally.
 #[derive(Clone)]
 pub struct BTree {

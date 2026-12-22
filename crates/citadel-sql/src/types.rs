@@ -2677,7 +2677,9 @@ impl TableSchema {
     }
 
     pub fn index_table_name(table_name: &str, index_name: &str) -> Vec<u8> {
-        format!("__idx_{table_name}_{index_name}").into_bytes()
+        ["__idx_", table_name, "_", index_name]
+            .concat()
+            .into_bytes()
     }
 }
 

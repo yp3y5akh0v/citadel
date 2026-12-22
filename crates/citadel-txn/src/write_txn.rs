@@ -16,7 +16,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use citadel_buffer::allocator::{AllocCheckpoint, PageAllocator};
-use citadel_buffer::btree::{self, BTree, LeafEntryHint, UpsertAction, UpsertOutcome};
+use citadel_buffer::btree::{
+    self, BTree, LeafEntryHint, LeafPath, SortedWriter, UpsertAction, UpsertOutcome,
+};
 use citadel_buffer::cursor::{Cursor, DescentGuard, MutablePageMap, PageLoader, PageMap};
 
 use crate::catalog::TableDescriptor;
@@ -27,6 +29,76 @@ use crate::owned_pages::OwnedPages;
 use crate::range_scan::{self, LeafLoader};
 use crate::read_txn::{PendingReadRoots, ScanCount, StatementReadTxn};
 use crate::ReadBudget;
+
+/// A value as its leaf holds it: the value itself or a reference to its overflow chain.
+type StagedValue<'v> = (ValueType, Cow<'v, [u8]>);
+
+/// One write of [`WriteTxn::table_write_sorted`]. In the order of writes, the one that gives a
+/// key up comes before those that take it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BatchWrite<V> {
+    /// Takes the key out.
+    Delete,
+    /// Stores a value under a key that is not there.
+    Insert(V),
+    /// Stores a value whatever the key holds.
+    Put(V),
+}
+
+impl<V: AsRef<[u8]>> BatchWrite<V> {
+    fn value(&self) -> &[u8] {
+        match self {
+            Self::Delete => &[],
+            Self::Insert(value) | Self::Put(value) => value.as_ref(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct BatchOutcome {
+    changed: bool,
+    /// The insert whose key was there already.
+    taken: Option<usize>,
+    /// The first pages of overflow chains that no key refers to.
+    orphans: Vec<PageId>,
+}
+
+fn write_batch<K: AsRef<[u8]>, V>(
+    writer: &mut SortedWriter<
+        '_,
+        OwnedPages,
+        impl FnMut(&mut OwnedPages, PageId, &[u8]) -> Result<(LeafPath, PageId)>,
+    >,
+    writes: &[(K, BatchWrite<V>)],
+    staged: &[StagedValue<'_>],
+    cancel: Option<&CancelToken>,
+) -> Result<BatchOutcome> {
+    let mut outcome = BatchOutcome::default();
+    for (at, ((key, write), (val_type, value))) in writes.iter().zip(staged).enumerate() {
+        cancel.map_or(Ok(()), CancelToken::check)?;
+        let key = key.as_ref();
+        let old = match write {
+            BatchWrite::Delete => writer.delete(key)?,
+            BatchWrite::Put(_) => writer.put(key, *val_type, value)?,
+            BatchWrite::Insert(_) => {
+                if !writer.insert(key, *val_type, value)? {
+                    outcome.taken = Some(at);
+                    break;
+                }
+                None
+            }
+        };
+        outcome.changed |= old.is_some() || !matches!(write, BatchWrite::Delete);
+        outcome.orphans.extend(old.and_then(|old| old.overflow));
+    }
+    let unused = outcome.taken.map_or(&[][..], |at| &staged[at..]);
+    outcome.orphans.extend(unused.iter().filter_map(chain_of));
+    Ok(outcome)
+}
+
+fn chain_of((val_type, value): &StagedValue<'_>) -> Option<PageId> {
+    (*val_type == ValueType::Overflow).then(|| OverflowRef::from_bytes(value).first_page)
+}
 
 thread_local! {
     static PATH_BUF: std::cell::RefCell<Vec<(PageId, usize)>> =
@@ -1630,38 +1702,7 @@ impl<'db> WriteTxn<'db> {
         }
         self.check_cancel()?;
 
-        // Stage every value first: anything above the inline threshold goes
-        // to an overflow chain, so each leaf cell stays page-sized.
-        let allocated_before_staging = self.alloc.allocated_this_txn().len();
-        let mut staged: Vec<(ValueType, Cow<'_, [u8]>)> = Vec::with_capacity(pairs.len());
-        for &(key, value) in pairs {
-            if let Some(token) = &cancel {
-                if let Err(err) = token.check() {
-                    // A prior value may already have allocated an overflow
-                    // chain. Refuse a later commit rather than publishing that
-                    // incomplete staging work.
-                    if self.alloc.allocated_this_txn().len() > allocated_before_staging {
-                        return self.fail(err);
-                    }
-                    return Err(err);
-                }
-            }
-            if let Err(err) = Self::validate_key_value(key, value) {
-                if self.alloc.allocated_this_txn().len() > allocated_before_staging {
-                    return self.fail(err);
-                }
-                return Err(err);
-            }
-            match self.stage_value(value) {
-                Ok(staged_value) => staged.push(staged_value),
-                Err(err) => {
-                    if self.alloc.allocated_this_txn().len() > allocated_before_staging {
-                        return self.fail(err);
-                    }
-                    return Err(err);
-                }
-            }
-        }
+        let staged = self.stage_pairs(pairs.iter().copied())?;
         let staged_pairs: Vec<(&[u8], ValueType, &[u8])> = pairs
             .iter()
             .zip(staged.iter())
@@ -1705,18 +1746,15 @@ impl<'db> WriteTxn<'db> {
         }
         // Chains staged for pairs update_sorted did not apply (absent or
         // duplicate key) would otherwise orphan their pages.
-        for i in skipped {
-            if let (ValueType::Overflow, payload) = &staged[i] {
-                let oref = OverflowRef::from_bytes(payload);
-                let mut view = WritePages { pages, manager };
-                Self::free_overflow_chain_with_parts(
-                    &mut view,
-                    alloc,
-                    oref.first_page,
-                    cancel.as_ref(),
-                    failure,
-                )?;
-            }
+        for chain in skipped.into_iter().filter_map(|i| chain_of(&staged[i])) {
+            let mut view = WritePages { pages, manager };
+            Self::free_overflow_chain_with_parts(
+                &mut view,
+                alloc,
+                chain,
+                cancel.as_ref(),
+                failure,
+            )?;
         }
         if let Some(token) = &cancel {
             if let Err(err) = token.check() {
@@ -1730,6 +1768,89 @@ impl<'db> WriteTxn<'db> {
             count,
             count > 0,
         )
+    }
+
+    /// Makes writes in the order of their keys, which must be sorted, and visits each page on
+    /// the way once. Ends at the first insert whose key is there already and returns its
+    /// position. Neither that insert nor any write behind it is made.
+    pub fn table_write_sorted<K: AsRef<[u8]>, V: AsRef<[u8]>>(
+        &mut self,
+        table: &[u8],
+        writes: &[(K, BatchWrite<V>)],
+    ) -> Result<Option<usize>> {
+        let Some((first, _)) = writes.first() else {
+            return Ok(None);
+        };
+        debug_assert!(writes.is_sorted_by_key(|(key, _)| key.as_ref()));
+        self.check_cancel()?;
+        self.invalidate_fk_cache_for(table);
+        self.ensure_table(table)?;
+        // What cannot be read or stored is found while nothing has changed.
+        let root = self.named_trees[table].root;
+        let (path, leaf) = Self::walk_loading(&mut self.pages, self.manager, root, first.as_ref())?;
+        let values = writes.iter();
+        let staged = self.stage_pairs(values.map(|(key, write)| (key.as_ref(), write.value())))?;
+
+        let Self {
+            named_trees,
+            pages,
+            alloc,
+            manager,
+            txn_id,
+            cancel,
+            failure,
+            ..
+        } = self;
+        let manager = *manager;
+        let tree = named_trees.get_mut(table).unwrap();
+        let walk = |pages: &mut OwnedPages, root: PageId, key: &[u8]| {
+            Self::walk_loading(pages, manager, root, key)
+        };
+        let mut writer =
+            SortedWriter::new(tree, pages, alloc, *txn_id, walk).starting_at(path, leaf);
+        let outcome = match write_batch(&mut writer, writes, &staged, cancel.as_ref()) {
+            Ok(outcome) => outcome,
+            Err(err) => return Self::fail_with(failure, err),
+        };
+        for chain in outcome.orphans {
+            let mut view = WritePages { pages, manager };
+            Self::free_overflow_chain_with_parts(
+                &mut view,
+                alloc,
+                chain,
+                cancel.as_ref(),
+                failure,
+            )?;
+        }
+        self.finish_mutation(outcome.taken, outcome.changed)
+    }
+
+    /// Stages the values of a batch: anything above the inline threshold goes to an overflow
+    /// chain, so each leaf cell stays page-sized.
+    fn stage_pairs<'k, 'v>(
+        &mut self,
+        pairs: impl ExactSizeIterator<Item = (&'k [u8], &'v [u8])>,
+    ) -> Result<Vec<StagedValue<'v>>> {
+        let cancel = self.cancel.clone();
+        let allocated = self.alloc.allocated_this_txn().len();
+        let mut staged = Vec::with_capacity(pairs.len());
+        for (key, value) in pairs {
+            let next = cancel
+                .as_ref()
+                .map_or(Ok(()), CancelToken::check)
+                .and_then(|()| Self::validate_key_value(key, value))
+                .and_then(|()| self.stage_value(value));
+            match next {
+                Ok(value) => staged.push(value),
+                // A prior value may already have allocated an overflow chain. Refuse a later
+                // commit rather than publishing that incomplete staging work.
+                Err(err) if self.alloc.allocated_this_txn().len() > allocated => {
+                    return self.fail(err)
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(staged)
     }
 
     /// Fused scan + in-place patch from `start_key`. Callback:
@@ -2825,3 +2946,7 @@ mod tests;
 #[cfg(test)]
 #[path = "range_update_tests.rs"]
 mod range_update_tests;
+
+#[cfg(test)]
+#[path = "sorted_write_tests.rs"]
+mod sorted_write_tests;

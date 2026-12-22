@@ -10,7 +10,7 @@ use crate::parser::{Expr, InsertSource, InsertStmt, QueryBody, SelectColumn, Sel
 use crate::schema::SchemaManager;
 use crate::types::{DataType, ExecutionResult, TableSchema, Value};
 
-use super::helpers::{coerce_for_column, decode_full_row_into_with_cancel};
+use super::helpers::{check_sizes, coerce_for_column, decode_full_row_into_with_cancel};
 use super::CteContext;
 
 // One oversized row may exceed the target, but rows are already bounded by the
@@ -153,23 +153,12 @@ impl<'a> CopyPlan<'a> {
                             primary_key.push(std::mem::replace(&mut logical[index], Value::Null));
                         }
                         encode_composite_key_into(&primary_key, &mut normalized_key);
-                        if normalized_key.len() > citadel_core::MAX_KEY_SIZE {
-                            return Err(SqlError::KeyTooLarge {
-                                size: normalized_key.len(),
-                                max: citadel_core::MAX_KEY_SIZE,
-                            });
-                        }
                         values.clear();
                         for &index in self.destination.non_pk_indices() {
                             values.push(std::mem::replace(&mut logical[index], Value::Null));
                         }
                         encode_row_into(&values, &mut normalized);
-                        if normalized.len() > citadel_core::MAX_VALUE_SIZE {
-                            return Err(SqlError::RowTooLarge {
-                                size: normalized.len(),
-                                max: citadel_core::MAX_VALUE_SIZE,
-                            });
-                        }
+                        check_sizes(normalized_key.len(), normalized.len())?;
                         batch.push(&normalized_key, &normalized);
                     }
                     if batch.full() {
