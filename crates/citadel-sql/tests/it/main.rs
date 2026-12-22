@@ -79,6 +79,7 @@ mod index_order_pages;
 mod index_range_bounds;
 mod indexes;
 mod indexes_torture;
+mod insert_references;
 mod insert_select;
 mod insert_select_torture;
 mod integration;

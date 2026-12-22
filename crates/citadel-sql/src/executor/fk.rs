@@ -231,6 +231,92 @@ pub(super) fn child_indexes_to_add(
     Ok(pending)
 }
 
+/// Under MATCH SIMPLE a row with a NULL in the reference names no parent.
+fn names_no_parent(fk: &ForeignKeySchemaEntry, row: &[Value]) -> bool {
+    fk.columns
+        .iter()
+        .any(|&column| row[column as usize].is_null())
+}
+
+fn waits_for_commit(fk: &ForeignKeySchemaEntry) -> bool {
+    fk.deferrable && fk.initially_deferred
+}
+
+fn violation(fk: &ForeignKeySchemaEntry) -> SqlError {
+    SqlError::ForeignKeyViolation(fk.name.as_ref().unwrap_or(&fk.foreign_table).clone())
+}
+
+/// The references of the rows that one statement inserts. Each is judged as soon as nothing
+/// behind it can change the answer, and at the latest at the end of the statement.
+pub(super) struct NewReferences<'a> {
+    table: &'a TableSchema,
+    /// Nothing but these rows changes, so a parent once seen stays.
+    rows_only_arrive: bool,
+    open: Vec<DeferredFkCheck>,
+}
+
+impl<'a> NewReferences<'a> {
+    pub(super) fn new(table: &'a TableSchema, rows_only_arrive: bool) -> Self {
+        Self {
+            table,
+            rows_only_arrive,
+            open: Vec::new(),
+        }
+    }
+
+    /// Judges a row before it is stored and returns the foreign keys left undecided. `last`
+    /// says that no other row follows it.
+    pub(super) fn check(
+        &self,
+        wtx: &mut WriteTxn<'_>,
+        schema: &SchemaManager,
+        row: &[Value],
+        last: bool,
+        key_buf: &mut Vec<u8>,
+    ) -> Result<Vec<&'a ForeignKeySchemaEntry>> {
+        let mut undecided = Vec::new();
+        for fk in &self.table.foreign_keys {
+            if names_no_parent(fk, row) {
+                continue;
+            }
+            if waits_for_commit(fk) || !self.rows_only_arrive {
+                undecided.push(fk);
+                continue;
+            }
+            if reference_holds(wtx, schema, self.table, fk, row, key_buf)? {
+                continue;
+            }
+            if last || fk.foreign_table != self.table.name {
+                return Err(violation(fk));
+            }
+            undecided.push(fk);
+        }
+        Ok(undecided)
+    }
+
+    /// Notes that a row is stored under `key`.
+    pub(super) fn stored(
+        &mut self,
+        wtx: &mut WriteTxn<'_>,
+        undecided: Vec<&'a ForeignKeySchemaEntry>,
+        key: &[u8],
+    ) {
+        for fk in undecided {
+            let check = check_of_child(self.table, fk, key.to_vec());
+            if waits_for_commit(fk) {
+                wtx.defer_fk_check(check);
+            } else {
+                self.open.push(check);
+            }
+        }
+    }
+
+    pub(super) fn finish(self, wtx: &mut WriteTxn<'_>, schema: &SchemaManager) -> Result<()> {
+        let mut open = self.open.iter();
+        open.try_for_each(|check| check_deferred_reference(wtx, schema, check))
+    }
+}
+
 /// Check MATCH SIMPLE using reusable key storage, or enqueue the child identity.
 pub(super) fn check_row_reference(
     wtx: &mut WriteTxn<'_>,
@@ -240,17 +326,28 @@ pub(super) fn check_row_reference(
     row: &[Value],
     key_buf: &mut Vec<u8>,
 ) -> Result<()> {
-    if fk
-        .columns
-        .iter()
-        .any(|&column| row[column as usize].is_null())
-    {
+    if names_no_parent(fk, row) {
         return Ok(());
     }
-    if fk.deferrable && fk.initially_deferred {
+    if waits_for_commit(fk) {
         defer_row_reference(wtx, child, fk, row);
         return Ok(());
     }
+    if !reference_holds(wtx, schema, child, fk, row, key_buf)? {
+        return Err(violation(fk));
+    }
+    Ok(())
+}
+
+/// Whether the parent that a row names is stored, or is the row itself.
+fn reference_holds(
+    wtx: &mut WriteTxn<'_>,
+    schema: &SchemaManager,
+    child: &TableSchema,
+    fk: &ForeignKeySchemaEntry,
+    row: &[Value],
+    key_buf: &mut Vec<u8>,
+) -> Result<bool> {
     if fk.foreign_table == child.name {
         // The candidate row may satisfy its own reference before its physical
         // PK/UNIQUE entry is inserted. Never cache this provisional existence.
@@ -259,10 +356,10 @@ pub(super) fn check_row_reference(
         let mut candidate_key = Vec::new();
         reference.encode_row(&reference.columns, row, &mut candidate_key);
         if *key_buf == candidate_key {
-            return Ok(());
+            return Ok(true);
         }
     }
-    check_row_reference_now(wtx, schema, fk, row, key_buf)
+    parent_is_stored(wtx, schema, fk, row, key_buf)
 }
 
 /// Validate newly admitted references against the same writer in bounded row
@@ -316,7 +413,15 @@ pub(super) fn defer_row_reference(
 ) {
     let mut child_key = Vec::new();
     encode_composite_key_from_indices(&child.primary_key_columns, row, &mut child_key);
-    wtx.defer_fk_check(DeferredFkCheck {
+    wtx.defer_fk_check(check_of_child(child, fk, child_key));
+}
+
+fn check_of_child(
+    child: &TableSchema,
+    fk: &ForeignKeySchemaEntry,
+    child_key: Vec<u8>,
+) -> DeferredFkCheck {
+    DeferredFkCheck {
         child_table: child.name.as_bytes().to_vec(),
         child_key,
         child_columns: fk
@@ -326,32 +431,23 @@ pub(super) fn defer_row_reference(
             .collect(),
         foreign_table: fk.foreign_table.clone(),
         referred_columns: fk.referred_columns.clone(),
-    });
+    }
 }
 
-/// Validate the current reference even when the constraint is initially deferred.
-pub(super) fn check_row_reference_now(
+fn parent_is_stored(
     wtx: &mut WriteTxn<'_>,
     schema: &SchemaManager,
     fk: &ForeignKeySchemaEntry,
     row: &[Value],
     key_buf: &mut Vec<u8>,
-) -> Result<()> {
-    if fk
-        .columns
-        .iter()
-        .any(|&column| row[column as usize].is_null())
-    {
-        return Ok(());
-    }
+) -> Result<bool> {
     let parent = schema
         .get(&fk.foreign_table)
         .ok_or_else(|| SqlError::TableNotFound(fk.foreign_table.clone()))?;
-    let name = fk.name.as_deref().unwrap_or(&fk.foreign_table);
     let reference = ReferenceKey::new(parent, fk)?;
     let Some(index) = parent_index(parent, &reference)? else {
         encode_composite_key_from_indices(&fk.columns, row, key_buf);
-        return check_reference(wtx, name, parent.name.as_bytes(), key_buf, None, true);
+        return key_is_stored(wtx, parent.name.as_bytes(), key_buf, None, true);
     };
     key_buf.clear();
     for (position, &column) in fk.columns.iter().enumerate() {
@@ -373,7 +469,7 @@ pub(super) fn check_row_reference_now(
             expected_key,
         })
     };
-    check_reference(wtx, name, &storage_table, key_buf, recheck.as_ref(), false)
+    key_is_stored(wtx, &storage_table, key_buf, recheck.as_ref(), false)
 }
 
 struct ParentRecheck<'a> {
@@ -412,32 +508,38 @@ pub(super) fn check_deferred_reference(
         return Ok(());
     };
     let row = decode_full_row_with_cancel(child, &check.child_key, &value, wtx.cancel_token())?;
-    check_row_reference_now(wtx, schema, fk, &row, &mut Vec::new())
+    if !names_no_parent(fk, &row) && !parent_is_stored(wtx, schema, fk, &row, &mut Vec::new())? {
+        return Err(violation(fk));
+    }
+    Ok(())
 }
 
-fn check_reference(
+fn key_is_stored(
     wtx: &mut WriteTxn<'_>,
-    name: &str,
     storage_table: &[u8],
     key: &[u8],
     parent_recheck: Option<&ParentRecheck<'_>>,
     cache_primary_key: bool,
-) -> Result<()> {
+) -> Result<bool> {
     // Base-table mutations invalidate the PK cache. Specialized index writes do
     // not, so UNIQUE probes must inspect the current index and row every time.
     if cache_primary_key && wtx.fk_check_cached(storage_table, key) {
-        return Ok(());
+        return Ok(true);
     }
-    let value = wtx
+    let Some(value) = wtx
         .table_get(storage_table, key)
         .map_err(SqlError::Storage)?
-        .ok_or_else(|| SqlError::ForeignKeyViolation(name.into()))?;
+    else {
+        return Ok(false);
+    };
     if let Some(recheck) = parent_recheck {
         // A non-NULL UNIQUE entry stores the physical parent primary key.
-        let parent_value = wtx
+        let Some(parent_value) = wtx
             .table_get(recheck.parent.name.as_bytes(), &value)
             .map_err(SqlError::Storage)?
-            .ok_or_else(|| SqlError::ForeignKeyViolation(name.into()))?;
+        else {
+            return Ok(false);
+        };
         let row =
             decode_full_row_with_cancel(recheck.parent, &value, &parent_value, wtx.cancel_token())?;
         let mut actual_key = Vec::new();
@@ -445,13 +547,13 @@ fn check_reference(
             .reference
             .encode_row(&recheck.reference.columns, &row, &mut actual_key);
         if actual_key != recheck.expected_key {
-            return Err(SqlError::ForeignKeyViolation(name.into()));
+            return Ok(false);
         }
     }
     if cache_primary_key {
         wtx.mark_fk_verified(storage_table, key);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Add renamed identities without changing entries protected by a savepoint.

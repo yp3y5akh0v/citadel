@@ -15,26 +15,10 @@ use crate::types::*;
 use crate::schema::SchemaManager;
 
 use super::compile::CompiledPlan;
+use super::fk::NewReferences;
 use super::helpers::*;
+use super::triggers::{FireEvent, FiredTriggers};
 use super::{CteContext, CteRows};
-
-/// (before-insert, after-insert) row-trigger presence, hoisted once.
-fn row_insert_trigger_flags(schema: &SchemaManager, table_name: &str) -> (bool, bool) {
-    use crate::parser::{TriggerEvent, TriggerGranularity, TriggerTiming};
-    let triggers = schema.triggers_for(table_name);
-    let row =
-        |t: &crate::types::TriggerDef| t.enabled && t.granularity == TriggerGranularity::ForEachRow;
-    let ev =
-        |t: &crate::types::TriggerDef| t.events.iter().any(|e| matches!(e, TriggerEvent::Insert));
-    (
-        triggers
-            .iter()
-            .any(|t| row(t) && t.timing == TriggerTiming::Before && ev(t)),
-        triggers
-            .iter()
-            .any(|t| row(t) && t.timing == TriggerTiming::After && ev(t)),
-    )
-}
 
 /// Classify an INSERT for cache invalidation: a pure append (single-INTEGER pk,
 /// no conflict) stays append-retainable; anything else hard-invalidates.
@@ -1306,11 +1290,7 @@ fn exec_insert_in_txn_impl(
 
     let view_lookup_key = stmt.table.to_ascii_lowercase();
     if let Some(view_def) = schema.get_view(&view_lookup_key) {
-        if super::triggers::has_instead_of(
-            schema,
-            &view_lookup_key,
-            super::triggers::FireEvent::Insert,
-        ) {
+        if super::triggers::has_instead_of(schema, &view_lookup_key, FireEvent::Insert) {
             let aliases = view_def.column_aliases.clone();
             return exec_instead_of_view_insert_in_txn(
                 wtx,
@@ -1463,7 +1443,6 @@ fn exec_insert_in_txn_impl(
     bufs.value_values.resize(phys_count, Value::Null);
 
     let table_bytes = table_schema.name.as_bytes();
-    let has_fks = !table_schema.foreign_keys.is_empty();
     let has_indices = !table_schema.indices.is_empty();
     let has_defaults = !defaults.is_empty();
 
@@ -1516,26 +1495,16 @@ fn exec_insert_in_txn_impl(
         _ => 0,
     };
 
-    let has_insert_statement_triggers_impl =
-        schema.triggers_for(&table_schema.name).iter().any(|t| {
-            t.enabled
-                && t.granularity == crate::parser::TriggerGranularity::ForEachStatement
-                && t.events
-                    .iter()
-                    .any(|e| matches!(e, crate::parser::TriggerEvent::Insert))
-        });
-    let mut stmt_new_rows_impl: Vec<Vec<Value>> = if has_insert_statement_triggers_impl {
-        Vec::with_capacity(total)
-    } else {
-        Vec::new()
-    };
-    if has_insert_statement_triggers_impl {
+    let fired = FiredTriggers::new(schema, &table_schema.name, FireEvent::Insert);
+    // What AFTER STATEMENT triggers read.
+    let mut new_rows: Vec<Vec<Value>> = Vec::new();
+    if fired.before_statement {
         super::triggers::fire_statement_triggers(
             wtx,
             schema,
             &table_schema.name,
             crate::parser::TriggerTiming::Before,
-            super::triggers::FireEvent::Insert,
+            FireEvent::Insert,
             &table_schema.columns,
             &[],
             &[],
@@ -1553,11 +1522,9 @@ fn exec_insert_in_txn_impl(
         }
         _ => None,
     };
-    let (has_before_insert_triggers, has_after_insert_triggers) =
-        row_insert_trigger_flags(schema, &table_schema.name);
+    let mut references = NewReferences::new(table_schema, plain_insert && !fired.any_row());
 
-    let capture_insert_row =
-        returning_rows.is_some() || has_insert_statement_triggers_impl || has_after_insert_triggers;
+    let capture_insert_row = returning_rows.is_some() || fired.after_statement || fired.after_row;
     let skip_row_clear = cache.is_some_and(|c| c.row_fully_overwritten);
     // A wide VALUES list or an INSERT ... SELECT is a row loop like any scan,
     // and it never enters one, so this is the only place a cancel can land.
@@ -1710,26 +1677,16 @@ fn exec_insert_in_txn_impl(
             }
         }
 
-        if has_fks {
-            for fk in &table_schema.foreign_keys {
-                super::fk::check_row_reference(
-                    wtx,
-                    schema,
-                    table_schema,
-                    fk,
-                    &bufs.row,
-                    &mut bufs.fk_key_buf,
-                )?;
-            }
-        }
+        let last = idx + 1 == total;
+        let undecided = references.check(wtx, schema, &bufs.row, last, &mut bufs.fk_key_buf)?;
 
-        if has_before_insert_triggers {
+        if fired.before_row {
             super::triggers::fire_row_triggers(
                 wtx,
                 schema,
                 &table_schema.name,
                 crate::parser::TriggerTiming::Before,
-                super::triggers::FireEvent::Insert,
+                FireEvent::Insert,
                 None,
                 Some(&bufs.row),
                 &table_schema.columns,
@@ -1797,6 +1754,7 @@ fn exec_insert_in_txn_impl(
                         insert_index_entries(wtx, table_schema, &bufs.row, &bufs.key_buf)?;
                     }
                 }
+                references.stored(wtx, undecided, &bufs.key_buf);
                 if capture_insert_row {
                     materialize_insert_result_virtuals(
                         table_schema,
@@ -1805,20 +1763,20 @@ fn exec_insert_in_txn_impl(
                         cancel.as_ref(),
                     )?;
                 }
-                if has_after_insert_triggers {
+                if fired.after_row {
                     super::triggers::fire_row_triggers(
                         wtx,
                         schema,
                         &table_schema.name,
                         crate::parser::TriggerTiming::After,
-                        super::triggers::FireEvent::Insert,
+                        FireEvent::Insert,
                         None,
                         Some(&bufs.row),
                         &table_schema.columns,
                     )?;
                 }
-                if has_insert_statement_triggers_impl {
-                    stmt_new_rows_impl.push(bufs.row.clone());
+                if fired.after_statement {
+                    new_rows.push(bufs.row.clone());
                 }
                 count += 1;
                 if let Some(buf) = returning_rows.as_mut() {
@@ -1854,6 +1812,7 @@ fn exec_insert_in_txn_impl(
                 )?;
                 match outcome {
                     InsertRowOutcome::Inserted => {
+                        references.stored(wtx, undecided, &bufs.key_buf);
                         if capture_insert_row {
                             if !needs_row {
                                 restore_insert_row(
@@ -1874,16 +1833,16 @@ fn exec_insert_in_txn_impl(
                         if let Some(buf) = returning_rows.as_mut() {
                             buf.push((None, Some(bufs.row.clone())));
                         }
-                        if has_insert_statement_triggers_impl {
-                            stmt_new_rows_impl.push(bufs.row.clone());
+                        if fired.after_statement {
+                            new_rows.push(bufs.row.clone());
                         }
-                        if has_after_insert_triggers {
+                        if fired.after_row {
                             super::triggers::fire_row_triggers(
                                 wtx,
                                 schema,
                                 &table_schema.name,
                                 crate::parser::TriggerTiming::After,
-                                super::triggers::FireEvent::Insert,
+                                FireEvent::Insert,
                                 None,
                                 Some(&bufs.row),
                                 &table_schema.columns,
@@ -1916,21 +1875,22 @@ fn exec_insert_in_txn_impl(
     if let Some(updates) = conflict_updates.as_ref() {
         updates.after_rows(wtx)?;
     }
-    if has_insert_statement_triggers_impl {
+    if fired.after_statement {
         super::triggers::fire_statement_triggers(
             wtx,
             schema,
             &table_schema.name,
             crate::parser::TriggerTiming::After,
-            super::triggers::FireEvent::Insert,
+            FireEvent::Insert,
             &table_schema.columns,
             &[],
-            &stmt_new_rows_impl,
+            &new_rows,
         )?;
     }
     if let Some(updates) = conflict_updates {
         updates.finish(wtx)?;
     }
+    references.finish(wtx, schema)?;
     if let (Some(returning_cols), Some(rows)) = (stmt.returning.as_ref(), returning_rows) {
         return Ok(ExecutionResult::Query(super::helpers::project_returning(
             table_schema,
@@ -3780,7 +3740,7 @@ fn exec_instead_of_view_insert_in_txn(
             schema,
             view_name,
             crate::parser::TriggerTiming::InsteadOf,
-            super::triggers::FireEvent::Insert,
+            FireEvent::Insert,
             None,
             Some(&new_row),
             &view_cols,
