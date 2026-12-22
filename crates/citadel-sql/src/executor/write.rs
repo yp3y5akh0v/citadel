@@ -11,12 +11,14 @@ use crate::planner::{key_predicate, plan_select, ScanPlan};
 use crate::schema::SchemaManager;
 use crate::types::*;
 
+use super::changed_columns::ChangedColumns;
 use super::compile::CompiledPlan;
 use super::correlated::*;
 use super::dml::*;
 use super::helpers::*;
 use super::scan::*;
 use super::select::*;
+use super::triggers::{FireEvent, FiredTriggers};
 use super::view::*;
 use super::CteContext;
 
@@ -737,10 +739,12 @@ fn apply_updated_rows(
     rows: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<u64> {
     if !rows.is_empty() {
-        let refs: Vec<(&[u8], &[u8])> = rows
+        let mut refs: Vec<(&[u8], &[u8])> = rows
             .iter()
             .map(|(key, value)| (key.as_slice(), value.as_slice()))
             .collect();
+        // A secondary index names the rows in its own order.
+        refs.sort_unstable_by_key(|&(key, _)| key);
         wtx.table_update_sorted(table.as_bytes(), &refs)
             .map_err(SqlError::Storage)?;
     }
@@ -1094,6 +1098,26 @@ fn exec_pk_range_delete(
     Ok(ExecutionResult::RowsAffected(count))
 }
 
+/// Whether an UPDATE changes nothing but values of its rows: no key, index entry, constraint,
+/// reference or trigger takes part, whatever else the table has.
+fn changes_values_only(
+    schema: &SchemaManager,
+    table: &TableSchema,
+    assignments: &[(String, Expr)],
+) -> bool {
+    let columns = assignments
+        .iter()
+        .filter_map(|(name, _)| table.column_index(name));
+    if ChangedColumns::new(table, columns).reach_beyond_the_row() {
+        return false;
+    }
+    let changed_columns: Vec<String> = assignments.iter().map(|(name, _)| name.clone()).collect();
+    let event = FireEvent::Update {
+        changed_columns: &changed_columns,
+    };
+    !FiredTriggers::new(schema, &table.name, event).any()
+}
+
 fn compile_update_impl(schema: &SchemaManager, stmt: &UpdateStmt) -> Result<CompiledUpdate> {
     let user_name = stmt.table.to_ascii_lowercase();
     // Matview names resolve to their backing table; only the interpreted
@@ -1136,22 +1160,7 @@ fn compile_update_impl(schema: &SchemaManager, stmt: &UpdateStmt) -> Result<Comp
     }
 
     let pk_indices = table_schema.pk_indices();
-    let pk_changed_by_set = stmt.assignments.iter().any(|(col_name, _)| {
-        table_schema
-            .column_index(col_name)
-            .is_some_and(|idx| table_schema.primary_key_columns.contains(&(idx as u16)))
-    });
-    let has_fk = !table_schema.foreign_keys.is_empty();
-    let has_indices = !table_schema.indices.is_empty();
-    let has_child_fk = !schema.child_fks_for(&table_name_lower).is_empty();
-    let fast_eligible = !pk_changed_by_set
-        && !has_fk
-        && !has_indices
-        && !has_child_fk
-        && !table_schema.has_checks()
-        && !super::triggers::has_update_triggers(schema, &table_schema.name);
-
-    let fast = if fast_eligible {
+    let fast = if changes_values_only(schema, table_schema, &stmt.assignments) {
         let non_pk = table_schema.non_pk_indices();
         let enc_pos = table_schema.encoding_positions();
         let num_pk_cols = table_schema.primary_key_columns.len();
@@ -1207,8 +1216,8 @@ fn compile_update_impl(schema: &SchemaManager, stmt: &UpdateStmt) -> Result<Comp
                     };
                     compile_returning_fast(table_schema, r, live)
                 });
-                // Existing fast eligibility excludes PK/index/FK/check/trigger
-                // side effects. Prove all row materialization and generic
+                // Nothing but the row's values changes here, so no index, check or
+                // trigger expression runs. Prove all row materialization and generic
                 // fallback expressions too, including unreferenced defaults.
                 let session_context_free = (stmt.returning.is_none() || returning_fast.is_some())
                     && update_schema_and_expressions_context_free(table_schema, stmt);
@@ -1766,13 +1775,6 @@ fn exec_update_in_txn_compiled(
 
     bufs.kv_pairs.clear();
     bufs.patched.clear();
-    let table_plan = matches!(
-        plan,
-        ScanPlan::PkPrefixScan { .. } | ScanPlan::PkRangeScan { .. } | ScanPlan::SeqScan
-    );
-    if !table_plan {
-        return exec_update_in_txn(wtx, schema, stmt);
-    }
     let kv_pairs = &mut bufs.kv_pairs;
     copy_passing_rows(wtx, table_schema, &plan, &stmt.where_clause, kv_pairs)?;
 
@@ -1960,22 +1962,7 @@ fn try_fast_update_in_txn(
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
     let lower_name = table_schema.name.clone();
-    let pk_changed_by_set = stmt.assignments.iter().any(|(col_name, _)| {
-        table_schema
-            .column_index(col_name)
-            .is_some_and(|idx| table_schema.primary_key_columns.contains(&(idx as u16)))
-    });
-    let has_fk = !table_schema.foreign_keys.is_empty();
-    let has_indices = !table_schema.indices.is_empty();
-    let has_child_fk = !schema.child_fks_for(&lower_name).is_empty();
-    if pk_changed_by_set
-        || has_fk
-        || has_indices
-        || has_child_fk
-        || table_schema.has_checks()
-        || stmt.returning.is_some()
-        || super::triggers::has_update_triggers(schema, &table_schema.name)
-    {
+    if stmt.returning.is_some() || !changes_values_only(schema, table_schema, &stmt.assignments) {
         return Ok(None);
     }
 
@@ -2108,16 +2095,6 @@ fn try_fast_update_in_txn(
         return Ok(Some(ExecutionResult::RowsAffected(count + expanded_count)));
     }
 
-    let table_plan = matches!(
-        plan,
-        ScanPlan::PkLookup { .. }
-            | ScanPlan::PkPrefixScan { .. }
-            | ScanPlan::PkRangeScan { .. }
-            | ScanPlan::SeqScan
-    );
-    if !table_plan {
-        return Ok(None);
-    }
     let mut kv_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     copy_passing_rows(wtx, table_schema, &plan, &stmt.where_clause, &mut kv_pairs)?;
 

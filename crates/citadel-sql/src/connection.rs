@@ -2075,33 +2075,32 @@ mod tests {
         ] {
             assert!(!compiled_skips_context(&conn, sql), "{sql}");
         }
-        conn.execute("CREATE TABLE checked (id INTEGER PRIMARY KEY, a INTEGER CHECK(a>0))")
-            .unwrap();
-        conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY, a INTEGER)")
-            .unwrap();
-        conn.execute(
-            "CREATE TABLE child (id INTEGER PRIMARY KEY, a INTEGER REFERENCES parent(id))",
-        )
-        .unwrap();
-        conn.execute("CREATE TABLE indexed (id INTEGER PRIMARY KEY, a INTEGER)")
-            .unwrap();
-        conn.execute("CREATE INDEX a_index ON indexed(a)").unwrap();
-        conn.execute("CREATE TABLE triggered (id INTEGER PRIMARY KEY, a INTEGER)")
-            .unwrap();
-        conn.execute("CREATE TABLE audit (id INTEGER PRIMARY KEY, at TIMESTAMP)")
-            .unwrap();
-        conn.execute("CREATE TRIGGER track_update AFTER UPDATE ON triggered BEGIN INSERT INTO audit VALUES (NEW.id, CURRENT_TIMESTAMP); END").unwrap();
-        conn.execute("CREATE TABLE defaults (id INTEGER PRIMARY KEY, a INTEGER, d DATE DEFAULT CURRENT_DATE)").unwrap();
-        for table in [
-            "checked",
-            "parent",
-            "child",
-            "indexed",
-            "triggered",
-            "defaults",
+        for sql in [
+            "CREATE TABLE checked (id INTEGER PRIMARY KEY, a INTEGER CHECK(a>0), b INTEGER)",
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY, a INTEGER UNIQUE, b INTEGER)",
+            "CREATE TABLE child (id INTEGER PRIMARY KEY, a INTEGER REFERENCES parent(a), b INTEGER)",
+            "CREATE TABLE indexed (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+            "CREATE INDEX a_index ON indexed(a)",
+            "CREATE TABLE triggered (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+            "CREATE TABLE audit (id INTEGER PRIMARY KEY, at TIMESTAMP)",
+            "CREATE TRIGGER track_update AFTER UPDATE ON triggered BEGIN INSERT INTO audit VALUES (NEW.id, CURRENT_TIMESTAMP); END",
+            "CREATE TABLE defaults (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, d DATE DEFAULT CURRENT_DATE)",
         ] {
-            let sql = format!("UPDATE {table} SET a=a+$1 WHERE id=$2");
-            assert!(!compiled_skips_context(&conn, &sql), "{sql}");
+            conn.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        // In each table something depends on a. Only the last two have it depend on any change.
+        for (table, skips_for_b) in [
+            ("checked", true),
+            ("parent", true),
+            ("child", true),
+            ("indexed", true),
+            ("triggered", false),
+            ("defaults", false),
+        ] {
+            for (column, expected) in [("a", false), ("b", skips_for_b)] {
+                let sql = format!("UPDATE {table} SET {column}={column}+$1 WHERE id=$2");
+                assert_eq!(compiled_skips_context(&conn, &sql), expected, "{sql}");
+            }
         }
     }
 
