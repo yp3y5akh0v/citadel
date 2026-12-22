@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use citadel_core::types::PageType;
 use citadel_core::Error;
 use citadel_page::page::Page;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::*;
@@ -10,41 +12,25 @@ use super::*;
 type Pages = FxHashMap<PageId, Page>;
 type Model = BTreeMap<Vec<u8>, (ValueType, Vec<u8>)>;
 
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound as u64) as usize
-    }
-}
-
 /// A key of one of many lengths. Keys drawn from one `spread` often repeat and share prefixes.
-fn key(rng: &mut Rng, spread: usize) -> Vec<u8> {
-    let number = rng.below(spread) as u32;
+fn key(rng: &mut StdRng, spread: u32) -> Vec<u8> {
+    let number = rng.gen_range(0..spread);
     let mut key = number.to_be_bytes().to_vec();
     key.resize(4 + (number as usize * 37) % 90, b'k');
     key
 }
 
 /// An inline value, or a reference to an overflow chain that no test follows.
-fn value(rng: &mut Rng) -> (ValueType, Vec<u8>) {
-    if rng.below(12) == 0 {
+fn value(rng: &mut StdRng) -> (ValueType, Vec<u8>) {
+    if rng.gen_ratio(1, 12) {
         let chain = leaf_node::OverflowRef {
-            first_page: PageId(1_000_000 + rng.below(1_000_000) as u32),
+            first_page: PageId(rng.gen_range(1_000_000..2_000_000)),
             total_len: 9_000,
         };
         return (ValueType::Overflow, chain.to_bytes().to_vec());
     }
-    let length = rng.below(300);
-    (ValueType::Inline, vec![rng.below(256) as u8; length])
+    let length = rng.gen_range(0..300);
+    (ValueType::Inline, vec![rng.gen(); length])
 }
 
 fn first_page(held: Option<&(ValueType, Vec<u8>)>) -> Option<OldValue> {
@@ -97,7 +83,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(rng: &mut Rng, entries: usize, spread: usize) -> Self {
+    fn new(rng: &mut StdRng, entries: usize, spread: u32) -> Self {
         let mut pages = Pages::default();
         let mut alloc = PageAllocator::new(0);
         let tree = BTree::new(&mut pages, &mut alloc, TxnId(1)).unwrap();
@@ -140,26 +126,26 @@ impl Fixture {
 #[test]
 fn sorted_writes_leave_what_the_same_writes_leave_one_by_one() {
     for seed in 0..60 {
-        let mut rng = Rng(seed);
-        let spread = [40, 600, 6_000, 40_000][rng.below(4)];
-        let entries = [0, 5, 300, 2_500][rng.below(4)];
+        let mut rng = StdRng::seed_from_u64(seed);
+        let spread = [40, 600, 6_000, 40_000][rng.gen_range(0..4)];
+        let entries = [0, 5, 300, 2_500][rng.gen_range(0..4)];
         let mut fixture = Fixture::new(&mut rng, entries, spread);
         for batch in 0..6 {
             let shape = format!("seed {seed}, batch {batch}");
             let txn = TxnId(2 + batch);
             let before = fixture.tree.clone();
             let held = fixture.model.clone();
-            let mut keys: Vec<Vec<u8>> = (0..rng.below(1_500))
+            let mut keys: Vec<Vec<u8>> = (0..rng.gen_range(0..1_500))
                 .map(|_| key(&mut rng, spread))
                 .collect();
             keys.sort();
             keys.dedup();
-            let deletes = rng.below(3);
+            let deletes = rng.gen_range(0..3);
             let depth = fixture.tree.depth;
             let root = fixture.tree.root;
             let start = keys
                 .first()
-                .filter(|_| rng.below(2) == 0)
+                .filter(|_| rng.gen())
                 .map(|first| walk(depth)(&mut fixture.pages, root, first).unwrap());
             let mut writer = SortedWriter::new(
                 &mut fixture.tree,
@@ -173,7 +159,7 @@ fn sorted_writes_leave_what_the_same_writes_leave_one_by_one() {
             }
             for key in keys {
                 // Batches that only delete, that only store, and mixed ones.
-                if deletes == 0 || (deletes == 1 && rng.below(2) == 0) {
+                if deletes == 0 || (deletes == 1 && rng.gen()) {
                     let old = writer.delete(&key).unwrap();
                     let removed = fixture.model.remove(&key);
                     assert_eq!(old, first_page(removed.as_ref()), "{shape}");
@@ -186,7 +172,7 @@ fn sorted_writes_leave_what_the_same_writes_leave_one_by_one() {
             }
             fixture.check(&shape);
             // The pages of the tree as it was are still its pages: a reader may hold them.
-            if batch == 0 || rng.below(3) == 0 {
+            if batch == 0 || rng.gen_ratio(1, 3) {
                 let (entries, _) = contents(&before, &fixture.pages);
                 assert_eq!(entries, held, "{shape}: the tree before the batch");
             }
@@ -248,7 +234,7 @@ fn a_key_behind_a_full_leaf_in_the_middle_splits_it_in_halves() {
 
 #[test]
 fn a_batch_walks_once_to_each_leaf_behind_the_one_it_starts_at() {
-    let mut rng = Rng(13);
+    let mut rng = StdRng::seed_from_u64(13);
     let mut fixture = Fixture::new(&mut rng, 2_000, 5_000);
     let (_, reached) = contents(&fixture.tree, &fixture.pages);
     let is_leaf = |id: &&PageId| fixture.pages[id].page_type() == Some(PageType::Leaf);
@@ -278,7 +264,7 @@ fn a_batch_walks_once_to_each_leaf_behind_the_one_it_starts_at() {
 
 #[test]
 fn a_key_that_is_not_there_copies_no_page() {
-    let mut rng = Rng(7);
+    let mut rng = StdRng::seed_from_u64(7);
     let mut fixture = Fixture::new(&mut rng, 2_000, 5_000);
     let root = fixture.tree.root;
     let depth = fixture.tree.depth;
@@ -299,7 +285,7 @@ fn a_key_that_is_not_there_copies_no_page() {
 
 #[test]
 fn a_page_that_cannot_be_loaded_ends_the_batch() {
-    let mut rng = Rng(11);
+    let mut rng = StdRng::seed_from_u64(11);
     let mut fixture = Fixture::new(&mut rng, 2_000, 5_000);
     let depth = fixture.tree.depth;
     let mut walks = 0;
