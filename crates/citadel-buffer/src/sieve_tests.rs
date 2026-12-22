@@ -1,3 +1,6 @@
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
 use super::*;
 
 #[test]
@@ -259,14 +262,13 @@ fn mixed_operations_preserve_eviction_order_and_dirty_pins() {
     let mut reference: Vec<Option<Entry>> = vec![None; CAPACITY];
     let mut free: Vec<_> = (0..CAPACITY).rev().collect();
     let mut hand = 0;
-    let mut seed = 0x19d6_832au64;
+    let mut rng = StdRng::seed_from_u64(0x19d6_832a);
     for step in 0..5000u32 {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let key = (seed >> 32) % 19;
+        let key = rng.gen_range(0..19);
         let position = reference
             .iter()
             .position(|entry| entry.as_ref().is_some_and(|entry| entry.key == key));
-        match seed % 11 {
+        match rng.gen_range(0..11) {
             0..=3 => {
                 let expected = if let Some(index) = position {
                     let entry = reference[index].as_mut().unwrap();

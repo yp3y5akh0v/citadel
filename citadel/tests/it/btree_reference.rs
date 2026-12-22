@@ -10,25 +10,10 @@ use citadel_buffer::cursor::Cursor;
 use citadel_core::types::*;
 use citadel_page::branch_node;
 use citadel_page::page::Page;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
-
-/// Simple deterministic PRNG (xorshift32) for reproducible tests.
-struct Rng(u32);
-impl Rng {
-    fn new(seed: u32) -> Self {
-        Self(seed)
-    }
-    fn next(&mut self) -> u32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 17;
-        self.0 ^= self.0 << 5;
-        self.0
-    }
-    fn next_range(&mut self, max: u32) -> u32 {
-        self.next() % max
-    }
-}
 
 #[test]
 fn btree_vs_btreemap_expected() {
@@ -37,12 +22,12 @@ fn btree_vs_btreemap_expected() {
     let mut tree = BTree::new(&mut pages, &mut alloc, TxnId(1)).unwrap();
     let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
-    let mut rng = Rng::new(42);
+    let mut rng = StdRng::seed_from_u64(42);
     let ops = 5000;
 
     for i in 0..ops {
-        let op = rng.next_range(10);
-        let key = format!("key-{:04}", rng.next_range(500));
+        let op = rng.gen_range(0..10);
+        let key = format!("key-{:04}", rng.gen_range(0..500));
         let key_bytes = key.as_bytes();
 
         if op < 6 {
@@ -656,12 +641,12 @@ fn btree_heavy_random_expected() {
     let mut tree = BTree::new(&mut pages, &mut alloc, TxnId(1)).unwrap();
     let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
-    let mut rng = Rng::new(123456);
+    let mut rng = StdRng::seed_from_u64(123456);
     let ops = 10000;
 
     for i in 0..ops {
-        let op = rng.next_range(10);
-        let key = format!("k{:05}", rng.next_range(1000));
+        let op = rng.gen_range(0..10);
+        let key = format!("k{:05}", rng.gen_range(0..1000));
         let key_bytes = key.as_bytes();
 
         if op < 5 {
@@ -757,16 +742,14 @@ fn btree_variable_key_length_stress() {
     let mut tree = BTree::new(&mut pages, &mut alloc, TxnId(1)).unwrap();
     let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
-    let mut rng = Rng::new(0xDEAD);
+    let mut rng = StdRng::seed_from_u64(0xDEAD);
     let ops = 5000;
 
     for i in 0..ops {
-        let op = rng.next_range(10);
+        let op = rng.gen_range(0..10);
         // Key length varies from 1 to 512 bytes
-        let key_len = 1 + (rng.next_range(512)) as usize;
-        let key: Vec<u8> = (0..key_len)
-            .map(|j| ((rng.next_range(256)) as u8).wrapping_add(j as u8))
-            .collect();
+        let key_len = rng.gen_range(1..=512);
+        let key: Vec<u8> = (0..key_len).map(|_| rng.gen()).collect();
 
         if op < 6 {
             let val = format!("v{i}");

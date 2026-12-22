@@ -5,6 +5,8 @@
 //! writes made to it since that fsync: writes can be lost, reordered across
 //! sectors or torn between sectors, while a single sector write is atomic.
 use super::*;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use std::collections::BTreeMap;
 
 const SECTOR: usize = 512;
@@ -145,7 +147,7 @@ impl PowerLossIO {
 
     /// Each sector keeps an independently chosen prefix of the writes that
     /// touched it; each pending length change independently persists or not.
-    fn sector_image(&self, rng: &mut SplitMix) -> Vec<u8> {
+    fn sector_image(&self, rng: &mut StdRng) -> Vec<u8> {
         let disk = self.0.lock();
         let mut writes_per_sector: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let mut len = disk.durable.len();
@@ -158,7 +160,7 @@ impl PowerLossIO {
                 }
                 Op::Write { .. } => {}
                 Op::SetLen(new_len) => {
-                    if rng.below(2) == 0 {
+                    if rng.gen() {
                         len = *new_len;
                     }
                 }
@@ -167,7 +169,7 @@ impl PowerLossIO {
         let kept: Vec<(usize, &[usize])> = writes_per_sector
             .iter()
             .map(|(&sector, writes)| {
-                let keep = rng.below(writes.len() as u64 + 1) as usize;
+                let keep = rng.gen_range(0..=writes.len());
                 (sector, &writes[..keep])
             })
             .collect();
@@ -297,22 +299,22 @@ const KEYS: u64 = 24;
 /// Small, page-sized and multi-page overflow values, with deletes, so commits
 /// allocate, free and reuse pages across generations.
 fn workload(seed: u64, txns: usize) -> Vec<Vec<Change>> {
-    let mut rng = SplitMix(seed);
+    let mut rng = StdRng::seed_from_u64(seed);
     (0..txns)
         .map(|txn| {
-            (0..1 + rng.below(6))
+            (0..rng.gen_range(1..=6))
                 .map(|_| {
-                    let key = format!("key-{:02}", rng.below(KEYS)).into_bytes();
-                    if rng.below(4) == 0 {
+                    let key = format!("key-{:02}", rng.gen_range(0..KEYS)).into_bytes();
+                    if rng.gen_ratio(1, 4) {
                         return Change::Delete(key);
                     }
-                    let len = match rng.below(8) {
+                    let len = match rng.gen_range(0..8) {
                         0 => 12_000,
                         1 => 2_500,
                         2 | 3 => 600,
                         _ => 24,
                     };
-                    let mut value = vec![rng.next() as u8; len];
+                    let mut value = vec![rng.gen(); len];
                     value[..8].copy_from_slice(&(txn as u64).to_le_bytes());
                     Change::Put(key, value)
                 })
@@ -532,7 +534,7 @@ fn explore(
                 ));
             }
         }
-        let mut rng = SplitMix(scenario.seed ^ (crash_after << 20));
+        let mut rng = StdRng::seed_from_u64(scenario.seed ^ (crash_after << 20));
         for sample in 0..scenario.sector_images {
             images.push((format!("sectors #{sample}"), io.sector_image(&mut rng)));
         }
@@ -604,7 +606,7 @@ impl FailedCommit {
 
     /// The durable image, every pending write landing, all but the header's,
     /// and random sector images, each checked against the mode's contract.
-    fn crash_image_problems(&self, rng: &mut SplitMix) -> (usize, Vec<String>) {
+    fn crash_image_problems(&self, rng: &mut StdRng) -> (usize, Vec<String>) {
         let states = states(&self.txns);
         let mode = self.scenario.mode;
         let allowed = match mode {
@@ -716,7 +718,7 @@ fn sync_failures_leave_every_later_crash_recoverable() {
     use SyncFault::{Dropped, Persisted, PowerLoss};
     let flip = |flip, restore| vec![(1, flip), (2, restore), (3, PowerLoss)];
     let pages = |fault| vec![(0, fault), (1, PowerLoss)];
-    let mut rng = SplitMix(0xF11F);
+    let mut rng = StdRng::seed_from_u64(0xF11F);
     let mut checked = 0;
     let mut violations = Vec::new();
     for (mode, faults) in [
@@ -747,7 +749,7 @@ fn sync_failures_leave_every_later_crash_recoverable() {
 #[test]
 fn a_reopen_after_an_unconfirmed_flip_commits_safely() {
     use SyncFault::{Dropped, Persisted, PowerLoss};
-    let mut rng = SplitMix(0x0E0F);
+    let mut rng = StdRng::seed_from_u64(0x0E0F);
     let mut checked = 0;
     let mut violations = Vec::new();
     for (flip, restore) in [

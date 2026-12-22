@@ -12,6 +12,9 @@
 
 use citadel::{Argon2Profile, Database, DatabaseBuilder};
 use citadel_sql::Connection;
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::{Rng, SeedableRng};
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
@@ -265,60 +268,43 @@ const NUMBERS: &[&str] = &[
     "3.5",
 ];
 
-/// SplitMix64, as the SQLite differential tester draws.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound.max(1) as u64) as usize
-    }
-
-    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
-        items[self.below(items.len())]
-    }
+fn pick(rng: &mut StdRng, items: &[&'static str]) -> &'static str {
+    items.choose(rng).expect("something to pick from")
 }
 
 /// One to three edits of `sql`: deletions, insertions of SQL fragments and
 /// numbers, duplications, truncations and splices of another statement.
-fn mutate(rng: &mut Rng, sql: &str) -> String {
+fn mutate(rng: &mut StdRng, sql: &str) -> String {
     let mut chars: Vec<char> = sql.chars().collect();
-    for _ in 0..1 + rng.below(3) {
+    for _ in 0..rng.gen_range(1..=3) {
         let len = chars.len();
-        let at = rng.below(len + 1);
-        match rng.below(7) {
+        let at = rng.gen_range(0..=len);
+        match rng.gen_range(0..7) {
             0 if at < len => {
-                let end = (at + 1 + rng.below(8)).min(len);
+                let end = (at + rng.gen_range(1..=8)).min(len);
                 chars.drain(at..end);
             }
             1 => {
-                let fragment = format!(" {} ", rng.pick(FRAGMENTS));
+                let fragment = format!(" {} ", pick(rng, FRAGMENTS));
                 chars.splice(at..at, fragment.chars());
             }
             2 if at < len => {
-                let end = (at + 1 + rng.below(20)).min(len);
+                let end = (at + rng.gen_range(1..=20)).min(len);
                 let piece: Vec<char> = chars[at..end].to_vec();
-                let to = rng.below(len + 1);
+                let to = rng.gen_range(0..=len);
                 chars.splice(to..to, piece);
             }
             3 => chars.truncate(at),
             4 if at < len => {
-                chars[at] = rng.pick(FRAGMENTS).chars().next().unwrap_or(' ');
+                chars[at] = pick(rng, FRAGMENTS).chars().next().unwrap_or(' ');
             }
             5 => {
-                let other: Vec<char> = rng.pick(CORPUS).chars().collect();
-                let from = rng.below(other.len());
+                let other: Vec<char> = pick(rng, CORPUS).chars().collect();
+                let from = rng.gen_range(0..other.len());
                 chars.splice(at..at, other[from..].iter().copied());
             }
             _ => {
-                let number = rng.pick(NUMBERS);
+                let number = pick(rng, NUMBERS);
                 chars.splice(at..at, number.chars());
             }
         }
@@ -354,14 +340,14 @@ struct Found {
 /// Runs the seed's statements on one connection per database, so a `BEGIN`
 /// the mutator keeps puts the statements after it inside a transaction.
 fn run_seed(seed: u64, found: &mut BTreeMap<String, Found>) {
-    let mut rng = Rng(seed);
+    let mut rng = StdRng::seed_from_u64(seed);
     let mut remaining = STATEMENTS_PER_SEED;
     while remaining > 0 {
         let db = fresh_database();
         let conn = Connection::open(&db).unwrap();
         for _ in 0..STATEMENTS_PER_DATABASE.min(remaining) {
             remaining -= 1;
-            let source = rng.pick(CORPUS);
+            let source = pick(&mut rng, CORPUS);
             let statement = mutate(&mut rng, source);
             let ran = catch_unwind(AssertUnwindSafe(|| {
                 let _ = conn.execute(&statement);

@@ -1,3 +1,6 @@
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
 use super::*;
 
 #[test]
@@ -772,14 +775,7 @@ fn raw_column_matches_full_decode() {
 
 #[test]
 fn int_row_template_matches_generic_encoder() {
-    let mut state: u64 = 0x00C1_ADE7_BABE_u64.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let mut next = || {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        state as i64
-    };
-
+    let mut rng = StdRng::seed_from_u64(0xC1AD_E7BA);
     for trial in 0..2_000 {
         let phys_count = (trial % 6) + 1;
         let virtual_mask = trial % (1 << phys_count);
@@ -791,7 +787,7 @@ fn int_row_template_matches_generic_encoder() {
                 null_slots.push(slot);
                 values.push(Value::Null);
             } else {
-                values.push(Value::Integer(next()));
+                values.push(Value::Integer(rng.gen()));
             }
         }
 
@@ -1645,7 +1641,7 @@ fn signed_key_decoder_exhaustive_short_payloads_match_reference() {
 
 #[test]
 fn signed_key_decoder_wide_payloads_match_reference() {
-    let mut state = 0xb914_27a6_3ed0_85cfu64;
+    let mut rng = StdRng::seed_from_u64(0xb914_27a6);
     for width in 3..=8usize {
         for negative in [false, true] {
             let mut data = [0u8; 9];
@@ -1655,10 +1651,7 @@ fn signed_key_decoder_wide_payloads_match_reference() {
                 0x80 + width as u8
             };
             for _ in 0..1024 {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                data[1..1 + width].copy_from_slice(&state.to_be_bytes()[8 - width..]);
+                rng.fill(&mut data[1..1 + width]);
                 assert_signed_key_matches_reference(&data[..1 + width]);
             }
         }

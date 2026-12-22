@@ -1,3 +1,6 @@
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
 use super::*;
 
 #[test]
@@ -181,10 +184,9 @@ fn ready_pages_match_vec_allocation_order_through_restore_append_and_drain() {
     let mut actual = ReadyPages::default();
     let mut expected = Vec::new();
     let mut snapshots = Vec::new();
-    let mut random = 0x8df0_981a_cbd4_2397u64;
+    let mut rng = StdRng::seed_from_u64(0x8df0_981a);
     for step in 0..5000 {
-        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
-        match (random >> 32) % 6 {
+        match rng.gen_range(0..6) {
             0 => assert_eq!(actual.pop(), expected.pop()),
             1 => {
                 let next = expected
@@ -200,7 +202,7 @@ fn ready_pages_match_vec_allocation_order_through_restore_append_and_drain() {
             }
             3 if snapshots.len() < 8 => snapshots.push((actual.clone(), expected.clone())),
             4 if !snapshots.is_empty() => {
-                let index = random as usize % snapshots.len();
+                let index = rng.gen_range(0..snapshots.len());
                 (actual, expected) = snapshots[index].clone();
                 snapshots.truncate(index + 1);
             }

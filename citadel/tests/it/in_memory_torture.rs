@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::thread;
 
 use citadel::{Argon2Profile, DatabaseBuilder};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 fn create_db() -> citadel::Database {
     DatabaseBuilder::new("")
@@ -23,32 +25,22 @@ fn create_db_small_cache(cache: usize) -> citadel::Database {
         .unwrap()
 }
 
-struct SimpleRng(u32);
-impl SimpleRng {
-    fn next(&mut self) -> u32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 17;
-        self.0 ^= self.0 << 5;
-        self.0
-    }
-}
-
 #[test]
 fn reference_500_txns_random_ops() {
     let db = create_db();
     let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    let mut rng = SimpleRng(12345);
+    let mut rng = StdRng::seed_from_u64(12345);
 
     for txn in 0..500u32 {
         let mut wtx = db.begin_write().unwrap();
-        let num_ops = 1 + rng.next() % 8;
+        let num_ops = rng.gen_range(1..=8);
 
         for _ in 0..num_ops {
-            let key_id = rng.next() % 200;
+            let key_id = rng.gen_range(0..200);
             let key = format!("k{key_id:04}").into_bytes();
 
-            if rng.next() % 10 < 7 {
-                let val = format!("t{txn}-v{}", rng.next() % 100).into_bytes();
+            if rng.gen_ratio(7, 10) {
+                let val = format!("t{txn}-v{}", rng.gen_range(0..100)).into_bytes();
                 wtx.insert(&key, &val).unwrap();
                 expected.insert(key, val);
             } else if expected.contains_key(&key) {
@@ -96,18 +88,18 @@ fn reference_500_txns_random_ops() {
 fn small_cache_forces_eviction() {
     let db = create_db_small_cache(8);
     let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    let mut rng = SimpleRng(54321);
+    let mut rng = StdRng::seed_from_u64(54321);
 
     for txn in 0..200u32 {
         let mut wtx = db.begin_write().unwrap();
-        let num_ops = 1 + rng.next() % 6;
+        let num_ops = rng.gen_range(1..=6);
 
         for _ in 0..num_ops {
-            let key_id = rng.next() % 150;
+            let key_id = rng.gen_range(0..150);
             let key = format!("k{key_id:04}").into_bytes();
 
-            if rng.next() % 10 < 7 {
-                let val = format!("t{txn}-v{}", rng.next() % 100).into_bytes();
+            if rng.gen_ratio(7, 10) {
+                let val = format!("t{txn}-v{}", rng.gen_range(0..100)).into_bytes();
                 wtx.insert(&key, &val).unwrap();
                 expected.insert(key, val);
             } else if expected.contains_key(&key) {

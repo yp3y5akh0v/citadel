@@ -6,6 +6,8 @@ use citadel::{
     read_audit_log, scan_corrupted_audit_log, verify_audit_log, AuditConfig, Database,
     DatabaseBuilder, KdfAlgorithm,
 };
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 fn create_test_db(dir: &Path, passphrase: &[u8]) -> Database {
     DatabaseBuilder::new(dir.join("test.citadel"))
@@ -531,17 +533,10 @@ fn torture_random_byte_overwrites_no_panic() {
     let ap = audit_path(dir.path());
     let mut data = std::fs::read(&ap).unwrap();
 
-    let seed: u64 = 0xDEADBEEF;
-    let mut rng = seed;
+    let mut rng = StdRng::seed_from_u64(0xDEAD_BEEF);
     for _ in 0..50 {
-        rng = rng
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let pos = 64 + (rng as usize % (data.len() - 64));
-        rng = rng
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        data[pos] = (rng & 0xFF) as u8;
+        let pos = rng.gen_range(64..data.len());
+        data[pos] = rng.gen();
     }
     std::fs::write(&ap, &data).unwrap();
 
