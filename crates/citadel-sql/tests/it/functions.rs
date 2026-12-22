@@ -1,6 +1,8 @@
 use citadel::{Argon2Profile, DatabaseBuilder};
 use citadel_sql::{Connection, ExecutionResult, QueryResult, SqlError, Value};
 
+use crate::cell::{cells, sqlite_rows};
+
 fn create_db(dir: &std::path::Path) -> citadel::Database {
     let db_path = dir.join("test.db");
     DatabaseBuilder::new(db_path)
@@ -588,13 +590,8 @@ fn fn_min_max_and_replace_match_sqlite() {
         "SELECT REPLACE('ab', NULL, 'x')",
         "SELECT REPLACE('aba', 'a', 'xy')",
     ] {
-        let expected: rusqlite::types::Value = sqlite.query_row(sql, [], |row| row.get(0)).unwrap();
-        // Debug text keeps INTEGER and REAL apart, which equality does not.
-        assert_eq!(
-            format!("{:?}", scalar(&conn, sql)),
-            format!("{expected:?}"),
-            "{sql}"
-        );
+        let found = cells(&[vec![scalar(&conn, sql)]]).unwrap();
+        assert_eq!(found, sqlite_rows(&sqlite, sql).unwrap(), "{sql}");
     }
     // Intervals compare as `<` compares them: 31 days exceed a 30-day month.
     assert_eq!(

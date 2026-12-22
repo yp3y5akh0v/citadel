@@ -20,7 +20,12 @@
 //! for a longer sweep.
 
 use citadel::{Argon2Profile, DatabaseBuilder};
-use citadel_sql::{Connection, ExecutionResult, Value};
+use citadel_sql::{Connection, ExecutionResult};
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+
+use crate::cell::{cells, sqlite_rows, Rows};
+use crate::draw::Draw;
 
 const DEFAULT_SEEDS: u64 = 6;
 
@@ -28,30 +33,6 @@ fn seeds() -> u64 {
     match std::env::var("CITADEL_SQL_DIFF_SEEDS") {
         Ok(count) => count.parse().expect("CITADEL_SQL_DIFF_SEEDS is a count"),
         Err(_) => DEFAULT_SEEDS,
-    }
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound as u64) as usize
-    }
-
-    fn one_in(&mut self, n: usize) -> bool {
-        self.below(n) == 0
-    }
-
-    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
-        items[self.below(items.len())]
     }
 }
 
@@ -129,14 +110,14 @@ fn text_literal(text: &str) -> String {
 }
 
 struct Gen {
-    rng: Rng,
+    rng: StdRng,
     aliases: usize,
     /// Tables a subquery may read.
     sources: &'static [&'static Table],
 }
 
 impl Gen {
-    fn new(rng: Rng) -> Self {
+    fn new(rng: StdRng) -> Self {
         Self {
             rng,
             aliases: 0,
@@ -859,80 +840,11 @@ impl Gen {
     }
 }
 
-#[derive(Debug, Clone)]
-enum Cell {
-    Null,
-    Int(i64),
-    Real(f64),
-    Text(String),
-}
-
-impl PartialEq for Cell {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Cell::Null, Cell::Null) => true,
-            (Cell::Int(a), Cell::Int(b)) => a == b,
-            (Cell::Real(a), Cell::Real(b)) => (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0),
-            (Cell::Text(a), Cell::Text(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
-fn citadel_cell(value: &Value) -> Result<Cell, String> {
-    Ok(match value {
-        Value::Null => Cell::Null,
-        Value::Integer(value) => Cell::Int(*value),
-        Value::Boolean(value) => Cell::Int(i64::from(*value)),
-        Value::Real(value) => Cell::Real(*value),
-        Value::Text(value) => Cell::Text(value.to_string()),
-        other => return Err(format!("value outside the compared types: {other:?}")),
-    })
-}
-
-type Rows = Vec<Vec<Cell>>;
-
-fn citadel_rows(rows: &[Vec<Value>]) -> Result<Rows, String> {
-    rows.iter()
-        .map(|row| row.iter().map(citadel_cell).collect())
-        .collect()
-}
-
-fn sqlite_query(sqlite: &rusqlite::Connection, sql: &str) -> Result<Rows, String> {
-    let mut statement = sqlite.prepare(sql).map_err(|error| error.to_string())?;
-    let width = statement.column_count();
-    statement
-        .query_map([], |row| {
-            (0..width)
-                .map(|index| {
-                    use rusqlite::types::ValueRef;
-                    Ok(match row.get_ref(index)? {
-                        ValueRef::Null => Cell::Null,
-                        ValueRef::Integer(value) => Cell::Int(value),
-                        ValueRef::Real(value) => Cell::Real(value),
-                        ValueRef::Text(value) => {
-                            Cell::Text(String::from_utf8_lossy(value).into_owned())
-                        }
-                        ValueRef::Blob(_) => {
-                            return Err(rusqlite::Error::InvalidColumnType(
-                                index,
-                                "value outside the compared types".into(),
-                                rusqlite::types::Type::Blob,
-                            ))
-                        }
-                    })
-                })
-                .collect()
-        })
-        .and_then(|rows| rows.collect())
-        .map_err(|error| error.to_string())
-}
-
 fn citadel_query(connection: &Connection<'_>, sql: &str) -> Result<Rows, String> {
     connection
         .query(sql)
         .map_err(|error| error.to_string())
-        .and_then(|result| citadel_rows(&result.rows))
+        .and_then(|result| cells(&result.rows))
 }
 
 fn citadel_prepared_query(connection: &Connection<'_>, sql: &str) -> Result<Rows, String> {
@@ -940,7 +852,7 @@ fn citadel_prepared_query(connection: &Connection<'_>, sql: &str) -> Result<Rows
         .prepare(sql)
         .and_then(|statement| statement.query_collect(&[]))
         .map_err(|error| error.to_string())
-        .and_then(|result| citadel_rows(&result.rows))
+        .and_then(|result| cells(&result.rows))
 }
 
 fn sqlite_change(sqlite: &rusqlite::Connection, sql: &str) -> Result<u64, String> {
@@ -973,7 +885,7 @@ struct Engines {
 }
 
 impl Engines {
-    fn new(rng: &mut Rng) -> Self {
+    fn new(rng: &mut StdRng) -> Self {
         let create = || {
             DatabaseBuilder::new("")
                 .passphrase(b"differential")
@@ -1049,7 +961,7 @@ fn without_exists_to_join(sqlite: &rusqlite::Connection) {
     assert_eq!(status, rusqlite::ffi::SQLITE_OK);
 }
 
-fn value_literal(rng: &mut Rng, ty: Ty, nocase: bool) -> String {
+fn value_literal(rng: &mut StdRng, ty: Ty, nocase: bool) -> String {
     if rng.one_in(5) {
         return "NULL".into();
     }
@@ -1060,7 +972,7 @@ fn value_literal(rng: &mut Rng, ty: Ty, nocase: bool) -> String {
     }
 }
 
-fn row_literal(rng: &mut Rng, table: &Table, id: i64) -> String {
+fn row_literal(rng: &mut StdRng, table: &Table, id: i64) -> String {
     let values: Vec<String> = table
         .cols
         .iter()
@@ -1075,7 +987,7 @@ fn row_literal(rng: &mut Rng, table: &Table, id: i64) -> String {
     format!("({})", values.join(", "))
 }
 
-fn insert_rows(rng: &mut Rng, table: &Table, first: i64, count: i64) -> String {
+fn insert_rows(rng: &mut StdRng, table: &Table, first: i64, count: i64) -> String {
     let rows: Vec<String> = (first..first + count)
         .map(|id| row_literal(rng, table, id))
         .collect();
@@ -1114,7 +1026,7 @@ impl Report {
         sql: &str,
     ) {
         self.checked += 1;
-        let expected = sqlite_query(sqlite, sql);
+        let expected = sqlite_rows(sqlite, sql);
         for (path, actual) in [
             ("execute", citadel_query(autocommit, sql)),
             ("prepared", citadel_prepared_query(autocommit, sql)),
@@ -1155,14 +1067,14 @@ impl Report {
             let read = format!("SELECT * FROM {} ORDER BY id", table.name);
             let context = format!("{sql}\n  then {read}");
             let actual = citadel_query(connection, &read);
-            let expected = sqlite_query(sqlite, &read);
+            let expected = sqlite_rows(sqlite, &read);
             self.agree(path, &context, &actual, &expected) && agree
         })
     }
 }
 
 fn run_queries(seed: u64, queries: usize, report: &mut Report) {
-    let mut rng = Rng(seed);
+    let mut rng = StdRng::seed_from_u64(seed);
     let engines = Engines::new(&mut rng);
     let autocommit = Connection::open(&engines.autocommit).unwrap();
     let transaction = Connection::open(&engines.transactional).unwrap();
@@ -1178,7 +1090,7 @@ fn run_queries(seed: u64, queries: usize, report: &mut Report) {
 /// Stops a seed at its first disagreement: every later statement would start
 /// from different rows.
 fn run_changes(seed: u64, statements: usize, report: &mut Report) {
-    let mut rng = Rng(seed);
+    let mut rng = StdRng::seed_from_u64(seed);
     let engines = Engines::new(&mut rng);
     let autocommit = Connection::open(&engines.autocommit).unwrap();
     let transaction = Connection::open(&engines.transactional).unwrap();

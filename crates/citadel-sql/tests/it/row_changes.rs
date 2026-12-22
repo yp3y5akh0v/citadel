@@ -7,6 +7,8 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 
+use crate::cell::{cells, sqlite_rows, statement_rows, Rows};
+
 const PLAIN: &str =
     "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER NOT NULL, c TEXT)";
 
@@ -171,20 +173,13 @@ fn change(rng: &mut StdRng, shape: &Shape) -> Change {
     }
 }
 
-/// How many rows were changed, and those returned, in no order.
-type Outcome = Result<(u64, Vec<String>), String>;
+/// How many rows were changed, and those returned.
+type Outcome = Result<(u64, Rows), String>;
 
-fn sorted(mut rows: Vec<String>) -> Vec<String> {
-    rows.sort();
-    rows
-}
-
-fn show(row: &[Value]) -> String {
-    let show = |value: &Value| match value {
-        Value::Null => "-".to_string(),
-        value => value.to_string(),
-    };
-    row.iter().map(show).collect::<Vec<_>>().join(",")
+/// Rows are returned in no order.
+fn returned(mut rows: Rows) -> (u64, Rows) {
+    rows.sort_by_cached_key(|row| format!("{row:?}"));
+    (rows.len() as u64, rows)
 }
 
 fn in_citadel(conn: &Connection<'_>, change: &Change, prepared: bool) -> Outcome {
@@ -202,47 +197,22 @@ fn in_citadel(conn: &Connection<'_>, change: &Change, prepared: bool) -> Outcome
     };
     match result.map_err(|error| error.to_string())? {
         ExecutionResult::RowsAffected(count) => Ok((count, Vec::new())),
-        ExecutionResult::Query(rows) => {
-            let rows: Vec<String> = rows.rows.iter().map(|row| show(row)).collect();
-            Ok((rows.len() as u64, sorted(rows)))
-        }
+        ExecutionResult::Query(found) => Ok(returned(cells(&found.rows)?)),
         other => panic!("{}: {other:?}", change.sql),
     }
 }
 
-fn sqlite_rows(
-    statement: &mut rusqlite::Statement<'_>,
-    parameters: &[i64],
-) -> rusqlite::Result<Vec<String>> {
-    let columns = statement.column_count();
-    let parameters = rusqlite::params_from_iter(parameters);
-    let row = |row: &rusqlite::Row<'_>| {
-        let show = |at| {
-            Ok(match row.get(at)? {
-                rusqlite::types::Value::Null => "-".to_string(),
-                rusqlite::types::Value::Integer(value) => value.to_string(),
-                rusqlite::types::Value::Text(value) => value,
-                other => panic!("{other:?}"),
-            })
-        };
-        let values: rusqlite::Result<Vec<String>> = (0..columns).map(show).collect();
-        values.map(|values| values.join(","))
-    };
-    statement.query_map(parameters, row)?.collect()
-}
-
 fn in_sqlite(conn: &rusqlite::Connection, change: &Change) -> Outcome {
-    let run = || {
-        let mut statement = conn.prepare(&change.sql.replace('$', "?"))?;
-        let parameters = &change.parameters[..statement.parameter_count()];
-        if change.returns {
-            let rows = sqlite_rows(&mut statement, parameters)?;
-            return Ok((rows.len() as u64, sorted(rows)));
-        }
-        let changed = statement.execute(rusqlite::params_from_iter(parameters))?;
-        Ok((changed as u64, Vec::new()))
-    };
-    run().map_err(|error: rusqlite::Error| error.to_string())
+    let shown = |error: rusqlite::Error| error.to_string();
+    let sql = change.sql.replace('$', "?");
+    let mut statement = conn.prepare(&sql).map_err(shown)?;
+    let parameters = &change.parameters[..statement.parameter_count()];
+    let parameters = rusqlite::params_from_iter(parameters);
+    if change.returns {
+        return Ok(returned(statement_rows(&mut statement, parameters)?));
+    }
+    let changed = statement.execute(parameters).map_err(shown)?;
+    Ok((changed as u64, Vec::new()))
 }
 
 #[test]
@@ -308,10 +278,8 @@ fn changes_leave_the_rows_that_sqlite_leaves() {
                 "SELECT id FROM t WHERE c >= 'k3' ORDER BY id",
                 "SELECT id FROM t WHERE a > 20 AND b > 10 ORDER BY id",
             ] {
-                let rows = ours.query(all).unwrap().rows;
-                let rows: Vec<String> = rows.iter().map(|row| show(row)).collect();
-                let expected = sqlite_rows(&mut sqlite.prepare(all).unwrap(), &[]).unwrap();
-                assert_eq!(rows, expected, "{context}\n{all}");
+                let rows = cells(&ours.query(all).unwrap().rows);
+                assert_eq!(rows, sqlite_rows(&sqlite, all), "{context}\n{all}");
             }
         }
     }

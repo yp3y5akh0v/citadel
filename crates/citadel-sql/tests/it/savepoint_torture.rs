@@ -5,6 +5,8 @@
 
 use citadel::{Argon2Profile, DatabaseBuilder};
 use citadel_sql::{Connection, ExecutionResult, SqlError, Value};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 fn create_db(dir: &std::path::Path) -> citadel::Database {
     let db_path = dir.join("test.db");
@@ -1005,24 +1007,6 @@ fn multiple_txns_with_savepoints_persist() {
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM t"), 20);
 }
 
-/// SplitMix64 — deterministic seeded PRNG for reproducible fuzz.
-struct Rng(u64);
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Rng(seed)
-    }
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    fn in_range(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
-
 #[test]
 fn fuzz_seed_1() {
     fuzz_scenario(1, 200);
@@ -1053,7 +1037,7 @@ fn fuzz_scenario(seed: u64, ops: usize) {
     conn.execute("CREATE UNIQUE INDEX uq_val ON t (val)")
         .unwrap();
 
-    let mut rng = Rng::new(seed);
+    let mut rng = StdRng::seed_from_u64(seed);
     // Invariant checked at each step: PK count == index count.
     let mut sp_counter: u64 = 0;
     let mut stack: Vec<u64> = Vec::new();
@@ -1061,8 +1045,9 @@ fn fuzz_scenario(seed: u64, ops: usize) {
     assert_ok(conn.execute("BEGIN").unwrap());
 
     for i in 0..ops {
-        let op = rng.in_range(8);
-        match op {
+        // A row that may be there: each INSERT takes the id of its step.
+        let known = 100_000 + rng.gen_range(0..=i);
+        match rng.gen_range(0..8) {
             0 => {
                 sp_counter += 1;
                 let name = format!("sp{sp_counter}");
@@ -1082,18 +1067,16 @@ fn fuzz_scenario(seed: u64, ops: usize) {
             3 | 4 => {
                 let id = 100_000 + i as i64;
                 let val = format!("v{id}");
-                let num = (rng.next() % 1000) as i64;
+                let num = rng.gen_range(0..1000);
                 let _ = conn.execute(&format!(
                     "INSERT INTO t (id, val, num) VALUES ({id}, '{val}', {num})"
                 ));
             }
             5 => {
-                let bound = rng.in_range(100_000_000);
-                let _ = conn.execute(&format!("UPDATE t SET num = num + 1 WHERE id = {bound}"));
+                let _ = conn.execute(&format!("UPDATE t SET num = num + 1 WHERE id = {known}"));
             }
             6 => {
-                let bound = rng.in_range(100_000_000) as i64;
-                let _ = conn.execute(&format!("DELETE FROM t WHERE id = {bound}"));
+                let _ = conn.execute(&format!("DELETE FROM t WHERE id = {known}"));
             }
             7 => {
                 let pk_count = count(&conn, "SELECT COUNT(*) FROM t");

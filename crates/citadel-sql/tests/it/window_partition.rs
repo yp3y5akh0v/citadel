@@ -1,5 +1,7 @@
 use citadel::{Argon2Profile, DatabaseBuilder};
-use citadel_sql::{Connection, Value};
+use citadel_sql::Connection;
+
+use crate::cell::{cells, sqlite_rows};
 
 fn database(directory: &std::path::Path) -> citadel::Database {
     DatabaseBuilder::new(directory.join("partition.db"))
@@ -16,29 +18,8 @@ fn matches_sqlite(connection: &Connection<'_>, sqlite: &rusqlite::Connection, sq
         .query_collect(&[])
         .unwrap()
         .rows;
-    let mut statement = sqlite.prepare(sql).unwrap();
-    let width = statement.column_count();
-    let expected = statement
-        .query_map([], |row| {
-            (0..width)
-                .map(|index| {
-                    use rusqlite::types::ValueRef;
-                    Ok(match row.get_ref(index)? {
-                        ValueRef::Null => Value::Null,
-                        ValueRef::Integer(value) => Value::Integer(value),
-                        ValueRef::Real(value) => Value::Real(value),
-                        ValueRef::Text(value) => {
-                            Value::Text(std::str::from_utf8(value).unwrap().into())
-                        }
-                        ValueRef::Blob(value) => Value::Blob(value.to_vec()),
-                    })
-                })
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    assert_eq!(actual, expected, "{sql}");
+    let actual = cells(&actual).unwrap();
+    assert_eq!(actual, sqlite_rows(sqlite, sql).unwrap(), "{sql}");
 }
 
 #[test]
