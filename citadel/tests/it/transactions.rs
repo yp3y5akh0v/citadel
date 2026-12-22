@@ -8,6 +8,8 @@ use citadel_crypto::page_cipher::compute_dek_id;
 use citadel_io::file_manager;
 use citadel_io::traits::PageIO;
 use citadel_txn::manager::TxnManager;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use std::sync::Mutex;
 
 /// Shared in-memory storage that persists across TxnManager instances (simulates a file).
@@ -1758,28 +1760,26 @@ fn interleaved_insert_delete_stress() {
 
     let mut reference: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
-    let mut rng = SimpleRng(42);
+    let mut rng = StdRng::seed_from_u64(42);
     let mut next_unique = 0u32; // Ensures insert keys are unique across all txns
 
     for txn_num in 0..200u32 {
         let mut wtx = mgr.begin_write().unwrap();
 
-        // Each transaction does 5-15 operations
-        let num_ops = 5 + rng.next() % 11;
-        for _ in 0..num_ops {
-            let op = rng.next() % 10;
+        for _ in 0..rng.gen_range(5..=15) {
+            let op = rng.gen_range(0..10);
 
             if op < 6 {
                 // Insert: always use a fresh unique key (no tombstone interactions)
                 let key = format!("s{next_unique:08}");
                 next_unique += 1;
-                let val = format!("t{txn_num}-v{}", rng.next() % 1000);
+                let val = format!("t{txn_num}-v{}", rng.gen_range(0..1000));
                 let is_new = wtx.insert(key.as_bytes(), val.as_bytes()).unwrap();
                 assert!(is_new, "unique key should always be new: {key}");
                 reference.insert(key, val);
             } else if !reference.is_empty() {
                 // Delete: pick an existing key from the reference
-                let idx = rng.next() as usize % reference.len();
+                let idx = rng.gen_range(0..reference.len());
                 let key = reference.keys().nth(idx).unwrap().clone();
                 let existed = wtx.delete(key.as_bytes()).unwrap();
                 assert!(existed, "key {key} should exist in tree for deletion");
@@ -1848,16 +1848,5 @@ fn interleaved_insert_delete_stress() {
         }
 
         wtx.abort();
-    }
-}
-
-/// Simple deterministic PRNG for reproducible tests (xorshift32).
-struct SimpleRng(u32);
-impl SimpleRng {
-    fn next(&mut self) -> u32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 17;
-        self.0 ^= self.0 << 5;
-        self.0
     }
 }

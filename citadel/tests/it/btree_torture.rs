@@ -9,24 +9,11 @@ use citadel_core::types::*;
 use citadel_page::branch_node;
 use citadel_page::leaf_node;
 use citadel_page::page::Page;
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::{Rng, SeedableRng};
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, HashSet};
-
-struct Rng(u32);
-impl Rng {
-    fn new(seed: u32) -> Self {
-        Self(seed)
-    }
-    fn next(&mut self) -> u32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 17;
-        self.0 ^= self.0 << 5;
-        self.0
-    }
-    fn next_range(&mut self, max: u32) -> u32 {
-        self.next() % max
-    }
-}
 
 #[test]
 fn empty_key() {
@@ -657,9 +644,9 @@ fn all_leaves_at_same_depth() {
     let mut alloc = PageAllocator::new(0);
     let mut tree = BTree::new(&mut pages, &mut alloc, TxnId(1)).unwrap();
 
-    let mut rng = Rng::new(999);
+    let mut rng = StdRng::seed_from_u64(999);
     for i in 0..2000u32 {
-        let key = format!("k{:06}", rng.next_range(5000));
+        let key = format!("k{:06}", rng.gen_range(0..5000));
         let val = format!("v{i}");
         tree.insert(
             &mut pages,
@@ -672,7 +659,7 @@ fn all_leaves_at_same_depth() {
         .unwrap();
     }
     for _ in 0..500 {
-        let key = format!("k{:06}", rng.next_range(5000));
+        let key = format!("k{:06}", rng.gen_range(0..5000));
         tree.delete(&mut pages, &mut alloc, TxnId(1), key.as_bytes())
             .unwrap();
     }
@@ -762,10 +749,10 @@ fn leaf_keys_sorted_within_page() {
     let mut alloc = PageAllocator::new(0);
     let mut tree = BTree::new(&mut pages, &mut alloc, TxnId(1)).unwrap();
 
-    let mut rng = Rng::new(7777);
+    let mut rng = StdRng::seed_from_u64(7777);
     for _ in 0..1500 {
-        let key_len = 1 + rng.next_range(200) as usize;
-        let key: Vec<u8> = (0..key_len).map(|_| rng.next_range(256) as u8).collect();
+        let key_len = rng.gen_range(1..=200);
+        let key: Vec<u8> = (0..key_len).map(|_| rng.gen()).collect();
         tree.insert(
             &mut pages,
             &mut alloc,
@@ -814,9 +801,9 @@ fn no_duplicate_page_references() {
     let mut alloc = PageAllocator::new(0);
     let mut tree = BTree::new(&mut pages, &mut alloc, TxnId(1)).unwrap();
 
-    let mut rng = Rng::new(54321);
+    let mut rng = StdRng::seed_from_u64(54321);
     for i in 0..1000u32 {
-        let key = format!("k{:05}", rng.next_range(800));
+        let key = format!("k{:05}", rng.gen_range(0..800));
         let val = format!("v{i}");
         tree.insert(
             &mut pages,
@@ -829,7 +816,7 @@ fn no_duplicate_page_references() {
         .unwrap();
     }
     for _ in 0..300 {
-        let key = format!("k{:05}", rng.next_range(800));
+        let key = format!("k{:05}", rng.gen_range(0..800));
         tree.delete(&mut pages, &mut alloc, TxnId(1), key.as_bytes())
             .unwrap();
     }
@@ -990,12 +977,12 @@ fn heavy_expected_50k_ops() {
     let mut tree = BTree::new(&mut pages, &mut alloc, TxnId(1)).unwrap();
     let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
-    let mut rng = Rng::new(0xCAFE);
+    let mut rng = StdRng::seed_from_u64(0xCAFE);
     let ops = 50_000;
 
     for i in 0..ops {
-        let op = rng.next_range(10);
-        let key = format!("k{:06}", rng.next_range(5000));
+        let op = rng.gen_range(0..10);
+        let key = format!("k{:06}", rng.gen_range(0..5000));
         let key_bytes = key.as_bytes().to_vec();
 
         if op < 5 {
@@ -1125,11 +1112,7 @@ fn delete_all_random_order_verify_invariants() {
         .unwrap();
     }
 
-    let mut rng = Rng::new(12345);
-    for i in (1..keys.len()).rev() {
-        let j = rng.next_range((i + 1) as u32) as usize;
-        keys.swap(i, j);
-    }
+    keys.shuffle(&mut StdRng::seed_from_u64(12345));
 
     let mut remaining: BTreeMap<Vec<u8>, ()> = (0..count)
         .map(|i| (format!("{i:06}").into_bytes(), ()))
@@ -1201,11 +1184,11 @@ fn entry_count_always_accurate() {
     let mut tree = BTree::new(&mut pages, &mut alloc, TxnId(1)).unwrap();
     let mut expected: BTreeMap<Vec<u8>, ()> = BTreeMap::new();
 
-    let mut rng = Rng::new(77777);
+    let mut rng = StdRng::seed_from_u64(77777);
     for i in 0..5000u32 {
-        let key = format!("k{:04}", rng.next_range(1000));
+        let key = format!("k{:04}", rng.gen_range(0..1000));
         let key_bytes = key.as_bytes().to_vec();
-        if rng.next_range(3) < 2 {
+        if rng.gen_range(0..3) < 2 {
             tree.insert(
                 &mut pages,
                 &mut alloc,

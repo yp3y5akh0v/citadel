@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 
 use citadel::core::MERKLE_HASH_SIZE;
 use citadel::{Argon2Profile, DatabaseBuilder};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 fn fast_builder(path: &std::path::Path) -> DatabaseBuilder {
     DatabaseBuilder::new(path)
@@ -301,43 +303,25 @@ fn delete_half_then_reinsert_restores_hash() {
     );
 }
 
-/// Simple deterministic PRNG (xorshift32)
-struct Rng(u32);
-
-impl Rng {
-    fn new(seed: u32) -> Self {
-        Self(seed)
-    }
-    fn next(&mut self) -> u32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 17;
-        self.0 ^= self.0 << 5;
-        self.0
-    }
-    fn next_range(&mut self, max: u32) -> u32 {
-        self.next() % max
-    }
-}
-
 #[test]
 fn random_ops_maintain_consistency() {
     let dir = tempfile::tempdir().unwrap();
     let db = fast_builder(&dir.path().join("test.db")).create().unwrap();
 
-    let mut rng = Rng::new(12345);
+    let mut rng = StdRng::seed_from_u64(12345);
     let mut expected = BTreeMap::new();
     let mut prev_hash = db.stats().merkle_root;
 
     for _ in 0..300 {
         let mut wtx = db.begin_write().unwrap();
-        let ops = rng.next_range(5) + 1;
+        let ops = rng.gen_range(1..=5);
         let mut changed = false;
 
         for _ in 0..ops {
-            let key = rng.next_range(100).to_be_bytes().to_vec();
-            match rng.next_range(3) {
+            let key = rng.gen_range(0..100u32).to_be_bytes().to_vec();
+            match rng.gen_range(0..3) {
                 0 | 1 => {
-                    let val = rng.next().to_le_bytes().to_vec();
+                    let val = rng.gen::<[u8; 4]>().to_vec();
                     let old = expected.insert(key.clone(), val.clone());
                     if old.as_ref() != Some(&val) {
                         changed = true;

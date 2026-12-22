@@ -18,6 +18,9 @@ use citadel_core::{
     SLOT_TXN_ID,
 };
 use citadel_io::file_manager::SlotFormat;
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::{Rng, SeedableRng};
 use std::collections::hash_map::Entry;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -284,10 +287,7 @@ impl Verb {
                 };
                 bytes[..width].copy_from_slice(&value.to_le_bytes()[..width]);
             }
-            Verb::Random(seed) => {
-                let mut rng = SplitMix(seed);
-                bytes.fill_with(|| rng.next() as u8);
-            }
+            Verb::Random(seed) => StdRng::seed_from_u64(seed).fill(bytes),
         }
     }
 }
@@ -672,42 +672,43 @@ fn damaged_replayed_and_truncated_pages_are_handled() {
 }
 
 /// A random mutation from every family the fixed sweeps cover.
-fn random_mutation(rng: &mut SplitMix, fixture: &Fixture, fields: &[Field]) -> Mutation {
-    let verb = match VERBS[rng.below(VERBS.len() as u64) as usize] {
-        Verb::Random(_) => Verb::Random(rng.next()),
+fn random_mutation(rng: &mut StdRng, fixture: &Fixture, fields: &[Field]) -> Mutation {
+    let verb = match *VERBS.choose(rng).unwrap() {
+        Verb::Random(_) => Verb::Random(rng.gen()),
         verb => verb,
     };
+    let field = *fields.choose(rng).unwrap();
+    let seal = *SEALS.choose(rng).unwrap();
+    let index = rng.gen_range(0..2);
+    let generation = rng.gen_range(0..fixture.latest());
     let pages = fixture.pages();
-    let generation = rng.below(fixture.latest() as u64) as usize;
-    match rng.below(7) {
-        0 => Mutation::Header(
-            HEADER_FIELDS[rng.below(HEADER_FIELDS.len() as u64) as usize],
-            verb,
-        ),
+    let len = page_range(pages).start;
+    match rng.gen_range(0..7) {
+        0 => Mutation::Header(*HEADER_FIELDS.choose(rng).unwrap(), verb),
         1 => Mutation::Slot {
-            index: rng.below(2) as usize,
-            field: fields[rng.below(fields.len() as u64) as usize],
+            index,
+            field,
             verb,
-            seal: SEALS[rng.below(3) as usize],
+            seal,
         },
         2 => Mutation::SlotFrom {
-            index: rng.below(2) as usize,
-            field: fields[rng.below(fields.len() as u64) as usize],
+            index,
+            field,
             generation,
-            seal: SEALS[rng.below(3) as usize],
+            seal,
         },
         3 => Mutation::FlipBit {
-            offset: rng.below(page_range(pages).start as u64 * 8) as usize,
+            offset: rng.gen_range(0..len * 8),
         },
         4 => Mutation::ReplayPage {
-            page: rng.below(pages.into()) as u32,
+            page: rng.gen_range(0..pages),
             generation,
         },
         5 => Mutation::MisdirectPage {
-            from: rng.below(pages.into()) as u32,
-            to: rng.below(pages.into()) as u32,
+            from: rng.gen_range(0..pages),
+            to: rng.gen_range(0..pages),
         },
-        _ => Mutation::Truncate(rng.below(page_range(pages).start as u64) as usize),
+        _ => Mutation::Truncate(rng.gen_range(0..len)),
     }
 }
 
@@ -721,11 +722,10 @@ fn stacked_random_mutations_are_handled() {
         .unwrap_or(DEFAULT_SEEDS);
     let cases: Vec<_> = (0..seeds)
         .flat_map(|seed| {
-            let mut rng = SplitMix(0xF11E ^ seed);
+            let mut rng = StdRng::seed_from_u64(0xF11E ^ seed);
             (0..STACKS_PER_SEED)
                 .map(|_| {
-                    let depth = 1 + rng.below(4);
-                    let stack = (0..depth)
+                    let stack = (0..rng.gen_range(1..=4))
                         .map(|_| random_mutation(&mut rng, &fixture, &fields))
                         .collect();
                     (stack, Allowed::Any)

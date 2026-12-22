@@ -2,6 +2,8 @@
 // The oracle derives membership and provenance from committed page bytes and
 // transaction events, never from CommittedReclaim's indexes or change enum.
 use super::*;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn durable_chain(
@@ -41,13 +43,7 @@ fn reclaim_protocol_matches_durable_membership_through_resets_and_aborts() {
         MAX_ENTRIES_PER_PAGE + 1,
         3 * MAX_ENTRIES_PER_PAGE + 17,
     ] {
-        let mut random = 0x789a_bcde_1234_5678_u64 ^ count as u64;
-        let mut next_random = || {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            random
-        };
+        let mut rng = StdRng::seed_from_u64(count as u64);
         let mut pages = FxHashMap::default();
         let mut allocator = PageAllocator::new(50_000);
         let initial: Vec<_> = (0..count)
@@ -115,15 +111,15 @@ fn reclaim_protocol_matches_durable_membership_through_resets_and_aborts() {
                 1 => 1,
                 2 => 2,
                 3 => MAX_ENTRIES_PER_PAGE + 3,
-                _ => (next_random() % 19) as usize,
+                _ => rng.gen_range(0..19),
             };
             let mut candidate_live = live.clone();
             for _ in 0..allocations {
                 candidate_live.push(writer.allocate().unwrap());
             }
-            let free_count = candidate_live.len().min((next_random() % 23) as usize);
+            let free_count = candidate_live.len().min(rng.gen_range(0..23));
             for _ in 0..free_count {
-                let index = next_random() as usize % candidate_live.len();
+                let index = rng.gen_range(0..candidate_live.len());
                 writer.free(candidate_live.swap_remove(index));
             }
             let consumed: FxHashSet<_> = writer
