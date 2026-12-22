@@ -1,12 +1,14 @@
-//! Encrypted SQL surface: `Database`, `QueryResult`, and DB administration.
+//! Encrypted SQL surface: `Database`, `QueryResult`, `LiveQuery`, and DB administration.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use citadel::{
     Argon2Profile, CancelToken, Database, DatabaseBuilder, IntegrityError, KdfAlgorithm, SyncMode,
 };
 use citadel_mem::MemoryEngine;
-use citadel_sql::{datetime, Connection, ExecutionResult, QueryResult, Value};
+use citadel_sql::{datetime, Connection, ExecutionResult, LiveQuery, QueryResult, Value};
 use numpy::PyReadonlyArray1;
 use parking_lot::Mutex;
 use pyo3::exceptions::{PyInterruptedError, PyOverflowError, PyValueError};
@@ -805,6 +807,21 @@ impl PyDatabase {
         .map_err(to_pyerr)
     }
 
+    /// Follow the answer of a query through the commits of every connection. Stored rows
+    /// and `params` have to decide the answer alone. Temporary tables cannot be followed.
+    #[pyo3(signature = (sql, params=None))]
+    fn watch(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<Vec<Py<PyAny>>>,
+    ) -> PyResult<PyLiveQuery> {
+        let values = to_values(py, &params)?.unwrap_or_default();
+        let db = self.database()?;
+        py.detach(|| PyLiveQuery::open(db, sql, &values))
+            .map_err(to_pyerr)
+    }
+
     /// Execute `;`-separated statements; returns one result per completed statement.
     /// Stops and raises at the first error (completed statements persist).
     fn execute_script(&self, py: Python<'_>, sql: &str) -> PyResult<Vec<Py<PyAny>>> {
@@ -1150,6 +1167,96 @@ impl PyQueryResult {
             self.columns,
             self.rows.len()
         )
+    }
+}
+
+self_cell!(
+    struct LiveCell {
+        owner: Arc<Database>,
+        #[not_covariant]
+        dependent: LiveQuery,
+    }
+);
+
+/// How long a wait goes on before the interpreter gets to act on a signal such as Ctrl+C.
+const WAIT_SLICE: Duration = Duration::from_millis(100);
+
+/// A query whose answer is followed, made by `Database.watch`. Any thread may use it.
+/// Iterating gives the answer and then, whenever it changes, the new one.
+#[pyclass(name = "LiveQuery")]
+pub(crate) struct PyLiveQuery {
+    cell: Mutex<LiveCell>,
+    /// Whether an iterator has given the answer it started from.
+    begun: AtomicBool,
+}
+
+impl PyLiveQuery {
+    fn open(db: Arc<Database>, sql: &str, params: &[Value]) -> citadel_sql::Result<Self> {
+        let cell = LiveCell::try_new(db, |db| Connection::open(db)?.watch(sql, params))?;
+        Ok(Self {
+            cell: Mutex::new(cell),
+            begun: AtomicBool::new(false),
+        })
+    }
+}
+
+#[pymethods]
+impl PyLiveQuery {
+    /// The answer as of the last look.
+    #[getter]
+    fn answer(&self, py: Python<'_>) -> PyQueryResult {
+        let answer = py.detach(|| {
+            let cell = self.cell.lock();
+            cell.with_dependent(|_, query| query.answer().clone())
+        });
+        answer.into()
+    }
+
+    /// Look at what was committed since the last look. Returns the answer if it has
+    /// changed, else `None`.
+    fn poll(&self, py: Python<'_>) -> PyResult<Option<PyQueryResult>> {
+        self.wait(py, Some(0.0))
+    }
+
+    /// Wait until the answer changes and return it, or `None` once `timeout` seconds
+    /// have passed. Without a timeout the wait has no end.
+    #[pyo3(signature = (timeout=None))]
+    fn wait(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<PyQueryResult>> {
+        let timeout = timeout
+            .map(Duration::try_from_secs_f64)
+            .transpose()
+            .map_err(|error| PyValueError::new_err(format!("timeout: {error}")))?;
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        loop {
+            let left = deadline.map_or(WAIT_SLICE, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            let answer = py
+                .detach(|| {
+                    let mut cell = self.cell.lock();
+                    cell.with_dependent_mut(|_, query| {
+                        let answer = query.wait(left.min(WAIT_SLICE));
+                        answer.map(Option::<&QueryResult>::cloned)
+                    })
+                })
+                .map_err(to_pyerr)?;
+            if answer.is_some() || left.is_zero() {
+                return Ok(answer.map(PyQueryResult::from));
+            }
+            py.check_signals()?;
+        }
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<PyQueryResult>> {
+        if self.begun.swap(true, Ordering::Relaxed) {
+            self.wait(py, None)
+        } else {
+            Ok(Some(self.answer(py)))
+        }
     }
 }
 

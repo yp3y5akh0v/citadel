@@ -409,6 +409,41 @@ def test_audit_log_verify_and_key_backup_restore():
     assert db2.query("SELECT COUNT(*) FROM t").rows[0][0] == 1
 
 
+def test_watch_tells_of_changes_of_the_answer_only():
+    db = fresh()
+    db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, kind TEXT, n INTEGER)")
+    db.execute("INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20)")
+    query = db.watch("SELECT n FROM t WHERE kind = $1 ORDER BY id", ["a"])
+    assert query.answer.rows == [(10,)]
+    assert query.poll() is None
+    db.execute("UPDATE t SET n = 21 WHERE id = 2")
+    assert query.poll() is None
+    db.execute("INSERT INTO t VALUES (3, 'a', 30)")
+    assert query.poll().rows == [(10,), (30,)]
+    assert query.answer.rows == [(10,), (30,)]
+    assert query.wait(timeout=0.01) is None
+    with pytest.raises(ValueError):
+        query.wait(timeout=-1)
+    with pytest.raises(citadeldb.NotSupportedError):
+        db.watch("SELECT CURRENT_TIMESTAMP")
+
+
+def test_iterating_a_live_query_waits_for_each_change():
+    db = fresh()
+    db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+    query = db.watch("SELECT COUNT(*) FROM t")
+    answers = iter(query)
+    assert next(answers).rows == [(0,)]
+    seen = []
+    waiter = threading.Thread(target=lambda: seen.append(next(answers).rows))
+    waiter.start()
+    time.sleep(0.05)
+    assert query.answer.rows == [(0,)]
+    db.execute("INSERT INTO t VALUES (1), (2)")
+    waiter.join(timeout=30)
+    assert seen == [[(2,)]]
+
+
 def test_close_and_context_manager():
     with citadeldb.connect(key="k") as db:
         db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")

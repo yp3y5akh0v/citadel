@@ -219,6 +219,20 @@ db.execute("INSERT INTO notes VALUES (1, $1)", ["hello"])
 print(db.query("SELECT body FROM notes").to_dicts())  # [{'body': 'hello'}]
 ```
 
+`watch` follows the answer of a query through every commit. Iterating gives the
+answer and then, whenever it changes, the new one. `poll()` looks once and
+`wait(timeout)` gives up after that many seconds. Both return `None` if the answer
+is still the same.
+
+```python
+for answer in db.watch("SELECT id, body FROM notes ORDER BY id"):
+    print(answer.rows)
+```
+
+A query runs again only if a row that changed can matter to it. The SQL reference
+says which queries can be followed. A `LiveQuery` works on any thread and keeps
+the file open while it exists.
+
 If `citadeldb.OperationalError` reports that an earlier commit's durability is
 unknown, close all database handles and release memory and maintenance handles for
 that file, then reconnect. Inspect the recovered state before retrying the write.
