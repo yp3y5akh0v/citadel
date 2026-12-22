@@ -136,6 +136,7 @@ mod session_timezone_clock;
 mod shared_columns;
 mod signed_zero_hashing;
 mod sqlite_differential;
+mod statement_keys;
 mod stream_group_order;
 mod stress;
 mod strict;

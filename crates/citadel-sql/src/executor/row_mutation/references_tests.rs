@@ -1,4 +1,5 @@
 use super::*;
+use crate::encoding::encode_composite_key;
 
 fn database() -> citadel::Database {
     citadel::DatabaseBuilder::new("")
@@ -34,11 +35,8 @@ fn complete_child_coverage_uses_no_value_budget_and_keeps_singletons_keyed() {
         conn.execute("COMMIT").unwrap();
         let schema = SchemaManager::load(&db).unwrap();
         let child = schema.get("child").unwrap();
-        let reference = super::super::fk::ReferenceKey::new(
-            schema.get("parent").unwrap(),
-            &child.foreign_keys[0],
-        )
-        .unwrap();
+        let reference =
+            ReferenceKey::new(schema.get("parent").unwrap(), &child.foreign_keys[0]).unwrap();
         let index = find_cascading_idx(child, &child.foreign_keys[0], &reference).unwrap();
         let index_table = TableSchema::index_table_name("child", &index.name);
         let mut wtx = db.begin_write().unwrap();
@@ -95,11 +93,8 @@ fn folded_child_coverage_keeps_exact_scan_budget_and_rechecks_folded_siblings() 
         }
         let schema = SchemaManager::load(&db).unwrap();
         let child = schema.get("child").unwrap();
-        let reference = super::super::fk::ReferenceKey::new(
-            schema.get("parent").unwrap(),
-            &child.foreign_keys[0],
-        )
-        .unwrap();
+        let reference =
+            ReferenceKey::new(schema.get("parent").unwrap(), &child.foreign_keys[0]).unwrap();
         let index = find_cascading_idx(child, &child.foreign_keys[0], &reference).unwrap();
         let index_table = TableSchema::index_table_name("child", &index.name);
         let mut sizes = Vec::new();
