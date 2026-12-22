@@ -164,6 +164,7 @@ mod txn_torture;
 mod union;
 mod union_torture;
 mod unsupported_clauses;
+mod update_plain_values;
 mod upsert;
 mod upsert_mutation_semantics;
 mod vector_type;

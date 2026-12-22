@@ -3,6 +3,7 @@
 mod aggregate;
 pub(crate) mod ann_persist;
 mod ann_topk;
+mod changed_columns;
 pub(crate) mod compile;
 pub(crate) mod constraint_indexes;
 mod correlated;
