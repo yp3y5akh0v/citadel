@@ -1,28 +1,54 @@
-//! Shared row mutation semantics and iterative foreign-key actions.
+//! Row changes of UPDATE, DELETE and the UPDATE half of UPSERT, with the actions of foreign keys
+//! that name the rows.
+//!
+//! The rows of a statement change together: a key may pass from one of them to another, and no
+//! row is judged by the state that a part of the statement leaves. Row triggers are fired around
+//! each row by itself, unless the rows depend on each other.
+
+mod references;
+mod store;
+
+use std::borrow::Cow;
+use std::rc::Rc;
 
 use citadel_txn::write_txn::WriteTxn;
+use rustc_hash::FxHashMap;
 
-use crate::encoding::{encode_composite_key, encode_composite_key_from_indices};
 use crate::error::{Result, SqlError};
 use crate::eval::{eval_expr, is_truthy, EvalCtx};
-use crate::parser::{Expr, ReferentialAction, SelectColumn, TriggerTiming, UpdateStmt};
+use crate::parser::{Expr, SelectColumn, TriggerTiming, UpdateStmt};
 use crate::schema::SchemaManager;
-use crate::types::{ExecutionResult, ForeignKeySchemaEntry, IndexDef, TableSchema, Value};
+use crate::types::{ColumnDef, ExecutionResult, TableSchema, Value};
 
 use super::helpers::*;
-use super::triggers::{self, FireEvent};
+use super::triggers::{self, FireEvent, FiredTriggers};
+
+use references::{ChildReference, ReferenceCheck};
+use store::KeyMoves;
 
 type KeyedRow = (Vec<u8>, Vec<Value>);
 
 struct RowChange {
+    /// The key under which the row is stored, so the old one until the row changes.
     key: Vec<u8>,
     old: Vec<Value>,
     new: Option<Vec<Value>>,
+    /// Which SET list of the operation gave the new values.
+    set_list: usize,
 }
 
-enum Mutation {
+impl RowChange {
+    /// The values the row has, or had last.
+    fn values(&self) -> &[Value] {
+        self.new.as_deref().unwrap_or(&self.old)
+    }
+}
+
+/// How a row gets its new values again after a trigger changed it.
+enum Mutation<'a> {
     Delete,
-    Update(Vec<(String, Expr)>),
+    /// The SET list of the statement, or one for each parent whose children the rows are.
+    Update(Vec<Cow<'a, [(String, Expr)]>>),
     /// Conflict expressions have already been evaluated against OLD/EXCLUDED.
     EvaluatedUpdate,
     /// SET expressions were bound to each row before any row changed.
@@ -34,41 +60,92 @@ enum Mutation {
 pub(super) type BindRow<'b> =
     dyn FnMut(&mut WriteTxn<'_>, &[Value]) -> Result<Vec<(String, Expr)>> + 'b;
 
-/// What an operation assigns to each selected row.
-enum Change<'s, 'b> {
-    Delete,
-    /// SET expressions evaluated against each row.
-    Assign(&'s [(String, Expr)]),
-    /// SET expressions, and the binder that gives each row its own copy.
-    AssignBound(&'s [(String, Expr)], &'s mut BindRow<'b>),
-}
-
-struct Operation<'a> {
+/// What changing rows of a table sets off, worked out once for a statement.
+struct Target<'a> {
     table: &'a TableSchema,
-    changed_columns: Vec<String>,
-    mutation: Mutation,
-    refresh_rows: bool,
-    has_children: bool,
-    has_triggers: bool,
-    rows: std::vec::IntoIter<RowChange>,
-    old_rows: Vec<Vec<Value>>,
-    new_rows: Vec<Vec<Value>>,
-    capture_rows: bool,
-    returning_rows: Vec<ReturningRow>,
-    statement_triggers: bool,
-    count: u64,
-    root: bool,
+    /// Names of the assigned columns; None for a DELETE.
+    changed_columns: Option<Vec<String>>,
+    children: Vec<Rc<ChildReference<'a>>>,
+    triggers: FiredTriggers,
 }
 
-impl Operation<'_> {
-    fn event(&self) -> FireEvent<'_> {
-        if !matches!(self.mutation, Mutation::Delete) {
-            FireEvent::Update {
-                changed_columns: &self.changed_columns,
-            }
-        } else {
-            FireEvent::Delete
-        }
+impl<'a> Target<'a> {
+    fn new(
+        schema: &'a SchemaManager,
+        table: &'a TableSchema,
+        changed_columns: Option<Vec<String>>,
+    ) -> Result<Self> {
+        let triggers = FiredTriggers::new(schema, &table.name, event(changed_columns.as_deref()));
+        Ok(Self {
+            table,
+            changed_columns,
+            children: ChildReference::all(schema, table)?,
+            triggers,
+        })
+    }
+
+    fn deleting(&self) -> bool {
+        self.changed_columns.is_none()
+    }
+
+    fn sets_off_nothing(&self) -> bool {
+        self.children.is_empty() && !self.triggers.any()
+    }
+
+    /// Whether an update assigns one of these columns, even its own value.
+    fn assigns(&self, columns: &[u16]) -> bool {
+        columns.iter().any(|&i| {
+            let name = &self.table.columns[i as usize].name;
+            let mut assigned = self.changed_columns.iter().flatten();
+            assigned.any(|column| column.eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn fire_statement(
+        &self,
+        wtx: &mut WriteTxn<'_>,
+        schema: &SchemaManager,
+        timing: TriggerTiming,
+        old_rows: &[Vec<Value>],
+        new_rows: &[Vec<Value>],
+    ) -> Result<()> {
+        triggers::fire_statement_triggers(
+            wtx,
+            schema,
+            &self.table.name,
+            timing,
+            event(self.changed_columns.as_deref()),
+            &self.table.columns,
+            old_rows,
+            new_rows,
+        )
+    }
+
+    fn fire_row(
+        &self,
+        wtx: &mut WriteTxn<'_>,
+        schema: &SchemaManager,
+        timing: TriggerTiming,
+        row: &RowChange,
+    ) -> Result<()> {
+        triggers::fire_row_triggers(
+            wtx,
+            schema,
+            &self.table.name,
+            timing,
+            event(self.changed_columns.as_deref()),
+            Some(&row.old),
+            row.new.as_deref(),
+            &self.table.columns,
+        )?;
+        Ok(())
+    }
+}
+
+fn event(changed_columns: Option<&[String]>) -> FireEvent<'_> {
+    match changed_columns {
+        Some(changed_columns) => FireEvent::Update { changed_columns },
+        None => FireEvent::Delete,
     }
 }
 
@@ -93,26 +170,15 @@ impl MutationResult {
     }
 }
 
-struct NoActionCheck<'a> {
-    child: &'a TableSchema,
-    fk: &'a ForeignKeySchemaEntry,
-    reference: super::fk::ReferenceKey,
-    key: Vec<u8>,
-}
-
 /// The UPDATE half of one INSERT ... ON CONFLICT statement. Rows enter the
 /// mutation engine immediately, while transitions and NO ACTION checks retain
 /// statement scope across all input rows.
 pub(super) struct ConflictUpdates<'a> {
     schema: &'a SchemaManager,
-    table: &'a TableSchema,
-    changed_columns: Vec<String>,
-    has_children: bool,
-    has_triggers: bool,
-    statement_triggers: bool,
+    target: Rc<Target<'a>>,
     old_rows: Vec<Vec<Value>>,
     new_rows: Vec<Vec<Value>>,
-    no_action_checks: Vec<NoActionCheck<'a>>,
+    checks: Vec<ReferenceCheck<'a>>,
 }
 
 impl<'a> ConflictUpdates<'a> {
@@ -122,33 +188,32 @@ impl<'a> ConflictUpdates<'a> {
         table: &'a TableSchema,
         assigned_columns: impl Iterator<Item = usize>,
     ) -> Result<Self> {
-        let has_triggers = triggers::has_update_triggers(schema, &table.name);
         // Only UPDATE OF triggers and explicitly reassigned child references
         // need column names. Parent actions and indexes compare OLD/NEW values.
-        let changed_columns = if has_triggers || !table.foreign_keys.is_empty() {
+        let named =
+            !table.foreign_keys.is_empty() || triggers::has_update_triggers(schema, &table.name);
+        let changed_columns = if named {
             assigned_columns
                 .map(|i| table.columns[i].name.clone())
                 .collect()
         } else {
             Vec::new()
         };
-        let updates = Self {
+        let target = Target::new(schema, table, Some(changed_columns))?;
+        if target.triggers.before_statement {
+            target.fire_statement(wtx, schema, TriggerTiming::Before, &[], &[])?;
+        }
+        Ok(Self {
             schema,
-            table,
-            changed_columns,
-            has_children: !schema.child_fks_for(&table.name).is_empty(),
-            has_triggers,
-            statement_triggers: triggers::has_statement_update_triggers(schema, &table.name),
+            target: Rc::new(target),
             old_rows: Vec::new(),
             new_rows: Vec::new(),
-            no_action_checks: Vec::new(),
-        };
-        updates.fire_statement(wtx, TriggerTiming::Before)?;
-        Ok(updates)
+            checks: Vec::new(),
+        })
     }
 
     pub(super) fn can_fuse(&self) -> bool {
-        !self.has_children && !self.has_triggers
+        self.target.sets_off_nothing()
     }
 
     pub(super) fn apply(
@@ -159,39 +224,23 @@ impl<'a> ConflictUpdates<'a> {
         new: Vec<Value>,
         capture_rows: bool,
     ) -> Result<Option<(Vec<Value>, Vec<Value>)>> {
-        self.schema.mark_dml(&self.table.name);
-        let capture = capture_rows || self.statement_triggers;
-        let operation = Operation {
-            table: self.table,
-            changed_columns: self.changed_columns.clone(),
-            mutation: Mutation::EvaluatedUpdate,
-            // The conflict lookup immediately precedes expression evaluation.
-            // BEFORE row triggers are checked for same-row changes in apply_row.
-            refresh_rows: false,
-            has_children: self.has_children,
-            has_triggers: self.has_triggers,
-            rows: vec![RowChange {
-                key: key.to_vec(),
-                old,
-                new: Some(new),
-            }]
-            .into_iter(),
-            old_rows: Vec::new(),
-            new_rows: Vec::new(),
-            capture_rows: capture,
-            returning_rows: Vec::new(),
-            statement_triggers: false,
-            count: 0,
-            root: true,
+        let transitions = self.target.triggers.after_statement;
+        let row = RowChange {
+            key: key.to_vec(),
+            old,
+            new: Some(new),
+            set_list: 0,
         };
-        let mut result = run(
-            wtx,
-            self.schema,
-            operation,
-            &mut self.no_action_checks,
-            None,
-        )?;
-        if !capture {
+        let target = Rc::clone(&self.target);
+        let mutation = Mutation::EvaluatedUpdate;
+        let operation = Operation {
+            // The conflict lookup immediately precedes expression evaluation.
+            refresh_rows: false,
+            statement_triggers: false,
+            ..Operation::new(target, mutation, vec![row], capture_rows || transitions)
+        };
+        let mut result = run(wtx, self.schema, operation, &mut self.checks, None)?;
+        if !capture_rows && !transitions {
             return Ok(None);
         }
         let Some((Some(old), Some(new))) = result.rows.pop() else {
@@ -199,61 +248,36 @@ impl<'a> ConflictUpdates<'a> {
                 "conflict update did not produce a row".into(),
             ));
         };
-        if self.statement_triggers {
-            if !capture_rows {
-                self.old_rows.push(old);
-                self.new_rows.push(new);
-                return Ok(None);
-            }
+        if !capture_rows {
+            self.old_rows.push(old);
+            self.new_rows.push(new);
+            return Ok(None);
+        }
+        if transitions {
             self.old_rows.push(old.clone());
             self.new_rows.push(new.clone());
         }
-        Ok(capture_rows.then_some((old, new)))
+        Ok(Some((old, new)))
     }
 
     pub(super) fn after_rows(&self, wtx: &mut WriteTxn<'_>) -> Result<()> {
-        self.fire_statement(wtx, TriggerTiming::After)
+        if !self.target.triggers.after_statement {
+            return Ok(());
+        }
+        let timing = TriggerTiming::After;
+        let (old_rows, new_rows) = (&self.old_rows, &self.new_rows);
+        self.target
+            .fire_statement(wtx, self.schema, timing, old_rows, new_rows)
     }
 
     pub(super) fn finish(self, wtx: &mut WriteTxn<'_>) -> Result<()> {
-        check_no_action(wtx, self.schema, self.no_action_checks)
+        references::check_kept_references(wtx, self.schema, self.checks)
     }
-
-    fn fire_statement(&self, wtx: &mut WriteTxn<'_>, timing: TriggerTiming) -> Result<()> {
-        if self.statement_triggers {
-            triggers::fire_statement_triggers(
-                wtx,
-                self.schema,
-                &self.table.name,
-                timing,
-                FireEvent::Update {
-                    changed_columns: &self.changed_columns,
-                },
-                &self.table.columns,
-                &self.old_rows,
-                &self.new_rows,
-            )?;
-        }
-        Ok(())
-    }
-}
-
-struct ParentChange<'a> {
-    table: &'a TableSchema,
-    key: Vec<u8>,
-    old: Option<Vec<Value>>,
-    new: Option<Vec<Value>>,
-}
-
-enum Work<'a> {
-    Row(Operation<'a>),
-    AfterRow(Operation<'a>, RowChange),
-    ForeignKeys(ParentChange<'a>, usize),
 }
 
 /// `bind` computes the initial SET values before mutation. `refresh_bound`
-/// permits rebinding a row changed by an earlier trigger or cascade when the
-/// binder retains a stable snapshot for its closed subqueries.
+/// permits rebinding a row changed by an earlier trigger when the binder
+/// retains a stable snapshot for its closed subqueries.
 pub(super) fn update_rows(
     wtx: &mut WriteTxn<'_>,
     schema: &SchemaManager,
@@ -263,28 +287,34 @@ pub(super) fn update_rows(
     mut bind: Option<&mut BindRow<'_>>,
     refresh_bound: bool,
 ) -> Result<ExecutionResult> {
-    let change = match bind.as_deref_mut() {
-        Some(bind) => Change::AssignBound(&stmt.assignments, bind),
-        None => Change::Assign(&stmt.assignments),
+    let mut changes = Vec::with_capacity(rows.len());
+    for (key, old) in rows {
+        check_cancel(wtx.cancel_token())?;
+        let new = match bind.as_deref_mut() {
+            Some(bind) => {
+                let assignments = bind(wtx, &old)?;
+                evaluate_update(table, &assignments, &old, wtx.cancel_token())?
+            }
+            None => evaluate_update(table, &stmt.assignments, &old, wtx.cancel_token())?,
+        };
+        changes.push(RowChange {
+            key,
+            old,
+            new: Some(new),
+            set_list: 0,
+        });
+    }
+    let mutation = match bind {
+        Some(_) => Mutation::BoundUpdate,
+        None => Mutation::Update(vec![Cow::Borrowed(&stmt.assignments)]),
     };
-    let operation = prepare_operation(
-        wtx,
-        schema,
-        table,
-        change,
-        stmt.returning.is_some(),
-        rows,
-        true,
-    )?;
+    let names = stmt.assignments.iter().map(|(name, _)| name.clone());
+    let target = Rc::new(Target::new(schema, table, Some(names.collect()))?);
+    let operation = Operation::new(target, mutation, changes, stmt.returning.is_some());
+    let bind = bind.filter(|_| refresh_bound);
     let mut checks = Vec::new();
-    let result = run(
-        wtx,
-        schema,
-        operation,
-        &mut checks,
-        if refresh_bound { bind } else { None },
-    )?;
-    check_no_action(wtx, schema, checks)?;
+    let result = run(wtx, schema, operation, &mut checks, bind)?;
+    references::check_kept_references(wtx, schema, checks)?;
     result.project(table, stmt.returning.as_deref(), wtx.cancel_token())
 }
 
@@ -295,108 +325,21 @@ pub(super) fn delete_rows(
     returning: Option<Vec<SelectColumn>>,
     rows: Vec<KeyedRow>,
 ) -> Result<ExecutionResult> {
-    let operation = prepare_operation(
-        wtx,
-        schema,
-        table,
-        Change::Delete,
-        returning.is_some(),
-        rows,
-        true,
-    )?;
+    let changes = rows
+        .into_iter()
+        .map(|(key, old)| RowChange {
+            key,
+            old,
+            new: None,
+            set_list: 0,
+        })
+        .collect();
+    let target = Rc::new(Target::new(schema, table, None)?);
+    let operation = Operation::new(target, Mutation::Delete, changes, returning.is_some());
     let mut checks = Vec::new();
     let result = run(wtx, schema, operation, &mut checks, None)?;
-    check_no_action(wtx, schema, checks)?;
+    references::check_kept_references(wtx, schema, checks)?;
     result.project(table, returning.as_deref(), wtx.cancel_token())
-}
-
-fn prepare_operation<'a>(
-    wtx: &mut WriteTxn<'_>,
-    schema: &SchemaManager,
-    table: &'a TableSchema,
-    mut change: Change<'_, '_>,
-    capture_rows: bool,
-    rows: Vec<KeyedRow>,
-    root: bool,
-) -> Result<Operation<'a>> {
-    check_cancel(wtx.cancel_token())?;
-    schema.mark_dml(&table.name);
-    if table.has_ann_index() {
-        super::ann_persist::purge_segment(wtx, &table.name)?;
-    }
-    let changed_columns = match &change {
-        Change::Delete => Vec::new(),
-        Change::Assign(a) | Change::AssignBound(a, _) => {
-            a.iter().map(|(name, _)| name.clone()).collect()
-        }
-    };
-    let is_update = !matches!(change, Change::Delete);
-    let statement_triggers = if is_update {
-        triggers::has_statement_update_triggers(schema, &table.name)
-    } else {
-        triggers::has_statement_delete_triggers(schema, &table.name)
-    };
-    let mut changes = Vec::with_capacity(rows.len());
-    let mut old_rows = Vec::new();
-    let mut new_rows = Vec::new();
-    for (key, old) in rows {
-        check_cancel(wtx.cancel_token())?;
-        let new = match &mut change {
-            Change::Delete => None,
-            Change::Assign(a) => Some(evaluate_update(table, a, &old, wtx.cancel_token())?),
-            Change::AssignBound(_, bind) => {
-                let bound = bind(wtx, &old)?;
-                Some(evaluate_update(table, &bound, &old, wtx.cancel_token())?)
-            }
-        };
-        if statement_triggers {
-            old_rows.push(old.clone());
-            if let Some(new) = &new {
-                new_rows.push(new.clone());
-            }
-        }
-        changes.push(RowChange { key, old, new });
-    }
-    let has_children = !schema.child_fks_for(&table.name).is_empty();
-    let has_triggers = if is_update {
-        triggers::has_update_triggers(schema, &table.name)
-    } else {
-        triggers::has_delete_triggers(schema, &table.name)
-    };
-    let mutation = match change {
-        Change::Delete => Mutation::Delete,
-        Change::Assign(a) => Mutation::Update(a.to_vec()),
-        Change::AssignBound(..) => Mutation::BoundUpdate,
-    };
-    let operation = Operation {
-        table,
-        changed_columns,
-        mutation,
-        refresh_rows: has_children || has_triggers || !table.foreign_keys.is_empty(),
-        has_children,
-        has_triggers,
-        count: 0,
-        rows: changes.into_iter(),
-        old_rows,
-        new_rows,
-        capture_rows,
-        returning_rows: Vec::new(),
-        statement_triggers,
-        root,
-    };
-    if statement_triggers {
-        triggers::fire_statement_triggers(
-            wtx,
-            schema,
-            &table.name,
-            TriggerTiming::Before,
-            operation.event(),
-            &table.columns,
-            &operation.old_rows,
-            &operation.new_rows,
-        )?;
-    }
-    Ok(operation)
 }
 
 fn evaluate_update(
@@ -430,11 +373,7 @@ fn evaluate_update(
     Ok(new)
 }
 
-fn coerce_update_column(
-    value: Value,
-    column: &crate::types::ColumnDef,
-    strict: bool,
-) -> Result<Value> {
+fn coerce_update_column(value: Value, column: &ColumnDef, strict: bool) -> Result<Value> {
     if value.is_null() {
         Ok(Value::Null)
     } else {
@@ -442,611 +381,431 @@ fn coerce_update_column(
     }
 }
 
-fn validate_update(
-    wtx: &mut WriteTxn<'_>,
-    schema: &SchemaManager,
+/// Checks NOT NULL and CHECK constraints.
+fn check_row(
     table: &TableSchema,
-    changed_columns: &[String],
-    old: &[Value],
     new: &[Value],
+    cancel: Option<&citadel::CancelToken>,
 ) -> Result<()> {
     let col_map = table.column_map();
+    let violates = |expr: &Expr| -> Result<bool> {
+        let value = eval_expr(expr, &EvalCtx::new(col_map, new).with_cancel(cancel))?;
+        Ok(!is_truthy(&value) && !value.is_null())
+    };
     for column in &table.columns {
         if !column.nullable && new[column.position as usize].is_null() {
             return Err(SqlError::NotNullViolation(column.name.clone()));
         }
         if let Some(expr) = &column.check_expr {
-            let value = eval_expr(
-                expr,
-                &EvalCtx::new(col_map, new).with_cancel(wtx.cancel_token()),
-            )?;
-            if !is_truthy(&value) && !value.is_null() {
-                return Err(SqlError::CheckViolation(
-                    column.check_name.as_deref().unwrap_or(&column.name).into(),
-                ));
+            if violates(expr)? {
+                let name = column.check_name.as_deref().unwrap_or(&column.name);
+                return Err(SqlError::CheckViolation(name.into()));
             }
         }
     }
     for constraint in &table.check_constraints {
-        let value = eval_expr(
-            &constraint.expr,
-            &EvalCtx::new(col_map, new).with_cancel(wtx.cancel_token()),
-        )?;
-        if !is_truthy(&value) && !value.is_null() {
-            return Err(SqlError::CheckViolation(
-                constraint.name.as_deref().unwrap_or(&constraint.sql).into(),
-            ));
+        if violates(&constraint.expr)? {
+            let name = constraint.name.as_deref().unwrap_or(&constraint.sql);
+            return Err(SqlError::CheckViolation(name.into()));
         }
     }
-    let pk_changed = table.pk_indices().iter().any(|&i| !old[i].bit_eq(&new[i]));
-    let mut key = Vec::new();
-    for fk in &table.foreign_keys {
-        let assigned_or_changed = fk.columns.iter().any(|&i| {
-            !old[i as usize].bit_eq(&new[i as usize])
-                || changed_columns
-                    .iter()
-                    .any(|name| table.columns[i as usize].name.eq_ignore_ascii_case(name))
-        });
-        if assigned_or_changed || pk_changed {
-            super::fk::check_row_reference(wtx, schema, table, fk, new, &mut key)?;
-        }
-    }
-
     Ok(())
 }
 
-fn apply_row(
-    wtx: &mut WriteTxn<'_>,
-    schema: &SchemaManager,
-    operation: &Operation<'_>,
-    row: &RowChange,
-) -> Result<()> {
-    let table = operation.table;
-    if operation.has_triggers
-        && triggers::has_row_triggers(
-            schema,
-            &table.name,
-            TriggerTiming::Before,
-            operation.event(),
-        )
-    {
+/// Rows of one table that a statement or a referential action changes.
+struct Operation<'a> {
+    target: Rc<Target<'a>>,
+    mutation: Mutation<'a>,
+    rows: std::vec::IntoIter<RowChange>,
+    rows_per_step: usize,
+    refresh_rows: bool,
+    statement_triggers: bool,
+    capture_rows: bool,
+    old_rows: Vec<Vec<Value>>,
+    new_rows: Vec<Vec<Value>>,
+    returning_rows: Vec<ReturningRow>,
+    count: u64,
+}
+
+/// Rows that changed together, and how far the actions on their children have come.
+struct Step {
+    rows: Vec<RowChange>,
+    /// The keys that updated rows had before.
+    old_keys: Vec<Vec<u8>>,
+    /// How an update moved the key that each reference to the table names.
+    moves: Vec<KeyMoves>,
+    next_child: usize,
+    next_row: usize,
+    /// An action changed rows, maybe some of these.
+    acted: bool,
+    /// Where the row with a key is. Filled when an action moves rows of this table.
+    positions: FxHashMap<Vec<u8>, usize>,
+}
+
+impl Step {
+    /// Keeps hold of rows that an action of their own statement moved to another key.
+    fn follow(&mut self, changed: &Step) {
+        let moved = changed.old_keys.iter().zip(&changed.rows);
+        let mut moved = moved.filter(|(old, row)| **old != row.key).peekable();
+        if moved.peek().is_none() {
+            return;
+        }
+        if self.positions.is_empty() {
+            let keys = self.rows.iter().map(|row| row.key.clone());
+            self.positions = keys.zip(0..).collect();
+        }
+        // The rows may have taken each other's keys, so all leave the map before one returns.
+        let moved: Vec<_> = moved
+            .filter_map(|(old, row)| Some((self.positions.remove(old)?, &row.key)))
+            .collect();
+        for (position, key) in moved {
+            self.rows[position].key.clone_from(key);
+            self.positions.insert(key.clone(), position);
+        }
+    }
+}
+
+impl<'a> Operation<'a> {
+    fn new(
+        target: Rc<Target<'a>>,
+        mutation: Mutation<'a>,
+        rows: Vec<RowChange>,
+        capture_rows: bool,
+    ) -> Self {
+        Self {
+            target,
+            mutation,
+            rows: rows.into_iter(),
+            rows_per_step: usize::MAX,
+            refresh_rows: true,
+            statement_triggers: true,
+            capture_rows,
+            old_rows: Vec::new(),
+            new_rows: Vec::new(),
+            returning_rows: Vec::new(),
+            count: 0,
+        }
+    }
+
+    /// Fires the BEFORE STATEMENT triggers and decides how many rows change in one step.
+    fn start(
+        &mut self,
+        wtx: &mut WriteTxn<'_>,
+        schema: &SchemaManager,
+        mut bind: Option<&mut BindRow<'_>>,
+    ) -> Result<()> {
+        let target = Rc::clone(&self.target);
+        let table = target.table;
+        check_cancel(wtx.cancel_token())?;
+        schema.mark_dml(&table.name);
+        if table.has_ann_index() {
+            super::ann_persist::purge_segment(wtx, &table.name)?;
+        }
+        if self.statement_triggers && target.triggers.before_statement {
+            let rows = self.rows.as_slice();
+            let old_rows: Vec<_> = rows.iter().map(|row| row.old.clone()).collect();
+            let new_rows: Vec<_> = rows.iter().filter_map(|row| row.new.clone()).collect();
+            target.fire_statement(wtx, schema, TriggerTiming::Before, &old_rows, &new_rows)?;
+            let mut refreshed = Vec::with_capacity(old_rows.len());
+            for mut row in std::mem::take(&mut self.rows) {
+                if self.refresh(wtx, &mut row, bind.as_deref_mut())?.is_some() {
+                    refreshed.push(row);
+                }
+            }
+            self.rows = refreshed.into_iter();
+        }
+        if target.triggers.any_row() && !self.rows_depend(schema, wtx.cancel_token())? {
+            self.rows_per_step = 1;
+        }
+        Ok(())
+    }
+
+    /// Whether what becomes of one row can depend on the others.
+    fn rows_depend(
+        &self,
+        schema: &SchemaManager,
+        cancel: Option<&citadel::CancelToken>,
+    ) -> Result<bool> {
+        let rows = self.rows.as_slice();
+        Ok(rows.len() > 1
+            && (references::act_on_each_other(schema, &self.target, rows)
+                || store::keys_pass_between_rows(self.target.table, rows, cancel)?))
+    }
+
+    /// Reads a row again after triggers ran, and returns it as stored. None if one removed the
+    /// row. If one changed it, its new values are computed again.
+    fn refresh(
+        &self,
+        wtx: &mut WriteTxn<'_>,
+        row: &mut RowChange,
+        bind: Option<&mut BindRow<'_>>,
+    ) -> Result<Option<Vec<u8>>> {
+        let table = self.target.table;
+        let Some(stored) = wtx
+            .table_get(table.name.as_bytes(), &row.key)
+            .map_err(SqlError::Storage)?
+        else {
+            return Ok(None);
+        };
+        if !self.refresh_rows {
+            return Ok(Some(stored));
+        }
+        let current = decode_full_row_with_cancel(table, &row.key, &stored, wtx.cancel_token())?;
+        let unchanged = current.len() == row.old.len()
+            && current.iter().zip(&row.old).all(|(a, b)| a.bit_eq(b));
+        if unchanged {
+            return Ok(Some(stored));
+        }
+        row.new = match &self.mutation {
+            Mutation::Delete => None,
+            Mutation::Update(set_lists) => Some(evaluate_update(
+                table,
+                &set_lists[row.set_list],
+                &current,
+                wtx.cancel_token(),
+            )?),
+            Mutation::EvaluatedUpdate => {
+                return Err(SqlError::Unsupported(
+                    "conflict row changed after expression evaluation".into(),
+                ))
+            }
+            Mutation::BoundUpdate => {
+                let Some(bind) = bind else {
+                    return Err(SqlError::Unsupported(
+                        "SET subqueries that read the row, for a row a trigger changed earlier in \
+                         the same UPDATE"
+                            .into(),
+                    ));
+                };
+                let assignments = bind(wtx, &current)?;
+                Some(evaluate_update(
+                    table,
+                    &assignments,
+                    &current,
+                    wtx.cancel_token(),
+                )?)
+            }
+        };
+        row.old = current;
+        Ok(Some(stored))
+    }
+
+    /// Changes the next rows. None once all have changed.
+    fn change_rows(
+        &mut self,
+        wtx: &mut WriteTxn<'_>,
+        schema: &SchemaManager,
+        bind: Option<&mut BindRow<'_>>,
+    ) -> Result<Option<Step>> {
+        let rows: Vec<_> = self.rows.by_ref().take(self.rows_per_step).collect();
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let target = Rc::clone(&self.target);
+        let table = target.table;
+        let mut rows = if target.triggers.any_row() {
+            self.fire_before_rows(wtx, schema, rows, bind)?
+        } else {
+            rows
+        };
+        for new in rows.iter().filter_map(|row| row.new.as_deref()) {
+            check_row(table, new, wtx.cancel_token())?;
+        }
+        let moves: Vec<_> = if target.deleting() {
+            Vec::new()
+        } else {
+            let children = target.children.iter();
+            children.map(|child| child.key_moves(&rows)).collect()
+        };
+        references::check_new_references(wtx, schema, &target, &rows, &moves)?;
+        for child in &target.children {
+            child.check_restrict(wtx, &rows, target.deleting())?;
+        }
+        let old_keys = if target.deleting() {
+            store::delete_rows(wtx, table, &rows)?;
+            Vec::new()
+        } else {
+            store::update_rows(wtx, table, &mut rows)?
+        };
+        Ok(Some(Step {
+            rows,
+            old_keys,
+            moves,
+            next_child: 0,
+            next_row: 0,
+            acted: false,
+            positions: FxHashMap::default(),
+        }))
+    }
+
+    /// Fires the BEFORE ROW triggers. Each may change rows whose turn is still to come, and none
+    /// of those whose triggers have run.
+    fn fire_before_rows(
+        &self,
+        wtx: &mut WriteTxn<'_>,
+        schema: &SchemaManager,
+        rows: Vec<RowChange>,
+        mut bind: Option<&mut BindRow<'_>>,
+    ) -> Result<Vec<RowChange>> {
+        let mut ready = Vec::with_capacity(rows.len());
         // OLD can contain an evaluated default for a field absent on disk.
         // Compare physical rows so checking trigger side effects does not
         // evaluate volatile defaults a second time.
-        let before = wtx
-            .table_get(table.name.as_bytes(), &row.key)
-            .map_err(SqlError::Storage)?;
-        triggers::fire_row_triggers(
-            wtx,
-            schema,
-            &table.name,
-            TriggerTiming::Before,
-            operation.event(),
-            Some(&row.old),
-            row.new.as_deref(),
-            &table.columns,
-        )?;
-        let after = wtx
-            .table_get(table.name.as_bytes(), &row.key)
-            .map_err(SqlError::Storage)?;
-        if before.is_none() || before != after {
-            return Err(SqlError::Unsupported(
-                "a BEFORE trigger cannot modify or delete the row being processed".into(),
-            ));
+        let mut stored = Vec::new();
+        for mut row in rows {
+            let Some(before) = self.refresh(wtx, &mut row, bind.as_deref_mut())? else {
+                continue;
+            };
+            if self.target.triggers.before_row {
+                self.target
+                    .fire_row(wtx, schema, TriggerTiming::Before, &row)?;
+                stored.push(before);
+            }
+            ready.push(row);
         }
-    }
-    if let Some(new) = &row.new {
-        validate_update(
-            wtx,
-            schema,
-            table,
-            &operation.changed_columns,
-            &row.old,
-            new,
-        )?;
-    }
-    if operation.has_children {
-        check_restrict(
-            wtx,
-            schema,
-            table,
-            &row.key,
-            Some(&row.old),
-            row.new.as_deref(),
-        )?;
-    }
-    match &row.new {
-        None => {
-            delete_index_entries(wtx, table, &row.old, &row.key)?;
-            wtx.table_delete(table.name.as_bytes(), &row.key)
+        for (row, before) in ready.iter().zip(stored) {
+            let after = wtx
+                .table_get(self.target.table.name.as_bytes(), &row.key)
                 .map_err(SqlError::Storage)?;
+            if after != Some(before) {
+                return Err(SqlError::Unsupported(
+                    "a BEFORE trigger cannot modify or delete the row being processed".into(),
+                ));
+            }
         }
-        Some(new) => {
-            let mut new_key = Vec::new();
-            encode_composite_key_from_indices(&table.primary_key_columns, new, &mut new_key);
-            if new_key.len() > citadel_core::MAX_KEY_SIZE {
-                return Err(SqlError::KeyTooLarge {
-                    size: new_key.len(),
-                    max: citadel_core::MAX_KEY_SIZE,
-                });
-            }
-            let mut values = Vec::new();
-            let bytes = encode_stored_row(table, new, &mut values);
-            if bytes.len() > citadel_core::MAX_VALUE_SIZE {
-                return Err(SqlError::RowTooLarge {
-                    size: bytes.len(),
-                    max: citadel_core::MAX_VALUE_SIZE,
-                });
-            }
-            let pk_changed = new_key != row.key;
-            let col_map = any_partial_index(table).then(|| table.column_map());
-            let actions = table
-                .indices
-                .iter()
-                .map(|index| {
-                    partial_idx_update_actions_with_cancel(
-                        index,
-                        &row.old,
-                        new,
-                        index_columns_changed(index, &row.old, new, table),
-                        pk_changed,
-                        col_map,
-                        wtx.cancel_token(),
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for (index, &(delete, _)) in table.indices.iter().zip(&actions) {
-                if delete {
-                    delete_index_entry(wtx, table, index, &row.old, &row.key)?;
+        Ok(ready)
+    }
+
+    /// Runs the actions on the children of changed rows, up to one that changes rows in turn.
+    fn next_action(
+        &self,
+        wtx: &mut WriteTxn<'_>,
+        schema: &'a SchemaManager,
+        step: &mut Step,
+        checks: &mut Vec<ReferenceCheck<'a>>,
+    ) -> Result<Option<Operation<'a>>> {
+        while let Some(child) = self.target.children.get(step.next_child) {
+            let moves = step.moves.get(step.next_child);
+            while step.next_row < step.rows.len() {
+                // Of parents that take each other's keys, all children are found before any of
+                // them changes, or some would follow two parents in turn.
+                let together = step.next_row == 0 && moves.is_some_and(KeyMoves::pass_between_rows);
+                let end = if together {
+                    step.rows.len()
+                } else {
+                    step.next_row + 1
+                };
+                let parents = &step.rows[step.next_row..end];
+                step.next_row = end;
+                let operation = child.act(wtx, schema, parents, moves, checks)?;
+                if operation.is_some() {
+                    step.acted = true;
+                    return Ok(operation);
                 }
             }
-            if pk_changed {
-                wtx.table_delete(table.name.as_bytes(), &row.key)
+            step.next_row = 0;
+            step.next_child += 1;
+        }
+        Ok(None)
+    }
+
+    /// Whether AFTER STATEMENT triggers will read the changed rows.
+    fn keeps_transitions(&self) -> bool {
+        self.statement_triggers && self.target.triggers.after_statement
+    }
+
+    /// Fires the AFTER ROW triggers and keeps the rows for whoever reads them later.
+    fn finish_rows(
+        &mut self,
+        wtx: &mut WriteTxn<'_>,
+        schema: &SchemaManager,
+        step: Step,
+    ) -> Result<()> {
+        self.count += step.rows.len() as u64;
+        let after_row = self.target.triggers.after_row;
+        if !after_row && !self.capture_rows && !self.keeps_transitions() {
+            return Ok(());
+        }
+        let table = self.target.table;
+        for mut row in step.rows {
+            check_cancel(wtx.cancel_token())?;
+            // A self-referencing cascade can update this row again. Expose
+            // that stored result to AFTER triggers, transitions and RETURNING.
+            if step.acted && row.new.is_some() {
+                let stored = wtx
+                    .table_get(table.name.as_bytes(), &row.key)
                     .map_err(SqlError::Storage)?;
-            }
-            let inserted = wtx
-                .table_insert(table.name.as_bytes(), &new_key, &bytes)
-                .map_err(SqlError::Storage)?;
-            if pk_changed && !inserted {
-                return Err(SqlError::DuplicateKey);
-            }
-            for (index, &(_, insert)) in table.indices.iter().zip(&actions) {
-                if insert {
-                    insert_index_entry(wtx, table, index, new, &new_key)?;
+                if let Some(stored) = stored {
+                    let cancel = wtx.cancel_token();
+                    let current = decode_full_row_with_cancel(table, &row.key, &stored, cancel)?;
+                    row.new = Some(current);
                 }
             }
+            if after_row {
+                self.target
+                    .fire_row(wtx, schema, TriggerTiming::After, &row)?;
+            }
+            if self.keeps_transitions() {
+                self.old_rows.push(row.old.clone());
+                self.new_rows.extend(row.new.clone());
+            }
+            if self.capture_rows {
+                self.returning_rows.push((Some(row.old), row.new));
+            }
         }
+        Ok(())
     }
-    Ok(())
-}
 
-fn referenced_key(
-    table: &TableSchema,
-    fk: &ForeignKeySchemaEntry,
-    fallback: &[u8],
-    row: Option<&[Value]>,
-) -> Result<Vec<u8>> {
-    let Some(row) = row else {
-        return Ok(fallback.to_vec());
-    };
-    let values = fk
-        .referred_columns
-        .iter()
-        .map(|name| {
-            table
-                .column_index(name)
-                .map(|i| row[i].clone())
-                .ok_or_else(|| SqlError::ColumnNotFound(name.clone()))
+    fn finish(self, wtx: &mut WriteTxn<'_>, schema: &SchemaManager) -> Result<MutationResult> {
+        if self.keeps_transitions() {
+            let timing = TriggerTiming::After;
+            self.target
+                .fire_statement(wtx, schema, timing, &self.old_rows, &self.new_rows)?;
+        }
+        Ok(MutationResult {
+            count: self.count,
+            rows: self.returning_rows,
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(encode_composite_key(&values))
-}
-
-fn reference_changed(
-    table: &TableSchema,
-    fk: &ForeignKeySchemaEntry,
-    old: Option<&[Value]>,
-    new: Option<&[Value]>,
-) -> Result<bool> {
-    let Some(old) = old else {
-        return Ok(true);
-    };
-    let reference = super::fk::ReferenceKey::new(table, fk)?;
-    let mut changed = new.is_none();
-    for (position, name) in fk.referred_columns.iter().enumerate() {
-        let i = table
-            .column_index(name)
-            .ok_or_else(|| SqlError::ColumnNotFound(name.clone()))?;
-        // MATCH SIMPLE: a NULL in the referenced key never owns child rows.
-        if old[i].is_null() {
-            return Ok(false);
-        }
-        changed |= new.is_some_and(|row| !reference.value_equal(position, &old[i], &row[i]));
     }
-    Ok(changed)
 }
 
-fn check_restrict(
-    wtx: &mut WriteTxn<'_>,
-    schema: &SchemaManager,
-    table: &TableSchema,
-    key: &[u8],
-    old: Option<&[Value]>,
-    new: Option<&[Value]>,
-) -> Result<()> {
-    for (child_name, fk) in schema.child_fks_for(&table.name) {
-        let action = if new.is_some() {
-            fk.on_update
-        } else {
-            fk.on_delete
-        };
-        if action != ReferentialAction::Restrict || !reference_changed(table, fk, old, new)? {
-            continue;
-        }
-        let child = schema
-            .get(child_name)
-            .ok_or_else(|| SqlError::TableNotFound(child_name.into()))?;
-        let reference_key = super::fk::ReferenceKey::new(table, fk)?;
-        let index = find_cascading_idx(child, fk, &reference_key).ok_or_else(|| {
-            SqlError::ForeignKeyViolation(format!(
-                "no index backs the foreign key on '{child_name}'"
-            ))
-        })?;
-        let reference = referenced_key(table, fk, key, old)?;
-        let mut hits = FkChildHits::default();
-        scan_fk_index_keys(wtx, child, index, &reference_key, &reference, &mut hits)?;
-        // Deleting a self-referencing row removes its own reference.
-        let references_other_row = hits
-            .entries()
-            .any(|(_, pk)| new.is_some() || child.name != table.name || pk != key);
-        if references_other_row {
-            return Err(SqlError::ForeignKeyViolation(format!(
-                "cannot change '{}': referenced by '{child_name}'",
-                table.name
-            )));
-        }
-    }
-    Ok(())
-}
-
+/// Carries out an operation and everything it sets off, without recursion.
 fn run<'a>(
     wtx: &mut WriteTxn<'_>,
     schema: &'a SchemaManager,
-    operation: Operation<'a>,
-    no_action_checks: &mut Vec<NoActionCheck<'a>>,
-    mut refresh_bound: Option<&mut BindRow<'_>>,
+    mut operation: Operation<'a>,
+    checks: &mut Vec<ReferenceCheck<'a>>,
+    mut bind: Option<&mut BindRow<'_>>,
 ) -> Result<MutationResult> {
-    let mut work = vec![Work::Row(operation)];
-    let mut completed = None;
-    while let Some(task) = work.pop() {
+    // Operations whose actions wait until the rows of their children have changed.
+    let mut waiting: Vec<(Operation<'a>, Step)> = Vec::new();
+    operation.start(wtx, schema, bind.as_deref_mut())?;
+    loop {
         check_cancel(wtx.cancel_token())?;
-        match task {
-            Work::Row(mut operation) => {
-                if let Some(mut row) = operation.rows.next() {
-                    // Earlier FK actions or triggers may have changed another
-                    // selected row. Keep its current values and index entries.
-                    if operation.refresh_rows {
-                        let Some(value) = wtx
-                            .table_get(operation.table.name.as_bytes(), &row.key)
-                            .map_err(SqlError::Storage)?
-                        else {
-                            work.push(Work::Row(operation));
-                            continue;
-                        };
-                        let current = decode_full_row_with_cancel(
-                            operation.table,
-                            &row.key,
-                            &value,
-                            wtx.cancel_token(),
-                        )?;
-                        if current.len() != row.old.len()
-                            || current.iter().zip(&row.old).any(|(a, b)| !a.bit_eq(b))
-                        {
-                            row.new = match &operation.mutation {
-                                Mutation::Delete => None,
-                                Mutation::Update(assignments) => Some(evaluate_update(
-                                    operation.table,
-                                    assignments,
-                                    &current,
-                                    wtx.cancel_token(),
-                                )?),
-                                Mutation::EvaluatedUpdate => {
-                                    return Err(SqlError::Unsupported(
-                                        "conflict row changed after expression evaluation".into(),
-                                    ))
-                                }
-                                Mutation::BoundUpdate => {
-                                    let Some(bind) =
-                                        refresh_bound.as_deref_mut().filter(|_| operation.root)
-                                    else {
-                                        return Err(SqlError::Unsupported(
-                                            "SET subqueries that read the row, for a row a cascade \
-                                             or trigger changed earlier in the same UPDATE"
-                                                .into(),
-                                        ));
-                                    };
-                                    let assignments = bind(wtx, &current)?;
-                                    Some(evaluate_update(
-                                        operation.table,
-                                        &assignments,
-                                        &current,
-                                        wtx.cancel_token(),
-                                    )?)
-                                }
-                            };
-                            row.old = current;
-                        }
-                    }
-                    apply_row(wtx, schema, &operation, &row)?;
-                    operation.count += 1;
-                    let parent = operation.has_children.then(|| ParentChange {
-                        table: operation.table,
-                        key: row.key.clone(),
-                        old: Some(row.old.clone()),
-                        new: row.new.clone(),
-                    });
-                    work.push(Work::AfterRow(operation, row));
-                    if let Some(parent) = parent {
-                        work.push(Work::ForeignKeys(parent, 0));
-                    }
-                } else {
-                    if operation.statement_triggers {
-                        operation.old_rows.truncate(operation.count as usize);
-                        operation.new_rows.truncate(operation.count as usize);
-                        triggers::fire_statement_triggers(
-                            wtx,
-                            schema,
-                            &operation.table.name,
-                            TriggerTiming::After,
-                            operation.event(),
-                            &operation.table.columns,
-                            &operation.old_rows,
-                            &operation.new_rows,
-                        )?;
-                    }
-                    if operation.root {
-                        completed = Some(MutationResult {
-                            count: operation.count,
-                            rows: operation.returning_rows,
-                        });
+        let mut step = match operation.change_rows(wtx, schema, bind.as_deref_mut())? {
+            Some(step) => {
+                for (parents, changed) in &mut waiting {
+                    if parents.target.table.name == operation.target.table.name {
+                        changed.follow(&step);
                     }
                 }
+                step
             }
-            Work::AfterRow(mut operation, mut row) => {
-                // A self-referencing cascade can update this row again. Expose
-                // that stored result to AFTER triggers, transitions and RETURNING.
-                if operation.has_children
-                    && (operation.capture_rows
-                        || operation.statement_triggers
-                        || operation.has_triggers)
-                {
-                    if let Some(new) = &row.new {
-                        let key = encode_composite_key(
-                            &operation
-                                .table
-                                .pk_indices()
-                                .iter()
-                                .map(|&i| new[i].clone())
-                                .collect::<Vec<_>>(),
-                        );
-                        if let Some(value) = wtx
-                            .table_get(operation.table.name.as_bytes(), &key)
-                            .map_err(SqlError::Storage)?
-                        {
-                            row.new = Some(decode_full_row_with_cancel(
-                                operation.table,
-                                &key,
-                                &value,
-                                wtx.cancel_token(),
-                            )?);
-                        }
-                    }
-                }
-                if operation.statement_triggers {
-                    let position = operation.count as usize - 1;
-                    operation.old_rows[position] = row.old.clone();
-                    if let Some(new) = &row.new {
-                        operation.new_rows[position] = new.clone();
-                    }
-                }
-                if operation.has_triggers {
-                    triggers::fire_row_triggers(
-                        wtx,
-                        schema,
-                        &operation.table.name,
-                        TriggerTiming::After,
-                        operation.event(),
-                        Some(&row.old),
-                        row.new.as_deref(),
-                        &operation.table.columns,
-                    )?;
-                }
-                if operation.capture_rows {
-                    operation.returning_rows.push((Some(row.old), row.new));
-                }
-                work.push(Work::Row(operation));
+            None => {
+                let result = operation.finish(wtx, schema)?;
+                let Some((parents, step)) = waiting.pop() else {
+                    return Ok(result);
+                };
+                operation = parents;
+                step
             }
-            Work::ForeignKeys(parent, position) => {
-                let children = schema.child_fks_for(&parent.table.name);
-                let Some(&(child_name, fk)) = children.get(position) else {
-                    continue;
-                };
-                if !reference_changed(
-                    parent.table,
-                    fk,
-                    parent.old.as_deref(),
-                    parent.new.as_deref(),
-                )? {
-                    work.push(Work::ForeignKeys(parent, position + 1));
-                    continue;
-                }
-                let child = schema
-                    .get(child_name)
-                    .ok_or_else(|| SqlError::TableNotFound(child_name.into()))?;
-                let reference_key = super::fk::ReferenceKey::new(parent.table, fk)?;
-                let index = find_cascading_idx(child, fk, &reference_key).ok_or_else(|| {
-                    SqlError::ForeignKeyViolation(format!(
-                        "no index backs the foreign key on '{child_name}'"
-                    ))
-                })?;
-                let key = referenced_key(parent.table, fk, &parent.key, parent.old.as_deref())?;
-                let mut hits = FkChildHits::default();
-                scan_fk_index_keys(wtx, child, index, &reference_key, &key, &mut hits)?;
-                let action = if parent.new.is_some() {
-                    fk.on_update
-                } else {
-                    fk.on_delete
-                };
-                if hits.is_empty() {
-                    work.push(Work::ForeignKeys(parent, position + 1));
-                    continue;
-                }
-                if action == ReferentialAction::NoAction {
-                    no_action_checks.push(NoActionCheck {
-                        child,
-                        fk,
-                        reference: reference_key,
-                        key,
-                    });
-                    work.push(Work::ForeignKeys(parent, position + 1));
-                    continue;
-                }
-                if action == ReferentialAction::Restrict {
-                    return Err(SqlError::ForeignKeyViolation(format!(
-                        "cannot change '{}': referenced by '{child_name}'",
-                        parent.table.name
-                    )));
-                }
-                if action == ReferentialAction::Cascade
-                    && parent.new.is_none()
-                    && child.indices.len() == 1
-                    && schema.child_fks_for(&child.name).is_empty()
-                    && !triggers::has_delete_triggers(schema, &child.name)
-                {
-                    schema.mark_dml(&child.name);
-                    let index_table = TableSchema::index_table_name(&child.name, &index.name);
-                    // Leaf children have no observable row actions. Their sole
-                    // backing index supplies both encoded keys without decoding.
-                    if !try_truncate_leaf_children(wtx, child, index, &index_table, &hits)? {
-                        for (index_key, key) in hits.entries() {
-                            check_cancel(wtx.cancel_token())?;
-                            wtx.table_delete(&index_table, index_key)
-                                .map_err(SqlError::Storage)?;
-                            wtx.table_delete(child.name.as_bytes(), key)
-                                .map_err(SqlError::Storage)?;
-                        }
-                    }
-                    work.push(Work::ForeignKeys(parent, position + 1));
-                    continue;
-                }
-                let rows = fetch_child_rows(wtx, child, &hits)?;
-                let assignments = if action == ReferentialAction::Cascade && parent.new.is_none() {
-                    None
-                } else {
-                    Some(
-                        fk.columns
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &column)| {
-                                let definition = &child.columns[column as usize];
-                                let expression = match action {
-                                    ReferentialAction::SetNull => Expr::Literal(Value::Null),
-                                    ReferentialAction::SetDefault => definition
-                                        .default_expr
-                                        .clone()
-                                        .unwrap_or(Expr::Literal(Value::Null)),
-                                    ReferentialAction::Cascade => {
-                                        let name = &fk.referred_columns[i];
-                                        let p =
-                                            parent.table.column_index(name).ok_or_else(|| {
-                                                SqlError::ColumnNotFound(name.clone())
-                                            })?;
-                                        Expr::Literal(parent.new.as_ref().unwrap()[p].clone())
-                                    }
-                                    _ => unreachable!(),
-                                };
-                                Ok((definition.name.clone(), expression))
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                    )
-                };
-                let change = match assignments.as_deref() {
-                    Some(assignments) => Change::Assign(assignments),
-                    None => Change::Delete,
-                };
-                let operation = prepare_operation(wtx, schema, child, change, false, rows, false)?;
-                work.push(Work::ForeignKeys(parent, position + 1));
-                work.push(Work::Row(operation));
+        };
+        match operation.next_action(wtx, schema, &mut step, checks)? {
+            Some(mut children) => {
+                children.start(wtx, schema, None)?;
+                waiting.push((std::mem::replace(&mut operation, children), step));
             }
+            None => operation.finish_rows(wtx, schema, step)?,
         }
     }
-    completed.ok_or_else(|| SqlError::Unsupported("row mutation did not complete".into()))
 }
-
-fn check_no_action(
-    wtx: &mut WriteTxn<'_>,
-    schema: &SchemaManager,
-    checks: Vec<NoActionCheck<'_>>,
-) -> Result<()> {
-    for NoActionCheck {
-        child,
-        fk,
-        reference: reference_key,
-        key,
-    } in checks
-    {
-        let index = find_cascading_idx(child, fk, &reference_key).ok_or_else(|| {
-            SqlError::ForeignKeyViolation(format!(
-                "no index backs the foreign key on '{}'",
-                child.name
-            ))
-        })?;
-        let mut hits = FkChildHits::default();
-        scan_fk_index_keys(wtx, child, index, &reference_key, &key, &mut hits)?;
-        let mut reference_key = Vec::new();
-        for (_, row) in fetch_child_rows(wtx, child, &hits)? {
-            super::fk::check_row_reference(wtx, schema, child, fk, &row, &mut reference_key)?;
-        }
-    }
-    Ok(())
-}
-
-/// The caller has excluded child triggers, descendants and additional indexes.
-/// Keep the original hit scan and its budget charges before proving coverage.
-fn try_truncate_leaf_children(
-    wtx: &mut WriteTxn<'_>,
-    child: &TableSchema,
-    index: &IndexDef,
-    index_table: &[u8],
-    hits: &FkChildHits,
-) -> Result<bool> {
-    // A non-NULL UNIQUE prefix has at most one child. For a singleton, two
-    // keyed deletes already do no more tree mutations than two truncations.
-    if index.unique || hits.len() < 2 {
-        return Ok(false);
-    }
-    let count = hits.len() as u64;
-    if wtx.table_entry_count(child.name.as_bytes())? != count
-        || wtx.table_entry_count(index_table)? != count
-    {
-        return Ok(false);
-    }
-    // Nonunique index hits have distinct complete primary-key suffixes. Their
-    // existence plus the physical entry count proves every base row is covered;
-    // tombstones or unrelated rows make this proof fail. Checking existence also
-    // prevents a dangling index entry from standing in for an unindexed row.
-    for (_, key) in hits.entries() {
-        if !wtx.table_contains_key(child.name.as_bytes(), key)? {
-            return Ok(false);
-        }
-    }
-    // Preserve the leaf-child lane's index-before-base mutation order. The
-    // statement guard makes any failure after the first mutation uncommittable.
-    wtx.table_truncate(index_table)?;
-    wtx.table_truncate(child.name.as_bytes())?;
-    Ok(true)
-}
-
-#[cfg(test)]
-#[path = "row_mutation_tests.rs"]
-mod tests;

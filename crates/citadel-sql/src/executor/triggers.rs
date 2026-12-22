@@ -64,25 +64,6 @@ pub(super) fn has_delete_triggers(schema: &SchemaManager, table: &str) -> bool {
     })
 }
 
-/// Kind-only check: the `UPDATE OF` column intersection happens at fire time.
-pub(super) fn has_statement_update_triggers(schema: &SchemaManager, table: &str) -> bool {
-    schema.triggers_for(table).iter().any(|t| {
-        t.enabled
-            && t.granularity == TriggerGranularity::ForEachStatement
-            && t.events
-                .iter()
-                .any(|e| matches!(e, TriggerEvent::Update(_)))
-    })
-}
-
-pub(super) fn has_statement_delete_triggers(schema: &SchemaManager, table: &str) -> bool {
-    schema.triggers_for(table).iter().any(|t| {
-        t.enabled
-            && t.granularity == TriggerGranularity::ForEachStatement
-            && t.events.iter().any(|e| matches!(e, TriggerEvent::Delete))
-    })
-}
-
 pub(super) fn exec_create_trigger_in_txn(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     schema: &mut SchemaManager,
@@ -313,6 +294,46 @@ pub(super) fn has_row_triggers(
         .triggers_for(target)
         .iter()
         .any(|t| row_trigger_matches(t, timing, event))
+}
+
+/// Which triggers an event of a table fires around the statement and around each row.
+#[derive(Default)]
+pub(super) struct FiredTriggers {
+    pub(super) before_statement: bool,
+    pub(super) before_row: bool,
+    pub(super) after_row: bool,
+    pub(super) after_statement: bool,
+}
+
+impl FiredTriggers {
+    pub(super) fn new(schema: &SchemaManager, table: &str, event: FireEvent<'_>) -> Self {
+        let mut fired = Self::default();
+        for trigger in schema.triggers_for(table) {
+            if !trigger.enabled || !trigger.events.iter().any(|e| event_matches(e, event)) {
+                continue;
+            }
+            match (trigger.timing, trigger.granularity) {
+                (TriggerTiming::Before, TriggerGranularity::ForEachStatement) => {
+                    fired.before_statement = true;
+                }
+                (TriggerTiming::Before, TriggerGranularity::ForEachRow) => fired.before_row = true,
+                (TriggerTiming::After, TriggerGranularity::ForEachRow) => fired.after_row = true,
+                (TriggerTiming::After, TriggerGranularity::ForEachStatement) => {
+                    fired.after_statement = true;
+                }
+                (TriggerTiming::InsteadOf, _) => {}
+            }
+        }
+        fired
+    }
+
+    pub(super) fn any_row(&self) -> bool {
+        self.before_row || self.after_row
+    }
+
+    pub(super) fn any(&self) -> bool {
+        self.any_row() || self.before_statement || self.after_statement
+    }
 }
 
 /// Returns `Ok(true)` if an INSTEAD OF trigger handled the event — caller skips real DML.

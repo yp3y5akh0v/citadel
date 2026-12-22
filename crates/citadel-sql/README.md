@@ -105,6 +105,12 @@ case and `RTRIM` ignores trailing spaces. Foreign-key checks and referential act
 use the referenced parent columns' collations. Column index keys inherit their
 column's collation unless explicitly overridden, including by `COLLATE BINARY`.
 
+An `UPDATE` changes all of its rows before their keys are compared, so
+`UPDATE t SET id = id + 1` moves a run of keys and two rows can swap theirs.
+Children follow their own parent through such a change. Row triggers fire around
+each row by itself. Rows that take each other's keys change together instead, after
+all of their `BEFORE` triggers and before any of their `AFTER` triggers.
+
 `REINDEX` or `REINDEX DATABASE` rebuilds all indexes. `REINDEX TABLE name` rebuilds
 a table's indexes, and `REINDEX INDEX name` rebuilds one index. `REINDEX name`
 resolves a table name before an index name. Rebuilds are atomic and can run inside
