@@ -131,6 +131,10 @@ Foreign keys require a primary key or a compatible full unique B-tree index on
 the referenced columns. Partial and expression indexes do not qualify. An index
 needed to enforce a constraint cannot be dropped without a suitable replacement.
 
+A reference is judged by what its statement leaves. Rows of one `INSERT` can refer
+to each other in any order, and a row trigger can create the parent of a new row.
+A row that `ON CONFLICT` does not insert refers to nothing.
+
 When an older schema lacks required constraint-index definitions, `Connection::open`
 adds them and builds their indexes atomically. Existing primary keys that collide
 under their declared collation cause an error, with no partial upgrade committed.
