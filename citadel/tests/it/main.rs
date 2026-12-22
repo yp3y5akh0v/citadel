@@ -13,6 +13,7 @@ mod create_guards;
 mod diff_engine;
 mod diff_torture;
 mod encryption_roundtrip;
+mod in_memory_torture;
 mod inspection_surface;
 mod integrity;
 mod key_rotation;

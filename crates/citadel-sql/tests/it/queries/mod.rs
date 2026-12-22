@@ -1,0 +1,13 @@
+//! Names, predicates, orders and set operations of a SELECT.
+
+mod arithmetic_predicates;
+mod compound_projection;
+mod is_distinct_from;
+mod order_by_alias;
+mod order_by_distinct;
+mod order_by_ordinal;
+mod qualified_columns;
+mod shared_columns;
+mod truth_tests;
+mod union;
+mod union_torture;

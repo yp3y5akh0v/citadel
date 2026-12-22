@@ -1,0 +1,31 @@
+//! How a query reaches its rows: keys, indexes, their ranges and orders, and pages of them.
+
+mod constant_bounds;
+mod covering_index;
+mod explain;
+mod explain_torture;
+mod expression_numeric_indexes;
+mod index_collation_presence;
+mod index_lists;
+mod index_order_pages;
+mod index_range_bounds;
+mod indexes;
+mod indexes_torture;
+mod inverted_comparisons;
+mod key_end_aggregates;
+mod key_selects;
+mod literal_normalization;
+mod numeric_key_predicates;
+mod order_index_pages;
+mod order_list_pages;
+mod pk_in_list;
+mod pk_prefix;
+mod pk_range_bounds;
+mod planner;
+mod region_cursor;
+mod select_point;
+mod temporal_key_predicates;
+mod topk_filtered;
+mod topk_limits;
+mod topk_scan;
+mod virtual_query_paths;

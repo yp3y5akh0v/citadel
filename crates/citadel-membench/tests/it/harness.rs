@@ -15,45 +15,9 @@ use citadel_membench::{
 };
 use serde_json::{json, Value};
 
+use crate::env_guard::EnvGuard;
+
 const DIM: usize = 64;
-
-static ENVIRONMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct EnvGuard {
-    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-impl EnvGuard {
-    fn new(values: &[(&'static str, &str)]) -> Self {
-        let lock = ENVIRONMENT
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = values
-            .iter()
-            .map(|(key, value)| {
-                let old = std::env::var_os(key);
-                std::env::set_var(key, value);
-                (*key, old)
-            })
-            .collect();
-        Self {
-            previous,
-            _lock: lock,
-        }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in &self.previous {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-}
 
 /// A 3-session conversation with QA in every category (incl. adversarial), one
 /// non-string answer (scalar rendering), and sibling `_date_time`/`_summary`

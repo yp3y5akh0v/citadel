@@ -29,7 +29,7 @@ sha2 = { workspace = true }
 tempfile = "3"
 
 [dev-dependencies]
-# Test/bench targets (tests/harness.rs) need the `testing` toolkit; the `locomo`
+# Test/bench targets (tests/it) need the `testing` toolkit; the `locomo`
 # bin (a normal build) must NOT get test-util, keeping it out of the shipped path.
 citadel-llm = { workspace = true, features = ["test-util"] }
 

@@ -1,3 +1,5 @@
+//! JSON and JSONB: operators, paths, indexes and functions.
+
 mod json;
 mod json_gin;
 mod json_path;

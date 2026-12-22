@@ -1,4 +1,5 @@
 //! Completed and failed concurrent questions must survive an interrupted run.
+
 use std::sync::{Arc, Barrier};
 
 use citadel::{Argon2Profile, DatabaseBuilder};
@@ -7,22 +8,7 @@ use citadel_mem::{MemoryEngine, MockEmbedder};
 use citadel_membench::{BenchConfig, BenchError, Pacer, QuestionEvent};
 use serde_json::{json, Value};
 
-struct ConcurrencyGuard(Option<std::ffi::OsString>);
-impl ConcurrencyGuard {
-    fn two_workers() -> Self {
-        let previous = std::env::var_os("CITADEL_LOCOMO_CONCURRENCY");
-        std::env::set_var("CITADEL_LOCOMO_CONCURRENCY", "2");
-        Self(previous)
-    }
-}
-impl Drop for ConcurrencyGuard {
-    fn drop(&mut self) {
-        match &self.0 {
-            Some(value) => std::env::set_var("CITADEL_LOCOMO_CONCURRENCY", value),
-            None => std::env::remove_var("CITADEL_LOCOMO_CONCURRENCY"),
-        }
-    }
-}
+use crate::env_guard::EnvGuard;
 
 fn engine() -> (tempfile::TempDir, MemoryEngine) {
     let dir = tempfile::tempdir().unwrap();
@@ -100,9 +86,8 @@ fn assert_complete_interruption(
 
 #[test]
 fn locomo_keeps_completed_sibling_and_unconditional_journal() {
-    // This integration-test process owns this variable; the other test uses
-    // the LME runner's explicit concurrency configuration.
-    let _concurrency = ConcurrencyGuard::two_workers();
+    // The reader answers two questions at a time.
+    let _concurrency = EnvGuard::new(&[("CITADEL_LOCOMO_CONCURRENCY", "2")]);
     let samples = citadel_membench::parse_root(&json!([{
         "sample_id":"mixed", "conversation": {
             "session_1_date_time":"2:00 pm on 1 January, 2024",
