@@ -492,7 +492,7 @@ pub(in crate::executor) fn finish_subqueries(
     let mut prefilter = Vec::new();
     let mut deferred = Vec::new();
     if let Some(predicate) = stmt.where_clause.take() {
-        for conjunct in flatten_and_exprs(&predicate) {
+        for conjunct in flatten_and(&predicate) {
             let mut expr = conjunct.clone();
             if extractor.captured_by(&mut expr)? {
                 deferred.push(expr);

@@ -17,6 +17,8 @@ use crate::eval::{
 use crate::parser::*;
 use crate::types::*;
 
+use super::projection::projection_column_names;
+
 /// Uses the shared exhaustive expression visitor and the same function/path
 /// classification as constant evaluation and result caching. Parameters remain
 /// available through their own scope; unsupported forms fail this proof.
@@ -2349,18 +2351,7 @@ pub(super) fn project_returning(
     let columns = &table_schema.columns;
     let col_map = table_schema.column_map();
 
-    let mut col_names = Vec::new();
-    for sel_col in returning {
-        match sel_col {
-            SelectColumn::AllColumns | SelectColumn::AllFromOld | SelectColumn::AllFromNew => {
-                for c in columns {
-                    col_names.push(c.name.clone());
-                }
-            }
-            SelectColumn::Expr { alias: Some(a), .. } => col_names.push(a.clone()),
-            SelectColumn::Expr { expr, alias: None } => col_names.push(expr_display_name(expr)),
-        }
-    }
+    let col_names = projection_column_names(returning, columns);
 
     let mut out_rows = Vec::with_capacity(rows.len());
     for (old, new) in rows {

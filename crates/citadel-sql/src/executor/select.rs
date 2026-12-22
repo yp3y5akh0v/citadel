@@ -15,7 +15,7 @@ use crate::eval::{
 };
 use crate::parser::*;
 use crate::planner::{
-    fts_ast_is_pure_phrase, index_scan_full_cover, key_columns_held, key_predicate,
+    flatten_and, fts_ast_is_pure_phrase, index_scan_full_cover, key_columns_held,
     plan_preserves_pk_order, plan_select, plan_select_inverted, ScanPlan,
 };
 use crate::schema::SchemaManager;
@@ -28,6 +28,8 @@ use super::cte::*;
 use super::dml::*;
 use super::helpers::*;
 use super::join::KeyedRows;
+use super::key_source::KeySource;
+use super::projection::*;
 use super::scan::*;
 pub(super) use super::topk::TopKScanPlan;
 use super::view::*;
@@ -416,7 +418,7 @@ fn split_outer_predicate(where_clause: Option<&Expr>) -> (Option<Expr>, Option<E
     let mut independent = Vec::new();
     let mut deferred = Vec::new();
     if let Some(predicate) = where_clause {
-        for conjunct in flatten_and_exprs(predicate) {
+        for conjunct in flatten_and(predicate) {
             if super::dml::has_subquery(conjunct) {
                 deferred.push(conjunct.clone());
             } else {
@@ -4402,7 +4404,7 @@ fn try_lateral_decorrelated(
     }
     let mut keys = Vec::new();
     let mut residual: Option<Expr> = None;
-    for conjunct in super::correlated::flatten_and_exprs(where_clause) {
+    for conjunct in flatten_and(where_clause) {
         let alone = own_table_rows(sel, Some(conjunct.clone()), vec![]);
         if !reads_outer_row(schema, ctes, alone, outer, cancel)? {
             residual = Some(match residual {
@@ -4897,7 +4899,7 @@ struct PkPointPlan {
     proj: StreamProj,
     columns: Vec<String>,
     where_expr: Expr,
-    pk_sources: Vec<PointSource>,
+    key: KeySource,
     decode_plan: Option<Box<SelectScanDecodePlan>>,
 }
 
@@ -4910,89 +4912,6 @@ struct SimpleScanPlan {
     /// Schema columns the projection and WHERE read; the covered-index gate.
     needed: Vec<usize>,
     decode_plan: Option<Box<SelectScanDecodePlan>>,
-}
-
-enum PointSource {
-    Literal(Value),
-    Param(usize),
-}
-
-fn resolve_point_key(sources: &[PointSource], schema: &TableSchema) -> Result<Option<Vec<u8>>> {
-    let mut values = sources
-        .iter()
-        .map(|source| match source {
-            PointSource::Literal(value) => Ok(value.clone()),
-            PointSource::Param(n) => crate::eval::resolve_scoped_param(*n),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    for (value, &column) in values.iter_mut().zip(&schema.primary_key_columns) {
-        let Some((_, normalized)) =
-            key_predicate(schema.columns[column as usize].data_type, BinOp::Eq, value)
-        else {
-            return Ok(None);
-        };
-        *value = normalized;
-    }
-    Ok(Some(crate::encoding::encode_composite_key(&values)))
-}
-
-/// Every conjunct must be `pk_col = Literal|Parameter`, each pk col once.
-fn detect_pk_point_sources(
-    where_expr: &Expr,
-    table_schema: &TableSchema,
-) -> Option<Vec<PointSource>> {
-    let pk_cols = &table_schema.primary_key_columns;
-    if pk_cols.is_empty() || !table_schema.primary_key_has_binary_collation() {
-        return None;
-    }
-    let mut sources: Vec<Option<PointSource>> = (0..pk_cols.len()).map(|_| None).collect();
-    if !collect_pk_eq_conjuncts(where_expr, table_schema, &mut sources) {
-        return None;
-    }
-    sources.into_iter().collect()
-}
-
-fn collect_pk_eq_conjuncts(
-    expr: &Expr,
-    table_schema: &TableSchema,
-    sources: &mut [Option<PointSource>],
-) -> bool {
-    let Expr::BinaryOp { left, op, right } = expr else {
-        return false;
-    };
-    if *op == BinOp::And {
-        return collect_pk_eq_conjuncts(left, table_schema, sources)
-            && collect_pk_eq_conjuncts(right, table_schema, sources);
-    }
-    if *op != BinOp::Eq {
-        return false;
-    }
-    // Bare columns only: qualifier validity is the generic path's concern.
-    let pk_pos = |e: &Expr| {
-        let Expr::Column(name) = e else { return None };
-        let idx = table_schema.column_index(name)? as u16;
-        table_schema
-            .primary_key_columns
-            .iter()
-            .position(|&c| c == idx)
-    };
-    let source = |e: &Expr| match e {
-        Expr::Literal(v) => Some(PointSource::Literal(v.clone())),
-        Expr::Parameter(n) => Some(PointSource::Param(*n)),
-        _ => None,
-    };
-    let (pos, src) = if let (Some(p), Some(s)) = (pk_pos(left), source(right)) {
-        (p, s)
-    } else if let (Some(p), Some(s)) = (pk_pos(right), source(left)) {
-        (p, s)
-    } else {
-        return false;
-    };
-    if sources[pos].is_some() {
-        return false;
-    }
-    sources[pos] = Some(src);
-    true
 }
 
 /// Inverted-index operators have specialized ladder paths the lane lacks.
@@ -5061,14 +4980,19 @@ fn build_select_lane(schema: &SchemaManager, sel: &SelectStmt) -> Option<Compile
     let decode_plan = SelectScanDecodePlan::new(table_schema, sel, None)
         .ok()?
         .map(Box::new);
-    if let Some(pk_sources) = detect_pk_point_sources(where_expr, table_schema) {
+    // Bare columns only: qualifier validity is the generic path's concern.
+    let column_of = |expr: &Expr| match expr {
+        Expr::Column(name) => table_schema.column_index(name),
+        _ => None,
+    };
+    if let Some(key) = KeySource::find_alone(table_schema, where_expr, column_of) {
         return Some(CompiledSelectLane::Point(PkPointPlan {
             table_lower: table_schema.name.clone(),
             table_schema: table_schema.clone(),
             proj,
             columns,
             where_expr: where_expr.clone(),
-            pk_sources,
+            key,
             decode_plan,
         }));
     }
@@ -5234,7 +5158,8 @@ impl PkPointPlan {
     fn run(&self, rtx: &mut ReadView<'_, '_>) -> Result<QueryResult> {
         let cancel = rtx.cancel_token().cloned();
         let cancel = cancel.as_ref();
-        let Some(key) = resolve_point_key(&self.pk_sources, &self.table_schema)? else {
+        let mut key = Vec::new();
+        if !self.key.encode_into(&self.table_schema, &mut key)? {
             let decoder = self
                 .decode_plan
                 .as_ref()
@@ -5255,7 +5180,7 @@ impl PkPointPlan {
                 columns: self.columns.clone(),
                 rows,
             });
-        };
+        }
         let rows = match rtx
             .table_get(self.table_lower.as_bytes(), &key)
             .map_err(SqlError::Storage)?
@@ -5285,63 +5210,9 @@ struct JoinPlanStatic {
     output_combined: Option<Vec<usize>>,
     /// Per join step: (equi_pairs, is_pure_equi), fixed by the statement.
     step_equi: Vec<super::join::EquiJoin>,
-    /// Full-pk-eq WHERE on the outer table: fetch one row instead of a scan.
-    outer_point: Option<Vec<PointSource>>,
-}
-
-/// Pk-eq sources for the outer table; other conjuncts stay post-join filtered.
-fn detect_outer_point_sources(
-    where_expr: &Expr,
-    outer_ref: &str,
-    outer_schema: &TableSchema,
-    unqualified_is_ambiguous: &dyn Fn(&str) -> bool,
-) -> Option<Vec<PointSource>> {
-    let pk_cols = &outer_schema.primary_key_columns;
-    if pk_cols.is_empty() || !outer_schema.primary_key_has_binary_collation() {
-        return None;
-    }
-    let pk_pos = |e: &Expr| -> Option<usize> {
-        let name = match e {
-            Expr::Column(n) if !unqualified_is_ambiguous(n) => n,
-            Expr::QualifiedColumn { table, column } if table.eq_ignore_ascii_case(outer_ref) => {
-                column
-            }
-            _ => return None,
-        };
-        let idx = outer_schema.column_index(name)? as u16;
-        pk_cols.iter().position(|&c| c == idx)
-    };
-    let source = |e: &Expr| match e {
-        Expr::Literal(v) => Some(PointSource::Literal(v.clone())),
-        Expr::Parameter(n) => Some(PointSource::Param(*n)),
-        _ => None,
-    };
-    let mut sources: Vec<Option<PointSource>> = (0..pk_cols.len()).map(|_| None).collect();
-    let mut stack = vec![where_expr];
-    while let Some(e) = stack.pop() {
-        let Expr::BinaryOp { left, op, right } = e else {
-            continue;
-        };
-        if *op == BinOp::And {
-            stack.push(left);
-            stack.push(right);
-            continue;
-        }
-        if *op != BinOp::Eq {
-            continue;
-        }
-        let (pos, src) = if let (Some(p), Some(s)) = (pk_pos(left), source(right)) {
-            (p, s)
-        } else if let (Some(p), Some(s)) = (pk_pos(right), source(left)) {
-            (p, s)
-        } else {
-            continue;
-        };
-        if sources[pos].is_none() {
-            sources[pos] = Some(src);
-        }
-    }
-    sources.into_iter().collect()
+    /// The key of the outer table's only row, if the WHERE clause says it: fetch that row
+    /// instead of a scan. What else the clause says is checked after the join.
+    outer_key: Option<KeySource>,
 }
 
 struct CachedJoin {
@@ -5607,55 +5478,6 @@ impl CompiledPlan for CompiledSelect {
     }
 }
 
-enum StreamProj {
-    Identity {
-        /// Push-build the full row; precomputed eligibility.
-        full_push: bool,
-        ctx: Option<PartialDecodeCtx>,
-    },
-    Columns {
-        idxs: Vec<usize>,
-        /// Compact path: decodes straight into the output row, no scratch.
-        proj_decoder: Option<ProjectedDecoder>,
-        /// Fallback partial decode; None when all columns are needed.
-        ctx: Option<PartialDecodeCtx>,
-        /// idxs has no repeats, so projected values can be moved out.
-        unique: bool,
-    },
-    Exprs {
-        col_map: ColumnMap,
-        exprs: Vec<Expr>,
-        /// Decodes only the referenced columns; None when all are needed.
-        ctx: Option<PartialDecodeCtx>,
-    },
-}
-
-impl StreamProj {
-    /// Project an already decoded row, transferring owned values where possible.
-    /// Column/expression projections retain the scratch allocation for reuse.
-    fn project_decoded(
-        &self,
-        row: &mut Vec<Value>,
-        cancel: Option<&CancelToken>,
-    ) -> Result<Vec<Value>> {
-        check_cancel(cancel)?;
-        match self {
-            Self::Identity { .. } => Ok(std::mem::take(row)),
-            Self::Columns { idxs, unique, .. } => {
-                if *unique {
-                    Ok(idxs.iter().map(|&i| std::mem::take(&mut row[i])).collect())
-                } else {
-                    Ok(idxs.iter().map(|&i| row[i].clone()).collect())
-                }
-            }
-            Self::Exprs { col_map, exprs, .. } => {
-                let ectx = EvalCtx::new(col_map, row).with_cancel(cancel);
-                exprs.iter().map(|expr| eval_expr(expr, &ectx)).collect()
-            }
-        }
-    }
-}
-
 struct StreamingSelect<'db> {
     iter: citadel_txn::TableIter<citadel_txn::read_txn::OwnedReadTxnAdapter<'db>>,
     table_schema: Arc<TableSchema>,
@@ -5683,42 +5505,6 @@ impl<'db> super::compile::RowSourceIter for StreamingSelect<'db> {
 
     fn columns(&self) -> &[String] {
         &self.columns
-    }
-}
-
-/// Decode `(key, value)` and project; `scratch` is reused by Columns/Exprs only.
-fn decode_and_project(
-    proj: &StreamProj,
-    schema: &TableSchema,
-    key: &[u8],
-    value: &[u8],
-    scratch: &mut Vec<Value>,
-    cancel: Option<&CancelToken>,
-) -> Result<Vec<Value>> {
-    match proj {
-        StreamProj::Identity { full_push, ctx } => {
-            if let Some(ctx) = ctx {
-                ctx.decode_into_with_cancel(key, value, scratch, cancel)?;
-                return Ok(std::mem::take(scratch));
-            }
-            if *full_push {
-                if let Some(row) = decode_full_row_push(schema, key, value)? {
-                    return Ok(row);
-                }
-            }
-            decode_full_row_with_cancel(schema, key, value, cancel)
-        }
-        StreamProj::Columns {
-            proj_decoder: Some(pd),
-            ..
-        } => pd.decode(key, value),
-        StreamProj::Columns { ctx, .. } | StreamProj::Exprs { ctx, .. } => {
-            match ctx {
-                Some(c) => c.decode_into_with_cancel(key, value, scratch, cancel)?,
-                None => decode_full_row_into_with_cancel(schema, key, value, scratch, cancel)?,
-            }
-            proj.project_decoded(scratch, cancel)
-        }
     }
 }
 
@@ -5866,153 +5652,6 @@ fn collect_projected_scan(
     Ok(QueryResult { columns, rows })
 }
 
-fn build_projection(select_cols: &[SelectColumn], columns: &[ColumnDef]) -> Option<Vec<usize>> {
-    let mut out = Vec::new();
-    for col in select_cols {
-        match col {
-            SelectColumn::AllColumns => {
-                for (i, _) in columns.iter().enumerate() {
-                    out.push(i);
-                }
-            }
-            SelectColumn::AllFromOld | SelectColumn::AllFromNew => return None,
-            SelectColumn::Expr { expr, .. } => match expr {
-                Expr::Column(name) => {
-                    let idx = columns
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(name))?;
-                    out.push(idx);
-                }
-                Expr::QualifiedColumn { column, .. } => {
-                    let idx = columns
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(column))?;
-                    out.push(idx);
-                }
-                _ => return None,
-            },
-        }
-    }
-    Some(out)
-}
-
-fn build_stream_proj(select_cols: &[SelectColumn], schema: &TableSchema) -> Option<StreamProj> {
-    if let Some(idxs) = build_projection(select_cols, &schema.columns) {
-        let identity =
-            idxs.len() == schema.columns.len() && idxs.iter().enumerate().all(|(i, &p)| i == p);
-        if identity {
-            return Some(StreamProj::Identity {
-                full_push: full_row_push_eligible(schema),
-                ctx: schema.has_virtual_columns().then(|| {
-                    PartialDecodeCtx::new(schema, &(0..schema.columns.len()).collect::<Vec<_>>())
-                }),
-            });
-        }
-        let mut needed = idxs.clone();
-        needed.sort_unstable();
-        needed.dedup();
-        let unique = needed.len() == idxs.len();
-        let proj_decoder = unique
-            .then(|| ProjectedDecoder::try_new(schema, &idxs))
-            .flatten();
-        let ctx = proj_decoder
-            .is_none()
-            .then(|| {
-                (needed.len() < schema.columns.len() || schema.has_virtual_columns())
-                    .then(|| PartialDecodeCtx::new(schema, &needed))
-            })
-            .flatten();
-        return Some(StreamProj::Columns {
-            idxs,
-            proj_decoder,
-            ctx,
-            unique,
-        });
-    }
-    let exprs = build_expr_projection(select_cols)?;
-    let mut needed: Vec<usize> = Vec::new();
-    for e in &exprs {
-        needed.extend(referenced_columns(e, &schema.columns));
-    }
-    needed.sort_unstable();
-    needed.dedup();
-    let ctx = (needed.len() < schema.columns.len() || schema.has_virtual_columns())
-        .then(|| PartialDecodeCtx::new(schema, &needed));
-    Some(StreamProj::Exprs {
-        col_map: ColumnMap::new(&schema.columns),
-        exprs,
-        ctx,
-    })
-}
-
-fn build_expr_projection(select_cols: &[SelectColumn]) -> Option<Vec<Expr>> {
-    let mut out = Vec::with_capacity(select_cols.len());
-    for col in select_cols {
-        match col {
-            SelectColumn::Expr { expr, .. } if is_streamable_scalar(expr) => out.push(expr.clone()),
-            _ => return None,
-        }
-    }
-    (!out.is_empty()).then_some(out)
-}
-
-fn is_streamable_scalar(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(_) | Expr::Column(_) | Expr::QualifiedColumn { .. } => true,
-        Expr::BinaryOp { left, op, right } => {
-            !matches!(
-                op,
-                BinOp::JsonPathExists
-                    | BinOp::JsonPathMatch
-                    | BinOp::JsonPathExistsTz
-                    | BinOp::JsonPathMatchTz
-            ) && is_streamable_scalar(left)
-                && is_streamable_scalar(right)
-        }
-        Expr::UnaryOp { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            is_streamable_scalar(expr)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => is_streamable_scalar(expr) && is_streamable_scalar(low) && is_streamable_scalar(high),
-        Expr::Coalesce(args) => args.iter().all(is_streamable_scalar),
-        Expr::InList { expr, list, .. } => {
-            is_streamable_scalar(expr) && list.iter().all(is_streamable_scalar)
-        }
-        Expr::IsDistinctFrom { left, right, .. } => {
-            is_streamable_scalar(left) && is_streamable_scalar(right)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            operand.as_ref().is_none_or(|e| is_streamable_scalar(e))
-                && conditions
-                    .iter()
-                    .all(|(c, r)| is_streamable_scalar(c) && is_streamable_scalar(r))
-                && else_result.as_ref().is_none_or(|e| is_streamable_scalar(e))
-        }
-        _ => false,
-    }
-}
-
-fn projection_column_names(select_cols: &[SelectColumn], columns: &[ColumnDef]) -> Vec<String> {
-    let mut out = Vec::new();
-    for col in select_cols {
-        match col {
-            SelectColumn::AllColumns | SelectColumn::AllFromOld | SelectColumn::AllFromNew => {
-                for c in columns {
-                    out.push(c.name.clone());
-                }
-            }
-            SelectColumn::Expr { alias: Some(a), .. } => out.push(a.clone()),
-            SelectColumn::Expr { expr, alias: None } => out.push(expr_display_name(expr)),
-        }
-    }
-    out
-}
-
 fn build_join_plan_static(schema: &SchemaManager, sel: &SelectStmt) -> Option<JoinPlanStatic> {
     // The interpreter owns the explicit unsupported-source error. Do not
     // compile a function source as a same-named ordinary relation.
@@ -6069,7 +5708,7 @@ fn build_join_plan_static(schema: &SchemaManager, sel: &SelectStmt) -> Option<Jo
         ));
     }
     // Outer prefilter commutes with preserved-outer joins only.
-    let outer_point = if sel.joins.iter().all(|j| {
+    let outer_key = if sel.joins.iter().all(|j| {
         matches!(
             j.join_type,
             JoinType::Inner | JoinType::Cross | JoinType::Left
@@ -6077,9 +5716,17 @@ fn build_join_plan_static(schema: &SchemaManager, sel: &SelectStmt) -> Option<Jo
     }) && !from_schema.has_virtual_columns()
     {
         let ambiguous = |name: &str| inner_schemas.iter().any(|s| s.column_index(name).is_some());
+        let outer_ref = &all_refs[0].0;
+        let column_of = |expr: &Expr| match expr {
+            Expr::Column(name) if !ambiguous(name) => from_schema.column_index(name),
+            Expr::QualifiedColumn { table, column } if table.eq_ignore_ascii_case(outer_ref) => {
+                from_schema.column_index(column)
+            }
+            _ => None,
+        };
         sel.where_clause
             .as_ref()
-            .and_then(|w| detect_outer_point_sources(w, &all_refs[0].0, &from_schema, &ambiguous))
+            .and_then(|condition| KeySource::find(&from_schema, condition, column_of))
     } else {
         None
     };
@@ -6089,7 +5736,7 @@ fn build_join_plan_static(schema: &SchemaManager, sel: &SelectStmt) -> Option<Jo
         needed_per_table: needed_plan.per_table,
         output_combined: Some(needed_plan.output_combined),
         step_equi,
-        outer_point,
+        outer_key,
     })
 }
 
@@ -6113,11 +5760,12 @@ fn execute_cached_join_with_read(
     }
 
     let outer_schema = &plan.table_schemas[0];
-    let outer_key = match &plan.outer_point {
-        Some(sources) => resolve_point_key(sources, outer_schema)?,
-        None => None,
+    let mut key = Vec::new();
+    let has_key = match &plan.outer_key {
+        Some(source) => source.encode_into(outer_schema, &mut key)?,
+        None => false,
     };
-    let (mut outer_rows, in_key_order) = if let Some(key) = outer_key {
+    let (mut outer_rows, in_key_order) = if has_key {
         let found = match rtx
             .table_get(outer_schema.name.as_bytes(), &key)
             .map_err(SqlError::Storage)?

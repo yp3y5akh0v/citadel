@@ -193,40 +193,6 @@ fn collect_column_names_unary_and_isnull() {
 }
 
 #[test]
-fn flatten_and_exprs_no_and_returns_single() {
-    let e = Expr::Literal(i(1));
-    let v = flatten_and_exprs(&e);
-    assert_eq!(v.len(), 1);
-}
-
-#[test]
-fn flatten_and_exprs_chained_and_flattens() {
-    let inner = Expr::BinaryOp {
-        left: Box::new(Expr::Column("a".into())),
-        op: BinOp::And,
-        right: Box::new(Expr::Column("b".into())),
-    };
-    let outer = Expr::BinaryOp {
-        left: Box::new(inner),
-        op: BinOp::And,
-        right: Box::new(Expr::Column("c".into())),
-    };
-    let v = flatten_and_exprs(&outer);
-    assert_eq!(v.len(), 3);
-}
-
-#[test]
-fn flatten_and_exprs_or_does_not_flatten() {
-    let e = Expr::BinaryOp {
-        left: Box::new(Expr::Column("a".into())),
-        op: BinOp::Or,
-        right: Box::new(Expr::Column("b".into())),
-    };
-    let v = flatten_and_exprs(&e);
-    assert_eq!(v.len(), 1);
-}
-
-#[test]
 fn has_correlated_where_no_where_clause() {
     let outer = schema("o", cols(&[("x", DataType::Integer)]), vec![]);
     let ctx = CorrelationCtx {

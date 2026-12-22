@@ -35,6 +35,21 @@ fn literal_resolution_does_not_evaluate_volatile_or_contextual_expressions() {
     assert!(!crate::eval::is_statement_constant(&quantified_path));
 }
 
+#[test]
+fn a_condition_splits_at_each_and_that_is_not_inside_another_operator() {
+    for (condition, parts) in [
+        ("1", &["1"][..]),
+        ("a AND b AND (c AND d)", &["a", "b", "c", "d"]),
+        ("a OR b AND c", &["a OR b AND c"]),
+        ("(a OR b) AND NOT (c AND d)", &["a OR b", "NOT (c AND d)"]),
+    ] {
+        let parse = |sql: &&str| crate::parser::parse_sql_expr(sql).unwrap();
+        let expected: Vec<Expr> = parts.iter().map(parse).collect();
+        let found = format!("{:?}", flatten_and(&parse(&condition)));
+        assert_eq!(found, format!("{expected:?}"));
+    }
+}
+
 /// Whether `actual` stands in the comparison `op` to `bound` by the order of values.
 fn matches(actual: &Value, op: BinOp, bound: &Value) -> bool {
     let order = actual.cmp(bound);
