@@ -30,6 +30,7 @@ use citadel_page::page::Page;
 
 use crate::catalog::{ResolvedCatalog, TableDescriptor};
 use crate::integrity::{self, IntegrityReport};
+use crate::merkle::compute_tree_merkle;
 use crate::owned_pages::OwnedPages;
 use crate::pending_free;
 use crate::read_txn::ReadTxn;
@@ -968,7 +969,6 @@ impl TxnManager {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_write(
         &self,
-        base_txn_id: TxnId,
         txn_id: TxnId,
         pages: &mut OwnedPages,
         alloc: &mut PageAllocator,
@@ -981,10 +981,10 @@ impl TxnManager {
         force_commit: bool,
     ) -> Result<u64> {
         // Write transactions also cache snapshot pages for reads. Only pages
-        // owned by this transaction (new/COW pages carry a txn id at or above
-        // its base id) are dirty; cached older pages must not turn an equal
-        // CRDT comparison or other read-only writer into a physical commit.
-        let has_dirty_pages = pages.iter().any(|(_, page)| page.txn_id() >= base_txn_id);
+        // owned by this transaction (new/COW pages carry its txn id) are
+        // dirty; cached older pages must not turn an equal CRDT comparison
+        // or other read-only writer into a physical commit.
+        let has_dirty_pages = pages.iter().any(|(_, page)| page.txn_id() == txn_id);
         let is_noop = !force_commit
             && !has_dirty_pages
             && alloc.freed_this_txn().is_empty()
@@ -1095,7 +1095,7 @@ impl TxnManager {
         let mut dirty_page_info: Vec<(u64, PageId)> = Vec::with_capacity(pages.len());
         let mut max_offset = 0u64;
         for (_, page) in pages.iter() {
-            if page.txn_id() >= base_txn_id {
+            if page.txn_id() == txn_id {
                 let page_id = page.page_id();
                 let offset = page_offset(page_id);
                 max_offset = max_offset.max(offset);
@@ -1106,25 +1106,16 @@ impl TxnManager {
         let merkle_root_hash = if self.sync_mode != citadel_core::types::SyncMode::Off
             && old_slot.merkle_scheme == citadel_io::file_manager::MerkleScheme::LogicalOverflowV1
         {
-            let hash =
-                crate::merkle::compute_tree_merkle(pages, tree.root, base_txn_id, &|page_id| {
-                    self.fetch_merkle_hash(page_id)
-                })?;
-
             let read_hash = &|page_id| self.fetch_merkle_hash(page_id);
+            let hash = compute_tree_merkle(pages, tree.root, txn_id, read_hash)?;
             for named_tree in named_trees.values() {
                 if named_tree.root != PageId::INVALID {
-                    crate::merkle::compute_tree_merkle(
-                        pages,
-                        named_tree.root,
-                        base_txn_id,
-                        read_hash,
-                    )?;
+                    compute_tree_merkle(pages, named_tree.root, txn_id, read_hash)?;
                 }
             }
 
             if catalog_root != PageId::INVALID && catalog_root != old_slot.catalog_root {
-                crate::merkle::compute_tree_merkle(pages, catalog_root, base_txn_id, read_hash)?;
+                compute_tree_merkle(pages, catalog_root, txn_id, read_hash)?;
             }
             hash
         } else {

@@ -28,6 +28,7 @@ use crate::overflow_io;
 use crate::owned_pages::OwnedPages;
 use crate::range_scan::{self, LeafLoader};
 use crate::read_txn::{PendingReadRoots, ScanCount, StatementReadTxn};
+use crate::undo_map::UndoMap;
 use crate::ReadBudget;
 
 /// A value as its leaf holds it: the value itself or a reference to its overflow chain.
@@ -169,7 +170,6 @@ struct LoadedLeaf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteFailure {
     Cancelled,
-    TxnIdExhausted,
     Failed,
 }
 
@@ -194,7 +194,6 @@ impl WriteFailure {
     fn error(self) -> Error {
         match self {
             Self::Cancelled => Error::Interrupted,
-            Self::TxnIdExhausted => Error::TxnIdExhausted,
             Self::Failed => Error::TransactionFailed,
         }
     }
@@ -304,17 +303,20 @@ pub struct DeferredFkCheck {
 
 pub struct WriteTxn<'a> {
     manager: &'a TxnManager,
-    base_txn_id: TxnId,
     txn_id: TxnId,
     old_slot: Arc<CommitSlot>,
     pages: OwnedPages,
     tree: BTree,
     alloc: PageAllocator,
     committed: bool,
-    named_trees: FxHashMap<Vec<u8>, BTree>,
+    named_trees: UndoMap<Vec<u8>, BTree>,
     catalog: Option<BTree>,
     catalog_dirty: bool,
-    loaded_tree_meta: FxHashMap<Vec<u8>, (PageId, u16)>,
+    loaded_tree_meta: UndoMap<Vec<u8>, (PageId, u16)>,
+    /// The numbers of the savepoints that can be restored, oldest first. Each has a mark in the
+    /// pages and in both maps of tables.
+    savepoints: Vec<u64>,
+    savepoints_begun: u64,
     deferred_fk_checks: Vec<DeferredFkCheck>,
     fk_check_cache: FxHashMap<Vec<u8>, Vec<u8>>,
     /// Set by refresh_all_catalog_descriptors: commit even when nothing
@@ -334,14 +336,15 @@ pub struct WriteTxn<'a> {
     mutation_sequence: u64,
 }
 
+/// A savepoint: what the writer held when it began. Its pages and tables are not copied. They
+/// have a mark, and what changes afterwards is kept as it was then.
 #[derive(Clone)]
 pub struct WriteTxnSnapshot {
+    number: u64,
     tree: BTree,
     alloc_checkpoint: AllocCheckpoint,
-    named_trees: FxHashMap<Vec<u8>, BTree>,
     catalog: Option<BTree>,
     catalog_dirty: bool,
-    loaded_tree_meta: FxHashMap<Vec<u8>, (PageId, u16)>,
     deferred_fk_checks_len: usize,
     failure: Option<WriteFailure>,
     mutation_sequence: u64,
@@ -367,17 +370,18 @@ impl<'db> WriteTxn<'db> {
         };
         Self {
             manager,
-            base_txn_id: txn_id,
             txn_id,
             old_slot: snapshot,
             pages,
             tree,
             alloc,
             committed: false,
-            named_trees: FxHashMap::default(),
+            named_trees: UndoMap::default(),
             catalog: None,
             catalog_dirty: false,
-            loaded_tree_meta: FxHashMap::default(),
+            loaded_tree_meta: UndoMap::default(),
+            savepoints: Vec::new(),
+            savepoints_begun: 0,
             deferred_fk_checks: Vec::new(),
             fk_check_cache: FxHashMap::default(),
             force_commit: false,
@@ -554,7 +558,6 @@ impl<'db> WriteTxn<'db> {
         if failure.is_none() {
             *failure = Some(match err {
                 Error::Interrupted => WriteFailure::Cancelled,
-                Error::TxnIdExhausted => WriteFailure::TxnIdExhausted,
                 _ => WriteFailure::Failed,
             });
         }
@@ -2265,6 +2268,7 @@ impl<'db> WriteTxn<'db> {
         if let Some(token) = &self.cancel {
             token.check()?;
         }
+        self.release_savepoints_from(0);
         let (catalog_root, catalog_refreshed) = self.finalize_catalog()?;
         // Last point before durable commit: after commit_write starts a cancel
         // races with completion, and reporting Interrupted on success is a lie.
@@ -2272,7 +2276,6 @@ impl<'db> WriteTxn<'db> {
             token.check()?;
         }
         let generation = self.manager.commit_write(
-            self.base_txn_id,
             self.txn_id,
             &mut self.pages,
             &mut self.alloc,
@@ -2293,58 +2296,66 @@ impl<'db> WriteTxn<'db> {
         self.manager.abort_write();
     }
 
-    /// SAVEPOINT: snapshot state and advance txn_id. Exhaustion leaves the
-    /// current writer unchanged, so its already staged work remains usable.
+    /// SAVEPOINT: what is there now can be restored until the savepoint is released.
     pub fn begin_savepoint(&mut self) -> Result<WriteTxnSnapshot> {
-        let txn_id = self.manager.next_write_txn_id()?;
-        let snap = self.capture_snapshot();
-        self.txn_id = txn_id;
-        Ok(snap)
+        self.savepoints_begun += 1;
+        self.savepoints.push(self.savepoints_begun);
+        self.pages.mark();
+        self.named_trees.mark();
+        self.loaded_tree_meta.mark();
+        Ok(WriteTxnSnapshot {
+            number: self.savepoints_begun,
+            tree: self.tree.clone(),
+            alloc_checkpoint: self.alloc.checkpoint(),
+            catalog: self.catalog.clone(),
+            catalog_dirty: self.catalog_dirty,
+            deferred_fk_checks_len: self.deferred_fk_checks.len(),
+            failure: self.failure,
+            mutation_sequence: self.mutation_sequence,
+        })
     }
 
-    /// ROLLBACK TO SAVEPOINT: restore state and drop post-savepoint pages.
-    /// If no fresh CoW ID remains, state is untouched and the writer is
-    /// poisoned: work from the failed statement must never be committed.
+    /// ROLLBACK TO SAVEPOINT: takes back everything since the savepoint, which can be restored
+    /// again. The ones that began after it are gone. To restore one that is gone is a failure
+    /// that the transaction can only be rolled back from.
     pub fn restore_snapshot(&mut self, snap: WriteTxnSnapshot) -> Result<()> {
-        let txn_id = match self.manager.next_write_txn_id() {
-            Ok(txn_id) => txn_id,
-            Err(error) => return self.fail(error),
+        let Ok(mark) = self.savepoints.binary_search(&snap.number) else {
+            return self.fail(Error::TransactionFailed);
         };
-        let pre_savepoint_alloc_len = snap.alloc_checkpoint.allocated_this_txn_len();
-        for &page_id in self.alloc.allocated_since(pre_savepoint_alloc_len) {
-            self.pages.remove_page(&page_id);
-        }
+        self.savepoints.truncate(mark + 1);
+        self.pages.go_back(mark);
+        self.named_trees.go_back(mark);
+        self.loaded_tree_meta.go_back(mark);
         self.tree = snap.tree;
         self.alloc.restore(snap.alloc_checkpoint);
-        self.named_trees = snap.named_trees;
         self.catalog = snap.catalog;
         self.catalog_dirty = snap.catalog_dirty;
-        self.loaded_tree_meta = snap.loaded_tree_meta;
         self.failure = snap.failure;
         self.mutation_sequence = snap.mutation_sequence;
         self.deferred_fk_checks
             .truncate(snap.deferred_fk_checks_len);
         self.fk_check_cache.clear();
-        self.txn_id = txn_id;
         Ok(())
     }
 
-    fn capture_snapshot(&self) -> WriteTxnSnapshot {
-        WriteTxnSnapshot {
-            tree: self.tree.clone(),
-            alloc_checkpoint: self.alloc.checkpoint(),
-            named_trees: self.named_trees.clone(),
-            catalog: self.catalog.clone(),
-            catalog_dirty: self.catalog_dirty,
-            loaded_tree_meta: self.loaded_tree_meta.clone(),
-            deferred_fk_checks_len: self.deferred_fk_checks.len(),
-            failure: self.failure,
-            mutation_sequence: self.mutation_sequence,
+    /// RELEASE SAVEPOINT: forgets the savepoint and the ones that began after it. What changed
+    /// stays, and an earlier savepoint can still take it back.
+    pub fn release_savepoint(&mut self, snap: WriteTxnSnapshot) {
+        if let Ok(mark) = self.savepoints.binary_search(&snap.number) {
+            self.release_savepoints_from(mark);
         }
     }
 
+    fn release_savepoints_from(&mut self, mark: usize) {
+        self.savepoints.truncate(mark);
+        self.pages.forget(mark);
+        self.named_trees.forget(mark);
+        self.loaded_tree_meta.forget(mark);
+    }
+
+    /// The same as [`Self::txn_id`]: savepoints share the id of their transaction.
     pub fn base_txn_id(&self) -> TxnId {
-        self.base_txn_id
+        self.txn_id
     }
 
     fn validate_key_value(key: &[u8], value: &[u8]) -> Result<()> {
@@ -2582,7 +2593,7 @@ impl<'db> WriteTxn<'db> {
         // slot)
         if !self.catalog_dirty && self.manager.sync_mode() == citadel_core::types::SyncMode::Off {
             let mut needs_catalog = false;
-            for (name, tree) in &self.named_trees {
+            for (name, tree) in self.named_trees.iter() {
                 self.check_cancel()?;
                 let structurally_changed = match self.loaded_tree_meta.get(name.as_slice()) {
                     Some(&(_, old_depth)) => tree.depth != old_depth,
@@ -2607,7 +2618,7 @@ impl<'db> WriteTxn<'db> {
         }
 
         let mut structural_entries: Vec<(Vec<u8>, [u8; 20])> = Vec::new();
-        for (name, tree) in &self.named_trees {
+        for (name, tree) in self.named_trees.iter() {
             self.check_cancel()?;
             let structurally_changed = match self.loaded_tree_meta.get(name.as_slice()) {
                 Some(&(old_root, old_depth)) => tree.root != old_root || tree.depth != old_depth,

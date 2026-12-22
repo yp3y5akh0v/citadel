@@ -69,57 +69,21 @@ fn readers_use_the_committed_snapshot_without_consuming_write_ids() {
 }
 
 #[test]
-fn exhausted_savepoint_creation_keeps_the_last_valid_writer_unchanged() {
+fn savepoints_share_the_id_of_their_transaction() {
     let manager = create_test_manager();
     manager
         .next_txn_id
         .store(TxnId::MAX_COMMITTED.as_u64(), Ordering::SeqCst);
     let mut writer = manager.begin_write().unwrap();
-    writer.insert(b"before", b"savepoint").unwrap();
-    assert!(matches!(
-        writer.begin_savepoint(),
-        Err(Error::TxnIdExhausted)
-    ));
-    assert_eq!(writer.txn_id(), TxnId::MAX_COMMITTED);
-    assert!(!writer.is_poisoned());
+    writer.insert(b"key", b"durable").unwrap();
+    for _ in 0..3 {
+        let savepoint = writer.begin_savepoint().unwrap();
+        writer.insert(b"key", b"taken back").unwrap();
+        writer.restore_snapshot(savepoint).unwrap();
+        assert_eq!(writer.txn_id(), TxnId::MAX_COMMITTED);
+        assert_eq!(writer.base_txn_id(), TxnId::MAX_COMMITTED);
+    }
     writer.commit().unwrap();
-    assert_eq!(
-        manager.begin_read().get(b"before").unwrap(),
-        Some(b"savepoint".to_vec())
-    );
-}
-
-#[test]
-fn exhausted_rollback_cannot_commit_part_of_a_statement() {
-    let manager = create_test_manager();
-    let mut seed = manager.begin_write().unwrap();
-    seed.insert(b"key", b"durable").unwrap();
-    seed.commit().unwrap();
-    manager
-        .next_txn_id
-        .store(TxnId::MAX_COMMITTED.as_u64() - 1, Ordering::SeqCst);
-    let mut writer = manager.begin_write().unwrap();
-    let snapshot = writer.begin_savepoint().unwrap();
-    assert_eq!(writer.txn_id(), TxnId::MAX_COMMITTED);
-    writer.insert(b"key", b"partial statement").unwrap();
-    assert!(matches!(
-        writer.restore_snapshot(snapshot.clone()),
-        Err(Error::TxnIdExhausted)
-    ));
-    assert!(
-        writer.is_poisoned(),
-        "a rollback without a new CoW ID cannot permit commit"
-    );
-    assert_eq!(writer.txn_id(), TxnId::MAX_COMMITTED);
-    assert!(matches!(
-        writer.restore_snapshot(snapshot),
-        Err(Error::TxnIdExhausted)
-    ));
-    assert!(matches!(
-        writer.insert(b"more", b"work"),
-        Err(Error::TxnIdExhausted)
-    ));
-    assert!(matches!(writer.commit(), Err(Error::TxnIdExhausted)));
     assert_eq!(
         manager.begin_read().get(b"key").unwrap(),
         Some(b"durable".to_vec())

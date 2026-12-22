@@ -8,6 +8,7 @@ use crate::schema::{SchemaManager, SchemaSnapshot};
 use crate::types::{IndexDef, IndexKind, TableSchema};
 
 use super::index_build::IndexBuildPlan;
+use super::with_statement_savepoint;
 
 pub(super) fn primary_key_index_to_add(
     table: &TableSchema,
@@ -70,8 +71,7 @@ pub(crate) fn reconcile_constraint_indexes_in_txn(
         return Ok(None);
     }
     let snapshot = schema.save_snapshot();
-    let savepoint = wtx.begin_savepoint()?;
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    with_statement_savepoint(wtx, schema, |wtx, schema| {
         let mut tables = schema.all_schemas().cloned().collect::<Vec<_>>();
         tables.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         let cancel = wtx.cancel_token().cloned();
@@ -130,25 +130,9 @@ pub(crate) fn reconcile_constraint_indexes_in_txn(
             }
         }
         require_constraint_indexes(schema)?;
-        schema.bind_write_catalog(wtx)?;
-        Ok(())
-    }));
-    match outcome {
-        Ok(Ok(())) => Ok(Some(snapshot)),
-        failure => {
-            let rollback = wtx.restore_snapshot(savepoint);
-            schema.restore_snapshot(snapshot);
-            match failure {
-                Ok(Err(error)) => {
-                    rollback?;
-                    Err(error)
-                }
-                // Keep unwinding even if the writer also exhausted its IDs.
-                Err(payload) => std::panic::resume_unwind(payload),
-                Ok(Ok(())) => unreachable!(),
-            }
-        }
-    }
+        schema.bind_write_catalog(wtx)
+    })?;
+    Ok(Some(snapshot))
 }
 
 pub(super) fn name_primary_key_duplicate(

@@ -4394,7 +4394,6 @@ fn invalid_new_retirements_leave_commit_io_and_published_state_unchanged() {
             recorder.arm();
             let result = mgr.commit_write(
                 writer.txn_id(),
-                writer.txn_id(),
                 &mut OwnedPages::default(),
                 &mut alloc,
                 &tree,

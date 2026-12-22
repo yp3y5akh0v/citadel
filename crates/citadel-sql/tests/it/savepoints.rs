@@ -418,6 +418,10 @@ fn rollback_to_outer_discards_middle_and_inner() {
     conn.execute("INSERT INTO t (id, val) VALUES (3, 'c')")
         .unwrap();
     conn.execute("ROLLBACK TO a").unwrap();
+    for gone in ["ROLLBACK TO b", "RELEASE c"] {
+        let err = conn.execute(gone).unwrap_err();
+        assert!(matches!(err, SqlError::SavepointNotFound(_)), "{gone}");
+    }
     conn.execute("COMMIT").unwrap();
 
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM t"), 0);

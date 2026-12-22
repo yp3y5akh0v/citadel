@@ -716,21 +716,12 @@ fn with_statement_savepoint<T>(
         helpers::check_cancel(wtx.cancel_token())?;
         Ok(result)
     }));
-    let rollback = if !matches!(outcome, Ok(Ok(_))) {
-        let rollback = wtx.restore_snapshot(savepoint);
+    if !matches!(outcome, Ok(Ok(_))) {
+        wtx.restore_snapshot(savepoint.clone())?;
         schema.restore_snapshot(catalog);
-        rollback
-    } else {
-        Ok(())
-    };
-    match outcome {
-        Ok(result) => {
-            rollback?;
-            result
-        }
-        // Failed rollback poisons the writer, but must not replace a panic.
-        Err(payload) => std::panic::resume_unwind(payload),
     }
+    wtx.release_savepoint(savepoint);
+    outcome.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
 }
 
 pub(crate) fn mark_write_statement_failed(
