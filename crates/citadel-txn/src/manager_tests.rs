@@ -2149,6 +2149,29 @@ fn noop_commit_does_not_bump_commit_generation() {
 }
 
 #[test]
+fn a_waiter_wakes_once_a_commit_is_visible() {
+    let mgr = create_test_manager();
+    let before = mgr.commit_generation();
+    let soon = Duration::from_millis(5);
+    assert_eq!(mgr.wait_for_commit(before, soon), before);
+    let late = Duration::from_secs(60);
+    let started = std::time::Instant::now();
+    let (woken, value) = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let woken = mgr.wait_for_commit(before, late);
+            (woken, mgr.begin_read().get(b"key").unwrap())
+        });
+        // Long enough for the waiter to fall asleep.
+        std::thread::sleep(Duration::from_millis(50));
+        commit_insert(&mgr, b"key", b"val");
+        waiter.join().unwrap()
+    });
+    assert_eq!((woken, value), (before + 1, Some(b"val".to_vec())));
+    assert_eq!(mgr.wait_for_commit(before, late), before + 1);
+    assert!(started.elapsed() < late / 2, "{:?}", started.elapsed());
+}
+
+#[test]
 fn concurrent_commit_does_not_corrupt_existing_reader_snapshot() {
     let mgr = create_test_manager();
 

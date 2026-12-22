@@ -24,6 +24,10 @@ use crate::ReadBudget;
 mod view;
 pub use view::{ReadView, StatementReadTxn};
 
+#[path = "table_changes.rs"]
+mod changes;
+pub use changes::ChangedRow;
+
 /// Effective roots captured before a writer resumes mutation. The committed
 /// slot remains separate: it pins and bounds only the disk-backed fallback.
 pub(crate) struct PendingReadRoots {

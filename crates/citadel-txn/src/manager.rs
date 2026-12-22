@@ -1,12 +1,13 @@
 //! Transaction manager: single-writer MVCC with shadow-paging commit.
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use std::sync::{Arc, OnceLock};
 
@@ -292,6 +293,8 @@ pub struct TxnManager {
     /// an authenticated key-file requirement supplied by the facade.
     slots_flagged: AtomicBool,
     state: Mutex<ManagerState>,
+    /// Signalled under the lock of `state` when a commit becomes visible.
+    commit_published: Condvar,
     sync_mode: citadel_core::types::SyncMode,
     hmac_state: page_cipher::HmacState,
     /// When true, freed pages past all readers are zero-filled on commit
@@ -543,6 +546,7 @@ impl TxnManager {
                 zeroed_chain_up_to: TxnId(0),
                 recycled_pages: None,
             }),
+            commit_published: Condvar::new(),
             sync_mode,
             hmac_state: page_cipher::HmacState::new(&mac_key, epoch),
             secure_delete: AtomicBool::new(false),
@@ -664,6 +668,7 @@ impl TxnManager {
                 zeroed_chain_up_to: TxnId(0),
                 recycled_pages: None,
             }),
+            commit_published: Condvar::new(),
             sync_mode,
             hmac_state: page_cipher::HmacState::new(&mac_key, epoch),
             secure_delete: AtomicBool::new(false),
@@ -702,6 +707,16 @@ impl TxnManager {
 
     pub fn commit_generation(&self) -> u64 {
         self.commit_generation.load(Ordering::Acquire)
+    }
+
+    /// Blocks while `generation` is the visible commit, for at most `timeout`. Returns the
+    /// generation that is visible then.
+    pub fn wait_for_commit(&self, generation: u64, timeout: Duration) -> u64 {
+        let mut state = self.state.lock();
+        let unchanged = |_: &mut ManagerState| self.commit_generation() == generation;
+        self.commit_published
+            .wait_while_for(&mut state, unchanged, timeout);
+        self.commit_generation()
     }
 
     /// Effective V1 requirement, including an authenticated key-file marker.
@@ -1349,6 +1364,7 @@ impl TxnManager {
                 state.zeroed_chain_up_to = chain_watermark;
             }
             state.recycled_pages = Some(std::mem::take(pages));
+            self.commit_published.notify_all();
             self.commit_generation.fetch_add(1, Ordering::Release) + 1
         };
         self.write_active.store(false, Ordering::SeqCst);
