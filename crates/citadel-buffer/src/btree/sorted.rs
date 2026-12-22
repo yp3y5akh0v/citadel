@@ -3,6 +3,7 @@
 
 use citadel_core::types::{PageId, TxnId, ValueType};
 use citadel_core::Result;
+use citadel_page::page::Page;
 use citadel_page::{branch_node, leaf_node};
 
 use super::{
@@ -27,6 +28,10 @@ struct ReachedLeaf {
     id: PageId,
     /// The first key that belongs to the next leaf. None for the last leaf.
     end: Option<Vec<u8>>,
+    /// Whether this transaction may write to it.
+    is_own: bool,
+    /// Where the next key is likely to be.
+    next: u16,
 }
 
 impl ReachedLeaf {
@@ -37,12 +42,59 @@ impl ReachedLeaf {
             let last = child == page.num_cells() as usize;
             (!last).then(|| branch_node::read_cell(page, child as u16).key.to_vec())
         });
-        Self { path, id, end }
+        Self {
+            path,
+            id,
+            end,
+            is_own: false,
+            next: 0,
+        }
     }
 
-    fn owns(&self, key: &[u8]) -> bool {
+    fn covers(&self, key: &[u8]) -> bool {
         self.end.as_deref().is_none_or(|end| key < end)
     }
+
+    /// Ok with the place of a key, or Err with the place where it belongs.
+    fn search(&self, page: &Page, key: &[u8]) -> std::result::Result<u16, u16> {
+        leaf_node::search_with_hint(page, key, self.next)
+    }
+
+    /// Stores a key at the place where a search found it, or found it missing.
+    fn store(
+        &mut self,
+        page: &mut Page,
+        found: std::result::Result<u16, u16>,
+        key: &[u8],
+        val_type: ValueType,
+        value: &[u8],
+    ) -> Stored {
+        let (Ok(position) | Err(position)) = found;
+        self.next = position + 1;
+        let appends = self.end.is_none() && position == page.num_cells();
+        let (old, has_room) = if found.is_ok() {
+            let old = old_value(&leaf_node::read_cell(page, position));
+            let has_room = leaf_node::replace_at(page, position, key, val_type, value);
+            (Some(old), has_room)
+        } else {
+            let has_room = leaf_node::insert_direct_with_hint(page, position, key, val_type, value);
+            (None, has_room)
+        };
+        Stored {
+            old,
+            has_room,
+            appends,
+        }
+    }
+}
+
+/// What became of a key that was stored in its leaf.
+struct Stored {
+    old: Option<OldValue>,
+    /// Without room the leaf has to be split.
+    has_room: bool,
+    /// Whether the key comes behind all others of the tree.
+    appends: bool,
 }
 
 /// A tree under writes whose keys never go back. `load` walks from a root to the leaf for a key
@@ -89,7 +141,7 @@ where
     pub fn delete(&mut self, key: &[u8]) -> Result<Option<OldValue>> {
         let mut leaf = self.reach(key)?;
         let page = self.pages.get_page(&leaf.id).unwrap();
-        let Ok(position) = leaf_node::search(page, key) else {
+        let Ok(position) = leaf.search(page, key) else {
             self.leaf = Some(leaf);
             return Ok(None);
         };
@@ -97,6 +149,7 @@ where
         self.own(&mut leaf)?;
         let page = self.pages.get_page_mut(&leaf.id).unwrap();
         leaf_node::delete_at(page, position);
+        leaf.next = position;
         self.tree.count_delete()?;
         if page.num_cells() > 0 || leaf.path.is_empty() {
             self.leaf = Some(leaf);
@@ -121,55 +174,51 @@ where
         val_type: ValueType,
         value: &[u8],
     ) -> Result<Option<OldValue>> {
-        let leaf = self.reach(key)?;
-        let found = leaf_node::search(self.pages.get_page(&leaf.id).unwrap(), key);
-        self.store(leaf, found, key, val_type, value)
+        let mut leaf = self.reach(key)?;
+        self.own(&mut leaf)?;
+        let page = self.pages.get_page_mut(&leaf.id).unwrap();
+        let found = leaf.search(page, key);
+        let stored = leaf.store(page, found, key, val_type, value);
+        self.settle(leaf, stored, key, val_type, value)
     }
 
     /// Stores a key unless it is there already, and returns whether it did.
     pub fn insert(&mut self, key: &[u8], val_type: ValueType, value: &[u8]) -> Result<bool> {
-        let leaf = self.reach(key)?;
-        let found = leaf_node::search(self.pages.get_page(&leaf.id).unwrap(), key);
+        let mut leaf = self.reach(key)?;
+        let found = leaf.search(self.pages.get_page(&leaf.id).unwrap(), key);
         if found.is_ok() {
             self.leaf = Some(leaf);
             return Ok(false);
         }
-        self.store(leaf, found, key, val_type, value)?;
+        self.own(&mut leaf)?;
+        let page = self.pages.get_page_mut(&leaf.id).unwrap();
+        let stored = leaf.store(page, found, key, val_type, value);
+        self.settle(leaf, stored, key, val_type, value)?;
         Ok(true)
     }
 
-    /// Stores a key at the place where a search of its leaf found it, or found it missing.
-    fn store(
+    /// Counts a key that was stored, and splits its leaf if that had no room for it.
+    fn settle(
         &mut self,
         mut leaf: ReachedLeaf,
-        found: std::result::Result<u16, u16>,
+        stored: Stored,
         key: &[u8],
         val_type: ValueType,
         value: &[u8],
     ) -> Result<Option<OldValue>> {
-        self.own(&mut leaf)?;
-        let page = self.pages.get_page_mut(&leaf.id).unwrap();
-        // A run of keys behind all others leaves full leaves instead of half empty ones.
-        let appends = leaf.end.is_none() && found == Err(page.num_cells());
-        let (old, stored) = match found {
-            Ok(position) => {
-                let old = old_value(&leaf_node::read_cell(page, position));
-                let stored = leaf_node::replace_at(page, position, key, val_type, value);
-                (Some(old), stored)
-            }
-            Err(position) => {
-                let stored =
-                    leaf_node::insert_direct_with_hint(page, position, key, val_type, value);
-                (None, stored)
-            }
-        };
+        let Stored {
+            old,
+            has_room,
+            appends,
+        } = stored;
         if old.is_none() {
             self.tree.count_insert()?;
         }
-        if stored {
+        if has_room {
             self.leaf = Some(leaf);
             return Ok(old);
         }
+        // A run of keys behind all others leaves full leaves instead of half empty ones.
         let (separator, right) = split_leaf_with_insert(
             self.pages,
             self.alloc,
@@ -200,7 +249,7 @@ where
 
     /// The leaf for a key: the one before, if the key still belongs to it.
     fn reach(&mut self, key: &[u8]) -> Result<ReachedLeaf> {
-        if let Some(leaf) = self.leaf.take().filter(|leaf| leaf.owns(key)) {
+        if let Some(leaf) = self.leaf.take().filter(|leaf| leaf.covers(key)) {
             return Ok(leaf);
         }
         let (path, id) = (self.load)(self.pages, self.tree.root, key)?;
@@ -209,12 +258,16 @@ where
 
     /// Makes the leaf and the branches above it writable for this transaction.
     fn own(&mut self, leaf: &mut ReachedLeaf) -> Result<()> {
+        if leaf.is_own {
+            return Ok(());
+        }
         let own = cow_page(self.pages, self.alloc, leaf.id, self.txn_id)?;
         if own != leaf.id {
             leaf.id = own;
             let path = &mut leaf.path;
             self.tree.root = propagate_cow_up(self.pages, self.alloc, self.txn_id, path, own)?;
         }
+        leaf.is_own = true;
         Ok(())
     }
 }
