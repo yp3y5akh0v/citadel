@@ -6,7 +6,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-mod session;
+use crate::session;
 
 /// Exchange `requests` with a server on the mock embedder, so the test never hits the network.
 fn run_session(requests: &str) -> Vec<Value> {

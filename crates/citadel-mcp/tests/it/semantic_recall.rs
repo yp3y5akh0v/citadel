@@ -9,7 +9,7 @@
 //! only a real semantic embedder ranks the right atom first - the mock keyword
 //! embedder cannot.
 
-mod session;
+use crate::session;
 
 #[test]
 #[ignore = "needs CITADEL_BGE_LARGE_DIR -> a local bge-large-en-v1.5 directory"]

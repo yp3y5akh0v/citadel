@@ -6,6 +6,8 @@ use std::sync::Arc;
 use citadel_mem::{AtomInput, Embedder, MemoryEngine, MockEmbedder, RecallProfile, RecallQuery};
 use citadel_membench::open_bench_db;
 
+use crate::env_guard::EnvGuard;
+
 const DIM: usize = 64;
 const REGION: &str = "q_reuse";
 
@@ -41,9 +43,8 @@ fn recall_ids(eng: &MemoryEngine) -> Vec<i64> {
 fn reopened_bench_db_recalls_without_reingest() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("reuse.cdl");
-    // Unique env key so this test does not clash on the shared process env.
     let key = "CITADEL_TEST_DB_REUSE_PATH";
-    std::env::set_var(key, &path);
+    let _environment = EnvGuard::new(&[(key, path.to_str().unwrap())]);
 
     // Build: create + ingest three atoms, capture the ranking, release the
     // file.
@@ -65,7 +66,6 @@ fn reopened_bench_db_recalls_without_reingest() {
     let stored = eng.fetch(REGION, "turn", None, 100).unwrap();
     let reused = recall_ids(&eng);
 
-    std::env::remove_var(key);
     assert_eq!(
         stored.len(),
         3,

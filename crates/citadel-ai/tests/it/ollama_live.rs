@@ -6,7 +6,7 @@
 //! Setup: install Ollama from <https://ollama.com>, then `ollama pull llama3.2:3b`
 //! (the daemon serves on <http://localhost:11434>).
 //!
-//! Run: `cargo test -p citadeldb-ai --features ollama --test ollama_live -- --ignored --nocapture`
+//! Run: `cargo test -p citadeldb-ai --features ollama --test it ollama_live -- --ignored --nocapture`
 //!
 //! Override the model (default `llama3.2`) with CITADEL_OLLAMA_MODEL.
 

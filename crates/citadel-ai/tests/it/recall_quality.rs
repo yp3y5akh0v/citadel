@@ -3,7 +3,7 @@
 //!
 //! Ignored: needs a local e5-large dir in CITADEL_EMBEDDER_DIR. Run:
 //!   CITADEL_EMBEDDER_DIR=... cargo test -p citadeldb-ai --features kodama-embed \
-//!     --test recall_quality -- --ignored --nocapture
+//!     --test it recall_quality -- --ignored --nocapture
 #![cfg(feature = "kodama-embed")]
 
 use std::sync::Arc;

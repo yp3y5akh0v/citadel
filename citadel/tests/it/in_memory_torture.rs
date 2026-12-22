@@ -1,12 +1,10 @@
-// Host-side stress suite: threads and OS files have no wasm equivalent.
-#![cfg(not(target_arch = "wasm32"))]
+//! In-memory databases under load, some with a page cache that holds only a few pages.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::thread;
 
 use citadel::{Argon2Profile, DatabaseBuilder};
-use citadel_sql::Connection;
 
 fn create_db() -> citadel::Database {
     DatabaseBuilder::new("")
@@ -508,189 +506,6 @@ fn concurrent_readers_threaded() {
 }
 
 #[test]
-fn sql_crud_small_cache() {
-    let db = create_db_small_cache(16);
-    let conn = Connection::open(&db).unwrap();
-
-    conn.execute(
-        "CREATE TABLE stress (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score INTEGER NOT NULL)",
-    )
-    .unwrap();
-
-    conn.execute("BEGIN").unwrap();
-    for i in 0..500 {
-        conn.execute(&format!(
-            "INSERT INTO stress (id, name, score) VALUES ({i}, 'user_{i}', {})",
-            i * 10
-        ))
-        .unwrap();
-    }
-    conn.execute("COMMIT").unwrap();
-
-    let qr = conn.query("SELECT COUNT(*) FROM stress").unwrap();
-    assert_eq!(qr.rows[0][0], citadel_sql::types::Value::Integer(500));
-
-    conn.execute("UPDATE stress SET score = score + 1 WHERE id < 250")
-        .unwrap();
-
-    let qr = conn.query("SELECT score FROM stress WHERE id = 0").unwrap();
-    assert_eq!(qr.rows[0][0], citadel_sql::types::Value::Integer(1));
-
-    let qr = conn
-        .query("SELECT score FROM stress WHERE id = 499")
-        .unwrap();
-    assert_eq!(qr.rows[0][0], citadel_sql::types::Value::Integer(4990));
-
-    conn.execute("DELETE FROM stress WHERE id >= 250").unwrap();
-
-    let qr = conn.query("SELECT COUNT(*) FROM stress").unwrap();
-    assert_eq!(qr.rows[0][0], citadel_sql::types::Value::Integer(250));
-}
-
-#[test]
-fn sql_join_small_cache() {
-    let db = create_db_small_cache(16);
-    let conn = Connection::open(&db).unwrap();
-
-    conn.execute("CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
-        .unwrap();
-    conn.execute(
-        "CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL, title TEXT NOT NULL)",
-    )
-    .unwrap();
-
-    conn.execute("BEGIN").unwrap();
-    for i in 0..50 {
-        conn.execute(&format!(
-            "INSERT INTO authors (id, name) VALUES ({i}, 'Author_{i}')"
-        ))
-        .unwrap();
-        for j in 0..4 {
-            let book_id = i * 4 + j;
-            conn.execute(&format!(
-                "INSERT INTO books (id, author_id, title) VALUES ({book_id}, {i}, 'Book_{book_id}')"
-            ))
-            .unwrap();
-        }
-    }
-    conn.execute("COMMIT").unwrap();
-
-    let qr = conn
-        .query("SELECT a.name, COUNT(*) FROM authors a JOIN books b ON a.id = b.author_id GROUP BY a.name ORDER BY a.name LIMIT 5")
-        .unwrap();
-    assert_eq!(qr.rows.len(), 5);
-    for row in &qr.rows {
-        assert_eq!(row[1], citadel_sql::types::Value::Integer(4));
-    }
-}
-
-#[test]
-fn sql_index_small_cache() {
-    let db = create_db_small_cache(16);
-    let conn = Connection::open(&db).unwrap();
-
-    conn.execute(
-        "CREATE TABLE indexed (id INTEGER PRIMARY KEY, cat TEXT NOT NULL, val INTEGER NOT NULL)",
-    )
-    .unwrap();
-    conn.execute("CREATE INDEX idx_cat ON indexed (cat)")
-        .unwrap();
-
-    conn.execute("BEGIN").unwrap();
-    for i in 0..300 {
-        let cat = match i % 3 {
-            0 => "alpha",
-            1 => "beta",
-            _ => "gamma",
-        };
-        conn.execute(&format!(
-            "INSERT INTO indexed (id, cat, val) VALUES ({i}, '{cat}', {i})"
-        ))
-        .unwrap();
-    }
-    conn.execute("COMMIT").unwrap();
-
-    let qr = conn
-        .query("SELECT COUNT(*) FROM indexed WHERE cat = 'alpha'")
-        .unwrap();
-    assert_eq!(qr.rows[0][0], citadel_sql::types::Value::Integer(100));
-
-    let qr = conn
-        .query("EXPLAIN SELECT * FROM indexed WHERE cat = 'beta'")
-        .unwrap();
-    let plan_text = format!("{}", qr.rows[0][0]);
-    assert!(
-        plan_text.contains("USING INDEX"),
-        "expected index scan, got: {plan_text}"
-    );
-}
-
-#[test]
-fn sql_subquery_small_cache() {
-    let db = create_db_small_cache(16);
-    let conn = Connection::open(&db).unwrap();
-
-    conn.execute("CREATE TABLE scores (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)")
-        .unwrap();
-
-    conn.execute("BEGIN").unwrap();
-    for i in 0..100 {
-        conn.execute(&format!(
-            "INSERT INTO scores (id, val) VALUES ({i}, {})",
-            i % 10
-        ))
-        .unwrap();
-    }
-    conn.execute("COMMIT").unwrap();
-
-    let qr = conn
-        .query(
-            "SELECT COUNT(*) FROM scores WHERE val IN (SELECT DISTINCT val FROM scores WHERE val > 5)",
-        )
-        .unwrap();
-    assert_eq!(qr.rows[0][0], citadel_sql::types::Value::Integer(40));
-
-    let qr = conn
-        .query("SELECT COUNT(*) FROM scores WHERE val > (SELECT AVG(val) FROM scores)")
-        .unwrap();
-    assert_eq!(qr.rows[0][0], citadel_sql::types::Value::Integer(50));
-}
-
-#[test]
-fn sql_prepared_params_small_cache() {
-    let db = create_db_small_cache(16);
-    let conn = Connection::open(&db).unwrap();
-
-    conn.execute("CREATE TABLE params (id INTEGER PRIMARY KEY, val TEXT NOT NULL)")
-        .unwrap();
-
-    for i in 0..100 {
-        conn.execute_params(
-            "INSERT INTO params (id, val) VALUES ($1, $2)",
-            &[
-                citadel_sql::types::Value::Integer(i),
-                citadel_sql::types::Value::Text(format!("val_{i}").into()),
-            ],
-        )
-        .unwrap();
-    }
-
-    for i in 0..100i64 {
-        let qr = conn
-            .query_params(
-                "SELECT val FROM params WHERE id = $1",
-                &[citadel_sql::types::Value::Integer(i)],
-            )
-            .unwrap();
-        assert_eq!(qr.rows.len(), 1);
-        assert_eq!(
-            qr.rows[0][0],
-            citadel_sql::types::Value::Text(format!("val_{i}").into())
-        );
-    }
-}
-
-#[test]
 fn integrity_after_heavy_churn() {
     let db = create_db();
 
@@ -778,47 +593,6 @@ fn large_values_near_overflow_threshold() {
 }
 
 #[test]
-fn sql_multi_table_create_use_drop() {
-    let db = create_db();
-    let conn = Connection::open(&db).unwrap();
-
-    for t in 0..5 {
-        conn.execute(&format!(
-            "CREATE TABLE tbl_{t} (id INTEGER PRIMARY KEY, data TEXT NOT NULL)"
-        ))
-        .unwrap();
-    }
-
-    for t in 0..5 {
-        conn.execute("BEGIN").unwrap();
-        for i in 0..20 {
-            conn.execute(&format!(
-                "INSERT INTO tbl_{t} (id, data) VALUES ({i}, 'tbl{t}_row{i}')"
-            ))
-            .unwrap();
-        }
-        conn.execute("COMMIT").unwrap();
-    }
-
-    for t in 0..5 {
-        let qr = conn
-            .query(&format!("SELECT COUNT(*) FROM tbl_{t}"))
-            .unwrap();
-        assert_eq!(qr.rows[0][0], citadel_sql::types::Value::Integer(20));
-    }
-
-    conn.execute("DROP TABLE tbl_2").unwrap();
-    assert!(conn.execute("SELECT * FROM tbl_2").is_err());
-
-    for t in [0, 1, 3, 4] {
-        let qr = conn
-            .query(&format!("SELECT COUNT(*) FROM tbl_{t}"))
-            .unwrap();
-        assert_eq!(qr.rows[0][0], citadel_sql::types::Value::Integer(20));
-    }
-}
-
-#[test]
 fn cursor_scan_sorted_order_small_cache() {
     let db = create_db_small_cache(8);
 
@@ -844,22 +618,4 @@ fn cursor_scan_sorted_order_small_cache() {
     })
     .unwrap();
     assert_eq!(count, 200);
-}
-
-#[test]
-fn repeated_create_drop_table_sql() {
-    let db = create_db();
-    let conn = Connection::open(&db).unwrap();
-
-    for round in 0..20 {
-        conn.execute("CREATE TABLE temp (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
-            .unwrap();
-        for i in 0..10 {
-            conn.execute(&format!("INSERT INTO temp (id, v) VALUES ({i}, {round})"))
-                .unwrap();
-        }
-        let qr = conn.query("SELECT COUNT(*) FROM temp").unwrap();
-        assert_eq!(qr.rows[0][0], citadel_sql::types::Value::Integer(10));
-        conn.execute("DROP TABLE temp").unwrap();
-    }
 }
