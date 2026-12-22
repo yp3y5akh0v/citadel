@@ -4,6 +4,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::error::{Result, SqlError};
 use crate::eval::{eval_expr, is_truthy, ColumnMap, EvalCtx};
 use crate::parser::*;
+use crate::planner::flatten_and;
 use crate::schema::SchemaManager;
 use crate::types::*;
 
@@ -64,7 +65,7 @@ fn complete_exists_semijoin(
     ctx: &CorrelationCtx<'_>,
     schema: &SchemaManager,
 ) -> bool {
-    flatten_and_exprs(predicate).into_iter().all(|conjunct| {
+    flatten_and(predicate).into_iter().all(|conjunct| {
         if !super::dml::has_subquery(conjunct) {
             return true;
         }
@@ -1128,7 +1129,7 @@ pub(super) fn extract_correlation_predicates(
     inner_schema: &TableSchema,
     inner_alias: Option<&str>,
 ) -> (Vec<CorrEqPair>, Option<Expr>) {
-    let conjuncts = flatten_and_exprs(where_clause);
+    let conjuncts = flatten_and(where_clause);
     let mut corr_pairs = Vec::new();
     let mut remaining = Vec::new();
 
@@ -1155,21 +1156,6 @@ pub(super) fn extract_correlation_predicates(
     };
 
     (corr_pairs, remaining_expr)
-}
-
-pub(super) fn flatten_and_exprs(expr: &Expr) -> Vec<&Expr> {
-    match expr {
-        Expr::BinaryOp {
-            left,
-            op: BinOp::And,
-            right,
-        } => {
-            let mut v = flatten_and_exprs(left);
-            v.extend(flatten_and_exprs(right));
-            v
-        }
-        _ => vec![expr],
-    }
 }
 
 /// Try to extract a correlation equality from an expression like `t2.x = t1.x` or `inner_col = outer_col`.
@@ -1269,7 +1255,7 @@ pub(super) fn strip_correlation_predicates(
         Some(w) => w,
         None => return (None, vec![]),
     };
-    let conjuncts = flatten_and_exprs(w);
+    let conjuncts = flatten_and(w);
     let mut inner_only: Vec<Expr> = Vec::new();
     let mut non_eq_corr: Vec<Expr> = Vec::new();
 
@@ -1815,7 +1801,7 @@ fn exists_semijoin_write<T>(
         Some(w) => w,
         None => return Ok(None),
     };
-    let conjuncts = flatten_and_exprs(where_clause);
+    let conjuncts = flatten_and(where_clause);
     let mut remaining_conjuncts: Vec<Expr> = Vec::new();
 
     for conj in conjuncts {
@@ -1883,7 +1869,7 @@ pub(super) fn has_correlated_where(
         Some(w) => w,
         None => return false,
     };
-    let conjuncts = flatten_and_exprs(w);
+    let conjuncts = flatten_and(w);
     for conj in conjuncts {
         match conj {
             Expr::Exists { subquery, .. } | Expr::InSubquery { subquery, .. }
@@ -1928,7 +1914,7 @@ pub(super) fn build_and_scan_correlated_with_read(
         }
     };
 
-    let conjuncts = flatten_and_exprs(where_clause);
+    let conjuncts = flatten_and(where_clause);
     let mut exists_filters: Vec<ExistsFilter> = Vec::new();
     let mut in_filters: Vec<InFilter> = Vec::new();
     let mut remaining_conjuncts: Vec<Expr> = Vec::new();
@@ -2288,7 +2274,7 @@ pub(super) fn handle_correlated_where_with_read(
         None => return Ok(None),
     };
 
-    let conjuncts = flatten_and_exprs(where_clause);
+    let conjuncts = flatten_and(where_clause);
     let mut remaining_conjuncts: Vec<Expr> = Vec::new();
 
     for conj in conjuncts {
