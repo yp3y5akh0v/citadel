@@ -1,3 +1,5 @@
+use citadel::{Argon2Profile, DatabaseBuilder};
+
 use super::*;
 use crate::encoding::{encode_composite_key, encode_row};
 use crate::parser::{parse_sql_expr, GeneratedKind};
@@ -109,4 +111,49 @@ fn collect_stops_at_the_first_sql_error() {
 
     assert!(matches!(result, Err(SqlError::IntegerOverflow)));
     assert_eq!(visited, 1);
+}
+
+#[test]
+fn postings_are_the_same_however_many_batches_they_are_written_in() {
+    let columns = columns(&[("id", DataType::Integer), ("body", DataType::Text)]);
+    let table = TableSchema::new("docs".into(), columns, vec![0], vec![], vec![], vec![]);
+    let mut index = index(vec![IndexKey::Column {
+        idx: 1,
+        collate: Collation::Binary,
+    }]);
+    index.kind = IndexKind::Inverted(InvertedKind::Fts { config_id: 0 });
+    let document = |id: i64| {
+        let body = format!("page seven{} three{}", id % 7, id % 3);
+        let key = encode_composite_key(&[Value::Integer(id)]);
+        (key, encode_row(&[Value::Text(body.into())]))
+    };
+    let documents: Vec<_> = (0..40).map(document).collect();
+    let db = DatabaseBuilder::new("")
+        .passphrase(b"index-build")
+        .argon2_profile(Argon2Profile::Iot)
+        .create_in_memory()
+        .unwrap();
+    let mut wtx = db.begin_write().unwrap();
+    let mut built = |storage: &[u8], posting_batch| {
+        let mut plan = IndexBuildPlan::new(&table, &index, None).unwrap();
+        plan.posting_batch = posting_batch;
+        let entries = plan.collect(|visit| {
+            for (key, value) in &documents {
+                visit(key, value)?;
+            }
+            Ok(())
+        });
+        wtx.create_table(storage).unwrap();
+        plan.insert(&mut wtx, storage, entries.unwrap()).unwrap();
+        let mut stored = Vec::new();
+        wtx.table_scan_from(storage, b"", |key, value| {
+            stored.push((key.to_vec(), value.to_vec()));
+            Ok(true)
+        })
+        .unwrap();
+        stored
+    };
+    let whole = built(b"whole", POSTING_BATCH_BYTES);
+    assert!(whole.len() >= 100, "{} postings", whole.len());
+    assert_eq!(built(b"parts", 1), whole);
 }

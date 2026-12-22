@@ -1,5 +1,5 @@
 use citadel::CancelToken;
-use citadel_txn::write_txn::WriteTxn;
+use citadel_txn::write_txn::{BatchWrite, WriteTxn};
 
 use crate::error::{Result, SqlError};
 use crate::eval::{referenced_columns, ColumnMap};
@@ -7,9 +7,11 @@ use crate::types::{DataType, IndexDef, IndexKey, IndexKind, InvertedKind, TableS
 
 use super::helpers::{
     build_inverted_key, check_cancel, encode_index_key_with_schema_and_cancel,
-    extract_inverted_entries_with_values_and_cancel, index_entry_value,
-    row_matches_partial_with_cancel, PartialDecodeCtx,
+    extract_inverted_entries_with_values_and_cancel, finish_inverted_build, index_entry_value,
+    row_matches_partial_with_cancel, sort_vec_unstable_by, PartialDecodeCtx,
 };
+
+const POSTING_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 type ScanRow<'a> = dyn FnMut(&[u8], &[u8]) -> citadel_core::Result<bool> + 'a;
 
@@ -38,6 +40,8 @@ pub(super) struct IndexBuildPlan<'a> {
     predicate: Option<(PartialDecodeCtx, &'a ColumnMap)>,
     keys: PartialDecodeCtx,
     inverted: Option<(usize, InvertedKind)>,
+    /// A row can have hundreds of postings. They are written once this much of them is there.
+    posting_batch: usize,
     cancel: Option<&'a CancelToken>,
 }
 
@@ -78,6 +82,7 @@ impl<'a> IndexBuildPlan<'a> {
             predicate,
             keys,
             inverted,
+            posting_batch: POSTING_BATCH_BYTES,
             cancel,
         })
     }
@@ -164,21 +169,21 @@ impl<'a> IndexBuildPlan<'a> {
         table: &[u8],
         entries: IndexEntries,
     ) -> Result<()> {
+        // NULL keys include the row's PK, so only non-NULL duplicates collide.
+        let store: fn(Vec<u8>) -> BatchWrite<Vec<u8>> = if self.index.unique {
+            BatchWrite::Insert
+        } else {
+            BatchWrite::Put
+        };
         match entries {
             IndexEntries::Btree(entries) => {
-                for entry in entries {
-                    check_cancel(self.cancel)?;
-                    let inserted = wtx
-                        .table_insert_index(table, &entry.key, &entry.value)
-                        .map_err(SqlError::Storage)?;
-                    // NULL keys include the row's PK, so only non-NULL duplicates collide.
-                    if self.index.unique && !inserted {
-                        return Err(SqlError::UniqueViolation(self.index.name.clone()));
-                    }
-                }
+                let entries = entries.into_iter();
+                let writes = entries.map(|entry| (entry.key, store(entry.value)));
+                self.write(wtx, table, writes.collect())
             }
             IndexEntries::Inverted { kind, rows, .. } => {
                 let mut overflows = 0_u64;
+                let (mut writes, mut bytes) = (Vec::new(), 0);
                 for row in rows {
                     check_cancel(self.cancel)?;
                     let inverted = extract_inverted_entries_with_values_and_cancel(
@@ -188,22 +193,38 @@ impl<'a> IndexBuildPlan<'a> {
                     )?;
                     overflows += u64::from(inverted.overflowed);
                     for (entry, value) in inverted.entries {
-                        check_cancel(self.cancel)?;
                         let key = build_inverted_key(&entry, &row.key);
-                        wtx.table_insert_index(table, &key, &value)
-                            .map_err(SqlError::Storage)?;
+                        bytes += key.len() + value.len();
+                        writes.push((key, store(value)));
+                    }
+                    if bytes >= self.posting_batch {
+                        self.write(wtx, table, std::mem::take(&mut writes))?;
+                        bytes = 0;
                     }
                 }
-                super::helpers::finish_inverted_build(wtx, table, kind, overflows)?;
+                self.write(wtx, table, writes)?;
+                finish_inverted_build(wtx, table, kind, overflows)
             }
+        }
+    }
+
+    /// Writes entries in the order of their keys, which fills the pages of an empty index.
+    fn write(
+        &self,
+        wtx: &mut WriteTxn<'_>,
+        table: &[u8],
+        entries: Vec<(Vec<u8>, BatchWrite<Vec<u8>>)>,
+    ) -> Result<()> {
+        let entries = sort_vec_unstable_by(entries, self.cancel, Ord::cmp)?;
+        let taken = wtx
+            .table_write_sorted(table, &entries)
+            .map_err(SqlError::Storage)?;
+        if taken.is_some() {
+            return Err(SqlError::UniqueViolation(self.index.name.clone()));
         }
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[path = "index_build_tests.rs"]
-mod tests;
 
 fn validate_inverted_key(
     schema: &TableSchema,
@@ -244,3 +265,7 @@ fn validate_inverted_key(
     }
     Ok(Some((column, kind)))
 }
+
+#[cfg(test)]
+#[path = "index_build_tests.rs"]
+mod tests;
