@@ -1,7 +1,15 @@
 """Python bindings for Citadel's local-first data ecosystem."""
 
 from citadeldb import agent, exceptions, mcp, memory, vector
-from citadeldb._core import CancelToken, Database, DatabaseOptions, QueryResult, __version__, connect
+from citadeldb._core import (
+    CancelToken,
+    Database,
+    DatabaseOptions,
+    LiveQuery,
+    QueryResult,
+    __version__,
+    connect,
+)
 from citadeldb.agent import Agent, BeliefGraph, Goal, LLMClient
 from citadeldb.exceptions import (
     AgentError,
@@ -34,6 +42,7 @@ __all__ = [
     "CancelToken",
     "Database",
     "DatabaseOptions",
+    "LiveQuery",
     "QueryResult",
     "VectorIndex",
     "Filter",

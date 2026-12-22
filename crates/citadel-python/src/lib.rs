@@ -198,6 +198,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<sql::PyCancelToken>()?;
     m.add_class::<sql::PyDatabase>()?;
     m.add_class::<sql::PyQueryResult>()?;
+    m.add_class::<sql::PyLiveQuery>()?;
     m.add_class::<sql::PyDatabaseOptions>()?;
     m.add_class::<vector::PyVectorIndex>()?;
     m.add_class::<vector::PyFilter>()?;
