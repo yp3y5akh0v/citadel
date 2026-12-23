@@ -125,6 +125,18 @@ fn scope(table: &Table, alias: &str) -> Vec<Col> {
         .collect()
 }
 
+/// The columns around a subquery that it can read: `inner`, its own, hides
+/// those of a table of the same name.
+fn readable_beside(inner: &[Col], outer: &[Col]) -> Vec<Col> {
+    let table = |col: &Col| col.sql.split('.').next().map(str::to_owned);
+    let own = table(&inner[0]);
+    outer
+        .iter()
+        .filter(|col| !col.computed && table(col) != own)
+        .cloned()
+        .collect()
+}
+
 fn text_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
@@ -425,24 +437,44 @@ impl Gen {
         }
     }
 
-    /// A subquery over a base table, correlated with the outer scope about
-    /// half of the time. Its own filter nests at most `depth` levels.
+    /// What a subquery calls its table: often a name of its own, else the
+    /// name of a table, which can be the one the query around it reads.
+    fn subquery_alias(&mut self) -> String {
+        if self.rng.one_in(3) {
+            self.rng.pick(&TABLES).name.into()
+        } else {
+            self.alias("s")
+        }
+    }
+
+    /// A subquery over a base table that compares up to two of its columns
+    /// with the outer scope. Its own filter nests at most `depth` levels.
     fn subquery_source(&mut self, outer: &[Col], depth: u32) -> (String, Vec<Col>, String) {
         let table = self.rng.pick(self.sources);
-        let alias = self.alias("s");
+        let alias = self.subquery_alias();
         let inner = scope(table, &alias);
+        let outer = readable_beside(&inner, outer);
         let mut filters = Vec::new();
-        if self.rng.one_in(2) {
-            let outer: Vec<Col> = outer.iter().filter(|col| !col.computed).cloned().collect();
+        for _ in 0..self.rng.below(3) {
             if let Some(outer_col) = self.column(&outer, Ty::Int, false) {
                 let inner_col = self.column(&inner, Ty::Int, false).unwrap();
-                filters.push(format!("{inner_col} {} {outer_col}", self.comparison()));
+                // Equal values are looked up, any other comparison is evaluated.
+                let comparison = if self.rng.one_in(2) {
+                    "="
+                } else {
+                    self.comparison()
+                };
+                filters.push(format!("{inner_col} {comparison} {outer_col}"));
             }
         }
         if self.rng.one_in(2) {
             filters.push(self.predicate(&inner, depth));
         }
-        let from = format!("{} AS {alias}", table.name);
+        let from = if alias == table.name {
+            alias
+        } else {
+            format!("{} AS {alias}", table.name)
+        };
         let filter = if filters.is_empty() {
             String::new()
         } else {
@@ -480,7 +512,8 @@ impl Gen {
             let own = self
                 .column(&inner, Ty::Int, false)
                 .expect("every source has an integer column");
-            let visible: Vec<Col> = inner.iter().chain(scope).cloned().collect();
+            let mut visible = readable_beside(&inner, scope);
+            visible.extend(inner);
             format!(
                 " FILTER (WHERE {own} {} {} AND {})",
                 self.comparison(),
@@ -754,7 +787,17 @@ impl Gen {
         }
     }
 
+    /// A query. Sometimes a CTE stands in the place of the table t2.
     fn query(&mut self) -> String {
+        let query = self.query_over_tables();
+        if !self.rng.one_in(5) {
+            return query;
+        }
+        let rows = self.simple_predicate(&scope(&T1, T1.name));
+        format!("WITH t2 AS (SELECT id, a, b AS e, c AS f FROM t1 WHERE {rows}) {query}")
+    }
+
+    fn query_over_tables(&mut self) -> String {
         let (body, width) = match self.rng.below(6) {
             0..=2 => {
                 let (core, tys) = self.select_core(None);

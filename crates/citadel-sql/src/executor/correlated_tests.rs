@@ -197,7 +197,8 @@ fn has_correlated_where_no_where_clause() {
     let outer = schema("o", cols(&[("x", DataType::Integer)]), vec![]);
     let ctx = CorrelationCtx {
         outer_schema: &outer,
-        outer_alias: None,
+        outer_name: "o",
+        ctes: &CteContext::default(),
     };
     let mgr = crate::schema::SchemaManager::empty();
     assert!(!has_correlated_where(&None, &ctx, &mgr));

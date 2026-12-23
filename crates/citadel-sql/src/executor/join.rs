@@ -8,7 +8,8 @@ use crate::eval::{
 };
 use crate::parser::*;
 use crate::planner::{
-    flatten_and, lookup_keys, plan_preserves_pk_order, plan_select, resolve_literal, ScanPlan,
+    conjunction, flatten_and, lookup_keys, plan_preserves_pk_order, plan_select, resolve_literal,
+    ScanPlan,
 };
 use crate::schema::SchemaManager;
 use crate::types::*;
@@ -123,23 +124,7 @@ pub(super) fn extract_equi_join_keys(
 ) -> Vec<KeyPair> {
     let mut pairs = Vec::new();
 
-    fn flatten<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
-        match e {
-            Expr::BinaryOp {
-                left,
-                op: BinOp::And,
-                right,
-            } => {
-                flatten(left, out);
-                flatten(right, out);
-            }
-            _ => out.push(e),
-        }
-    }
-    let mut conjuncts = Vec::new();
-    flatten(on_expr, &mut conjuncts);
-
-    for expr in conjuncts {
+    for expr in flatten_and(on_expr) {
         if let Expr::BinaryOp {
             left,
             op: BinOp::Eq,
@@ -1509,15 +1494,12 @@ pub(super) fn from_table_filter(
     if !none_keeps_right_rows(&stmt.joins) || joined.iter().any(|(alias, _)| *alias == from.0) {
         return None;
     }
-    flatten_and(where_clause)
-        .into_iter()
-        .filter(|conjunct| applies_to_from_alone(conjunct, from, joined))
-        .cloned()
-        .reduce(|left, right| Expr::BinaryOp {
-            left: Box::new(left),
-            op: BinOp::And,
-            right: Box::new(right),
-        })
+    let conjuncts = flatten_and(where_clause).into_iter();
+    conjunction(
+        conjuncts
+            .filter(|conjunct| applies_to_from_alone(conjunct, from, joined))
+            .cloned(),
+    )
 }
 
 /// Whether no join keeps its unmatched right rows. Then nothing null-extends the tables to

@@ -15,7 +15,7 @@ use crate::eval::{
 };
 use crate::parser::*;
 use crate::planner::{
-    flatten_and, fts_ast_is_pure_phrase, holds_condition, key_columns_held,
+    conjunction, flatten_and, fts_ast_is_pure_phrase, holds_condition, key_columns_held,
     plan_preserves_pk_order, plan_select, plan_select_inverted, ScanPlan,
 };
 use crate::schema::SchemaManager;
@@ -143,7 +143,7 @@ pub(super) fn exec_select_with_read(
     let cancel = cancel.as_ref();
     if stmt.from.is_empty() && stmt.from_subquery.is_none() {
         if stmt_has_subquery(stmt) {
-            let outer = OuterScope::single("", None, &[]);
+            let outer = OuterScope::single("", &[]);
             return finish_captured_select(
                 schema,
                 ctes,
@@ -238,11 +238,7 @@ pub(super) fn exec_select_with_read(
     // materialized once with the closed subqueries below.
     if stmt_has_subquery(stmt) {
         if stmt.joins.is_empty() {
-            let outer = OuterScope::single(
-                &stmt.from,
-                stmt.from_alias.as_deref(),
-                &table_schema.columns,
-            );
+            let outer = OuterScope::single(stmt.source_name(), &table_schema.columns);
             if requires_subquery_runtime(schema, ctes, stmt, &outer, cancel)? {
                 return exec_correlated_scan_with_read(
                     rtx,
@@ -379,7 +375,7 @@ fn exec_select_from_view_with_read(
     let cancel = rtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
     let view_schema = build_view_schema(name, view_qr)?;
-    let outer = OuterScope::single(&stmt.from, stmt.from_alias.as_deref(), &view_schema.columns);
+    let outer = OuterScope::single(stmt.source_name(), &view_schema.columns);
     if !stmt_has_subquery(stmt) || !requires_subquery_runtime(schema, ctes, stmt, &outer, cancel)? {
         return exec_select_from_cte(
             schema,
@@ -392,7 +388,8 @@ fn exec_select_from_view_with_read(
     }
     let view_ctx = CorrelationCtx {
         outer_schema: &view_schema,
-        outer_alias: stmt.from_alias.as_deref(),
+        outer_name: stmt.source_name(),
+        ctes,
     };
     let mut rows = super::clone_cte_rows_with_cancel(&view_qr.result.rows, cancel)?;
     let where_clause = handle_correlated_where_with_read(rtx, schema, stmt, &view_ctx, &mut rows)?;
@@ -426,15 +423,6 @@ fn split_outer_predicate(where_clause: Option<&Expr>) -> (Option<Expr>, Option<E
             }
         }
     }
-    let conjunction = |expressions: Vec<Expr>| {
-        expressions
-            .into_iter()
-            .reduce(|left, right| Expr::BinaryOp {
-                left: Box::new(left),
-                op: BinOp::And,
-                right: Box::new(right),
-            })
-    };
     (conjunction(independent), conjunction(deferred))
 }
 
@@ -453,7 +441,8 @@ fn exec_correlated_scan_with_read(
     let cancel = cancel.as_ref();
     let corr_ctx = CorrelationCtx {
         outer_schema: table_schema,
-        outer_alias: stmt.from_alias.as_deref(),
+        outer_name: stmt.source_name(),
+        ctes,
     };
     let (mut rows, where_clause) = if has_correlated_where(&stmt.where_clause, &corr_ctx, schema) {
         build_and_scan_correlated_with_read(rtx, schema, stmt, table_schema, &corr_ctx)?
@@ -532,7 +521,7 @@ fn exec_correlated_join_with_read(
     let cancel = rtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
     let tables = super::join_tables(schema, stmt)?;
-    let outer = joined_scope(stmt, &tables);
+    let outer = joined_scope(&tables);
     if !requires_subquery_runtime(schema, ctes, stmt, &outer, cancel)? {
         return Ok(None);
     }
@@ -565,15 +554,12 @@ fn exec_correlated_join_with_read(
 }
 
 /// The scope of a join of base tables, in the order of its row's columns.
-pub(super) fn joined_scope(stmt: &SelectStmt, tables: &[(String, &TableSchema)]) -> OuterScope {
-    let names = std::iter::once(stmt.from.as_str())
-        .chain(stmt.joins.iter().map(|join| join.table.name.as_str()));
-    let sources: Vec<(&str, &str, &[ColumnDef])> = tables
-        .iter()
-        .zip(names)
-        .map(|((visible, table), name)| (visible.as_str(), name, table.columns.as_slice()))
-        .collect();
-    OuterScope::joined(&sources)
+pub(super) fn joined_scope(tables: &[(String, &TableSchema)]) -> OuterScope {
+    OuterScope::joined(
+        tables
+            .iter()
+            .map(|(name, table)| (name.as_str(), table.columns.as_slice())),
+    )
 }
 
 /// The streaming-aggregate lane, lifted out of the strategy match so that arm
@@ -3828,7 +3814,7 @@ fn exec_select_lateral_with_io(
     let clean_stmt = SelectStmt {
         where_clause: stmt.where_clause.clone(),
         columns: stmt.columns.clone(),
-        from: sources[sources.len() - 1].visible.clone(),
+        from: sources[sources.len() - 1].name.clone(),
         from_alias: None,
         from_subquery: None,
         from_args: None,
@@ -3901,8 +3887,7 @@ fn lateral_relation(
     if let Some(derived) = derived {
         let qr = materialize_derived(schema, ctes, derived, io)?;
         let table = super::cte::build_cte_schema(&derived.alias, &qr)?;
-        let source = LateralSource::new(&derived.alias, &derived.alias, table);
-        return Ok((source, qr.result.rows));
+        return Ok((LateralSource::new(&derived.alias, table), qr.result.rows));
     }
     let (table, rows) = match ctes.get(&name.to_ascii_lowercase()) {
         Some(cte) => (
@@ -3911,20 +3896,18 @@ fn lateral_relation(
         ),
         None => io.scan_table(schema, name)?,
     };
-    Ok((LateralSource::new(alias.unwrap_or(name), name, table), rows))
+    Ok((LateralSource::new(alias.unwrap_or(name), table), rows))
 }
 
-/// A FROM item of a query with LATERAL, and the name that qualifies it.
+/// A FROM item of a query with LATERAL, and what the query calls it.
 struct LateralSource {
-    visible: String,
     name: String,
     schema: TableSchema,
 }
 
 impl LateralSource {
-    fn new(visible: &str, name: &str, schema: TableSchema) -> Self {
+    fn new(name: &str, schema: TableSchema) -> Self {
         Self {
-            visible: visible.to_ascii_lowercase(),
             name: name.to_ascii_lowercase(),
             schema,
         }
@@ -3935,24 +3918,18 @@ impl LateralSource {
 fn lateral_row_columns<'a>(sources: impl IntoIterator<Item = &'a LateralSource>) -> Vec<ColumnDef> {
     let mut columns = Vec::new();
     for source in sources {
-        super::join::extend_joined_columns(&mut columns, &(source.visible.clone(), &source.schema));
+        super::join::extend_joined_columns(&mut columns, &(source.name.clone(), &source.schema));
     }
     columns
 }
 
 /// The sources before a LATERAL item, which it reads as an enclosing scope.
 fn lateral_outer_scope<'a>(sources: impl IntoIterator<Item = &'a LateralSource>) -> OuterScope {
-    let relations: Vec<(&str, &str, &[ColumnDef])> = sources
-        .into_iter()
-        .map(|source| {
-            (
-                source.visible.as_str(),
-                source.name.as_str(),
-                source.schema.columns.as_slice(),
-            )
-        })
-        .collect();
-    OuterScope::joined(&relations)
+    OuterScope::joined(
+        sources
+            .into_iter()
+            .map(|source| (source.name.as_str(), source.schema.columns.as_slice())),
+    )
 }
 
 /// The names of a LATERAL item's columns: those its query gave them, except
@@ -4007,11 +3984,8 @@ fn lateral_output_source(
     let collations =
         super::dml::query_output_collations(schema, ctes, &derived.query, columns.len());
     let shape = CteRows::shape(columns, collations);
-    Ok(LateralSource::new(
-        &derived.alias,
-        &derived.alias,
-        super::cte::build_cte_schema(&derived.alias, &shape)?,
-    ))
+    let table = super::cte::build_cte_schema(&derived.alias, &shape)?;
+    Ok(LateralSource::new(&derived.alias, table))
 }
 
 /// Whether `stmt`, as a LATERAL query, reads a column of its outer row.
@@ -4325,11 +4299,7 @@ fn try_lateral_decorrelated(
     let Some(inner_schema) = schema.get(&inner_table) else {
         return Ok(None);
     };
-    let inner_alias = sel
-        .from_alias
-        .as_deref()
-        .unwrap_or(&sel.from)
-        .to_ascii_lowercase();
+    let inner_alias = sel.source_name().to_ascii_lowercase();
     let Some(projection) = own_column_projection(&sel.columns, inner_schema, &inner_alias) else {
         return Ok(None);
     };
@@ -4366,18 +4336,11 @@ fn try_lateral_decorrelated(
         return Ok(None);
     }
     let mut keys = Vec::new();
-    let mut residual: Option<Expr> = None;
+    let mut residual = Vec::new();
     for conjunct in flatten_and(where_clause) {
         let alone = own_table_rows(sel, Some(conjunct.clone()), vec![]);
         if !reads_outer_row(schema, ctes, alone, outer, cancel)? {
-            residual = Some(match residual {
-                Some(left) => Expr::BinaryOp {
-                    left: Box::new(left),
-                    op: BinOp::And,
-                    right: Box::new(conjunct.clone()),
-                },
-                None => conjunct.clone(),
-            });
+            residual.push(conjunct.clone());
             continue;
         }
         match LateralKey::of(conjunct, outer, inner_schema, &inner_alias) {
@@ -4396,7 +4359,7 @@ fn try_lateral_decorrelated(
             recursive: false,
             body: QueryBody::Select(Box::new(own_table_rows(
                 sel,
-                residual,
+                conjunction(residual),
                 sel.order_by.clone(),
             ))),
         },

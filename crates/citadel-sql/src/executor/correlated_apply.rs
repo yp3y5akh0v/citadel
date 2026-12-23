@@ -151,14 +151,6 @@ impl Extractor<'_> {
     }
 }
 
-fn conjunction(conjuncts: Vec<Expr>) -> Option<Expr> {
-    conjuncts.into_iter().reduce(|left, right| Expr::BinaryOp {
-        left: Box::new(left),
-        op: BinOp::And,
-        right: Box::new(right),
-    })
-}
-
 type SubqueryExecutor<'a> = &'a mut dyn FnMut(&SelectStmt) -> Result<CteRows>;
 
 /// Subqueries are immutable plans. Each memo holds materialized query results,

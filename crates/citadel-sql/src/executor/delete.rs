@@ -286,11 +286,12 @@ pub(super) fn exec_delete_in_txn(
         return delete_from_view(wtx, schema, &name, &view.column_aliases, stmt);
     }
     let table = writable_table(schema, &stmt.table)?;
+    let ctes = CteContext::default();
     let ctx = CorrelationCtx {
         outer_schema: table,
-        outer_alias: Some(&stmt.table),
+        outer_name: &stmt.table,
+        ctes: &ctes,
     };
-    let ctes = CteContext::default();
     let mut correlated_rows = None;
     let rewritten;
     let stmt = if mutation_has_correlated_where(wtx, &stmt.where_clause, &ctx, schema)? {
@@ -298,7 +299,6 @@ pub(super) fn exec_delete_in_txn(
         let remaining = filter_mutation_correlated_rows(
             wtx,
             schema,
-            &ctes,
             &stmt.where_clause,
             &ctx,
             &mut rows,

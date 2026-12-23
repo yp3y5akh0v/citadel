@@ -4,6 +4,7 @@ use citadel_txn::read_txn::ReadView;
 
 use crate::error::{Result, SqlError};
 use crate::parser::*;
+use crate::planner::conjunction;
 use crate::schema::SchemaManager;
 use crate::types::*;
 
@@ -232,15 +233,7 @@ pub(super) fn try_fuse_view<'a>(
         }
     }
 
-    let merged_where = match (&inner.where_clause, query.where_clause) {
-        (Some(iw), Some(ow)) => Some(Expr::BinaryOp {
-            left: Box::new(iw.clone()),
-            op: BinOp::And,
-            right: Box::new(ow),
-        }),
-        (Some(w), None) => Some(w.clone()),
-        (None, ow) => ow,
-    };
+    let conditions = inner.where_clause.iter().cloned().chain(query.where_clause);
 
     Ok(Some(SelectStmt {
         columns: query.columns,
@@ -251,7 +244,7 @@ pub(super) fn try_fuse_view<'a>(
         from_json_table: inner.from_json_table.clone(),
         joins: vec![],
         distinct: query.distinct,
-        where_clause: merged_where,
+        where_clause: conjunction(conditions),
         order_by: query.order_by,
         limit: query.limit,
         offset: query.offset,

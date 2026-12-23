@@ -227,7 +227,6 @@ fn try_fuse_cte_materializes_what_the_table_would_resolve_differently() {
     for sql in [
         "WITH c AS (SELECT id FROM t) SELECT a FROM c",
         "WITH c AS (SELECT id FROM t) SELECT x.id FROM c",
-        "WITH c AS (SELECT id FROM t) SELECT c.id FROM c AS x",
         "WITH c AS (SELECT id, a FROM t) SELECT c.id FROM c \
          WHERE EXISTS (SELECT 1 FROM t AS i WHERE i.a < c.a)",
         "WITH c AS (SELECT id FROM t AS x WHERE x.a > 0) SELECT id FROM c",

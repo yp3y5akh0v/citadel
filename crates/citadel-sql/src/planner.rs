@@ -242,6 +242,15 @@ pub(crate) fn flatten_and(expr: &Expr) -> Vec<&Expr> {
     }
 }
 
+/// The condition that all of `conditions` hold; `None` when there are none.
+pub(crate) fn conjunction(conditions: impl IntoIterator<Item = Expr>) -> Option<Expr> {
+    conditions.into_iter().reduce(|left, right| Expr::BinaryOp {
+        left: Box::new(left),
+        op: BinOp::And,
+        right: Box::new(right),
+    })
+}
+
 fn is_comparison(op: BinOp) -> bool {
     matches!(
         op,
@@ -881,17 +890,15 @@ fn try_pk_in_list(schema: &TableSchema, predicates: &[&Expr]) -> Option<ScanPlan
             continue;
         };
         // The list holds for every row its keys find, so only the other conjuncts remain.
-        let residual = predicates
+        let others = predicates
             .iter()
             .enumerate()
             .filter(|(other, _)| *other != index)
-            .map(|(_, rest)| Expr::clone(rest))
-            .reduce(|left, right| Expr::BinaryOp {
-                left: Box::new(left),
-                op: BinOp::And,
-                right: Box::new(right),
-            });
-        return Some(ScanPlan::PkInList { keys, residual });
+            .map(|(_, rest)| Expr::clone(rest));
+        return Some(ScanPlan::PkInList {
+            keys,
+            residual: conjunction(others),
+        });
     }
     None
 }

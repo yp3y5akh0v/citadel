@@ -346,28 +346,56 @@ fn a_dotted_table_reads_the_same_through_either_name() {
     );
 }
 
+/// Runs a definition through the executor directly, as a database written
+/// before the check could hold it.
+fn store_unchecked(db: &Database, sql: &str) {
+    let mut schema = SchemaManager::load(db).unwrap();
+    let mut txn = db.begin_write().unwrap();
+    let definition = parser::parse_sql(sql).unwrap();
+    executor::execute_in_txn(&mut txn, &mut schema, &definition, &[]).unwrap();
+    txn.commit().unwrap();
+}
+
 #[test]
 fn a_view_stored_before_the_check_keeps_reading() {
     let db = database();
-    let conn = Connection::open(&db).unwrap();
-    setup(&conn);
-    // Defined through the executor directly, as a database written before the
-    // check could hold it.
-    let mut schema = SchemaManager::load(&db).unwrap();
-    let mut txn = db.begin_write().unwrap();
-    executor::execute_in_txn(
-        &mut txn,
-        &mut schema,
-        &parser::parse_sql("CREATE VIEW legacy AS SELECT t.a FROM t AS x").unwrap(),
-        &[],
-    )
-    .unwrap();
-    txn.commit().unwrap();
-    let conn = Connection::open(&db).unwrap();
-    assert_eq!(
-        conn.query("SELECT a FROM legacy ORDER BY a").unwrap().rows,
-        ints(&[&[10], &[20]])
-    );
+    setup(&Connection::open(&db).unwrap());
+    // A table named in spite of its alias; from a subquery it is the outer row's.
+    for (name, query, expected) in [
+        ("plain", "SELECT t.a FROM t AS x", &[10, 20][..]),
+        (
+            "joined",
+            "SELECT t.id FROM t AS x JOIN u AS y ON u.id = t.id",
+            &[1],
+        ),
+        (
+            "matched",
+            "SELECT x.id FROM t AS x WHERE EXISTS (SELECT 1 FROM u AS y WHERE y.id = t.id)",
+            &[1],
+        ),
+        (
+            "last",
+            "SELECT x.id FROM t AS x WHERE NOT EXISTS (SELECT 1 FROM t AS y WHERE y.id > t.id)",
+            &[2],
+        ),
+        (
+            "counted",
+            "SELECT (SELECT COUNT(*) FROM t AS y WHERE y.id >= t.id) FROM t AS x",
+            &[1, 2],
+        ),
+    ] {
+        store_unchecked(&db, &format!("CREATE VIEW {name} AS {query}"));
+        let conn = Connection::open(&db).unwrap();
+        for begin in ["BEGIN READ ONLY", "BEGIN"] {
+            conn.execute(begin).unwrap();
+            let shown = conn
+                .query(&format!("SELECT * FROM {name} ORDER BY 1"))
+                .unwrap();
+            let expected: Vec<&[i64]> = expected.chunks(1).collect();
+            assert_eq!(shown.rows, ints(&expected), "{begin}: {query}");
+            conn.execute("ROLLBACK").unwrap();
+        }
+    }
 }
 
 #[test]
@@ -377,20 +405,11 @@ fn a_view_stored_with_a_later_table_in_a_join_condition_keeps_reading() {
     setup(&conn);
     conn.execute("CREATE TABLE w (id INTEGER NOT NULL PRIMARY KEY, a INTEGER)")
         .unwrap();
-    let mut schema = SchemaManager::load(&db).unwrap();
-    let mut txn = db.begin_write().unwrap();
-    executor::execute_in_txn(
-        &mut txn,
-        &mut schema,
-        &parser::parse_sql(
-            "CREATE VIEW legacy_join AS SELECT t.id FROM t \
-             JOIN u ON u.id = t.id AND w.a = 20 JOIN w ON w.id = u.id",
-        )
-        .unwrap(),
-        &[],
-    )
-    .unwrap();
-    txn.commit().unwrap();
+    store_unchecked(
+        &db,
+        "CREATE VIEW legacy_join AS SELECT t.id FROM t \
+         JOIN u ON u.id = t.id AND w.a = 20 JOIN w ON w.id = u.id",
+    );
     let conn = Connection::open(&db).unwrap();
     let answer = conn.query("SELECT id FROM legacy_join");
     assert!(answer.is_ok(), "{answer:?}");
