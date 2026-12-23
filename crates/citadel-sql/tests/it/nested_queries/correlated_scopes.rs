@@ -549,3 +549,139 @@ fn internal_slots_cannot_resolve_unbound_names_and_join_stars_stay_visible() {
         assert_eq!(result.rows, ints(&[&[2, 2, 1, 2, 5]]));
     });
 }
+
+/// Compares the ids a query gives, on its own and in a transaction that can write: it reads
+/// through another path there.
+fn check_ids(connection: &Connection<'_>, sql: &str, expected: &[i64]) {
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|&id| vec![Value::Integer(id)])
+        .collect();
+    for begin in ["BEGIN READ ONLY", "BEGIN"] {
+        connection.execute(begin).unwrap();
+        assert_eq!(rows(connection, sql), expected, "{begin}: {sql}");
+        connection.execute("ROLLBACK").unwrap();
+    }
+}
+
+#[test]
+fn a_subquery_reads_its_own_table_before_the_row_around_it() {
+    with_setup(|connection| {
+        for sql in [
+            "CREATE VIEW v1 AS SELECT id, a, b FROM t1",
+            "CREATE TEMP TABLE m1 (id INTEGER NOT NULL PRIMARY KEY, a INTEGER, b INTEGER)",
+            "INSERT INTO m1 SELECT id, a, b FROM t1",
+        ] {
+            connection.execute(sql).unwrap();
+        }
+        // Of the rows with the same a only row 1 is followed by another one.
+        for (outer, inner, name) in [
+            ("t1 AS o", "t1", "t1"),
+            ("t1 AS o", "t1 AS i", "i"),
+            ("t1 AS o", "t1 AS t1", "t1"),
+            ("t1 AS o", "v1 AS t1", "t1"),
+            ("v1 AS o", "v1", "v1"),
+            ("v1 AS o", "t1", "t1"),
+            ("m1 AS o", "m1", "m1"),
+            ("m1 AS o", "t1 AS m1", "m1"),
+        ] {
+            let later = format!("FROM {inner} WHERE {name}.a = o.a AND {name}.id > o.id");
+            for (condition, expected) in [
+                (format!("EXISTS (SELECT 1 {later})"), &[1][..]),
+                (format!("NOT EXISTS (SELECT 1 {later})"), &[2, 3]),
+                (format!("o.id + 2 IN (SELECT {name}.id {later})"), &[1]),
+                (
+                    format!("o.id + 2 NOT IN (SELECT {name}.id {later})"),
+                    &[2, 3],
+                ),
+                (format!("0 < (SELECT COUNT(*) {later})"), &[1]),
+            ] {
+                let sql = format!("SELECT o.id FROM {outer} WHERE {condition} ORDER BY 1");
+                check_ids(connection, &sql, expected);
+            }
+        }
+        // Two columns of the outer row, then another table under its name.
+        for (sql, expected) in [
+            (
+                "SELECT o.id FROM t1 AS o WHERE NOT EXISTS \
+                 (SELECT 1 FROM t1 AS i WHERE o.id = o.b) ORDER BY 1",
+                &[1, 2, 3][..],
+            ),
+            (
+                "SELECT o.id FROM t1 AS o WHERE EXISTS \
+                 (SELECT 1 FROM t2 AS t1 WHERE t1.id = o.id AND t1.e > o.a) ORDER BY 1",
+                &[2],
+            ),
+            (
+                "SELECT id FROM t1 WHERE EXISTS \
+                 (SELECT 1 FROM t2 AS t1 WHERE t1.id = a AND t1.id > b) ORDER BY 1",
+                &[2],
+            ),
+            (
+                "SELECT m1.id FROM t2 AS m1 WHERE NOT EXISTS \
+                 (SELECT 1 FROM m1 WHERE m1.id = a AND b > e) ORDER BY 1",
+                &[1, 2],
+            ),
+        ] {
+            check_ids(connection, sql, expected);
+        }
+    });
+}
+
+#[test]
+fn a_subquery_reads_a_cte_before_the_table_of_its_name() {
+    with_setup(|connection| {
+        // The table t2 has the ids 1 and 2.
+        for condition in [
+            "EXISTS (SELECT 1 FROM t2 WHERE t2.id = o.id)",
+            "EXISTS (SELECT 1 FROM t2 WHERE t2.id = o.id AND t2.e > o.a)",
+            "o.id IN (SELECT t2.id FROM t2 WHERE t2.id = o.id)",
+            "9 = (SELECT MAX(t2.e) FROM t2 WHERE t2.id = o.id)",
+        ] {
+            let sql = format!(
+                "WITH t2 AS (SELECT 3 AS id, 9 AS e) SELECT o.id FROM t1 AS o WHERE {condition}"
+            );
+            check_ids(connection, &sql, &[3]);
+        }
+        let sql = "WITH t2 AS (SELECT 3 AS id, 9 AS e) \
+                   SELECT (SELECT SUM(t2.e) FROM t2 WHERE t2.id = o.id) FROM t1 AS o WHERE o.id = 3";
+        check_ids(connection, sql, &[9]);
+    });
+}
+
+#[test]
+fn both_sides_of_a_comparison_can_be_subqueries() {
+    with_setup(|connection| {
+        let (first, last) = (
+            "(SELECT MIN(i.id) FROM t1 AS i WHERE i.a = o.a)",
+            "(SELECT MAX(i.id) FROM t1 AS i WHERE i.a = o.a)",
+        );
+        for (condition, expected) in [
+            (format!("{first} < {last}"), &[1, 3][..]),
+            (format!("(SELECT 2) = {last}"), &[2]),
+            (format!("{last} = (SELECT 2)"), &[2]),
+            (
+                "(SELECT 3) IN (SELECT i.id FROM t1 AS i WHERE i.a = o.a)".into(),
+                &[1, 3],
+            ),
+        ] {
+            let sql = format!("SELECT o.id FROM t1 AS o WHERE {condition} ORDER BY 1");
+            check_ids(connection, &sql, expected);
+        }
+    });
+}
+
+#[test]
+fn a_change_compares_a_row_with_the_others_of_its_table() {
+    with_setup(|connection| {
+        let followed = "EXISTS (SELECT 1 FROM t1 AS n WHERE n.a = t1.a AND n.id > t1.id)";
+        connection
+            .execute(&format!("UPDATE t1 SET b = 7 WHERE {followed}"))
+            .unwrap();
+        check_ids(connection, "SELECT id FROM t1 WHERE b = 7", &[1]);
+        connection
+            .execute(&format!("DELETE FROM t1 WHERE {followed}"))
+            .unwrap();
+        check_ids(connection, "SELECT id FROM t1 ORDER BY id", &[2, 3]);
+    });
+}

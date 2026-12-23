@@ -270,7 +270,7 @@ fn identity_projection(select: &SelectStmt, source: &TableSchema) -> bool {
     if matches!(select.columns.as_slice(), [SelectColumn::AllColumns]) {
         return true;
     }
-    let qualifier = select.from_alias.as_deref().unwrap_or(&select.from);
+    let qualifier = select.source_name();
     select.columns.len() == source.columns.len()
         && select
             .columns

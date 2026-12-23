@@ -3,6 +3,7 @@ use citadel_txn::read_txn::ReadView;
 use crate::error::{Result, SqlError};
 use crate::eval::{eval_expr, is_truthy, ColumnMap, EvalCtx};
 use crate::parser::*;
+use crate::planner::conjunction;
 use crate::schema::SchemaManager;
 use crate::types::*;
 
@@ -191,15 +192,7 @@ pub(super) fn try_fuse_cte(sq: &SelectQuery) -> Option<QueryBody> {
         })
         .collect();
 
-    let merged_where = match (&inner.where_clause, &outer.where_clause) {
-        (Some(iw), Some(ow)) => Some(Expr::BinaryOp {
-            left: Box::new(iw.clone()),
-            op: BinOp::And,
-            right: Box::new(ow.clone()),
-        }),
-        (Some(w), None) | (None, Some(w)) => Some(w.clone()),
-        (None, None) => None,
-    };
+    let conditions = inner.where_clause.iter().chain(&outer.where_clause);
 
     let fused = SelectStmt {
         columns,
@@ -210,7 +203,7 @@ pub(super) fn try_fuse_cte(sq: &SelectQuery) -> Option<QueryBody> {
         from_json_table: None,
         joins: vec![],
         distinct: outer.distinct,
-        where_clause: merged_where,
+        where_clause: conjunction(conditions.cloned()),
         order_by: outer.order_by.clone(),
         limit: outer.limit.clone(),
         offset: outer.offset.clone(),
@@ -596,8 +589,7 @@ pub(super) fn exec_select_from_cte(
 ) -> Result<ExecutionResult> {
     let cte_schema = build_cte_schema(&stmt.from, cte)?;
     if super::stmt_has_subquery(stmt) {
-        let outer =
-            super::OuterScope::single(&stmt.from, stmt.from_alias.as_deref(), &cte_schema.columns);
+        let outer = super::OuterScope::single(stmt.source_name(), &cte_schema.columns);
         if super::correlated::requires_subquery_runtime(schema, ctes, stmt, &outer, cancel)? {
             let rows = super::clone_cte_rows_with_cancel(&cte.result.rows, cancel)?;
             let row_width = cte_schema.columns.len();

@@ -35,55 +35,27 @@ pub(in crate::executor) struct OuterScope {
 
 #[derive(Clone)]
 struct OuterRelation {
-    qualifiers: Vec<String>,
+    /// What the statement calls the source: its alias, if it has one.
+    name: String,
     columns: Vec<(String, Collation)>,
     offset: usize,
 }
 
 impl OuterScope {
-    /// One source, qualified by its own name and by its alias.
-    pub(in crate::executor) fn single(
-        name: &str,
-        alias: Option<&str>,
-        columns: &[ColumnDef],
+    pub(in crate::executor) fn single(name: &str, columns: &[ColumnDef]) -> Self {
+        Self::joined([(name, columns)])
+    }
+
+    /// The scope of joined sources, each as the statement calls it.
+    pub(in crate::executor) fn joined<'a>(
+        sources: impl IntoIterator<Item = (&'a str, &'a [ColumnDef])>,
     ) -> Self {
-        let mut qualifiers = vec![name.to_ascii_lowercase()];
-        qualifiers.extend(alias.map(str::to_ascii_lowercase));
-        Self::from_relations(vec![(qualifiers, columns)])
-    }
-
-    /// Joined sources as `(alias or name, name, columns)`. A source's own name
-    /// also qualifies it when no other source uses that name.
-    pub(in crate::executor) fn joined(sources: &[(&str, &str, &[ColumnDef])]) -> Self {
-        let relations = sources
-            .iter()
-            .enumerate()
-            .map(|(position, &(visible, name, columns))| {
-                let mut qualifiers = vec![visible.to_ascii_lowercase()];
-                let unique = sources
-                    .iter()
-                    .enumerate()
-                    .all(|(other, &(o_visible, o_name, _))| {
-                        other == position
-                            || (!o_visible.eq_ignore_ascii_case(name)
-                                && !o_name.eq_ignore_ascii_case(name))
-                    });
-                if unique && !visible.eq_ignore_ascii_case(name) {
-                    qualifiers.push(name.to_ascii_lowercase());
-                }
-                (qualifiers, columns)
-            })
-            .collect();
-        Self::from_relations(relations)
-    }
-
-    fn from_relations(relations: Vec<(Vec<String>, &[ColumnDef])>) -> Self {
         let mut offset = 0;
-        let relations = relations
+        let relations = sources
             .into_iter()
-            .map(|(qualifiers, columns)| {
+            .map(|(name, columns)| {
                 let relation = OuterRelation {
-                    qualifiers,
+                    name: name.to_owned(),
                     columns: columns
                         .iter()
                         .map(|column| (column.name.to_ascii_lowercase(), column.collation))
@@ -119,19 +91,18 @@ impl OuterScope {
         Ok(first)
     }
 
-    /// The row position and collation of `table.column`, if a source is
-    /// qualified by `table`.
+    /// The row position and collation of `table.column`, if a source is called
+    /// `table`.
     pub(in crate::executor) fn qualified(
         &self,
         table: &str,
         column: &str,
     ) -> Result<Option<(usize, Collation)>> {
-        let Some(relation) = self.relations.iter().find(|relation| {
-            relation
-                .qualifiers
-                .iter()
-                .any(|qualifier| qualifier.eq_ignore_ascii_case(table))
-        }) else {
+        let Some(relation) = self
+            .relations
+            .iter()
+            .find(|relation| relation.name.eq_ignore_ascii_case(table))
+        else {
             return Ok(None);
         };
         self.column(relation, column)
@@ -159,17 +130,12 @@ struct Binder<'a> {
 pub(super) fn bind_predicate(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     schema: &SchemaManager,
-    ctes: &CteContext,
     predicate: &mut Expr,
     ctx: &CorrelationCtx<'_>,
     row: Option<&[Value]>,
 ) -> Result<bool> {
-    let outer = OuterScope::single(
-        &ctx.outer_schema.name,
-        ctx.outer_alias,
-        &ctx.outer_schema.columns,
-    );
-    let captured = bind_outer(schema, ctes, predicate, &outer, row, wtx.cancel_token())?;
+    let outer = ctx.outer_scope();
+    let captured = bind_outer(schema, ctx.ctes, predicate, &outer, row, wtx.cancel_token())?;
     Ok(captured.is_some())
 }
 
@@ -655,9 +621,9 @@ mod tests {
         let schema = SchemaManager::load(&db).unwrap();
         let ctx = CorrelationCtx {
             outer_schema: schema.get("outer_t").unwrap(),
-            outer_alias: None,
+            outer_name: "outer_t",
+            ctes: &CteContext::default(),
         };
-        let ctes = CteContext::default();
         let mut txn = db.begin_write().unwrap();
         // Even view/derived discovery must not materialize catalog or data
         // values from this transaction just to classify a predicate.
@@ -704,13 +670,13 @@ mod tests {
             let mut expr = predicate(sql);
             let original = format!("{expr:?}");
             assert_eq!(
-                bind_predicate(&mut txn, &schema, &ctes, &mut expr, &ctx, None).unwrap(),
+                bind_predicate(&mut txn, &schema, &mut expr, &ctx, None).unwrap(),
                 expected,
                 "{sql}"
             );
             assert_eq!(format!("{expr:?}"), original, "detection mutated {sql}");
             assert_eq!(
-                bind_predicate(&mut txn, &schema, &ctes, &mut expr, &ctx, Some(&row)).unwrap(),
+                bind_predicate(&mut txn, &schema, &mut expr, &ctx, Some(&row)).unwrap(),
                 expected,
                 "{sql}"
             );
@@ -731,20 +697,13 @@ mod tests {
         let schema = SchemaManager::load(&db).unwrap();
         let ctx = CorrelationCtx {
             outer_schema: schema.get("outer_t").unwrap(),
-            outer_alias: None,
+            outer_name: "outer_t",
+            ctes: &CteContext::default(),
         };
         let mut txn = db.begin_write().unwrap();
         let mut expr = predicate("EXISTS (SELECT id)");
         let row = [Value::Text("AbC".into()), Value::Integer(3)];
-        assert!(bind_predicate(
-            &mut txn,
-            &schema,
-            &CteContext::default(),
-            &mut expr,
-            &ctx,
-            Some(&row)
-        )
-        .unwrap());
+        assert!(bind_predicate(&mut txn, &schema, &mut expr, &ctx, Some(&row)).unwrap());
         let Expr::Exists { subquery, .. } = expr else {
             panic!("expected EXISTS")
         };

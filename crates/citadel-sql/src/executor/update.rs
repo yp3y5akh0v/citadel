@@ -333,11 +333,12 @@ pub(super) fn exec_update_in_txn(
         return update_view(wtx, schema, &name, &view.column_aliases, stmt);
     }
     let table = writable_table(schema, &stmt.table)?;
+    let ctes = CteContext::default();
     let ctx = CorrelationCtx {
         outer_schema: table,
-        outer_alias: Some(&stmt.table),
+        outer_name: &stmt.table,
+        ctes: &ctes,
     };
-    let ctes = CteContext::default();
     let mut correlated_rows = None;
     let rewritten;
     let stmt = if mutation_has_correlated_where(wtx, &stmt.where_clause, &ctx, schema)? {
@@ -345,7 +346,6 @@ pub(super) fn exec_update_in_txn(
         let remaining = filter_mutation_correlated_rows(
             wtx,
             schema,
-            &ctes,
             &stmt.where_clause,
             &ctx,
             &mut rows,
@@ -367,7 +367,7 @@ pub(super) fn exec_update_in_txn(
         materialized = stmt.clone();
         // A SET subquery that reads the target row stays for each row to bind.
         for (_, expr) in &mut materialized.assignments {
-            materialize_closed_subqueries(wtx, schema, &ctes, expr, &ctx)?;
+            materialize_closed_subqueries(wtx, schema, expr, &ctx)?;
         }
         if let Some(predicate) = &mut materialized.where_clause {
             materialize_expr(predicate, &mut |sub| {
@@ -378,7 +378,7 @@ pub(super) fn exec_update_in_txn(
     } else {
         stmt
     };
-    let mut binder = SetRowBinder::new(schema, &ctes, &stmt.assignments, &ctx, cancel)?;
+    let mut binder = SetRowBinder::new(schema, &stmt.assignments, &ctx, cancel)?;
     schema.mark_dml(&table.name);
     if table.has_ann_index() {
         super::ann_persist::purge_segment(wtx, &table.name)?;

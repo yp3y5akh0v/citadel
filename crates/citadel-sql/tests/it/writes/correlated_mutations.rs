@@ -112,6 +112,10 @@ fn correlated_mutations_preserve_full_physical_keys_and_residual_predicates() {
             "EXISTS (SELECT 1 FROM refs WHERE refs.a=t.a LIMIT 0)",
             vec![],
         ),
+        (
+            "EXISTS (SELECT COUNT(*) FROM refs WHERE refs.a=t.a)",
+            vec![(1, 1), (1, 2), (2, 1), (3, 1), (4, 1)],
+        ),
     ];
     for mode in 0..5 {
         for (predicate, expected) in &cases {

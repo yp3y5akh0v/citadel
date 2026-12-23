@@ -27,7 +27,7 @@ pub(super) fn exec_select_in_txn(
     let cancel = cancel.as_ref();
     if stmt.from.is_empty() && stmt.from_subquery.is_none() {
         if stmt_has_subquery(stmt) {
-            let outer = OuterScope::single("", None, &[]);
+            let outer = OuterScope::single("", &[]);
             return finish_captured_select(
                 schema,
                 ctes,
@@ -152,21 +152,17 @@ pub(super) fn exec_select_in_txn(
     // A subquery that reads the row must see each row, so it cannot be
     // materialized once with the closed subqueries below.
     if stmt_has_subquery(stmt) {
-        let outer = OuterScope::single(
-            &stmt.from,
-            stmt.from_alias.as_deref(),
-            &table_schema.columns,
-        );
+        let outer = OuterScope::single(stmt.source_name(), &table_schema.columns);
         if requires_subquery_runtime(schema, ctes, stmt, &outer, cancel)? {
             let corr_ctx = CorrelationCtx {
                 outer_schema: table_schema,
-                outer_alias: stmt.from_alias.as_deref().or(Some(&stmt.from)),
+                outer_name: stmt.source_name(),
+                ctes,
             };
             let (mut rows, _) = collect_rows_write(wtx, table_schema, &None, None)?;
             let where_clause = filter_mutation_correlated_rows(
                 wtx,
                 schema,
-                ctes,
                 &stmt.where_clause,
                 &corr_ctx,
                 &mut rows,
@@ -299,7 +295,7 @@ fn exec_correlated_join_in_txn(
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
     let tables = super::join_tables(schema, stmt)?;
-    let outer = joined_scope(stmt, &tables);
+    let outer = joined_scope(&tables);
     if !requires_subquery_runtime(schema, ctes, stmt, &outer, cancel)? {
         return Ok(None);
     }

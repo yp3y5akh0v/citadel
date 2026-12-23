@@ -412,6 +412,13 @@ pub struct SelectStmt {
     pub having: Option<Expr>,
 }
 
+impl SelectStmt {
+    /// What the query calls the source after FROM: its alias, if it has one.
+    pub(crate) fn source_name(&self) -> &str {
+        self.from_alias.as_deref().unwrap_or(&self.from)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct JsonTableSpec {
     pub source: Expr,

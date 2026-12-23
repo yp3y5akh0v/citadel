@@ -930,8 +930,8 @@ pub(super) fn resolve_table_or_cte(
 
 /// The sources of a join over CTEs, views and tables, scanned in join order.
 pub(super) struct JoinSources {
-    /// Each source's alias or name, then its own name.
-    names: Vec<(String, String)>,
+    /// What the statement calls each source: its alias, if it has one.
+    names: Vec<String>,
     schemas: Vec<TableSchema>,
     rows: Vec<Vec<Vec<Value>>>,
 }
@@ -954,9 +954,7 @@ pub(super) fn scan_join_sources(
     );
     for (name, alias) in names {
         let (schema, rows) = resolve_table_or_cte(name, ctes, scan_table, cancel)?;
-        sources
-            .names
-            .push((table_alias_or_name(name, alias), name.clone()));
+        sources.names.push(table_alias_or_name(name, alias));
         sources.schemas.push(schema);
         sources.rows.push(rows);
     }
@@ -965,15 +963,8 @@ pub(super) fn scan_join_sources(
 
 impl JoinSources {
     fn outer_scope(&self) -> OuterScope {
-        let sources: Vec<(&str, &str, &[ColumnDef])> = self
-            .names
-            .iter()
-            .zip(&self.schemas)
-            .map(|((visible, name), schema)| {
-                (visible.as_str(), name.as_str(), schema.columns.as_slice())
-            })
-            .collect();
-        OuterScope::joined(&sources)
+        let sources = self.names.iter().zip(&self.schemas);
+        OuterScope::joined(sources.map(|(name, schema)| (name.as_str(), schema.columns.as_slice())))
     }
 
     /// Join the sources in order. Returns the rows and the columns that
@@ -994,11 +985,11 @@ impl JoinSources {
         } = self;
         let mut rows = rows.into_iter();
         let mut outer_rows = rows.next().unwrap_or_default();
-        let mut cur_tables: Vec<(String, &TableSchema)> = vec![(names[0].0.clone(), &schemas[0])];
+        let mut cur_tables: Vec<(String, &TableSchema)> = vec![(names[0].clone(), &schemas[0])];
 
         for (ji, (join, mut inner_rows)) in stmt.joins.iter().zip(rows).enumerate() {
             let inner_schema = &schemas[ji + 1];
-            let inner_alias = &names[ji + 1].0;
+            let inner_alias = &names[ji + 1];
 
             let mut preview_tables = cur_tables.clone();
             preview_tables.push((inner_alias.clone(), inner_schema));

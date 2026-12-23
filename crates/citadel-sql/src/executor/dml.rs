@@ -267,7 +267,7 @@ pub(super) fn materialize_insert(
     let ctx = EvalCtx::with_params(&columns, &[], params).with_cancel(cancel);
     for expr in rows.iter_mut().flatten() {
         if has_conditional_subquery(expr) {
-            let outer = super::OuterScope::single("", None, &[]);
+            let outer = super::OuterScope::single("", &[]);
             let written = vec![expr.clone()];
             let expressions = RowExpressions::new(schema, &ctes, written, outer, 0, cancel)?;
             let value = expressions.eval(0, schema, &ctes, &ctx, exec_sub)?;
@@ -524,7 +524,7 @@ fn select_source_columns(
         ctes,
         sel.from_subquery.as_deref(),
         &sel.from,
-        sel.from_alias.as_deref().unwrap_or(&sel.from),
+        sel.source_name(),
     )?;
     for join in &sel.joins {
         let alias = join.table.alias.as_deref().unwrap_or(&join.table.name);

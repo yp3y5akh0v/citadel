@@ -13,7 +13,8 @@ pub(super) enum Unresolved {
     /// SQL a caller submits: the reference is an error.
     Reject,
     /// Stored views and trigger bodies are resolved again on every use; keeping
-    /// the reference lets a definition saved before the check keep working.
+    /// the reference lets a definition saved before the check keep working. It
+    /// may also name a table that has an alias by its own name.
     Keep,
 }
 
@@ -50,6 +51,8 @@ struct Source {
     names: Vec<String>,
     /// The name execution gives the source.
     canonical: String,
+    /// Its own name, which an alias hides.
+    own: String,
 }
 
 impl Source {
@@ -59,7 +62,11 @@ impl Source {
         if let Some((_, last)) = canonical.rsplit_once('.') {
             names.push(last.to_owned());
         }
-        Self { names, canonical }
+        Self {
+            names,
+            canonical,
+            own: name.to_ascii_lowercase(),
+        }
     }
 }
 
@@ -109,10 +116,23 @@ impl Resolver<'_> {
             }
         }
         if self.rows.contains(&qualifier.as_str()) {
-            Resolution::Row
-        } else {
-            Resolution::Unknown
+            return Resolution::Row;
         }
+        let hidden = match self.unresolved {
+            Unresolved::Reject => None,
+            Unresolved::Keep => self.hidden(&qualifier),
+        };
+        hidden.map_or(Resolution::Unknown, Resolution::Source)
+    }
+
+    /// The source of this name whose alias hides it: that of the outermost
+    /// query, which is what such a reference read before the check.
+    fn hidden(&self, name: &str) -> Option<&str> {
+        self.scopes.iter().find_map(|sources| {
+            let mut named = sources.iter().filter(|source| source.own == name);
+            let source = named.next()?;
+            named.next().is_none().then_some(source.canonical.as_str())
+        })
     }
 
     fn statement(&mut self, stmt: &mut Statement) -> Result<()> {

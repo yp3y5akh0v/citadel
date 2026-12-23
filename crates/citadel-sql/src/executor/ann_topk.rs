@@ -22,6 +22,7 @@ use crate::encoding::{
 use crate::error::{Result, SqlError};
 use crate::eval::{eval_expr, is_truthy, ColumnMap, EvalCtx};
 use crate::parser::*;
+use crate::planner::conjunction;
 use crate::schema::SchemaManager;
 use crate::types::*;
 
@@ -480,7 +481,7 @@ impl AnnTopKPlan {
                 return Ok(None);
             }
         }
-        let residual = fold_and(residual_leaves);
+        let residual = conjunction(residual_leaves);
         let pushable = pushable
             .into_iter()
             .map(|(dim, values)| {
@@ -1692,18 +1693,6 @@ fn filter_dim(expr: &Expr, filter_cols: &[u16], table_schema: &TableSchema) -> O
         .iter()
         .position(|c| c.name.to_ascii_lowercase() == name)? as u16;
     filter_cols.iter().position(|&c| c == col_idx)
-}
-
-fn fold_and(mut leaves: Vec<Expr>) -> Option<Expr> {
-    if leaves.is_empty() {
-        return None;
-    }
-    let first = leaves.remove(0);
-    Some(leaves.into_iter().fold(first, |acc, e| Expr::BinaryOp {
-        left: Box::new(acc),
-        op: BinOp::And,
-        right: Box::new(e),
-    }))
 }
 
 fn null_distance(nulls_first: bool) -> f64 {
