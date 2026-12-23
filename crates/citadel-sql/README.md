@@ -126,6 +126,40 @@ joined sources (`... JOIN function(...)`) return an unsupported-feature error.
 `CREATE MATERIALIZED VIEW` requires unique output column names after ASCII case
 folding, with or without data. Use distinct aliases for repeated names.
 
+### Date and time functions
+
+`DATE`, `TIME`, `DATETIME`, `JULIANDAY`, `UNIXEPOCH` and `STRFTIME` take a time value
+and any number of modifiers, applied from left to right. `TIMEDIFF` takes two time
+values.
+
+```sql
+SELECT DATE('2024-01-31', '+1 month', 'floor');              -- 2024-02-29
+SELECT DATETIME(1700000000, 'unixepoch', 'start of month');  -- 2023-11-01 00:00:00
+SELECT STRFTIME('%A, %d %B', '2024-03-15');                  -- Friday, 15 March
+SELECT TIMEDIFF('2024-03-15', '2024-01-01');                 -- +0000-02-14 00:00:00.000
+```
+
+| Modifier | Effect |
+| --- | --- |
+| `'+3 days'`, `'-1.5 hours'` | Moves by seconds, minutes, hours, days, months or years |
+| `'+01:30'`, `'-0001-02-15'` | Moves by a time or by years, months and days |
+| `'floor'` | After a move by months, takes the last day of a shorter month |
+| `'start of month'`, `'end of month'` | First or last moment of the day, month or year |
+| `'weekday 1'`, `'weekday -1'` | Next or previous Monday, or the day itself. `0` is Sunday |
+| `'unixepoch'`, `'julianday'`, `'auto'` | What the number before it counts |
+| `'localtime'`, `'utc'` | Converts from UTC to the session zone, or back |
+| `'subsec'` | Fractions of a second in `UNIXEPOCH` and `%s` |
+
+- `DATE`, `TIME` and `DATETIME` return `DATE`, `TIME` and `TIMESTAMP` values with
+  microseconds.
+- An invalid time value, modifier or format is an error.
+- An integer without a modifier counts Unix seconds in `DATE` and `DATETIME`. Every
+  other number needs `'unixepoch'`, `'julianday'` or `'auto'` behind it.
+- `'now'` is the start of the transaction, in the session zone for `DATE`, `TIME` and
+  `DATETIME` and in UTC for the other functions.
+
+`'now'`, `'localtime'` and `'utc'` are errors in an index or a generated column.
+
 ## Collations and constraints
 
 Text primary keys enforce their declared collation. `NOCASE` ignores ASCII
