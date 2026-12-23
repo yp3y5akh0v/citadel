@@ -402,11 +402,7 @@ pub(crate) fn plan_select_ordered(
         .chain(&intervals)
         .collect();
 
-    if let Some(plan) = try_pk_range_scan(
-        schema,
-        &range_preds,
-        pk_range_full_cover(schema, &predicates, &simple),
-    ) {
+    if let Some(plan) = try_pk_range_scan(schema, where_expr, &range_preds) {
         let narrower = try_narrower_pk_index(schema, where_expr, &simple, &range_preds, &plan);
         return narrower.unwrap_or(plan);
     }
@@ -417,9 +413,9 @@ pub(crate) fn plan_select_ordered(
         }
     }
 
-    let mut pk_prefix = try_pk_prefix_scan(schema, &predicates, &simple, &range_preds);
+    let mut pk_prefix = try_pk_prefix_scan(schema, &simple, &range_preds);
     // A prefix that holds the whole condition leaves an index nothing to add.
-    if let Some((plan, _)) = pk_prefix.take_if(|(_, whole)| *whole) {
+    if let Some(plan) = pk_prefix.take_if(|plan| holds_condition(schema, plan, where_expr)) {
         return plan;
     }
 
@@ -427,7 +423,7 @@ pub(crate) fn plan_select_ordered(
         return plan;
     }
 
-    pk_prefix.map_or(ScanPlan::SeqScan, |(plan, _)| plan)
+    pk_prefix.unwrap_or(ScanPlan::SeqScan)
 }
 
 /// The source column and the tokenizer used by the document on the left of `@@`.
@@ -619,17 +615,20 @@ fn collect_required(
 
 fn try_pk_range_scan(
     schema: &TableSchema,
+    where_expr: &Expr,
     range_preds: &[&SimplePredicate],
-    full_cover: bool,
 ) -> Option<ScanPlan> {
-    if schema.primary_key_columns.len() != 1 || !schema.primary_key_has_binary_collation() {
+    let [pk_col] = &schema.primary_key_columns[..] else {
+        return None;
+    };
+    if !schema.primary_key_has_binary_collation() {
         return None;
     }
-    let pk_col = schema.primary_key_columns[0] as usize;
-    let conds = key_bounds(schema, pk_col, range_preds)?;
+    let conds = key_bounds(schema, usize::from(*pk_col), range_preds)?;
     if conds.is_empty() {
         return None;
     }
+    let full_cover = key_range_holds(schema, where_expr, &[], Some(pk_col), &conds);
     let start_key = conds
         .iter()
         .filter(|(op, _)| matches!(op, BinOp::GtEq | BinOp::Gt))
@@ -680,43 +679,67 @@ pub fn index_scan_full_cover(schema: &TableSchema, where_expr: &Expr, plan: &Sca
     };
     // Expression-index prefix keys have no physical column position in
     // `index_columns`, so they cannot be proven to consume a simple predicate.
-    if *num_prefix_cols > index_columns.len() {
+    let Some(prefix) = index_columns.get(..*num_prefix_cols) else {
         return false;
+    };
+    let range_column = index_range_column(schema, plan);
+    key_range_holds(schema, where_expr, prefix, range_column, range_conds)
+}
+
+/// Whether every row that `plan` reads passes `condition`, the one the plan was made for.
+pub(crate) fn holds_condition(schema: &TableSchema, plan: &ScanPlan, condition: &Expr) -> bool {
+    match plan {
+        ScanPlan::IndexScan { .. } => index_scan_full_cover(schema, condition, plan),
+        ScanPlan::PkPrefixScan {
+            prefix_values,
+            range_conds,
+            ..
+        } => {
+            let (prefix, free) = schema.primary_key_columns.split_at(prefix_values.len());
+            key_range_holds(schema, condition, prefix, free.first(), range_conds)
+        }
+        _ => plan.covers_where(),
     }
-    let prefix_cols = &index_columns[..*num_prefix_cols];
-    let range_col = index_range_column(schema, plan);
-    let mut eq_cols: Vec<u16> = Vec::with_capacity(*num_prefix_cols);
-    let mut range_seen = 0usize;
-    for c in flatten_and(where_expr) {
-        let Some(p) = extract_simple_predicate(c, schema) else {
-            // A literal BETWEEN on the range column is two of the plan's bounds.
-            let Some([low, _]) = between_bounds(c, schema) else {
+}
+
+/// Whether a key range made for `condition` holds only rows that pass it. Its keys hold one
+/// value in each `prefix` column, by an equality of the condition, and lie within `bounds`
+/// in the column after them.
+fn key_range_holds(
+    schema: &TableSchema,
+    condition: &Expr,
+    prefix: &[u16],
+    range_column: Option<&u16>,
+    bounds: &[(BinOp, Value)],
+) -> bool {
+    let mut equalities = 0;
+    let mut bounding = 0;
+    for conjunct in flatten_and(condition) {
+        let Some(simple) = extract_simple_predicate(conjunct, schema) else {
+            // A literal BETWEEN on the range column is two of the bounds.
+            let Some([low, _]) = between_bounds(conjunct, schema) else {
                 return false;
             };
-            if range_col != Some(&(low.col_idx as u16)) {
+            if range_column != Some(&(low.col_idx as u16)) {
                 return false;
             }
-            range_seen += 2;
+            bounding += 2;
             continue;
         };
-        if p.value.is_null() {
+        if simple.value.is_null() {
             return false;
         }
-        let col = p.col_idx as u16;
-        if p.op == BinOp::Eq && prefix_cols.contains(&col) {
-            if eq_cols.contains(&col) {
-                return false;
-            }
-            eq_cols.push(col);
-            continue;
+        let column = simple.col_idx as u16;
+        if simple.op == BinOp::Eq && prefix.contains(&column) {
+            equalities += 1;
+        } else if is_range_op(simple.op) && range_column == Some(&column) {
+            bounding += 1;
+        } else {
+            return false;
         }
-        if is_range_op(p.op) && range_col == Some(&col) {
-            range_seen += 1;
-            continue;
-        }
-        return false;
     }
-    eq_cols.len() == *num_prefix_cols && range_seen == range_conds.len()
+    // A column with a second equality is one too many.
+    equalities == prefix.len() && bounding == bounds.len()
 }
 
 /// The bounds `range_preds` put on `column` as bounds on its keys, or `None` when no key
@@ -731,35 +754,6 @@ fn key_bounds(
         .filter(|p| p.col_idx == column)
         .map(|p| key_predicate(schema.columns[column].data_type, p.op, &p.value))
         .collect()
-}
-
-/// Whether a WHERE conjunct, with the simple predicate read from it, is a range of
-/// `column` or a literal BETWEEN on it.
-fn bounds_column(
-    schema: &TableSchema,
-    raw: &Expr,
-    simple: &Option<SimplePredicate>,
-    column: usize,
-) -> bool {
-    match simple {
-        Some(p) => p.col_idx == column && is_range_op(p.op),
-        None => between_bounds(raw, schema).is_some_and(|[low, _]| low.col_idx == column),
-    }
-}
-
-/// True when every WHERE conjunct is a pk range or literal pk BETWEEN.
-fn pk_range_full_cover(
-    schema: &TableSchema,
-    predicates: &[&Expr],
-    simple: &[Option<SimplePredicate>],
-) -> bool {
-    let [pk_col] = schema.primary_key_columns[..] else {
-        return false;
-    };
-    predicates
-        .iter()
-        .zip(simple)
-        .all(|(raw, s)| bounds_column(schema, raw, s, pk_col as usize))
 }
 
 /// Scalar columns whose binary keys represent equality without folding.
@@ -778,40 +772,23 @@ fn plain_key_column(column: &ColumnDef) -> bool {
         )
 }
 
-/// The plan that reads the rows under a key prefix: a direct equality on each leading key
-/// column it can take, then the bounds of the key column after those. With the plan,
-/// whether it holds the whole condition.
+/// The plan that reads the rows under a key prefix: an equality on each leading key column
+/// it can take, then the bounds of the key column after those.
 fn try_pk_prefix_scan(
     schema: &TableSchema,
-    expressions: &[&Expr],
     predicates: &[Option<SimplePredicate>],
     range_preds: &[&SimplePredicate],
-) -> Option<(ScanPlan, bool)> {
+) -> Option<ScanPlan> {
     let mut prefix_values = Vec::new();
     for &column in &schema.primary_key_columns {
         if schema.primary_key_columns[..prefix_values.len()].contains(&column) {
             break;
         }
         let column = column as usize;
-        let Some(predicate) =
-            predicates
-                .iter()
-                .zip(expressions)
-                .find_map(|(predicate, expression)| {
-                    let predicate = predicate.as_ref()?;
-                    if predicate.col_idx != column || predicate.op != BinOp::Eq {
-                        return None;
-                    }
-                    let Expr::BinaryOp { left, right, .. } = expression else {
-                        return None;
-                    };
-                    let literal_bound = |expression: &Expr| {
-                        matches!(expression, Expr::Literal(_) | Expr::Parameter(_))
-                    };
-                    ((resolve_column_name(left).is_some() && literal_bound(right))
-                        || (literal_bound(left) && resolve_column_name(right).is_some()))
-                    .then_some(predicate)
-                })
+        let Some(predicate) = predicates
+            .iter()
+            .flatten()
+            .find(|predicate| predicate.col_idx == column && predicate.op == BinOp::Eq)
         else {
             break;
         };
@@ -835,23 +812,11 @@ fn try_pk_prefix_scan(
     if prefix_values.is_empty() && range_conds.is_empty() {
         return None;
     }
-    // Each prefix column takes one equality conjunct, and the bounds are taken all or none.
-    let bounding = if range_conds.is_empty() {
-        0
-    } else {
-        expressions
-            .iter()
-            .zip(predicates)
-            .filter(|(raw, simple)| bounds_column(schema, raw, simple, range_column))
-            .count()
-    };
-    let whole = prefix_values.len() + bounding == expressions.len();
-    let plan = ScanPlan::PkPrefixScan {
+    Some(ScanPlan::PkPrefixScan {
         prefix: encode_composite_key(&prefix_values),
         prefix_values,
         range_conds,
-    };
-    Some((plan, whole))
+    })
 }
 
 fn try_pk_lookup(schema: &TableSchema, predicates: &[Option<SimplePredicate>]) -> Option<ScanPlan> {

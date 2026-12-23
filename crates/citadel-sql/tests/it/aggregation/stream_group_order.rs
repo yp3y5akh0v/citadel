@@ -123,6 +123,34 @@ fn ordered_groups_bind_outputs_and_preserve_nulls_directions_and_stable_ties() {
 }
 
 #[test]
+fn a_condition_of_any_form_is_tested_while_the_rows_are_grouped() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    seed(&conn);
+    conn.execute("CREATE INDEX facts_v ON facts (v)").unwrap();
+    in_transactions(&conn, || {
+        for condition in [
+            "v > 2 AND id < 8",
+            "v >= 3 AND v < 9",
+            "v BETWEEN 3 AND 8",
+            "v = 5",
+            "v IN (3, 5, 10)",
+            "id IN (1, 2, 5, 8) AND v <> 5",
+            "label LIKE 'a%' OR v IS NULL",
+            "g IS NULL",
+            "ABS(v) = 2",
+            "1 = 0",
+        ] {
+            let sql = format!(
+                "SELECT g, COUNT(*) AS n, SUM(v) AS total FROM facts WHERE {condition} \
+                 GROUP BY g ORDER BY g"
+            );
+            assert_differential(&conn, &sql, true);
+        }
+    });
+}
+
+#[test]
 fn ordered_groups_handle_empty_input_added_defaults_and_pending_writes() {
     let db = database();
     // Exercise the shared cancellable sorting path as well as the no-token
@@ -209,18 +237,18 @@ fn prepared_ordered_groups_bind_each_execution_without_retaining_predicate_value
         );
         let prepared = conn.prepare(&sql).unwrap();
         in_transactions(&conn, || {
-            for (bound, streaming, count) in [
-                (Value::Integer(0), true, Some(9)),
-                (Value::Integer(1), true, Some(9)),
-                (Value::Integer(10), true, Some(0)),
-                (Value::Null, false, Some(0)),
-                (Value::Real(3.5), true, Some(6)),
-                (Value::Text("not numeric".into()), false, None),
-                (Value::Integer(2), true, Some(8)),
-                (Value::Integer(0), true, Some(9)),
+            for (bound, count) in [
+                (Value::Integer(0), Some(9)),
+                (Value::Integer(1), Some(9)),
+                (Value::Integer(10), Some(0)),
+                (Value::Null, Some(0)),
+                (Value::Real(3.5), Some(6)),
+                (Value::Text("not numeric".into()), None),
+                (Value::Integer(2), Some(8)),
+                (Value::Integer(0), Some(9)),
             ] {
                 let params = [bound];
-                assert_plan_params(&conn, &sql, &params, streaming);
+                assert_plan_params(&conn, &sql, &params, true);
                 assert_plan_params(&conn, &generic, &params, false);
                 let expected = conn.query_params(&generic, &params);
                 for actual in [
