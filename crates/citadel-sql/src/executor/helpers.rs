@@ -12,7 +12,7 @@ pub(crate) use crate::parser::op_symbol;
 use crate::error::{Result, SqlError};
 use crate::eval::{
     eval_expr, eval_expr_with_resolver, is_truthy, operand_collation, ColumnMap, EvalCtx,
-    InputResolver,
+    InputResolver, Volatility,
 };
 use crate::parser::*;
 use crate::schema::SchemaManager;
@@ -26,12 +26,8 @@ use super::projection::projection_column_names;
 pub(super) fn expr_context_free(expr: &Expr) -> bool {
     let mut independent = true;
     crate::parser::visit_expr(expr, &mut |node| match node {
-        Expr::Function { name, args, .. } => {
-            independent &=
-                crate::eval::is_function_context_independent(&name.to_ascii_uppercase(), args);
-        }
-        Expr::BinaryOp { left, op, right } => {
-            independent &= !crate::eval::is_session_dependent_jsonpath_op(op, left, right);
+        Expr::Function { .. } | Expr::BinaryOp { .. } => {
+            independent &= Volatility::of_part(node) == Volatility::Immutable;
         }
         Expr::InSubquery { .. }
         | Expr::Exists { .. }

@@ -2,7 +2,7 @@ use citadel_txn::read_txn::ReadView;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, is_truthy, ColumnMap, EvalCtx};
+use crate::eval::{eval_expr, is_truthy, ColumnMap, EvalCtx, Volatility};
 use crate::parser::*;
 use crate::planner::flatten_and;
 use crate::schema::SchemaManager;
@@ -252,14 +252,9 @@ impl<'db> SetRowBinder<'db> {
     }
 }
 
+/// Whether two evaluations in one statement can differ over the same row.
 pub(super) fn calls_volatile(expr: &Expr) -> bool {
-    let mut volatile = false;
-    crate::parser::visit_expr(expr, &mut |node| {
-        if let Expr::Function { name, args, .. } = node {
-            volatile |= crate::eval::is_volatile_function_expr(&name.to_ascii_uppercase(), args);
-        }
-    });
-    volatile
+    Volatility::of(expr) == Volatility::Volatile
 }
 
 /// Keep physical row locators attached while filtering. Only a complete simple
