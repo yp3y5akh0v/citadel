@@ -90,10 +90,11 @@ fn source_edge_read_limits_work_with_a_redundant_secondary_index() {
             if let Some(begin) = begin {
                 conn.execute(begin).unwrap();
             }
-            // A repeated read can reuse SQL rows, but must still enforce the
-            // graph budget. Writers always read their own transaction state.
+            // SQL keeps the rows of the second read. A read that reuses them must
+            // still enforce the graph budget. Writers always read their own
+            // transaction state.
             let repeat_scans = if begin == Some("BEGIN") { 5 } else { 0 };
-            for expected_scans in [5, repeat_scans] {
+            for expected_scans in [5, 5, repeat_scans] {
                 let mut budget = GraphEdgeBudget::new();
                 budget.limit = 4;
                 let measured = db.measure_scans();

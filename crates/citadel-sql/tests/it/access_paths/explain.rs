@@ -309,8 +309,8 @@ fn plain_explain_reports_no_measurements() {
 }
 
 /// EXPLAIN ANALYZE always executes: `compile` declines an EXPLAIN, so it never
-/// consults the result cache and a second run measures a second execution
-/// rather than replaying the first.
+/// consults the result cache and every run measures an execution of its own
+/// rather than replaying an earlier one.
 #[test]
 fn explain_analyze_measures_every_run() {
     let dir = tempfile::tempdir().unwrap();
@@ -319,10 +319,8 @@ fn explain_analyze_measures_every_run() {
     setup_schema(&conn);
     seeded(&conn, 8);
 
-    let first = explain_lines(&conn, "EXPLAIN ANALYZE SELECT * FROM users");
-    let second = explain_lines(&conn, "EXPLAIN ANALYZE SELECT * FROM users");
-
-    for lines in [&first, &second] {
+    for _ in 0..4 {
+        let lines = explain_lines(&conn, "EXPLAIN ANALYZE SELECT * FROM users");
         assert!(lines[0].contains("actual time="), "{lines:?}");
         assert!(lines[0].contains("emitted=8"), "{lines:?}");
         assert!(

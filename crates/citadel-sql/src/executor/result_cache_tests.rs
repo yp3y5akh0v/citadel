@@ -214,14 +214,20 @@ fn params_match_is_bit_exact() {
     assert!(!params_match(&[Value::Integer(1)], &[]));
 }
 
+fn one_row(value: Value) -> QueryResult {
+    QueryResult {
+        columns: vec!["n".into()],
+        rows: vec![vec![value]],
+    }
+}
+
 #[test]
 fn slot_serves_only_same_generation_and_params() {
     let slot = ResultCacheSlot::new();
-    let result = QueryResult {
-        columns: vec!["n".into()],
-        rows: vec![vec![Value::Integer(42)]],
-    };
-    slot.store(7, &[Value::Integer(1)], &result);
+    let result = one_row(Value::Integer(42));
+    for _ in 0..2 {
+        slot.store(7, &[Value::Integer(1)], &result);
+    }
 
     assert_eq!(
         slot.lookup(7, &[Value::Integer(1)]).map(|q| q.rows),
@@ -232,22 +238,35 @@ fn slot_serves_only_same_generation_and_params() {
 }
 
 #[test]
+fn a_result_is_kept_once_its_execution_comes_twice_in_a_row() {
+    let slot = ResultCacheSlot::new();
+    let result = one_row(Value::Integer(42));
+    let kept = |commit_gen, param| slot.lookup(commit_gen, &[Value::Integer(param)]).is_some();
+    let execute = |commit_gen, param| {
+        slot.store(commit_gen, &[Value::Integer(param)], &result);
+        kept(commit_gen, param)
+    };
+    assert_eq!([execute(7, 1), execute(7, 2), execute(7, 1)], [false; 3]);
+    assert_eq!([execute(8, 1), execute(7, 1)], [false; 2]);
+    assert!(execute(7, 1));
+    // One execution with other params leaves what is kept.
+    assert!(!execute(7, 2) && kept(7, 1));
+    assert!(execute(7, 2) && !kept(7, 1));
+}
+
+#[test]
 fn oversized_results_and_params_are_not_stored() {
     let slot = ResultCacheSlot::new();
-    let big_text = "x".repeat(RESULT_CACHE_MAX_BYTES + 1);
-    let big = QueryResult {
-        columns: vec!["t".into()],
-        rows: vec![vec![Value::Text(big_text.clone().into())]],
-    };
-    slot.store(1, &[], &big);
-    assert!(slot.lookup(1, &[]).is_none());
-
-    let small = QueryResult {
-        columns: vec!["n".into()],
-        rows: vec![vec![Value::Integer(1)]],
-    };
-    slot.store(1, &[Value::Text(big_text.into())], &small);
-    assert!(slot.lookup(1, &[]).is_none());
+    let big = Value::Text("x".repeat(RESULT_CACHE_MAX_BYTES + 1).into());
+    for (commit_gen, params, result) in [
+        (1, vec![], one_row(big.clone())),
+        (2, vec![big], one_row(Value::Integer(1))),
+    ] {
+        for _ in 0..2 {
+            slot.store(commit_gen, &params, &result);
+        }
+        assert!(slot.lookup(commit_gen, &params).is_none());
+    }
 }
 
 #[test]

@@ -83,11 +83,14 @@ fn assert_rank_executes_then_hits_cache(
     params: &[Value],
     expected_ids: &[i64],
 ) {
-    let cold_scan = db.measure_scans();
-    let cold = statement.query_collect(params).unwrap();
-    assert!(cold_scan.rows_scanned() > 0, "cold ranking did not scan");
-    drop(cold_scan);
-    assert_rank_ids(&cold.rows, expected_ids);
+    // The second execution is the one whose result is kept.
+    let [_, cold] = std::array::from_fn(|_| {
+        let scan = db.measure_scans();
+        let cold = statement.query_collect(params).unwrap();
+        assert!(scan.rows_scanned() > 0, "cold ranking did not scan");
+        assert_rank_ids(&cold.rows, expected_ids);
+        cold
+    });
 
     let warm_scan = db.measure_scans();
     let warm = statement.query_collect(params).unwrap();
