@@ -3,8 +3,8 @@
 use citadel::CancelToken;
 
 use crate::error::Result;
-use crate::eval::{eval_expr, referenced_columns, ColumnMap, EvalCtx};
-use crate::parser::{expr_display_name, BinOp, Expr, SelectColumn};
+use crate::eval::{applies_json_path, eval_expr, referenced_columns, ColumnMap, EvalCtx};
+use crate::parser::{expr_display_name, Expr, Part, SelectColumn};
 use crate::types::{ColumnDef, TableSchema, Value};
 
 use super::helpers::{
@@ -191,44 +191,23 @@ fn build_expr_projection(select_cols: &[SelectColumn]) -> Option<Vec<Expr>> {
 }
 
 fn is_streamable_scalar(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(_) | Expr::Column(_) | Expr::QualifiedColumn { .. } => true,
-        Expr::BinaryOp { left, op, right } => {
-            !matches!(
-                op,
-                BinOp::JsonPathExists
-                    | BinOp::JsonPathMatch
-                    | BinOp::JsonPathExistsTz
-                    | BinOp::JsonPathMatchTz
-            ) && is_streamable_scalar(left)
-                && is_streamable_scalar(right)
-        }
-        Expr::UnaryOp { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            is_streamable_scalar(expr)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => is_streamable_scalar(expr) && is_streamable_scalar(low) && is_streamable_scalar(high),
-        Expr::Coalesce(args) => args.iter().all(is_streamable_scalar),
-        Expr::InList { expr, list, .. } => {
-            is_streamable_scalar(expr) && list.iter().all(is_streamable_scalar)
-        }
-        Expr::IsDistinctFrom { left, right, .. } => {
-            is_streamable_scalar(left) && is_streamable_scalar(right)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            operand.as_ref().is_none_or(|e| is_streamable_scalar(e))
-                && conditions
-                    .iter()
-                    .all(|(c, r)| is_streamable_scalar(c) && is_streamable_scalar(r))
-                && else_result.as_ref().is_none_or(|e| is_streamable_scalar(e))
-        }
+    let is_streamable = match expr {
+        Expr::Literal(_)
+        | Expr::Column(_)
+        | Expr::QualifiedColumn { .. }
+        | Expr::UnaryOp { .. }
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::Between { .. }
+        | Expr::Coalesce(_)
+        | Expr::InList { .. }
+        | Expr::IsDistinctFrom { .. }
+        | Expr::Case { .. } => true,
+        Expr::BinaryOp { .. } => !applies_json_path(expr),
         _ => false,
-    }
+    };
+    is_streamable
+        && expr.all_parts(|part| matches!(part, Part::Expr(part) if is_streamable_scalar(part)))
 }
 
 pub(super) fn projection_column_names(

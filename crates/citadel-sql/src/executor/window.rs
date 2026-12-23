@@ -76,44 +76,6 @@ fn take_window_aggregate_steps() -> usize {
     WINDOW_AGGREGATE_STEPS.with(|count| count.replace(0))
 }
 
-pub(super) fn has_window_function(expr: &Expr) -> bool {
-    match expr {
-        Expr::WindowFunction { .. } => true,
-        Expr::BinaryOp { left, right, .. } => {
-            has_window_function(left) || has_window_function(right)
-        }
-        Expr::IsDistinctFrom { left, right, .. } => {
-            has_window_function(left) || has_window_function(right)
-        }
-        Expr::UnaryOp { expr: e, .. }
-        | Expr::IsNull(e)
-        | Expr::IsNotNull(e)
-        | Expr::Cast { expr: e, .. } => has_window_function(e),
-        Expr::Function { args, .. } | Expr::Coalesce(args) | Expr::ArrayLiteral(args) => {
-            args.iter().any(has_window_function)
-        }
-        Expr::Quantified { left, right, .. } => {
-            has_window_function(left)
-                || match right {
-                    QuantifiedRhs::Array(expr) => has_window_function(expr),
-                    QuantifiedRhs::Subquery(_) => false,
-                }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            operand.as_ref().is_some_and(|e| has_window_function(e))
-                || conditions
-                    .iter()
-                    .any(|(c, r)| has_window_function(c) || has_window_function(r))
-                || else_result.as_ref().is_some_and(|e| has_window_function(e))
-        }
-        _ => false,
-    }
-}
-
 pub(super) fn has_any_window_function(stmt: &SelectStmt) -> bool {
     stmt.columns.iter().any(|c| match c {
         SelectColumn::Expr { expr, .. } => has_window_function(expr),
@@ -123,126 +85,28 @@ pub(super) fn has_any_window_function(stmt: &SelectStmt) -> bool {
 
 /// Extract window functions, replacing each with an unnamed input reference.
 pub(super) fn extract_window_fns(
-    expr: &Expr,
+    expr: &mut Expr,
     slot_counter: &mut usize,
     extracted: &mut Vec<(String, Vec<Expr>, WindowSpec)>,
     col_map: &ColumnMap,
-) -> Expr {
-    match expr {
-        Expr::WindowFunction { name, args, spec } => {
-            let index = *slot_counter;
-            *slot_counter += 1;
-            extracted.push((name.clone(), args.clone(), spec.clone()));
-            let collation = args
-                .iter()
-                .find_map(collation_of)
-                .or_else(|| args.iter().find_map(|arg| operand_collation(arg, col_map)))
-                .unwrap_or_default();
-            Expr::InputRef {
-                index,
-                collation: Some(collation),
-            }
-        }
-        Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-            left: Box::new(extract_window_fns(left, slot_counter, extracted, col_map)),
-            op: *op,
-            right: Box::new(extract_window_fns(right, slot_counter, extracted, col_map)),
-        },
-        Expr::IsDistinctFrom {
-            left,
-            right,
-            negated,
-        } => Expr::IsDistinctFrom {
-            left: Box::new(extract_window_fns(left, slot_counter, extracted, col_map)),
-            right: Box::new(extract_window_fns(right, slot_counter, extracted, col_map)),
-            negated: *negated,
-        },
-        Expr::UnaryOp { op, expr: e } => Expr::UnaryOp {
-            op: *op,
-            expr: Box::new(extract_window_fns(e, slot_counter, extracted, col_map)),
-        },
-        Expr::IsNull(e) => Expr::IsNull(Box::new(extract_window_fns(
-            e,
-            slot_counter,
-            extracted,
-            col_map,
-        ))),
-        Expr::IsNotNull(e) => Expr::IsNotNull(Box::new(extract_window_fns(
-            e,
-            slot_counter,
-            extracted,
-            col_map,
-        ))),
-        Expr::Cast { expr: e, data_type } => Expr::Cast {
-            expr: Box::new(extract_window_fns(e, slot_counter, extracted, col_map)),
-            data_type: *data_type,
-        },
-        // A FILTER calls no window function.
-        Expr::Function {
-            name,
-            args,
-            distinct,
-            filter,
-        } => Expr::Function {
-            name: name.clone(),
-            args: args
-                .iter()
-                .map(|a| extract_window_fns(a, slot_counter, extracted, col_map))
-                .collect(),
-            distinct: *distinct,
-            filter: filter.clone(),
-        },
-        Expr::Coalesce(args) => Expr::Coalesce(
-            args.iter()
-                .map(|a| extract_window_fns(a, slot_counter, extracted, col_map))
-                .collect(),
-        ),
-        Expr::ArrayLiteral(args) => Expr::ArrayLiteral(
-            args.iter()
-                .map(|arg| extract_window_fns(arg, slot_counter, extracted, col_map))
-                .collect(),
-        ),
-        Expr::Quantified {
-            left,
-            op,
-            quantifier,
-            right,
-        } => {
-            Expr::Quantified {
-                left: Box::new(extract_window_fns(left, slot_counter, extracted, col_map)),
-                op: *op,
-                quantifier: *quantifier,
-                right: match right {
-                    QuantifiedRhs::Array(expr) => QuantifiedRhs::Array(Box::new(
-                        extract_window_fns(expr, slot_counter, extracted, col_map),
-                    )),
-                    QuantifiedRhs::Subquery(query) => QuantifiedRhs::Subquery(query.clone()),
-                },
-            }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => Expr::Case {
-            operand: operand
-                .as_ref()
-                .map(|e| Box::new(extract_window_fns(e, slot_counter, extracted, col_map))),
-            conditions: conditions
-                .iter()
-                .map(|(c, r)| {
-                    (
-                        extract_window_fns(c, slot_counter, extracted, col_map),
-                        extract_window_fns(r, slot_counter, extracted, col_map),
-                    )
-                })
-                .collect(),
-            else_result: else_result
-                .as_ref()
-                .map(|e| Box::new(extract_window_fns(e, slot_counter, extracted, col_map))),
-        },
-        other => other.clone(),
-    }
+) {
+    expr.replace(&mut |expr| {
+        let Expr::WindowFunction { name, args, spec } = expr else {
+            return None;
+        };
+        let index = *slot_counter;
+        *slot_counter += 1;
+        extracted.push((name.clone(), args.clone(), spec.clone()));
+        let collation = args
+            .iter()
+            .find_map(collation_of)
+            .or_else(|| args.iter().find_map(|arg| operand_collation(arg, col_map)))
+            .unwrap_or_default();
+        Some(Expr::InputRef {
+            index,
+            collation: Some(collation),
+        })
+    });
 }
 
 /// Resolve default frame per SQL standard.
@@ -263,6 +127,20 @@ pub(super) fn resolve_frame(spec: &WindowSpec) -> WindowFrame {
             end: WindowFrameBound::CurrentRow,
         }
     }
+}
+
+/// Whether an expression has its value only for a row or a group.
+fn reads_rows(expr: &Expr) -> bool {
+    expr.any(&mut |expr| {
+        is_aggregate_call(expr)
+            || matches!(
+                expr,
+                Expr::InputRef { .. }
+                    | Expr::Column(_)
+                    | Expr::QualifiedColumn { .. }
+                    | Expr::WindowFunction { .. }
+            )
+    })
 }
 
 enum ResolvedFrame {
@@ -306,28 +184,7 @@ impl ResolvedFrame {
                         | WindowFrameBound::UnboundedFollowing => Ok(None),
                         WindowFrameBound::CurrentRow => Ok(Some(0)),
                         WindowFrameBound::Preceding(expr) | WindowFrameBound::Following(expr) => {
-                            let mut row_dependent = false;
-                            visit_expr(expr, &mut |node| {
-                                row_dependent |= match node {
-                                    Expr::InputRef { .. }
-                                    | Expr::Column(_)
-                                    | Expr::QualifiedColumn { .. }
-                                    | Expr::CountStar
-                                    | Expr::WindowFunction { .. }
-                                    | Expr::ScalarSubquery(_)
-                                    | Expr::InSubquery { .. }
-                                    | Expr::Exists { .. }
-                                    | Expr::Quantified {
-                                        right: QuantifiedRhs::Subquery(_),
-                                        ..
-                                    } => true,
-                                    Expr::Function { name, args, .. } => {
-                                        crate::parser::is_aggregate_function(name, args.len())
-                                    }
-                                    _ => false,
-                                };
-                            });
-                            if row_dependent {
+                            if reads_rows(expr) {
                                 return Err(SqlError::InvalidValue(
                                     "ROWS frame offset must not depend on rows or aggregates"
                                         .into(),
@@ -1091,22 +948,11 @@ pub(super) fn eval_window_select(
     let col_map = ColumnMap::new(columns);
     let mut slot_counter = ctx.row_width;
     let mut all_extracted: Vec<(String, Vec<Expr>, WindowSpec)> = Vec::new();
-    let mut rewritten_columns: Vec<SelectColumn> = Vec::new();
-
-    for col in &stmt.columns {
-        match col {
-            SelectColumn::AllColumns => rewritten_columns.push(SelectColumn::AllColumns),
-            SelectColumn::AllFromOld => rewritten_columns.push(SelectColumn::AllFromOld),
-            SelectColumn::AllFromNew => rewritten_columns.push(SelectColumn::AllFromNew),
-            SelectColumn::Expr { expr, alias } => {
-                let new_expr =
-                    extract_window_fns(expr, &mut slot_counter, &mut all_extracted, &col_map);
-                rewritten_columns.push(SelectColumn::Expr {
-                    alias: written_alias(alias, expr, &new_expr),
-                    expr: new_expr,
-                });
-            }
-        }
+    let mut rewritten_columns = stmt.columns.clone();
+    for column in &mut rewritten_columns {
+        column.rewrite(|expr| {
+            extract_window_fns(expr, &mut slot_counter, &mut all_extracted, &col_map);
+        });
     }
 
     if all_extracted.is_empty() {

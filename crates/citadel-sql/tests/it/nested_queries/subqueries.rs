@@ -928,6 +928,11 @@ fn subquery_outputs_are_named_as_written() {
             vec![vec![Value::Boolean(true), Value::Boolean(false)]],
         ),
         (
+            "SELECT (SELECT COUNT(*) FROM u), t.a + (SELECT 1) FROM t ORDER BY t.id",
+            vec!["?", "t.a + ?"],
+            vec![vec![int(2), int(6)], vec![int(2), int(-4)]],
+        ),
+        (
             "SELECT t.id, (SELECT u.id FROM u WHERE u.k = t.id) FROM t ORDER BY 1",
             vec!["t.id", "?"],
             vec![vec![int(1), int(10)], vec![int(2), int(20)]],

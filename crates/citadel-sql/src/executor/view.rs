@@ -318,12 +318,9 @@ impl<'a> ShownColumns<'a> {
                         alias: (shown != column).then(|| shown.to_owned()),
                     }))
                 }
-                SelectColumn::Expr { mut expr, alias } => {
-                    let written = alias.is_none().then(|| expr_display_name(&expr));
-                    self.replace(&mut expr, view)?;
-                    let alias =
-                        alias.or(written.filter(|written| *written != expr_display_name(&expr)));
-                    columns.push(SelectColumn::Expr { expr, alias });
+                mut column @ SelectColumn::Expr { .. } => {
+                    column.try_rewrite(|expr| self.replace(expr, view))?;
+                    columns.push(column);
                 }
                 SelectColumn::AllFromOld | SelectColumn::AllFromNew => return Err(Unmergeable),
             }
@@ -352,8 +349,8 @@ impl<'a> ShownColumns<'a> {
             }
             _ => {
                 return expr.try_for_each_part_mut(&mut |part| match part {
-                    Part::Expr(expr) => self.replace(expr, view),
-                    Part::Subquery(_) => Err(Unmergeable),
+                    PartMut::Expr(expr) => self.replace(expr, view),
+                    PartMut::Subquery(_) => Err(Unmergeable),
                 })
             }
         }

@@ -419,7 +419,7 @@ fn split_outer_predicate(where_clause: Option<&Expr>) -> (Option<Expr>, Option<E
     let mut deferred = Vec::new();
     if let Some(predicate) = where_clause {
         for conjunct in flatten_and(predicate) {
-            if super::dml::has_subquery(conjunct) {
+            if has_subquery(conjunct) {
                 deferred.push(conjunct.clone());
             } else {
                 independent.push(conjunct.clone());
@@ -3870,19 +3870,21 @@ fn lateral_join_condition(
     io: &mut dyn LateralIo,
     cancel: Option<&CancelToken>,
 ) -> Result<Expr> {
-    if !crate::parser::has_subquery(condition) {
-        return Ok(condition.clone());
+    let mut condition = condition.clone();
+    if !has_subquery(&condition) {
+        return Ok(condition);
     }
-    if expr_captures_outer(schema, ctes, condition, scope, cancel)? {
+    if expr_captures_outer(schema, ctes, &condition, scope, cancel)? {
         return Err(SqlError::Unsupported(
             "a subquery in a JOIN condition that reads a joined row".into(),
         ));
     }
-    if super::dml::has_conditional_subquery(condition) {
-        Ok(condition.clone())
-    } else {
-        materialize_expr(condition, &mut |sub| io.exec_subquery(schema, sub, ctes))
+    if !super::dml::has_conditional_subquery(&condition) {
+        materialize_expr(&mut condition, &mut |sub| {
+            io.exec_subquery(schema, sub, ctes)
+        })?;
     }
+    Ok(condition)
 }
 
 /// A derived table or a relation in the FROM of a query with LATERAL, and its
@@ -4872,26 +4874,16 @@ struct SimpleScanPlan {
 }
 
 /// Inverted-index operators have specialized ladder paths the lane lacks.
-fn where_has_inverted_op(expr: &Expr) -> bool {
-    match expr {
-        Expr::BinaryOp { left, op, right } => {
-            matches!(op, BinOp::JsonContains | BinOp::JsonPathMatch)
-                || where_has_inverted_op(left)
-                || where_has_inverted_op(right)
-        }
-        Expr::UnaryOp { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            where_has_inverted_op(expr)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            where_has_inverted_op(expr) || where_has_inverted_op(low) || where_has_inverted_op(high)
-        }
-        Expr::IsDistinctFrom { left, right, .. } => {
-            where_has_inverted_op(left) || where_has_inverted_op(right)
-        }
-        _ => false,
-    }
+fn where_has_inverted_op(predicate: &Expr) -> bool {
+    predicate.any(&mut |expr| {
+        matches!(
+            expr,
+            Expr::BinaryOp {
+                op: BinOp::JsonContains | BinOp::JsonPathMatch,
+                ..
+            }
+        )
+    })
 }
 
 fn build_select_lane(schema: &SchemaManager, sel: &SelectStmt) -> Option<CompiledSelectLane> {
@@ -5925,9 +5917,7 @@ fn compound_branch_plan(schema: &SchemaManager, body: &QueryBody) -> Option<Bran
         return None;
     }
     if sel.columns.iter().any(|c| match c {
-        SelectColumn::Expr { expr, .. } => {
-            is_aggregate_expr(expr) || crate::parser::has_subquery(expr)
-        }
+        SelectColumn::Expr { expr, .. } => is_aggregate_expr(expr) || has_subquery(expr),
         _ => false,
     }) {
         return None;

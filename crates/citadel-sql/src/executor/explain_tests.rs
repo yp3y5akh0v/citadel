@@ -1,6 +1,5 @@
 use super::*;
-use crate::parser::{BinOp, Expr, SelectColumn, SelectStmt};
-use crate::types::Value;
+use crate::parser::{SelectColumn, SelectStmt};
 
 fn empty_select(from: &str) -> SelectStmt {
     SelectStmt {
@@ -21,79 +20,29 @@ fn empty_select(from: &str) -> SelectStmt {
     }
 }
 
-fn scalar_subq(from: &str) -> Expr {
-    Expr::ScalarSubquery(Box::new(empty_select(from)))
-}
-
-#[test]
-fn count_subqueries_in_literal_is_zero() {
-    assert_eq!(count_subqueries(&Expr::Literal(Value::Integer(1))), 0);
-}
-
-#[test]
-fn count_subqueries_in_scalar_subquery_is_one() {
-    assert_eq!(count_subqueries(&scalar_subq("t")), 1);
-}
-
-#[test]
-fn count_subqueries_in_exists() {
-    let e = Expr::Exists {
-        subquery: Box::new(empty_select("t")),
-        negated: false,
-    };
-    assert_eq!(count_subqueries(&e), 1);
-}
-
-#[test]
-fn count_subqueries_in_binary_op_sums_both_sides() {
-    let e = Expr::BinaryOp {
-        left: Box::new(scalar_subq("a")),
-        op: BinOp::Eq,
-        right: Box::new(scalar_subq("b")),
-    };
-    assert_eq!(count_subqueries(&e), 2);
-}
-
-#[test]
-fn count_subqueries_in_nested_in_subquery() {
-    let e = Expr::InSubquery {
-        expr: Box::new(scalar_subq("inner")),
-        subquery: Box::new(empty_select("outer")),
-        negated: false,
-    };
-    assert_eq!(count_subqueries(&e), 2);
-}
-
-#[test]
-fn count_subqueries_in_function_args() {
-    let e = Expr::Function {
-        name: "COALESCE".into(),
-        args: vec![scalar_subq("a"), scalar_subq("b"), scalar_subq("c")],
-        distinct: false,
-        filter: None,
-    };
-    assert_eq!(count_subqueries(&e), 3);
-}
-
-#[test]
-fn count_subqueries_in_case_includes_all_branches() {
-    let e = Expr::Case {
-        operand: Some(Box::new(scalar_subq("a"))),
-        conditions: vec![(scalar_subq("b"), scalar_subq("c"))],
-        else_result: Some(Box::new(scalar_subq("d"))),
-    };
-    assert_eq!(count_subqueries(&e), 4);
-}
-
 #[test]
 fn explain_subqueries_appends_one_line_per_subquery() {
-    let mut sel = empty_select("t");
-    sel.where_clause = Some(Expr::BinaryOp {
-        left: Box::new(Expr::Column("x".into())),
-        op: BinOp::Eq,
-        right: Box::new(scalar_subq("inner")),
-    });
-    let mut lines: Vec<String> = vec![];
-    explain_subqueries(&sel, &mut lines);
-    assert_eq!(lines, vec!["SUBQUERY".to_string()]);
+    for (condition, count) in [
+        ("1", 0),
+        ("(SELECT 1)", 1),
+        ("(SELECT (SELECT 1))", 1),
+        ("EXISTS (SELECT 1)", 1),
+        ("x = ANY (SELECT 1)", 1),
+        ("x = (SELECT 1)", 1),
+        ("(SELECT 1) = (SELECT 2)", 2),
+        ("(SELECT 1) IN (SELECT 2)", 2),
+        ("x = ANY (ARRAY[(SELECT 1), (SELECT 2)])", 2),
+        ("COALESCE((SELECT 1), (SELECT 2), (SELECT 3))", 3),
+        ("(SELECT 1) COLLATE NOCASE LIKE (SELECT 2)", 2),
+        (
+            "CASE (SELECT 1) WHEN (SELECT 2) THEN (SELECT 3) ELSE (SELECT 4) END",
+            4,
+        ),
+    ] {
+        let mut select = empty_select("t");
+        select.where_clause = Some(crate::parser::parse_sql_expr(condition).unwrap());
+        let mut lines = Vec::new();
+        explain_subqueries(&select, &mut lines);
+        assert_eq!(lines, vec!["SUBQUERY"; count], "{condition}");
+    }
 }

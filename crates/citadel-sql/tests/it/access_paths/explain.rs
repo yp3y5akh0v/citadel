@@ -854,9 +854,30 @@ fn explain_subquery() {
     let conn = Connection::open(&db).unwrap();
     setup_schema(&conn);
 
-    let lines = explain_lines(
-        &conn,
-        "EXPLAIN SELECT * FROM users WHERE id IN (SELECT user_id FROM orders)",
-    );
-    assert!(lines.contains(&"SUBQUERY".to_string()));
+    for (sql, count) in [
+        ("SELECT id FROM users WHERE id IN (SELECT 1)", 1),
+        ("SELECT id FROM users WHERE id = ANY (SELECT 1)", 1),
+        ("SELECT id FROM users WHERE id = ANY (ARRAY[(SELECT 1)])", 1),
+        ("SELECT (SELECT 1), (SELECT 2) FROM users", 2),
+        ("SELECT SUM((SELECT 1)) OVER () FROM users", 1),
+        ("SELECT age FROM users GROUP BY age, (SELECT 1)", 1),
+        (
+            "SELECT age FROM users GROUP BY age HAVING age > (SELECT 1)",
+            1,
+        ),
+        ("SELECT id FROM users ORDER BY (SELECT 1)", 1),
+        (
+            "SELECT u.id FROM users u JOIN orders o ON o.user_id = (SELECT 1)",
+            1,
+        ),
+        (
+            "SELECT u.id FROM users u JOIN orders o ON o.user_id = u.id \
+             WHERE u.id IN (SELECT 1)",
+            1,
+        ),
+    ] {
+        let lines = explain_lines(&conn, &format!("EXPLAIN {sql}"));
+        let shown = lines.iter().filter(|line| *line == "SUBQUERY").count();
+        assert_eq!(shown, count, "{sql}: {lines:?}");
+    }
 }

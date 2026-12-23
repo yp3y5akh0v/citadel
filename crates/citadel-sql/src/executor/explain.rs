@@ -481,12 +481,6 @@ pub(super) fn explain_select_cte(
         }
     }
 
-    if let Some(ref w) = stmt.where_clause {
-        if !stmt.joins.is_empty() && has_subquery(w) {
-            lines.push("SUBQUERY".into());
-        }
-    }
-
     explain_subqueries(stmt, &mut lines);
 
     if has_any_window_function(stmt) {
@@ -547,68 +541,14 @@ fn reads_index_alone(
     page_is_covered(table, stmt, limit, plan) || select_would_cover(schema, stmt)
 }
 
+/// One line for each subquery of the query itself. Those inside a subquery are its own.
 pub(super) fn explain_subqueries(stmt: &SelectStmt, lines: &mut Vec<String>) {
-    let mut count = 0;
-    if let Some(ref w) = stmt.where_clause {
-        count += count_subqueries(w);
-    }
-    if let Some(ref h) = stmt.having {
-        count += count_subqueries(h);
-    }
-    for col in &stmt.columns {
-        if let SelectColumn::Expr { expr, .. } = col {
-            count += count_subqueries(expr);
-        }
-    }
-    for _ in 0..count {
-        lines.push("SUBQUERY".into());
-    }
-}
-
-pub(super) fn count_subqueries(expr: &Expr) -> usize {
-    match expr {
-        Expr::InSubquery { expr: e, .. } => 1 + count_subqueries(e),
-        Expr::ScalarSubquery(_) => 1,
-        Expr::Exists { .. } => 1,
-        Expr::BinaryOp { left, right, .. } => count_subqueries(left) + count_subqueries(right),
-        Expr::UnaryOp { expr: e, .. } => count_subqueries(e),
-        Expr::IsNull(e) | Expr::IsNotNull(e) => count_subqueries(e),
-        Expr::Function { args, filter, .. } => {
-            args.iter().map(count_subqueries).sum::<usize>()
-                + filter.as_deref().map_or(0, count_subqueries)
-        }
-        Expr::Between {
-            expr: e, low, high, ..
-        } => count_subqueries(e) + count_subqueries(low) + count_subqueries(high),
-        Expr::Like {
-            expr: e, pattern, ..
-        } => count_subqueries(e) + count_subqueries(pattern),
-        Expr::IsDistinctFrom { left, right, .. } => {
-            count_subqueries(left) + count_subqueries(right)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            let mut n = 0;
-            if let Some(op) = operand {
-                n += count_subqueries(op);
+    for expr in stmt.exprs() {
+        expr.for_each(&mut |expr| {
+            if expr.subquery().is_some() {
+                lines.push("SUBQUERY".into());
             }
-            for (c, r) in conditions {
-                n += count_subqueries(c) + count_subqueries(r);
-            }
-            if let Some(el) = else_result {
-                n += count_subqueries(el);
-            }
-            n
-        }
-        Expr::Coalesce(args) => args.iter().map(count_subqueries).sum(),
-        Expr::Cast { expr: e, .. } => count_subqueries(e),
-        Expr::InList { expr: e, list, .. } => {
-            count_subqueries(e) + list.iter().map(count_subqueries).sum::<usize>()
-        }
-        _ => 0,
+        });
     }
 }
 

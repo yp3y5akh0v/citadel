@@ -5,7 +5,7 @@ use std::panic::RefUnwindSafe;
 use rustc_hash::FxHashMap;
 
 use crate::error::{Result, SqlError};
-use crate::parser::{BinOp, Expr, QuantifiedRhs, UnaryOp};
+use crate::parser::{BinOp, Expr, Part, QuantifiedRhs, UnaryOp};
 use crate::types::{Collation, ColumnDef, CompactString, DataType, Value};
 
 mod date_functions;
@@ -2255,70 +2255,36 @@ fn intrinsic_result_type(expr: &Expr) -> Option<DataType> {
 /// statement; expression forms without a conservative proof must stay in the
 /// ordinary evaluator.
 pub(crate) fn is_statement_constant(expr: &Expr) -> bool {
-    match expr {
+    let is_constant = match expr {
         Expr::BoundColumn { .. }
         | Expr::Literal(_)
         | Expr::Parameter(_)
-        | Expr::TypedNullRecord(_) => true,
-        Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. }
-        | Expr::UnaryOp { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::InSet { expr, .. } => is_statement_constant(expr),
-        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
-            is_statement_constant(left) && is_statement_constant(right)
-        }
-        Expr::Function { args, .. } => {
-            Volatility::of_part(expr) != Volatility::Volatile
-                && args.iter().all(is_statement_constant)
-        }
-        Expr::Coalesce(args) | Expr::ArrayLiteral(args) => args.iter().all(is_statement_constant),
-        Expr::InList { expr, list, .. } => {
-            is_statement_constant(expr) && list.iter().all(is_statement_constant)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            is_statement_constant(expr) && is_statement_constant(low) && is_statement_constant(high)
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            is_statement_constant(expr)
-                && is_statement_constant(pattern)
-                && escape.as_deref().is_none_or(is_statement_constant)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            operand.as_deref().is_none_or(is_statement_constant)
-                && conditions.iter().all(|(condition, result)| {
-                    is_statement_constant(condition) && is_statement_constant(result)
-                })
-                && else_result.as_deref().is_none_or(is_statement_constant)
-        }
-        Expr::Quantified {
-            left,
+        | Expr::TypedNullRecord(_)
+        | Expr::Cast { .. }
+        | Expr::Collate { .. }
+        | Expr::UnaryOp { .. }
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::InSet { .. }
+        | Expr::BinaryOp { .. }
+        | Expr::IsDistinctFrom { .. }
+        | Expr::Coalesce(_)
+        | Expr::ArrayLiteral(_)
+        | Expr::InList { .. }
+        | Expr::Between { .. }
+        | Expr::Like { .. }
+        | Expr::Case { .. } => true,
+        Expr::Function { .. } => Volatility::of_part(expr) != Volatility::Volatile,
+        // The operator sees each array element, not the ARRAY value, so
+        // the array's type cannot prove an overloaded operator safe.
+        Expr::Quantified { op, .. } => matches!(
             op,
-            right: QuantifiedRhs::Array(right),
-            ..
-        } => {
-            // The operator sees each array element, not the ARRAY value, so
-            // the array's type cannot prove an overloaded operator safe.
-            matches!(
-                op,
-                BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq
-            ) && is_statement_constant(left)
-                && is_statement_constant(right)
-        }
+            BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq
+        ),
         _ => false,
-    }
+    };
+    is_constant
+        && expr.all_parts(|part| matches!(part, Part::Expr(part) if is_statement_constant(part)))
 }
 
 fn eval_scalar_function(name: &str, args: &[Expr], ctx: &EvalFrame<'_, '_>) -> Result<Value> {
@@ -3803,13 +3769,13 @@ fn current_time_precision(name: &str, args: &[Value]) -> Result<Option<u32>> {
 
 pub fn referenced_columns(expr: &Expr, columns: &[ColumnDef]) -> Vec<usize> {
     let mut indices = Vec::new();
-    collect_column_refs(expr, columns, &mut indices);
+    expr.for_each(&mut |expr| add_column_ref(expr, columns, &mut indices));
     indices.sort_unstable();
     indices.dedup();
     indices
 }
 
-fn collect_column_refs(expr: &Expr, columns: &[ColumnDef], out: &mut Vec<usize>) {
+fn add_column_ref(expr: &Expr, columns: &[ColumnDef], out: &mut Vec<usize>) {
     match expr {
         // A column of exactly this name is the one it means. Without one it may mean any
         // column it ends, and resolution must see them all to call the name ambiguous.
@@ -3851,116 +3817,7 @@ fn collect_column_refs(expr: &Expr, columns: &[ColumnDef], out: &mut Vec<usize>)
                 out.push(bare_match.unwrap());
             }
         }
-        Expr::BinaryOp { left, right, .. } => {
-            collect_column_refs(left, columns, out);
-            collect_column_refs(right, columns, out);
-        }
-        Expr::UnaryOp { expr, .. } => {
-            collect_column_refs(expr, columns, out);
-        }
-        Expr::IsNull(e) | Expr::IsNotNull(e) => {
-            collect_column_refs(e, columns, out);
-        }
-        Expr::Function { args, filter, .. } => {
-            for arg in args {
-                collect_column_refs(arg, columns, out);
-            }
-            if let Some(filter) = filter {
-                collect_column_refs(filter, columns, out);
-            }
-        }
-        Expr::InSubquery { expr, .. } => {
-            collect_column_refs(expr, columns, out);
-        }
-        Expr::InList { expr, list, .. } => {
-            collect_column_refs(expr, columns, out);
-            for item in list {
-                collect_column_refs(item, columns, out);
-            }
-        }
-        Expr::InSet { expr, .. } => {
-            collect_column_refs(expr, columns, out);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_column_refs(expr, columns, out);
-            collect_column_refs(low, columns, out);
-            collect_column_refs(high, columns, out);
-        }
-        Expr::IsDistinctFrom { left, right, .. } => {
-            collect_column_refs(left, columns, out);
-            collect_column_refs(right, columns, out);
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            collect_column_refs(expr, columns, out);
-            collect_column_refs(pattern, columns, out);
-            if let Some(esc) = escape {
-                collect_column_refs(esc, columns, out);
-            }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            if let Some(op) = operand {
-                collect_column_refs(op, columns, out);
-            }
-            for (when, then) in conditions {
-                collect_column_refs(when, columns, out);
-                collect_column_refs(then, columns, out);
-            }
-            if let Some(e) = else_result {
-                collect_column_refs(e, columns, out);
-            }
-        }
-        Expr::Coalesce(args) => {
-            for arg in args {
-                collect_column_refs(arg, columns, out);
-            }
-        }
-        Expr::Cast { expr, .. } => {
-            collect_column_refs(expr, columns, out);
-        }
-        Expr::Collate { expr, .. } => {
-            collect_column_refs(expr, columns, out);
-        }
-        Expr::WindowFunction { args, spec, .. } => {
-            for arg in args {
-                collect_column_refs(arg, columns, out);
-            }
-            for pb in &spec.partition_by {
-                collect_column_refs(pb, columns, out);
-            }
-            for ob in &spec.order_by {
-                collect_column_refs(&ob.expr, columns, out);
-            }
-        }
-        Expr::ArrayLiteral(elems) => {
-            for e in elems {
-                collect_column_refs(e, columns, out);
-            }
-        }
-        Expr::Quantified { left, right, .. } => {
-            collect_column_refs(left, columns, out);
-            if let crate::parser::QuantifiedRhs::Array(e) = right {
-                collect_column_refs(e, columns, out);
-            }
-        }
-        Expr::InputRef { .. }
-        | Expr::BoundColumn { .. }
-        | Expr::Literal(_)
-        | Expr::Parameter(_)
-        | Expr::CountStar
-        | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_)
-        | Expr::TypedNullRecord(_) => {}
+        _ => {}
     }
 }
 

@@ -176,19 +176,8 @@ pub(super) fn try_fuse_cte(sq: &SelectQuery) -> Option<QueryBody> {
         }
         _ => {}
     };
-    let selections = outer.columns.iter().filter_map(|column| match column {
-        SelectColumn::Expr { expr, .. } => Some(expr),
-        _ => None,
-    });
-    for expr in selections
-        .chain(&outer.where_clause)
-        .chain(&outer.group_by)
-        .chain(&outer.having)
-        .chain(outer.order_by.iter().map(|item| &item.expr))
-        .chain(&outer.limit)
-        .chain(&outer.offset)
-    {
-        crate::parser::visit_expr(expr, &mut check);
+    for expr in outer.exprs() {
+        expr.for_each(&mut check);
     }
     if !readable {
         return None;

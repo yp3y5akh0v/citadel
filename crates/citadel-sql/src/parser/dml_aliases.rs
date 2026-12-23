@@ -5,7 +5,6 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::expr_name::expr_display_name;
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,115 +104,10 @@ impl<'a> Lowerer<'a> {
             }
             return Ok(());
         }
-        match expr {
-            Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
-                self.expr(left)?;
-                self.expr(right)?;
-            }
-            Expr::UnaryOp { expr, .. }
-            | Expr::IsNull(expr)
-            | Expr::IsNotNull(expr)
-            | Expr::Cast { expr, .. }
-            | Expr::Collate { expr, .. }
-            | Expr::InSet { expr, .. } => self.expr(expr)?,
-            Expr::Function { args, filter, .. } => {
-                for expr in args {
-                    self.expr(expr)?;
-                }
-                if let Some(filter) = filter {
-                    self.expr(filter)?;
-                }
-            }
-            Expr::Coalesce(args) | Expr::ArrayLiteral(args) => {
-                for expr in args {
-                    self.expr(expr)?;
-                }
-            }
-            Expr::InSubquery { expr, subquery, .. } => {
-                self.expr(expr)?;
-                self.subquery(subquery)?;
-            }
-            Expr::Exists { subquery, .. } | Expr::ScalarSubquery(subquery) => {
-                self.subquery(subquery)?
-            }
-            Expr::InList { expr, list, .. } => {
-                self.expr(expr)?;
-                for expr in list {
-                    self.expr(expr)?;
-                }
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                self.expr(expr)?;
-                self.expr(low)?;
-                self.expr(high)?;
-            }
-            Expr::Like {
-                expr,
-                pattern,
-                escape,
-                ..
-            } => {
-                self.expr(expr)?;
-                self.expr(pattern)?;
-                if let Some(expr) = escape {
-                    self.expr(expr)?;
-                }
-            }
-            Expr::Case {
-                operand,
-                conditions,
-                else_result,
-            } => {
-                if let Some(expr) = operand {
-                    self.expr(expr)?;
-                }
-                for (condition, result) in conditions {
-                    self.expr(condition)?;
-                    self.expr(result)?;
-                }
-                if let Some(expr) = else_result {
-                    self.expr(expr)?;
-                }
-            }
-            Expr::WindowFunction { args, spec, .. } => {
-                for expr in args {
-                    self.expr(expr)?;
-                }
-                for expr in &mut spec.partition_by {
-                    self.expr(expr)?;
-                }
-                for order in &mut spec.order_by {
-                    self.expr(&mut order.expr)?;
-                }
-                if let Some(frame) = &mut spec.frame {
-                    for bound in [&mut frame.start, &mut frame.end] {
-                        if let WindowFrameBound::Preceding(expr)
-                        | WindowFrameBound::Following(expr) = bound
-                        {
-                            self.expr(expr)?;
-                        }
-                    }
-                }
-            }
-            Expr::Quantified { left, right, .. } => {
-                self.expr(left)?;
-                match right {
-                    QuantifiedRhs::Subquery(select) => self.subquery(select)?,
-                    QuantifiedRhs::Array(expr) => self.expr(expr)?,
-                }
-            }
-            Expr::Literal(_)
-            | Expr::Column(_)
-            | Expr::InputRef { .. }
-            | Expr::BoundColumn { .. }
-            | Expr::CountStar
-            | Expr::Parameter(_)
-            | Expr::TypedNullRecord(_)
-            | Expr::QualifiedColumn { .. } => {}
-        }
-        Ok(())
+        expr.try_for_each_part_mut(&mut |part| match part {
+            PartMut::Expr(expr) => self.expr(expr),
+            PartMut::Subquery(select) => self.subquery(select),
+        })
     }
 
     fn subquery(&mut self, select: &mut SelectStmt) -> Result<()> {
@@ -226,18 +120,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn projections(&mut self, columns: &mut [SelectColumn]) -> Result<()> {
-        for column in columns {
-            if let SelectColumn::Expr { expr, alias } = column {
-                let original = alias.is_none().then(|| expr_display_name(expr));
-                self.expr(expr)?;
-                if let Some(original) = original {
-                    if original != expr_display_name(expr) {
-                        *alias = Some(original);
-                    }
-                }
-            }
-        }
-        Ok(())
+        columns
+            .iter_mut()
+            .try_for_each(|column| column.try_rewrite(|expr| self.expr(expr)))
     }
 
     fn derived(&mut self, derived: &mut DerivedTable) -> Result<()> {

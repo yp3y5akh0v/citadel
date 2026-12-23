@@ -4,17 +4,20 @@ use std::sync::Arc;
 use citadel_buffer::btree::{UpsertAction, UpsertOutcome};
 use citadel_txn::read_txn::ReadView;
 use citadel_txn::write_txn::WriteTxn;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::encoding::{encode_composite_key_into, encode_row_into};
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, is_truthy, with_scoped_params, ColumnMap, EvalCtx};
+use crate::eval::{
+    eval_expr, is_truthy, with_scoped_params, ColumnMap, ConversionFamilies, EvalCtx,
+};
 use crate::parser::*;
 use crate::types::*;
 
 use crate::schema::SchemaManager;
 
 use super::compile::CompiledPlan;
+use super::correlated::RowExpressions;
 use super::fk::NewReferences;
 use super::helpers::*;
 use super::row_editor::RowEditor;
@@ -81,46 +84,8 @@ fn bind_selected_row(
     Ok(())
 }
 
-pub(super) fn has_subquery(expr: &Expr) -> bool {
-    crate::parser::has_subquery(expr)
-}
-
 pub(super) fn stmt_has_subquery(stmt: &SelectStmt) -> bool {
-    if let Some(ref w) = stmt.where_clause {
-        if has_subquery(w) {
-            return true;
-        }
-    }
-    if let Some(ref h) = stmt.having {
-        if has_subquery(h) {
-            return true;
-        }
-    }
-    for col in &stmt.columns {
-        if let SelectColumn::Expr { expr, .. } = col {
-            if has_subquery(expr) {
-                return true;
-            }
-        }
-    }
-    for ob in &stmt.order_by {
-        if has_subquery(&ob.expr) {
-            return true;
-        }
-    }
-    for gb in &stmt.group_by {
-        if has_subquery(gb) {
-            return true;
-        }
-    }
-    for join in &stmt.joins {
-        if let Some(ref on_expr) = join.on_clause {
-            if has_subquery(on_expr) {
-                return true;
-            }
-        }
-    }
-    false
+    stmt.exprs().any(has_subquery)
 }
 
 /// Conditional subqueries need a row-time evaluator even when the query itself
@@ -135,351 +100,87 @@ pub(super) fn has_conditional_subquery(expr: &Expr) -> bool {
     found
 }
 
+/// Puts the rows of each subquery in `expr` in the subquery's place.
 pub(super) fn materialize_expr(
-    expr: &Expr,
+    expr: &mut Expr,
     exec_sub: &mut dyn FnMut(&SelectStmt) -> Result<CteRows>,
-) -> Result<Expr> {
+) -> Result<()> {
     materialize_expr_selective(expr, &mut |query| exec_sub(query).map(Some))
 }
 
-/// Returning None keeps that query node intact, including its nested scopes.
-/// This lets a statement materialize only closed subquery siblings before
-/// binding an outer row, using the same reductions as ordinary materialization.
+/// `materialize_expr` for some of the subqueries: one for which `exec_sub` returns None stays
+/// intact, including its nested scopes. A statement can so run its closed subqueries before it
+/// binds an outer row.
 pub(super) fn materialize_expr_selective(
-    expr: &Expr,
+    expr: &mut Expr,
     exec_sub: &mut dyn FnMut(&SelectStmt) -> Result<Option<CteRows>>,
-) -> Result<Expr> {
-    match expr {
-        Expr::InSubquery {
-            expr: e,
-            subquery,
-            negated,
-        } => {
-            let inner = materialize_expr_selective(e, exec_sub)?;
-            let Some(selected) = exec_sub(subquery)? else {
-                return Ok(Expr::InSubquery {
-                    expr: Box::new(inner),
-                    subquery: subquery.clone(),
-                    negated: *negated,
-                });
-            };
-            let qr = &selected.result;
-            if qr.columns.len() != 1 {
-                return Err(SqlError::SubqueryMultipleColumns);
-            }
-            let mut values = rustc_hash::FxHashSet::default();
-            let mut has_null = false;
-            for row in &qr.rows {
-                if row[0].is_null() {
-                    has_null = true;
-                } else {
-                    values.insert(row[0].clone());
-                }
-            }
-            Ok(Expr::InSet {
-                expr: Box::new(inner),
-                families: crate::eval::ConversionFamilies::of(&values),
+) -> Result<()> {
+    expr.try_for_each_part_mut(&mut |part| match part {
+        PartMut::Expr(part) => materialize_expr_selective(part, exec_sub),
+        PartMut::Subquery(_) => Ok(()),
+    })?;
+    let Some(subquery) = expr.subquery() else {
+        return Ok(());
+    };
+    let Some(rows) = exec_sub(subquery)? else {
+        return Ok(());
+    };
+    *expr = match std::mem::replace(expr, Expr::Literal(Value::Null)) {
+        Expr::InSubquery { expr, negated, .. } => {
+            // Carried because the set is bare values from here on: `x IN (SELECT y)`
+            // compares as `x = y` does, and there the collation may come from `y`.
+            let collation = rows.collation_at(0);
+            let mut values: FxHashSet<Value> = rows.into_column()?.collect();
+            let has_null = values.remove(&Value::Null);
+            Expr::InSet {
+                expr,
+                families: ConversionFamilies::of(&values),
                 values,
                 has_null,
-                negated: *negated,
-                // Carried because the set is bare values from here on: `x IN (SELECT y)`
-                // compares as `x = y` does, and there the collation may come from `y`.
-                collation: selected.collation_at(0),
-            })
-        }
-        Expr::ScalarSubquery(subquery) => {
-            let Some(selected) = exec_sub(subquery)? else {
-                return Ok(expr.clone());
-            };
-            let qr = selected.result;
-            if qr.columns.len() != 1 {
-                return Err(SqlError::SubqueryMultipleColumns);
+                negated,
+                collation,
             }
-            if qr.rows.len() > 1 {
-                return Err(SqlError::SubqueryMultipleRows);
-            }
-            let val = if qr.rows.is_empty() {
-                Value::Null
-            } else {
-                qr.rows[0][0].clone()
-            };
-            Ok(Expr::Literal(val))
         }
-        Expr::Exists { subquery, negated } => {
-            let Some(selected) = exec_sub(subquery)? else {
-                return Ok(expr.clone());
-            };
-            let qr = selected.result;
-            let exists = !qr.rows.is_empty();
-            let result = if *negated { !exists } else { exists };
-            Ok(Expr::Literal(Value::Boolean(result)))
+        Expr::Exists { negated, .. } => {
+            Expr::Literal(Value::Boolean(rows.result.rows.is_empty() == negated))
         }
         Expr::Quantified {
             left,
             op,
             quantifier,
-            right,
-        } => {
-            let right = match right {
-                QuantifiedRhs::Subquery(subquery) => match exec_sub(subquery)? {
-                    None => right.clone(),
-                    Some(selected) => {
-                        let qr = &selected.result;
-                        if qr.columns.len() != 1 {
-                            return Err(SqlError::SubqueryMultipleColumns);
-                        }
-                        let values = qr.rows.iter().map(|row| row[0].clone()).collect();
-                        // The values compare like the column they were selected from,
-                        // as `x IN (SELECT y)` does.
-                        QuantifiedRhs::Array(Box::new(Expr::BoundColumn {
-                            value: Value::Array(Arc::new(values)),
-                            collation: selected.collation_at(0),
-                        }))
-                    }
-                },
-                QuantifiedRhs::Array(array) => {
-                    QuantifiedRhs::Array(Box::new(materialize_expr_selective(array, exec_sub)?))
-                }
-            };
-            Ok(Expr::Quantified {
-                left: Box::new(materialize_expr_selective(left, exec_sub)?),
-                op: *op,
-                quantifier: *quantifier,
-                right,
-            })
-        }
-        Expr::InList {
-            expr: e,
-            list,
-            negated,
-        } => {
-            let inner = materialize_expr_selective(e, exec_sub)?;
-            let items = list
-                .iter()
-                .map(|item| materialize_expr_selective(item, exec_sub))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Expr::InList {
-                expr: Box::new(inner),
-                list: items,
-                negated: *negated,
-            })
-        }
-        Expr::BinaryOp { left, op, right } => Ok(Expr::BinaryOp {
-            left: Box::new(materialize_expr_selective(left, exec_sub)?),
-            op: *op,
-            right: Box::new(materialize_expr_selective(right, exec_sub)?),
-        }),
-        Expr::UnaryOp { op, expr: e } => Ok(Expr::UnaryOp {
-            op: *op,
-            expr: Box::new(materialize_expr_selective(e, exec_sub)?),
-        }),
-        Expr::IsNull(e) => Ok(Expr::IsNull(Box::new(materialize_expr_selective(
-            e, exec_sub,
-        )?))),
-        Expr::IsNotNull(e) => Ok(Expr::IsNotNull(Box::new(materialize_expr_selective(
-            e, exec_sub,
-        )?))),
-        Expr::InSet {
-            expr: e,
-            values,
-            families,
-            has_null,
-            negated,
-            collation,
-        } => Ok(Expr::InSet {
-            expr: Box::new(materialize_expr_selective(e, exec_sub)?),
-            values: values.clone(),
-            families: *families,
-            has_null: *has_null,
-            negated: *negated,
-            collation: *collation,
-        }),
-        Expr::Between {
-            expr: e,
-            low,
-            high,
-            negated,
-        } => Ok(Expr::Between {
-            expr: Box::new(materialize_expr_selective(e, exec_sub)?),
-            low: Box::new(materialize_expr_selective(low, exec_sub)?),
-            high: Box::new(materialize_expr_selective(high, exec_sub)?),
-            negated: *negated,
-        }),
-        Expr::IsDistinctFrom {
+            ..
+        } => Expr::Quantified {
             left,
-            right,
-            negated,
-        } => Ok(Expr::IsDistinctFrom {
-            left: Box::new(materialize_expr_selective(left, exec_sub)?),
-            right: Box::new(materialize_expr_selective(right, exec_sub)?),
-            negated: *negated,
-        }),
-        Expr::Like {
-            expr: e,
-            pattern,
-            escape,
-            negated,
-        } => {
-            let esc = escape
-                .as_ref()
-                .map(|es| materialize_expr_selective(es, exec_sub).map(Box::new))
-                .transpose()?;
-            Ok(Expr::Like {
-                expr: Box::new(materialize_expr_selective(e, exec_sub)?),
-                pattern: Box::new(materialize_expr_selective(pattern, exec_sub)?),
-                escape: esc,
-                negated: *negated,
-            })
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            let op = operand
-                .as_ref()
-                .map(|e| materialize_expr_selective(e, exec_sub).map(Box::new))
-                .transpose()?;
-            let conds = conditions
-                .iter()
-                .map(|(c, r)| {
-                    Ok((
-                        materialize_expr_selective(c, exec_sub)?,
-                        materialize_expr_selective(r, exec_sub)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let else_r = else_result
-                .as_ref()
-                .map(|e| materialize_expr_selective(e, exec_sub).map(Box::new))
-                .transpose()?;
-            Ok(Expr::Case {
-                operand: op,
-                conditions: conds,
-                else_result: else_r,
-            })
-        }
-        Expr::Coalesce(args) => {
-            let materialized = args
-                .iter()
-                .map(|a| materialize_expr_selective(a, exec_sub))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Expr::Coalesce(materialized))
-        }
-        Expr::Collate { expr: e, collation } => Ok(Expr::Collate {
-            expr: Box::new(materialize_expr_selective(e, exec_sub)?),
-            collation: *collation,
-        }),
-        Expr::Cast { expr: e, data_type } => Ok(Expr::Cast {
-            expr: Box::new(materialize_expr_selective(e, exec_sub)?),
-            data_type: *data_type,
-        }),
-        Expr::Function {
-            name,
-            args,
-            distinct,
-            filter,
-        } => {
-            let materialized = args
-                .iter()
-                .map(|a| materialize_expr_selective(a, exec_sub))
-                .collect::<Result<Vec<_>>>()?;
-            let filter = filter
-                .as_deref()
-                .map(|filter| materialize_expr_selective(filter, exec_sub).map(Box::new))
-                .transpose()?;
-            Ok(Expr::Function {
-                name: name.clone(),
-                args: materialized,
-                distinct: *distinct,
-                filter,
-            })
-        }
-        other => Ok(other.clone()),
-    }
+            op,
+            quantifier,
+            right: QuantifiedRhs::Array(Box::new(rows.into_array()?)),
+        },
+        Expr::ScalarSubquery(_) => Expr::Literal(rows.into_scalar()?),
+        other => other,
+    };
+    Ok(())
 }
 
 pub(super) fn materialize_stmt(
     stmt: &SelectStmt,
     exec_sub: &mut dyn FnMut(&SelectStmt) -> Result<CteRows>,
 ) -> Result<SelectStmt> {
-    let where_clause = stmt
-        .where_clause
-        .as_ref()
-        .map(|e| materialize_expr(e, exec_sub))
-        .transpose()?;
-    let having = stmt
-        .having
-        .as_ref()
-        .map(|e| materialize_expr(e, exec_sub))
-        .transpose()?;
-    let columns = stmt
-        .columns
-        .iter()
-        .map(|c| match c {
-            SelectColumn::AllColumns => Ok(SelectColumn::AllColumns),
-            SelectColumn::AllFromOld => Ok(SelectColumn::AllFromOld),
-            SelectColumn::AllFromNew => Ok(SelectColumn::AllFromNew),
-            SelectColumn::Expr { expr, alias } => {
-                let materialized = materialize_expr(expr, exec_sub)?;
-                Ok(SelectColumn::Expr {
-                    alias: super::helpers::written_alias(alias, expr, &materialized),
-                    expr: materialized,
-                })
-            }
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let order_by = stmt
-        .order_by
-        .iter()
-        .map(|ob| {
-            Ok(OrderByItem {
-                expr: materialize_expr(&ob.expr, exec_sub)?,
-                output_name: ob.output_name.clone(),
-                output_ordinal: ob.output_ordinal,
-                descending: ob.descending,
-                nulls_first: ob.nulls_first,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let joins = stmt
-        .joins
-        .iter()
-        .map(|j| {
-            let on_clause = j
-                .on_clause
-                .as_ref()
-                .map(|e| materialize_expr(e, exec_sub))
-                .transpose()?;
-            Ok(JoinClause {
-                join_type: j.join_type,
-                table: j.table.clone(),
-                subquery: j.subquery.clone(),
-                on_clause,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let group_by = stmt
-        .group_by
-        .iter()
-        .map(|e| materialize_expr(e, exec_sub))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(SelectStmt {
-        columns,
-        from: stmt.from.clone(),
-        from_alias: stmt.from_alias.clone(),
-        from_subquery: stmt.from_subquery.clone(),
-        from_args: stmt.from_args.clone(),
-        from_json_table: stmt.from_json_table.clone(),
-        joins,
-        distinct: stmt.distinct,
-        where_clause,
-        order_by,
-        limit: stmt.limit.clone(),
-        offset: stmt.offset.clone(),
-        group_by,
-        having,
-    })
+    let mut stmt = stmt.clone();
+    for column in &mut stmt.columns {
+        column.try_rewrite(|expr| materialize_expr(expr, exec_sub))?;
+    }
+    let joins = stmt.joins.iter_mut();
+    let order_by = stmt.order_by.iter_mut().map(|item| &mut item.expr);
+    for expr in joins
+        .filter_map(|join| join.on_clause.as_mut())
+        .chain(&mut stmt.where_clause)
+        .chain(&mut stmt.group_by)
+        .chain(&mut stmt.having)
+        .chain(order_by)
+    {
+        materialize_expr(expr, exec_sub)?;
+    }
+    Ok(stmt)
 }
 
 /// A subquery's rows carry the collation of the columns they were selected from, because
@@ -535,16 +236,11 @@ pub(super) fn materialize_delete(
     stmt: &DeleteStmt,
     exec_sub: &mut dyn FnMut(&SelectStmt) -> Result<CteRows>,
 ) -> Result<DeleteStmt> {
-    let where_clause = stmt
-        .where_clause
-        .as_ref()
-        .map(|e| materialize_expr(e, exec_sub))
-        .transpose()?;
-    Ok(DeleteStmt {
-        table: stmt.table.clone(),
-        where_clause,
-        returning: stmt.returning.clone(),
-    })
+    let mut stmt = stmt.clone();
+    if let Some(predicate) = &mut stmt.where_clause {
+        materialize_expr(predicate, exec_sub)?;
+    }
+    Ok(stmt)
 }
 
 pub(super) fn insert_has_subquery(stmt: &InsertStmt) -> bool {
@@ -562,86 +258,25 @@ pub(super) fn materialize_insert(
     cancel: Option<&citadel::CancelToken>,
     exec_sub: &mut dyn FnMut(&SelectStmt) -> Result<CteRows>,
 ) -> Result<InsertStmt> {
-    let source = match &stmt.source {
-        InsertSource::Values(rows) => {
-            let mat = rows
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|expr| {
-                            if !has_conditional_subquery(expr) {
-                                return materialize_expr(expr, exec_sub);
-                            }
-                            let ctes = CteContext::default();
-                            let outer = super::OuterScope::single("", None, &[]);
-                            let expressions = super::correlated::RowExpressions::new(
-                                schema,
-                                &ctes,
-                                vec![expr.clone()],
-                                outer,
-                                0,
-                                cancel,
-                            )?;
-                            let columns = ColumnMap::new(&[]);
-                            let ctx =
-                                EvalCtx::with_params(&columns, &[], params).with_cancel(cancel);
-                            expressions
-                                .eval(0, schema, &ctes, &ctx, exec_sub)
-                                .map(Expr::Literal)
-                        })
-                        .collect::<Result<Vec<_>>>()
-                })
-                .collect::<Result<Vec<_>>>()?;
-            InsertSource::Values(mat)
-        }
-        InsertSource::Select(sq) => {
-            let ctes = sq
-                .ctes
-                .iter()
-                .map(|c| {
-                    Ok(CteDefinition {
-                        name: c.name.clone(),
-                        column_aliases: c.column_aliases.clone(),
-                        body: materialize_query_body(&c.body, exec_sub)?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let body = materialize_query_body(&sq.body, exec_sub)?;
-            InsertSource::Select(Box::new(SelectQuery {
-                ctes,
-                recursive: sq.recursive,
-                body,
-            }))
-        }
+    let mut stmt = stmt.clone();
+    let InsertSource::Values(rows) = &mut stmt.source else {
+        return Ok(stmt);
     };
-    Ok(InsertStmt {
-        table: stmt.table.clone(),
-        columns: stmt.columns.clone(),
-        source,
-        on_conflict: stmt.on_conflict.clone(),
-        returning: stmt.returning.clone(),
-    })
-}
-
-pub(super) fn materialize_query_body(
-    body: &QueryBody,
-    exec_sub: &mut dyn FnMut(&SelectStmt) -> Result<CteRows>,
-) -> Result<QueryBody> {
-    match body {
-        QueryBody::Select(sel) => Ok(QueryBody::Select(Box::new(materialize_stmt(
-            sel, exec_sub,
-        )?))),
-        QueryBody::Compound(comp) => Ok(QueryBody::Compound(Box::new(CompoundSelect {
-            op: comp.op.clone(),
-            all: comp.all,
-            left: Box::new(materialize_query_body(&comp.left, exec_sub)?),
-            right: Box::new(materialize_query_body(&comp.right, exec_sub)?),
-            order_by: comp.order_by.clone(),
-            limit: comp.limit.clone(),
-            offset: comp.offset.clone(),
-        }))),
-        QueryBody::Insert(_) | QueryBody::Update(_) | QueryBody::Delete(_) => Ok(body.clone()),
+    let ctes = CteContext::default();
+    let columns = ColumnMap::new(&[]);
+    let ctx = EvalCtx::with_params(&columns, &[], params).with_cancel(cancel);
+    for expr in rows.iter_mut().flatten() {
+        if has_conditional_subquery(expr) {
+            let outer = super::OuterScope::single("", None, &[]);
+            let written = vec![expr.clone()];
+            let expressions = RowExpressions::new(schema, &ctes, written, outer, 0, cancel)?;
+            let value = expressions.eval(0, schema, &ctes, &ctx, exec_sub)?;
+            *expr = Expr::Literal(value);
+        } else {
+            materialize_expr(expr, exec_sub)?;
+        }
     }
+    Ok(stmt)
 }
 
 pub(super) fn exec_query_body_with_read(

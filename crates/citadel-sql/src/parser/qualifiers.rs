@@ -4,7 +4,6 @@
 //! resolution rewrites every other spelling to that name, and SQL a caller
 //! submits must not carry a qualifier that names no source.
 
-use super::expr_name::expr_display_name;
 use super::*;
 
 /// What resolution does with a qualifier that names no source in scope, or
@@ -294,27 +293,17 @@ impl Resolver<'_> {
         result
     }
 
-    /// A rewritten qualifier keeps the output name the query wrote.
     fn projections(&mut self, columns: &mut [SelectColumn]) -> Result<()> {
-        for column in columns {
-            if let SelectColumn::Expr { expr, alias } = column {
-                let written = alias.is_none().then(|| expr_display_name(expr));
-                self.expr(expr)?;
-                if let Some(written) = written {
-                    if written != expr_display_name(expr) {
-                        *alias = Some(written);
-                    }
-                }
-            }
-        }
-        Ok(())
+        columns
+            .iter_mut()
+            .try_for_each(|column| column.try_rewrite(|expr| self.expr(expr)))
     }
 
     fn expr(&mut self, expr: &mut Expr) -> Result<()> {
         let Expr::QualifiedColumn { table, column } = expr else {
             return expr.try_for_each_part_mut(&mut |part| match part {
-                Part::Expr(expr) => self.expr(expr),
-                Part::Subquery(subquery) => self.select(subquery),
+                PartMut::Expr(expr) => self.expr(expr),
+                PartMut::Subquery(subquery) => self.select(subquery),
             });
         };
         match self.resolve(table) {

@@ -634,111 +634,88 @@ fn apply_set_operation_column_count_mismatch_errors() {
     .is_err());
 }
 
-#[test]
-fn materialize_expr_in_subquery_converts_to_in_set() {
-    let inner_qr = qr(vec!["x"], vec![vec![i(1)], vec![i(2)]]);
-    let e = Expr::InSubquery {
-        expr: Box::new(Expr::Column("v".into())),
-        subquery: Box::new(empty_select("inner")),
-        negated: false,
-    };
-    let mut exec_sub = |_: &SelectStmt| Ok(CteRows::binary(inner_qr.clone()));
-    let result = materialize_expr(&e, &mut exec_sub).unwrap();
-    assert!(matches!(result, Expr::InSet { .. }));
+/// `sql` with the rows of its subqueries, which all give `rows`, in their place, and the
+/// number of subqueries that ran.
+fn materialized(sql: &str, rows: QueryResult) -> Result<(Expr, usize)> {
+    let mut expr = crate::parser::parse_sql_expr(sql).unwrap();
+    let mut runs = 0;
+    materialize_expr(&mut expr, &mut |_| {
+        runs += 1;
+        Ok(CteRows::binary(rows.clone()))
+    })?;
+    Ok((expr, runs))
 }
 
 #[test]
-fn materialize_expr_scalar_subquery_becomes_literal() {
-    let inner_qr = qr(vec!["x"], vec![vec![i(42)]]);
-    let e = scalar_subq("inner");
-    let mut exec_sub = |_: &SelectStmt| Ok(CteRows::binary(inner_qr.clone()));
-    let result = materialize_expr(&e, &mut exec_sub).unwrap();
-    assert!(matches!(result, Expr::Literal(Value::Integer(42))));
+fn the_rows_of_a_subquery_take_its_place() {
+    let none = || qr(vec!["x"], vec![]);
+    let one = || qr(vec!["x"], vec![vec![i(42)]]);
+    let several = || qr(vec!["x"], vec![vec![i(1)], vec![Value::Null], vec![i(2)]]);
+    for (sql, rows, expected) in [
+        ("(SELECT 1)", one(), i(42)),
+        ("(SELECT 1)", none(), Value::Null),
+        ("EXISTS (SELECT 1)", one(), Value::Boolean(true)),
+        ("EXISTS (SELECT 1)", none(), Value::Boolean(false)),
+        ("NOT EXISTS (SELECT 1)", one(), Value::Boolean(false)),
+        ("NOT EXISTS (SELECT 1)", none(), Value::Boolean(true)),
+        ("2 IN (SELECT 1)", several(), Value::Boolean(true)),
+        ("3 IN (SELECT 1)", several(), Value::Null),
+        ("3 IN (SELECT 1)", none(), Value::Boolean(false)),
+        ("2 NOT IN (SELECT 1)", several(), Value::Boolean(false)),
+        ("2 = ANY (SELECT 1)", several(), Value::Boolean(true)),
+        ("3 > ALL (SELECT 1)", several(), Value::Null),
+        ("3 > ALL (SELECT 1)", none(), Value::Boolean(true)),
+        ("5", none(), i(5)),
+    ] {
+        let count = rows.rows.len();
+        let (expr, _) = materialized(sql, rows).unwrap();
+        assert_eq!(eval_const_expr(&expr).unwrap(), expected, "{sql}: {count}");
+    }
+    assert!(matches!(
+        materialized("(SELECT 1)", several()),
+        Err(SqlError::SubqueryMultipleRows)
+    ));
+    let two_columns = qr(vec!["x", "y"], vec![vec![i(1), i(2)]]);
+    for sql in ["(SELECT 1)", "1 IN (SELECT 1)", "1 = ANY (SELECT 1)"] {
+        assert!(
+            matches!(
+                materialized(sql, two_columns.clone()),
+                Err(SqlError::SubqueryMultipleColumns)
+            ),
+            "{sql}"
+        );
+    }
+    assert!(materialized("EXISTS (SELECT 1)", two_columns).is_ok());
 }
 
 #[test]
-fn materialize_expr_scalar_subquery_empty_becomes_null() {
-    let inner_qr = qr(vec!["x"], vec![]);
-    let e = scalar_subq("inner");
-    let mut exec_sub = |_: &SelectStmt| Ok(CteRows::binary(inner_qr.clone()));
-    let result = materialize_expr(&e, &mut exec_sub).unwrap();
-    assert!(matches!(result, Expr::Literal(Value::Null)));
-}
-
-#[test]
-fn materialize_expr_exists_true() {
-    let inner_qr = qr(vec!["x"], vec![vec![i(1)]]);
-    let e = Expr::Exists {
-        subquery: Box::new(empty_select("inner")),
-        negated: false,
-    };
-    let mut exec_sub = |_: &SelectStmt| Ok(CteRows::binary(inner_qr.clone()));
-    let result = materialize_expr(&e, &mut exec_sub).unwrap();
-    assert!(matches!(result, Expr::Literal(Value::Boolean(true))));
-}
-
-#[test]
-fn materialize_expr_not_exists_false_when_rows_present() {
-    let inner_qr = qr(vec!["x"], vec![vec![i(1)]]);
-    let e = Expr::Exists {
-        subquery: Box::new(empty_select("inner")),
-        negated: true,
-    };
-    let mut exec_sub = |_: &SelectStmt| Ok(CteRows::binary(inner_qr.clone()));
-    let result = materialize_expr(&e, &mut exec_sub).unwrap();
-    assert!(matches!(result, Expr::Literal(Value::Boolean(false))));
-}
-
-#[test]
-fn materialize_expr_exists_false_for_empty_subquery() {
-    let inner_qr = qr(vec!["x"], vec![]);
-    let e = Expr::Exists {
-        subquery: Box::new(empty_select("inner")),
-        negated: false,
-    };
-    let mut exec_sub = |_: &SelectStmt| Ok(CteRows::binary(inner_qr.clone()));
-    let result = materialize_expr(&e, &mut exec_sub).unwrap();
-    assert!(matches!(result, Expr::Literal(Value::Boolean(false))));
-}
-
-#[test]
-fn materialize_expr_scalar_multiple_rows_errors() {
-    let inner_qr = qr(vec!["x"], vec![vec![i(1)], vec![i(2)]]);
-    let e = scalar_subq("inner");
-    let mut exec_sub = |_: &SelectStmt| Ok(CteRows::binary(inner_qr.clone()));
-    assert!(materialize_expr(&e, &mut exec_sub).is_err());
-}
-
-#[test]
-fn materialize_expr_pass_through_literal() {
-    let mut exec_sub = |_: &SelectStmt| {
-        Ok(CteRows::binary(QueryResult {
-            columns: vec![],
-            rows: vec![],
-        }))
-    };
-    let e = Expr::Literal(i(5));
-    let result = materialize_expr(&e, &mut exec_sub).unwrap();
-    assert!(matches!(result, Expr::Literal(Value::Integer(5))));
-}
-
-#[test]
-fn materialize_query_body_pass_through_dml() {
-    let body = QueryBody::Insert(Box::new(InsertStmt {
-        table: "t".into(),
-        columns: vec![],
-        source: InsertSource::Values(vec![]),
-        on_conflict: None,
-        returning: None,
-    }));
-    let mut exec_sub = |_: &SelectStmt| {
-        Ok(CteRows::binary(QueryResult {
-            columns: vec![],
-            rows: vec![],
-        }))
-    };
-    let result = materialize_query_body(&body, &mut exec_sub).unwrap();
-    assert!(matches!(result, QueryBody::Insert(_)));
+fn subqueries_run_in_every_kind_of_expression() {
+    for sql in [
+        "(SELECT 1)",
+        "EXISTS (SELECT 1)",
+        "(SELECT 1) IN (SELECT 1)",
+        "(SELECT 1) = ANY (SELECT 1)",
+        "(SELECT 1) = ANY (ARRAY[(SELECT 1), 2])",
+        "-(SELECT 1)",
+        "(SELECT 1) + (SELECT 1)",
+        "(SELECT 1) IS NULL",
+        "(SELECT 1) IS NOT NULL",
+        "(SELECT 1) IS DISTINCT FROM (SELECT 1)",
+        "CAST((SELECT 1) AS TEXT)",
+        "(SELECT 1) COLLATE NOCASE",
+        "(SELECT 1) IN (2, (SELECT 1))",
+        "(SELECT 1) BETWEEN (SELECT 1) AND (SELECT 1)",
+        "(SELECT 1) LIKE (SELECT 1)",
+        "CASE (SELECT 1) WHEN (SELECT 1) THEN (SELECT 1) ELSE (SELECT 1) END",
+        "COALESCE((SELECT 1), (SELECT 1))",
+        "SUM((SELECT 1)) FILTER (WHERE (SELECT 1))",
+        "SUM((SELECT 1)) OVER (PARTITION BY (SELECT 1) ORDER BY (SELECT 1) \
+         ROWS BETWEEN (SELECT 1) PRECEDING AND (SELECT 1) FOLLOWING)",
+    ] {
+        let (expr, runs) = materialized(sql, qr(vec!["x"], vec![vec![i(1)]])).unwrap();
+        assert_eq!(runs, sql.matches("SELECT").count(), "{sql}");
+        assert!(!has_subquery(&expr), "{sql}");
+    }
 }
 
 #[test]
@@ -1092,9 +1069,9 @@ fn text_key_upsert_scratch_isolates_nested_triggers_and_returning() {
 
 #[test]
 fn selective_materialization_evaluates_closed_siblings_once_and_keeps_nested_scopes() {
-    let predicate = crate::parser::parse_sql_expr("(SELECT v FROM fixed) > 0 AND EXISTS (SELECT 1 FROM dependent WHERE dependent.v=outer_t.v AND EXISTS (SELECT 1 FROM nested WHERE nested.v=dependent.v))").unwrap();
+    let mut closed = crate::parser::parse_sql_expr("(SELECT v FROM fixed) > 0 AND EXISTS (SELECT 1 FROM dependent WHERE dependent.v=outer_t.v AND EXISTS (SELECT 1 FROM nested WHERE nested.v=dependent.v))").unwrap();
     let mut visits = Vec::new();
-    let closed = materialize_expr_selective(&predicate, &mut |query| {
+    materialize_expr_selective(&mut closed, &mut |query| {
         visits.push(query.from.clone());
         match query.from.as_str() {
             "fixed" => Ok(Some(CteRows::binary(qr(vec!["v"], vec![vec![i(1)]])))),
@@ -1106,7 +1083,8 @@ fn selective_materialization_evaluates_closed_siblings_once_and_keeps_nested_sco
     assert_eq!(visits, ["fixed", "dependent"]);
     let mut dependent_calls = 0;
     for _ in 0..32 {
-        let result = materialize_expr(&closed, &mut |query| {
+        let mut result = closed.clone();
+        materialize_expr(&mut result, &mut |query| {
             assert_eq!(query.from, "dependent");
             dependent_calls += 1;
             Ok(CteRows::binary(qr(vec!["v"], vec![vec![i(1)]])))
@@ -1120,8 +1098,8 @@ fn selective_materialization_evaluates_closed_siblings_once_and_keeps_nested_sco
 
 #[test]
 fn selective_materialization_preserves_collation_nulls_and_refusal() {
-    let predicate = crate::parser::parse_sql_expr("'UPPER' IN (SELECT v FROM fixed)").unwrap();
-    let result = materialize_expr_selective(&predicate, &mut |_| {
+    let mut in_set = crate::parser::parse_sql_expr("'UPPER' IN (SELECT v FROM fixed)").unwrap();
+    materialize_expr_selective(&mut in_set, &mut |_| {
         Ok(Some(CteRows::new(
             qr(
                 vec!["v"],
@@ -1132,7 +1110,7 @@ fn selective_materialization_preserves_collation_nulls_and_refusal() {
     })
     .unwrap();
     assert!(matches!(
-        result,
+        in_set,
         Expr::InSet {
             has_null: true,
             collation: Collation::NoCase,
@@ -1140,7 +1118,8 @@ fn selective_materialization_preserves_collation_nulls_and_refusal() {
         }
     ));
     let predicate = crate::parser::parse_sql_expr("(SELECT v FROM fixed) COLLATE NOCASE").unwrap();
-    let result = materialize_expr_selective(&predicate, &mut |_| {
+    let mut result = predicate.clone();
+    materialize_expr_selective(&mut result, &mut |_| {
         Ok(Some(CteRows::binary(qr(
             vec!["v"],
             vec![vec![Value::Text("upper".into())]],
@@ -1150,7 +1129,7 @@ fn selective_materialization_preserves_collation_nulls_and_refusal() {
     assert!(
         matches!(result, Expr::Collate { expr, collation: Collation::NoCase } if matches!(*expr, Expr::Literal(Value::Text(_))))
     );
-    let error = materialize_expr_selective(&predicate, &mut |_| {
+    let error = materialize_expr_selective(&mut predicate.clone(), &mut |_| {
         Err(SqlError::Storage(citadel_core::Error::Interrupted))
     })
     .unwrap_err();

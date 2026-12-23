@@ -4102,57 +4102,36 @@ fn partial_index_is_not_null_implication_from_eq() {
 }
 
 #[test]
-fn partial_index_rejects_now() {
+fn partial_index_rejects_what_needs_more_than_one_row() {
     let dir = tempfile::tempdir().unwrap();
     let db = create_db(dir.path());
     let conn = Connection::open(&db).unwrap();
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, ts INTEGER)")
-        .unwrap();
-    let err = conn
-        .execute("CREATE INDEX t_recent ON t(ts) WHERE ts > now()")
-        .unwrap_err();
-    assert!(matches!(err, SqlError::Unsupported(msg) if msg.contains("non-deterministic")));
-}
-
-#[test]
-fn partial_index_rejects_random() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = create_db(dir.path());
-    let conn = Connection::open(&db).unwrap();
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER)")
-        .unwrap();
-    let err = conn
-        .execute("CREATE INDEX t_rand ON t(val) WHERE val > random()")
-        .unwrap_err();
-    assert!(matches!(err, SqlError::Unsupported(_)));
-}
-
-#[test]
-fn partial_index_rejects_aggregate() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = create_db(dir.path());
-    let conn = Connection::open(&db).unwrap();
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER)")
-        .unwrap();
-    let err = conn
-        .execute("CREATE INDEX t_top ON t(val) WHERE val > sum(val)")
-        .unwrap_err();
-    assert!(matches!(err, SqlError::Unsupported(msg) if msg.contains("aggregates")));
-}
-
-#[test]
-fn partial_index_rejects_subquery() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = create_db(dir.path());
-    let conn = Connection::open(&db).unwrap();
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER)")
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER, ts INTEGER)")
         .unwrap();
     conn.execute("CREATE TABLE u (id INTEGER PRIMARY KEY)")
         .unwrap();
-    let err = conn
-        .execute("CREATE INDEX t_in ON t(val) WHERE val IN (SELECT id FROM u)")
-        .unwrap_err();
-    assert!(matches!(err, SqlError::Unsupported(msg) if msg.contains("subqueries")));
+    for (predicate, what) in [
+        ("ts > now()", "non-deterministic functions"),
+        ("val > random()", "non-deterministic functions"),
+        ("val > sum(val)", "aggregates"),
+        ("val > count(*)", "aggregates"),
+        ("val > rank() OVER ()", "window functions"),
+        ("val > $1", "bound parameters"),
+        ("t.val > 1", "cross-table references"),
+        ("val IN (SELECT id FROM u)", "subqueries"),
+        ("val = (SELECT id FROM u)", "subqueries"),
+        ("EXISTS (SELECT id FROM u)", "subqueries"),
+        ("val = ANY (SELECT id FROM u)", "subqueries"),
+        ("val = ANY (ARRAY[(SELECT id FROM u)])", "subqueries"),
+    ] {
+        let sql = format!("CREATE INDEX t_part ON t(val) WHERE {predicate}");
+        let error = conn.execute(&sql).unwrap_err();
+        assert!(
+            matches!(&error, SqlError::Unsupported(text) if text.ends_with(what)),
+            "{predicate}: {error}"
+        );
+    }
+    conn.execute("INSERT INTO t VALUES (1, 1, 1)").unwrap();
 }
 
 #[test]
