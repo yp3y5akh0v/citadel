@@ -10,7 +10,6 @@ use citadel_core::MAX_INLINE_VALUE_SIZE;
 use citadel_txn::write_txn::WriteTxn;
 
 use super::changed_columns::ChangedColumns;
-use super::dml::has_subquery;
 use super::helpers::{
     check_cancel, coerce_for_column, detect_fast_gen_eval, eval_fast_gen_with_cancel,
     expr_context_free, FastGenEval, PartialDecodeCtx, RowExpander,
@@ -20,7 +19,7 @@ use super::table_writes::{EntryWrites, IndexWrites};
 use super::triggers::{FireEvent, FiredTriggers};
 use crate::error::{Result, SqlError};
 use crate::eval::{eval_expr, is_truthy, referenced_columns, EvalCtx, ExcludedRow};
-use crate::parser::{visit_expr, Expr};
+use crate::parser::{has_subquery, visit_expr, Expr};
 use crate::schema::SchemaManager;
 use crate::types::{ColumnDef, DataType, IndexDef, TableSchema, Value};
 

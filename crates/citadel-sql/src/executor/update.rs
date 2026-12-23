@@ -362,32 +362,18 @@ pub(super) fn exec_update_in_txn(
     } else {
         stmt
     };
-    let materialized;
+    let mut materialized;
     let stmt = if update_has_subquery(stmt) {
+        materialized = stmt.clone();
         // A SET subquery that reads the target row stays for each row to bind.
-        let assignments = stmt
-            .assignments
-            .iter()
-            .map(|(name, expr)| {
-                let expr = materialize_closed_subqueries(wtx, schema, &ctes, expr, &ctx)?;
-                Ok((name.clone(), expr))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let where_clause = stmt
-            .where_clause
-            .as_ref()
-            .map(|expr| {
-                materialize_expr(expr, &mut |sub| {
-                    exec_subquery_write(wtx, schema, sub, &ctes)
-                })
-            })
-            .transpose()?;
-        materialized = UpdateStmt {
-            table: stmt.table.clone(),
-            assignments,
-            where_clause,
-            returning: stmt.returning.clone(),
-        };
+        for (_, expr) in &mut materialized.assignments {
+            materialize_closed_subqueries(wtx, schema, &ctes, expr, &ctx)?;
+        }
+        if let Some(predicate) = &mut materialized.where_clause {
+            materialize_expr(predicate, &mut |sub| {
+                exec_subquery_write(wtx, schema, sub, &ctes)
+            })?;
+        }
         &materialized
     } else {
         stmt

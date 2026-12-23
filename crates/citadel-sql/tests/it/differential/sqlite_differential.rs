@@ -49,6 +49,27 @@ struct Col {
     /// NOCASE text: comparable, but never an output value, whose spelling
     /// for case-insensitive ties differs between the engines.
     nocase: bool,
+    /// A window function or a subquery that stands in output expressions like
+    /// a column. Another subquery cannot read it.
+    computed: bool,
+}
+
+impl Col {
+    fn new(sql: String, ty: Ty) -> Self {
+        Self {
+            sql,
+            ty,
+            nocase: false,
+            computed: false,
+        }
+    }
+
+    fn computed(sql: String) -> Self {
+        Self {
+            computed: true,
+            ..Self::new(sql, Ty::Int)
+        }
+    }
 }
 
 struct Table {
@@ -98,9 +119,8 @@ fn scope(table: &Table, alias: &str) -> Vec<Col> {
         .cols
         .iter()
         .map(|&(name, ty, nocase)| Col {
-            sql: format!("{alias}.{name}"),
-            ty,
             nocase,
+            ..Col::new(format!("{alias}.{name}"), ty)
         })
         .collect()
 }
@@ -413,7 +433,8 @@ impl Gen {
         let inner = scope(table, &alias);
         let mut filters = Vec::new();
         if self.rng.one_in(2) {
-            if let Some(outer_col) = self.column(outer, Ty::Int, false) {
+            let outer: Vec<Col> = outer.iter().filter(|col| !col.computed).cloned().collect();
+            if let Some(outer_col) = self.column(&outer, Ty::Int, false) {
                 let inner_col = self.column(&inner, Ty::Int, false).unwrap();
                 filters.push(format!("{inner_col} {} {outer_col}", self.comparison()));
             }
@@ -523,21 +544,9 @@ impl Gen {
                     table.name
                 );
                 let cols = vec![
-                    Col {
-                        sql: format!("{derived}.k"),
-                        ty: Ty::Int,
-                        nocase: false,
-                    },
-                    Col {
-                        sql: format!("{derived}.n"),
-                        ty: Ty::Int,
-                        nocase: false,
-                    },
-                    Col {
-                        sql: format!("{derived}.t"),
-                        ty: Ty::Text,
-                        nocase: false,
-                    },
+                    Col::new(format!("{derived}.k"), Ty::Int),
+                    Col::new(format!("{derived}.n"), Ty::Int),
+                    Col::new(format!("{derived}.t"), Ty::Text),
                 ];
                 (from, cols)
             }
@@ -614,8 +623,18 @@ impl Gen {
         }
     }
 
-    /// Output expressions and their types.
+    /// Output expressions and their types. Sometimes a subquery and a window
+    /// function, which may read it, stand in them like columns.
     fn outputs(&mut self, scope: &[Col], width: usize) -> (Vec<String>, Vec<Ty>) {
+        let mut visible = scope.to_vec();
+        if self.rng.one_in(3) {
+            let subquery = Col::computed(self.scalar_subquery(scope));
+            visible.extend([subquery.clone(), subquery]);
+        }
+        if self.rng.one_in(3) {
+            let window = Col::computed(self.window(&visible));
+            visible.extend([window.clone(), window]);
+        }
         (0..width)
             .map(|_| {
                 if self.rng.one_in(7) {
@@ -623,9 +642,9 @@ impl Gen {
                 } else if self.rng.one_in(6) {
                     (self.scalar_subquery(scope), Ty::Int)
                 } else if self.rng.one_in(2) {
-                    (self.int_expr(scope, 2), Ty::Int)
+                    (self.int_expr(&visible, 2), Ty::Int)
                 } else {
-                    (self.text_expr(scope, 2), Ty::Text)
+                    (self.text_expr(&visible, 2), Ty::Text)
                 }
             })
             .unzip()

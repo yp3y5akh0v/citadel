@@ -59,63 +59,52 @@ fn empty_select() -> SelectStmt {
     }
 }
 
-#[test]
-fn has_window_function_direct() {
-    assert!(has_window_function(&empty_window_fn("ROW_NUMBER")));
+/// Puts a slot in the place of each window function of `expr`. Returns the number of calls.
+fn extract(expr: &mut Expr) -> usize {
+    let mut slots = 0;
+    let mut calls = Vec::new();
+    extract_window_fns(expr, &mut slots, &mut calls, &ColumnMap::new(&[]));
+    assert_eq!(slots, calls.len());
+    slots
 }
 
 #[test]
-fn has_window_function_literal_false() {
-    assert!(!has_window_function(&Expr::Literal(i(1))));
-}
-
-#[test]
-fn has_window_function_column_false() {
-    assert!(!has_window_function(&Expr::Column("x".into())));
-}
-
-#[test]
-fn has_window_function_binary_op_propagates_left() {
-    let e = Expr::BinaryOp {
-        left: Box::new(empty_window_fn("ROW_NUMBER")),
-        op: BinOp::Add,
-        right: Box::new(Expr::Literal(i(1))),
-    };
-    assert!(has_window_function(&e));
-}
-
-#[test]
-fn has_window_function_binary_op_propagates_right() {
-    let e = Expr::BinaryOp {
-        left: Box::new(Expr::Literal(i(1))),
-        op: BinOp::Add,
-        right: Box::new(empty_window_fn("RANK")),
-    };
-    assert!(has_window_function(&e));
-}
-
-#[test]
-fn has_window_function_inside_function_args() {
-    let e = Expr::Function {
-        name: "ABS".into(),
-        args: vec![empty_window_fn("LAG")],
-        distinct: false,
-        filter: None,
-    };
-    assert!(has_window_function(&e));
-}
-
-#[test]
-fn has_window_function_in_case_branch() {
-    let e = Expr::Case {
-        operand: None,
-        conditions: vec![(
-            Expr::Literal(Value::Boolean(true)),
-            empty_window_fn("ROW_NUMBER"),
-        )],
-        else_result: None,
-    };
-    assert!(has_window_function(&e));
+fn window_functions_are_found_in_every_kind_of_expression() {
+    for (sql, count) in [
+        ("1", 0),
+        ("x", 0),
+        ("SUM(x)", 0),
+        ("(SELECT RANK() OVER ())", 0),
+        ("RANK() OVER ()", 1),
+        ("RANK() OVER () + 1", 1),
+        ("1 + RANK() OVER ()", 1),
+        ("-RANK() OVER ()", 1),
+        ("RANK() OVER () IS NULL", 1),
+        ("RANK() OVER () IS NOT NULL", 1),
+        ("RANK() OVER () IS DISTINCT FROM 1", 1),
+        ("CAST(RANK() OVER () AS TEXT)", 1),
+        ("MIN(x) OVER () COLLATE NOCASE", 1),
+        ("ABS(LAG(x) OVER ())", 1),
+        ("COALESCE(LAG(x) OVER (), 0)", 1),
+        ("ARRAY[1, RANK() OVER ()]", 1),
+        ("RANK() OVER () IN (1, NTILE(2) OVER ())", 2),
+        ("RANK() OVER () IN (SELECT 1)", 1),
+        ("RANK() OVER () = ANY (SELECT 1)", 1),
+        ("1 = ANY (ARRAY[RANK() OVER ()])", 1),
+        ("x BETWEEN MIN(x) OVER () AND MAX(x) OVER ()", 2),
+        ("RANK() OVER () BETWEEN 1 AND 2", 1),
+        ("MIN(x) OVER () LIKE LAG(x) OVER () ESCAPE '!'", 2),
+        ("CASE WHEN RANK() OVER () = 1 THEN RANK() OVER () END", 2),
+        (
+            "CASE RANK() OVER () WHEN 1 THEN 2 ELSE RANK() OVER () END",
+            2,
+        ),
+    ] {
+        let mut expr = crate::parser::parse_sql_expr(sql).unwrap();
+        assert_eq!(has_window_function(&expr), count > 0, "{sql}");
+        assert_eq!(extract(&mut expr), count, "{sql}");
+        assert!(!has_window_function(&expr), "{sql}");
+    }
 }
 
 #[test]
@@ -338,121 +327,18 @@ fn window_frame_rejects_row_dependencies_in_unevaluated_branches() {
 }
 
 #[test]
-fn extract_window_fns_replaces_with_input_slot() {
-    let original = empty_window_fn("ROW_NUMBER");
-    let mut counter = 0;
-    let mut out = Vec::new();
-    let rewritten = extract_window_fns(&original, &mut counter, &mut out, &ColumnMap::new(&[]));
-    assert_eq!(out.len(), 1);
-    assert_eq!(counter, 1);
-    if let Expr::InputRef { index, .. } = rewritten {
-        assert_eq!(index, 0);
-    } else {
-        panic!("expected input reference for slot");
-    }
-}
-
-#[test]
-fn extract_window_fns_passes_non_window_expressions_through() {
-    let e = Expr::Literal(i(5));
-    let mut counter = 0;
-    let mut out = Vec::new();
-    let rewritten = extract_window_fns(&e, &mut counter, &mut out, &ColumnMap::new(&[]));
-    assert!(out.is_empty());
-    assert!(matches!(rewritten, Expr::Literal(Value::Integer(5))));
-}
-
-#[test]
-fn extract_window_fns_inside_binary_op() {
-    let e = Expr::BinaryOp {
-        left: Box::new(empty_window_fn("RANK")),
-        op: BinOp::Add,
-        right: Box::new(Expr::Literal(i(1))),
-    };
-    let mut counter = 0;
-    let mut out = Vec::new();
-    let _ = extract_window_fns(&e, &mut counter, &mut out, &ColumnMap::new(&[]));
-    assert_eq!(out.len(), 1);
-    assert_eq!(counter, 1);
-}
-
-#[test]
-fn extract_window_fns_inside_coalesce() {
-    let e = Expr::Coalesce(vec![empty_window_fn("LAG"), Expr::Literal(i(0))]);
-    let mut counter = 0;
-    let mut out = Vec::new();
-    let _ = extract_window_fns(&e, &mut counter, &mut out, &ColumnMap::new(&[]));
-    assert_eq!(out.len(), 1);
-}
-
-#[test]
 fn extract_window_fns_multiple_slots_incrementing() {
-    let e = Expr::BinaryOp {
+    let mut expr = Expr::BinaryOp {
         left: Box::new(empty_window_fn("FIRST_VALUE")),
         op: BinOp::Sub,
         right: Box::new(empty_window_fn("LAST_VALUE")),
     };
-    let mut counter = 0;
-    let mut out = Vec::new();
-    let rewritten = extract_window_fns(&e, &mut counter, &mut out, &ColumnMap::new(&[]));
-    assert_eq!(out.len(), 2);
-    assert_eq!(counter, 2);
-    let Expr::BinaryOp { left, right, .. } = rewritten else {
+    assert_eq!(extract(&mut expr), 2);
+    let Expr::BinaryOp { left, right, .. } = expr else {
         panic!("expected subtraction of input slots");
     };
     assert!(matches!(*left, Expr::InputRef { index: 0, .. }));
     assert!(matches!(*right, Expr::InputRef { index: 1, .. }));
-}
-
-#[test]
-fn extract_window_fns_inside_case_else() {
-    let e = Expr::Case {
-        operand: None,
-        conditions: vec![(Expr::Literal(Value::Boolean(true)), Expr::Literal(i(0)))],
-        else_result: Some(Box::new(empty_window_fn("ROW_NUMBER"))),
-    };
-    let mut counter = 0;
-    let mut out = Vec::new();
-    let _ = extract_window_fns(&e, &mut counter, &mut out, &ColumnMap::new(&[]));
-    assert_eq!(out.len(), 1);
-}
-
-#[test]
-fn extract_window_fns_inside_function_args() {
-    let e = Expr::Function {
-        name: "ABS".into(),
-        args: vec![empty_window_fn("ROW_NUMBER")],
-        distinct: false,
-        filter: None,
-    };
-    let mut counter = 0;
-    let mut out = Vec::new();
-    let _ = extract_window_fns(&e, &mut counter, &mut out, &ColumnMap::new(&[]));
-    assert_eq!(out.len(), 1);
-}
-
-#[test]
-fn extract_window_fns_inside_unary_op() {
-    let e = Expr::UnaryOp {
-        op: crate::parser::UnaryOp::Neg,
-        expr: Box::new(empty_window_fn("RANK")),
-    };
-    let mut counter = 0;
-    let mut out = Vec::new();
-    let _ = extract_window_fns(&e, &mut counter, &mut out, &ColumnMap::new(&[]));
-    assert_eq!(out.len(), 1);
-}
-
-#[test]
-fn extract_window_fns_inside_cast() {
-    let e = Expr::Cast {
-        expr: Box::new(empty_window_fn("ROW_NUMBER")),
-        data_type: crate::types::DataType::Real,
-    };
-    let mut counter = 0;
-    let mut out = Vec::new();
-    let _ = extract_window_fns(&e, &mut counter, &mut out, &ColumnMap::new(&[]));
-    assert_eq!(out.len(), 1);
 }
 
 #[test]

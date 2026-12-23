@@ -9,7 +9,6 @@ use crate::parser::*;
 use crate::types::*;
 
 use super::helpers::*;
-use super::window::has_window_function;
 use super::SelectCtx;
 
 /// Takes the same `(rows, ctx)` shape as `process_select`: it is the other
@@ -168,11 +167,10 @@ pub(super) fn group_for_windows(
     let mut select = ctx.stmt.clone();
     let mut calls = Vec::new();
     for (column, output) in select.columns.iter_mut().zip(&grouping.outputs) {
-        if let SelectColumn::Expr { expr, alias } = column {
-            let written = std::mem::replace(expr, output.clone().into_owned());
+        column.rewrite(|expr| {
+            *expr = output.clone().into_owned();
             lift_aggregates(expr, &mut calls, first_call, &collation);
-            *alias = written_alias(alias, &written, expr);
-        }
+        });
     }
     for item in &mut select.order_by {
         lift_aggregates(&mut item.expr, &mut calls, first_call, &collation);
@@ -260,8 +258,8 @@ impl<'a> Grouping<'a> {
         }
         let in_aggregate = in_aggregate || is_aggregate_call(expr);
         expr.try_for_each_part_mut(&mut |part| match part {
-            Part::Expr(part) => self.read_outputs(part, in_aggregate),
-            Part::Subquery(_) => Ok(()),
+            PartMut::Expr(part) => self.read_outputs(part, in_aggregate),
+            PartMut::Subquery(_) => Ok(()),
         })
     }
 
@@ -332,14 +330,6 @@ impl<'a> Grouping<'a> {
     }
 }
 
-fn is_aggregate_call(expr: &Expr) -> bool {
-    match expr {
-        Expr::CountStar => true,
-        Expr::Function { name, args, .. } => is_aggregate_function(name, args.len()),
-        _ => false,
-    }
-}
-
 /// Replaces each aggregate call in `expr`, including those a window function
 /// reads, with the column holding its value, and appends the call to `calls`.
 /// A subquery's calls aggregate the subquery's rows and stay.
@@ -349,93 +339,15 @@ fn lift_aggregates(
     first: usize,
     collation: &impl Fn(&Expr) -> Collation,
 ) {
-    if is_aggregate_call(expr) {
-        let column = Expr::InputRef {
-            index: first + calls.len(),
-            collation: Some(collation(expr)),
-        };
-        calls.push(std::mem::replace(expr, column));
-        return;
-    }
-    let mut lift = |expr: &mut Expr| lift_aggregates(expr, calls, first, collation);
-    match expr {
-        Expr::Function { args, .. } | Expr::Coalesce(args) | Expr::ArrayLiteral(args) => {
-            args.iter_mut().for_each(&mut lift);
-        }
-        Expr::WindowFunction { args, spec, .. } => {
-            args.iter_mut().for_each(&mut lift);
-            spec.partition_by.iter_mut().for_each(&mut lift);
-            spec.order_by
-                .iter_mut()
-                .for_each(|item| lift(&mut item.expr));
-        }
-        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
-            lift(left);
-            lift(right);
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. }
-        | Expr::InSet { expr, .. }
-        | Expr::InSubquery { expr, .. } => lift(expr),
-        Expr::InList { expr, list, .. } => {
-            lift(expr);
-            list.iter_mut().for_each(&mut lift);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            lift(expr);
-            lift(low);
-            lift(high);
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            lift(expr);
-            lift(pattern);
-            if let Some(escape) = escape {
-                lift(escape);
+    expr.replace(&mut |expr| {
+        is_aggregate_call(expr).then(|| {
+            calls.push(expr.clone());
+            Expr::InputRef {
+                index: first + calls.len() - 1,
+                collation: Some(collation(expr)),
             }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            if let Some(operand) = operand {
-                lift(operand);
-            }
-            for (condition, result) in conditions {
-                lift(condition);
-                lift(result);
-            }
-            if let Some(else_result) = else_result {
-                lift(else_result);
-            }
-        }
-        Expr::Quantified { left, right, .. } => {
-            lift(left);
-            if let QuantifiedRhs::Array(array) = right {
-                lift(array);
-            }
-        }
-        Expr::CountStar
-        | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_)
-        | Expr::Literal(_)
-        | Expr::InputRef { .. }
-        | Expr::BoundColumn { .. }
-        | Expr::Column(_)
-        | Expr::QualifiedColumn { .. }
-        | Expr::Parameter(_)
-        | Expr::TypedNullRecord(_) => {}
-    }
+        })
+    });
 }
 
 /// Each group's rows, in group key order. Without GROUP BY every row is in
@@ -590,26 +502,16 @@ impl<'a> Group<'a> {
         }
         let mut expr = Cow::Borrowed(expr);
         if is_aggregate_expr(&expr) {
-            self.reduce(expr.to_mut())?;
+            expr.to_mut().try_replace(&mut |expr| {
+                let value = self.aggregate(expr);
+                value.map(|value| value.map(Expr::Literal))
+            })?;
         }
         eval_expr_with_resolver(
             &expr,
             &EvalCtx::new(self.col_map, &self.row).with_cancel(self.cancel),
             self.resolver,
         )
-    }
-
-    /// Puts its value in the place of each aggregate call. A subquery aggregates
-    /// its own rows.
-    fn reduce(&self, expr: &mut Expr) -> Result<()> {
-        if let Some(value) = self.aggregate(expr)? {
-            *expr = Expr::Literal(value);
-            return Ok(());
-        }
-        expr.try_for_each_part_mut(&mut |part| match part {
-            Part::Expr(part) => self.reduce(part),
-            Part::Subquery(_) => Ok(()),
-        })
     }
 
     /// The value of `expr` if it is an aggregate call.

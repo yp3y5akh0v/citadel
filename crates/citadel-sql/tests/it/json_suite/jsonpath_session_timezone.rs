@@ -141,23 +141,24 @@ fn standard_jsonpath_operator_is_not_streamed_without_statement_context() {
              (1, CAST('\"2023-08-15T12:34:56+05:30\"' AS JSONB))",
         )
         .unwrap();
-    let prepared = connection
-        .prepare(
-            "SELECT happened @@ '$.time_tz().string() == \"17:04:56+10:00\"' \
-             FROM events WHERE id = 1",
-        )
-        .unwrap();
-
-    connection.execute("SET TIME ZONE '+00:00'").unwrap();
-    assert_eq!(
-        prepared.query_collect(&[]).unwrap().rows[0][0],
-        Value::Boolean(false)
-    );
-    connection.execute("SET TIME ZONE '+10:00'").unwrap();
-    assert_eq!(
-        prepared.query_collect(&[]).unwrap().rows[0][0],
-        Value::Boolean(true)
-    );
+    let condition = "happened @@ '$.time_tz().string() == \"17:04:56+10:00\"'";
+    // Only a read of the whole table could be streamed.
+    for sql in [
+        format!("SELECT {condition} FROM events"),
+        format!("SELECT COALESCE({condition}, FALSE) FROM events"),
+        format!("SELECT {condition} FROM events WHERE id = 1"),
+    ] {
+        let prepared = connection.prepare(&sql).unwrap();
+        for (zone, expected) in [("+00:00", false), ("+10:00", true)] {
+            connection
+                .execute(&format!("SET TIME ZONE '{zone}'"))
+                .unwrap();
+            let streamed = prepared.query(&[]).unwrap().collect().unwrap();
+            for answer in [prepared.query_collect(&[]).unwrap(), streamed] {
+                assert_eq!(answer.rows, [[Value::Boolean(expected)]], "{zone}: {sql}");
+            }
+        }
+    }
 }
 
 #[test]

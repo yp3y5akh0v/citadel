@@ -215,6 +215,35 @@ impl CteRows {
             .unwrap_or(Collation::Binary)
     }
 
+    /// The values of the one column a subquery used as a value has to select.
+    fn into_column(self) -> Result<impl Iterator<Item = Value>> {
+        if self.result.columns.len() != 1 {
+            return Err(SqlError::SubqueryMultipleColumns);
+        }
+        Ok(self.result.rows.into_iter().flatten())
+    }
+
+    /// The value of a scalar subquery, which is NULL if it selected no row.
+    fn into_scalar(self) -> Result<Value> {
+        let mut values = self.into_column()?;
+        let value = values.next().unwrap_or(Value::Null);
+        match values.next() {
+            Some(_) => Err(SqlError::SubqueryMultipleRows),
+            None => Ok(value),
+        }
+    }
+
+    /// The one column as an array. Its values compare like the column they were selected
+    /// from, as in `x IN (SELECT y)`.
+    fn into_array(self) -> Result<Expr> {
+        let collation = self.collation_at(0);
+        let values = self.into_column()?.collect();
+        Ok(Expr::BoundColumn {
+            value: Value::Array(Arc::new(values)),
+            collation,
+        })
+    }
+
     /// Store immutable materialized rows in a context without making every
     /// derived-query or nested-CTE context clone copy the complete row set.
     pub(super) fn shared(self) -> Arc<Self> {

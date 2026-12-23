@@ -2,7 +2,9 @@ use citadel_txn::read_txn::ReadView;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, is_truthy, ColumnMap, EvalCtx, Volatility};
+use crate::eval::{
+    eval_expr, eval_expr_with_resolver, is_truthy, ColumnMap, EvalCtx, InputResolver, Volatility,
+};
 use crate::parser::*;
 use crate::planner::flatten_and;
 use crate::schema::SchemaManager;
@@ -46,7 +48,7 @@ pub(super) fn mutation_has_correlated_expr(
     ctx: &CorrelationCtx<'_>,
     schema: &SchemaManager,
 ) -> Result<bool> {
-    if !super::dml::has_subquery(expr) {
+    if !has_subquery(expr) {
         return Ok(false);
     }
     Ok(super::dml::has_conditional_subquery(expr)
@@ -66,7 +68,7 @@ fn complete_exists_semijoin(
     schema: &SchemaManager,
 ) -> bool {
     flatten_and(predicate).into_iter().all(|conjunct| {
-        if !super::dml::has_subquery(conjunct) {
+        if !has_subquery(conjunct) {
             return true;
         }
         let Expr::Exists {
@@ -114,7 +116,7 @@ fn complete_exists_semijoin(
             inner,
             query.from_alias.as_deref(),
         );
-        residual.is_empty() && !inner_where.as_ref().is_some_and(super::dml::has_subquery)
+        residual.is_empty() && !inner_where.as_ref().is_some_and(has_subquery)
     })
 }
 
@@ -124,11 +126,11 @@ pub(super) fn materialize_closed_subqueries(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     schema: &SchemaManager,
     ctes: &CteContext,
-    expr: &Expr,
+    expr: &mut Expr,
     ctx: &CorrelationCtx<'_>,
-) -> Result<Expr> {
+) -> Result<()> {
     if super::dml::has_conditional_subquery(expr) {
-        return Ok(expr.clone());
+        return Ok(());
     }
     super::dml::materialize_expr_selective(expr, &mut |query| {
         let mut candidate = Expr::ScalarSubquery(Box::new(query.clone()));
@@ -159,15 +161,12 @@ impl<'db> SetRowBinder<'db> {
         ctx: &CorrelationCtx<'_>,
         cancel: Option<&citadel::CancelToken>,
     ) -> Result<Option<Self>> {
-        if !assignments
-            .iter()
-            .any(|(_, expr)| super::dml::has_subquery(expr))
-        {
+        if !assignments.iter().any(|(_, expr)| has_subquery(expr)) {
             return Ok(None);
         }
         let deferred: Vec<bool> = assignments
             .iter()
-            .map(|(_, expr)| super::dml::has_subquery(expr))
+            .map(|(_, expr)| has_subquery(expr))
             .collect();
         let outer = OuterScope::single(
             &ctx.outer_schema.name,
@@ -274,7 +273,8 @@ pub(super) fn filter_mutation_correlated_rows<T>(
     let Some(predicate) = predicate else {
         return Ok(None);
     };
-    let predicate = materialize_closed_subqueries(wtx, schema, ctes, predicate, ctx)?;
+    let mut predicate = predicate.clone();
+    materialize_closed_subqueries(wtx, schema, ctes, &mut predicate, ctx)?;
     if complete_exists_semijoin(&predicate, ctx, schema) {
         return exists_semijoin_write(wtx, schema, &Some(predicate.clone()), ctx, rows, values);
     }
@@ -562,96 +562,69 @@ pub(super) fn handle_correlated_select_with_read(
     let cancel = rtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
     check_cancel(cancel)?;
-    let mut new_columns = Vec::new();
+    let mut stmt = stmt.clone();
     // For each hashed subquery, its value for every row.
     let mut hashed: Vec<Vec<Value>> = Vec::new();
-    let mut corr_col_idx = *row_width;
-
-    for col in &stmt.columns {
-        match col {
-            SelectColumn::Expr {
-                expr: written @ Expr::ScalarSubquery(sub),
-                alias,
-            } => {
-                if is_correlated_subquery(sub, ctx, schema) {
-                    let inner_name = sub.from.to_ascii_lowercase();
-                    if let Some(inner_schema) = schema.get(&inner_name) {
-                        let (corr_pairs, _) = extract_correlation_predicates(
-                            sub.where_clause
-                                .as_ref()
-                                .unwrap_or(&Expr::Literal(Value::Boolean(true))),
-                            ctx,
-                            inner_schema,
-                            sub.from_alias.as_deref(),
-                        );
-                        let shape = hashable_scalar(sub, inner_schema).filter(|_| {
-                            !corr_pairs.is_empty()
-                                && !has_residual_correlation(sub, ctx, inner_schema)
-                        });
-                        let values = match shape {
-                            Some(shape) => {
-                                let by_key = decorrelate_scalar_with_read(
-                                    rtx,
-                                    schema,
-                                    sub,
-                                    &corr_pairs,
-                                    ctx,
-                                    &shape,
-                                )?;
-                                hashed_scalar_values(&by_key, rows, &corr_pairs, &shape, cancel)?
-                            }
-                            None => None,
-                        };
-                        if let Some(values) = values {
-                            hashed.push(values);
-                            let slot = Expr::InputRef {
-                                index: corr_col_idx,
-                                collation: None,
-                            };
-                            new_columns.push(SelectColumn::Expr {
-                                alias: super::helpers::written_alias(alias, written, &slot),
-                                expr: slot,
-                            });
-                            corr_col_idx += 1;
-                            continue;
-                        }
-                    }
-                }
-                new_columns.push(col.clone());
-            }
-            _ => new_columns.push(col.clone()),
-        }
+    for column in &mut stmt.columns {
+        let SelectColumn::Expr {
+            expr: Expr::ScalarSubquery(subquery),
+            ..
+        } = column
+        else {
+            continue;
+        };
+        let Some(values) = scalar_for_all_rows(rtx, schema, subquery, ctx, rows, cancel)? else {
+            continue;
+        };
+        let slot = Expr::InputRef {
+            index: *row_width + hashed.len(),
+            collation: None,
+        };
+        column.rewrite(|expr| *expr = slot);
+        hashed.push(values);
     }
-
     if hashed.is_empty() {
-        return Ok(stmt.clone());
+        return Ok(stmt);
     }
-
-    *row_width = corr_col_idx;
+    *row_width += hashed.len();
 
     for (row_idx, row) in rows.iter_mut().enumerate() {
         check_cancel_at(cancel, row_idx)?;
         row.extend(hashed.iter().map(|values| values[row_idx].clone()));
     }
-
     check_cancel(cancel)?;
+    Ok(stmt)
+}
 
-    Ok(SelectStmt {
-        columns: new_columns,
-        from: stmt.from.clone(),
-        from_alias: stmt.from_alias.clone(),
-        from_subquery: stmt.from_subquery.clone(),
-        from_args: stmt.from_args.clone(),
-        from_json_table: stmt.from_json_table.clone(),
-        joins: stmt.joins.clone(),
-        distinct: stmt.distinct,
-        where_clause: stmt.where_clause.clone(),
-        order_by: stmt.order_by.clone(),
-        limit: stmt.limit.clone(),
-        offset: stmt.offset.clone(),
-        group_by: stmt.group_by.clone(),
-        having: stmt.having.clone(),
-    })
+/// The value of a correlated scalar subquery for each of `rows`. None unless one run of it
+/// serves them all.
+fn scalar_for_all_rows(
+    rtx: &mut ReadView<'_, '_>,
+    schema: &SchemaManager,
+    subquery: &SelectStmt,
+    ctx: &CorrelationCtx,
+    rows: &[Vec<Value>],
+    cancel: Option<&citadel::CancelToken>,
+) -> Result<Option<Vec<Value>>> {
+    if !is_correlated_subquery(subquery, ctx, schema) {
+        return Ok(None);
+    }
+    let Some(inner) = schema.get(&subquery.from.to_ascii_lowercase()) else {
+        return Ok(None);
+    };
+    let Some(shape) = hashable_scalar(subquery, inner) else {
+        return Ok(None);
+    };
+    let Some(predicate) = &subquery.where_clause else {
+        return Ok(None);
+    };
+    let alias = subquery.from_alias.as_deref();
+    let (corr_pairs, _) = extract_correlation_predicates(predicate, ctx, inner, alias);
+    if corr_pairs.is_empty() || has_residual_correlation(subquery, ctx, inner) {
+        return Ok(None);
+    }
+    let by_key = decorrelate_scalar_with_read(rtx, schema, subquery, &corr_pairs, ctx, &shape)?;
+    hashed_scalar_values(&by_key, rows, &corr_pairs, &shape, cancel)
 }
 
 pub(super) fn resolve_inner_schema_with_read(
@@ -717,7 +690,7 @@ pub(super) struct ColumnName {
 }
 
 pub(super) fn collect_column_names(expr: &Expr, out: &mut Vec<ColumnName>) {
-    match expr {
+    expr.for_each(&mut |expr| match expr {
         Expr::Column(name) => out.push(ColumnName {
             table: None,
             column: name.to_ascii_lowercase(),
@@ -726,110 +699,8 @@ pub(super) fn collect_column_names(expr: &Expr, out: &mut Vec<ColumnName>) {
             table: Some(table.to_ascii_lowercase()),
             column: column.to_ascii_lowercase(),
         }),
-        Expr::BinaryOp { left, right, .. } => {
-            collect_column_names(left, out);
-            collect_column_names(right, out);
-        }
-        Expr::UnaryOp { expr: e, .. }
-        | Expr::IsNull(e)
-        | Expr::IsNotNull(e)
-        | Expr::Cast { expr: e, .. }
-        | Expr::Collate { expr: e, .. } => {
-            collect_column_names(e, out);
-        }
-        Expr::Function { args, filter, .. } => {
-            for a in args {
-                collect_column_names(a, out);
-            }
-            if let Some(filter) = filter {
-                collect_column_names(filter, out);
-            }
-        }
-        Expr::Coalesce(args) | Expr::ArrayLiteral(args) => {
-            for a in args {
-                collect_column_names(a, out);
-            }
-        }
-        Expr::InList { expr: e, list, .. } => {
-            collect_column_names(e, out);
-            for item in list {
-                collect_column_names(item, out);
-            }
-        }
-        Expr::Between {
-            expr: e, low, high, ..
-        } => {
-            collect_column_names(e, out);
-            collect_column_names(low, out);
-            collect_column_names(high, out);
-        }
-        Expr::IsDistinctFrom { left, right, .. } => {
-            collect_column_names(left, out);
-            collect_column_names(right, out);
-        }
-        Expr::Like {
-            expr: e,
-            pattern,
-            escape,
-            ..
-        } => {
-            collect_column_names(e, out);
-            collect_column_names(pattern, out);
-            if let Some(escape) = escape {
-                collect_column_names(escape, out);
-            }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            if let Some(op) = operand {
-                collect_column_names(op, out);
-            }
-            for (c, r) in conditions {
-                collect_column_names(c, out);
-                collect_column_names(r, out);
-            }
-            if let Some(el) = else_result {
-                collect_column_names(el, out);
-            }
-        }
-        Expr::WindowFunction { args, spec, .. } => {
-            for a in args {
-                collect_column_names(a, out);
-            }
-            for p in &spec.partition_by {
-                collect_column_names(p, out);
-            }
-            for o in &spec.order_by {
-                collect_column_names(&o.expr, out);
-            }
-            if let Some(frame) = &spec.frame {
-                for bound in [&frame.start, &frame.end] {
-                    match bound {
-                        WindowFrameBound::Preceding(expr) | WindowFrameBound::Following(expr) => {
-                            collect_column_names(expr, out);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        Expr::InSubquery { expr: e, .. } => {
-            collect_column_names(e, out);
-        }
-        Expr::InSet { expr: e, .. } => {
-            collect_column_names(e, out);
-        }
-        Expr::Quantified { left, right, .. } => {
-            collect_column_names(left, out);
-            if let QuantifiedRhs::Array(expr) = right {
-                collect_column_names(expr, out);
-            }
-        }
         _ => {}
-    }
+    });
 }
 
 /// Whether subqueries must run at expression evaluation: either they capture
@@ -842,17 +713,7 @@ pub(super) fn requires_subquery_runtime(
     outer: &OuterScope,
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<bool> {
-    let columns = stmt.columns.iter().filter_map(|column| match column {
-        SelectColumn::Expr { expr, .. } => Some(expr),
-        _ => None,
-    });
-    let clauses = columns
-        .chain(&stmt.where_clause)
-        .chain(&stmt.group_by)
-        .chain(&stmt.having)
-        .chain(stmt.order_by.iter().map(|item| &item.expr))
-        .chain(stmt.joins.iter().filter_map(|join| join.on_clause.as_ref()));
-    for expr in clauses {
+    for expr in stmt.exprs() {
         if super::dml::has_conditional_subquery(expr)
             || expr_captures_outer(schema, ctes, expr, outer, cancel)?
         {
@@ -869,7 +730,7 @@ pub(super) fn expr_captures_outer(
     outer: &OuterScope,
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<bool> {
-    if !super::dml::has_subquery(expr) {
+    if !has_subquery(expr) {
         return Ok(false);
     }
     Ok(binding::bind_outer(schema, ctes, &mut expr.clone(), outer, None, cancel)?.is_some())
@@ -908,7 +769,7 @@ pub(super) fn materialize_join_conditions(
         let Some(condition) = &mut join.on_clause else {
             continue;
         };
-        if !super::dml::has_subquery(condition) {
+        if !has_subquery(condition) {
             continue;
         }
         if expr_captures_outer(schema, ctes, condition, outer, cancel)? {
@@ -917,7 +778,7 @@ pub(super) fn materialize_join_conditions(
             ));
         }
         if !super::dml::has_conditional_subquery(condition) {
-            *condition = super::dml::materialize_expr(condition, exec_sub)?;
+            super::dml::materialize_expr(condition, exec_sub)?;
         }
     }
     Ok(())
@@ -939,11 +800,9 @@ fn hashable_shape(query: &SelectStmt) -> bool {
         && !query
             .where_clause
             .as_ref()
-            .is_some_and(|expr| super::dml::has_subquery(expr) || calls_volatile(expr))
+            .is_some_and(|expr| has_subquery(expr) || calls_volatile(expr))
         && query.columns.iter().all(|column| match column {
-            SelectColumn::Expr { expr, .. } => {
-                !super::dml::has_subquery(expr) && !calls_volatile(expr)
-            }
+            SelectColumn::Expr { expr, .. } => !has_subquery(expr) && !calls_volatile(expr),
             _ => true,
         })
 }
@@ -1296,202 +1155,57 @@ pub(super) fn strip_correlation_predicates(
     (inner_where, non_eq_corr)
 }
 
-/// Replace outer column references in an expression with literal values from the outer row.
-pub(super) fn bind_outer_values_in_expr(
-    expr: &Expr,
-    outer_row: &[Value],
-    outer_col_map: &ColumnMap,
-    inner_col_map: &ColumnMap,
-    ctx: &CorrelationCtx,
-) -> Expr {
-    let bind =
-        |expr: &Expr| bind_outer_values_in_expr(expr, outer_row, outer_col_map, inner_col_map, ctx);
-    match expr {
-        Expr::QualifiedColumn { table, column } => {
-            if ctx.matches_outer(&table.to_ascii_lowercase()) {
-                if let Ok(idx) = outer_col_map.resolve(&column.to_ascii_lowercase()) {
-                    return Expr::BoundColumn {
-                        value: outer_row[idx].clone(),
-                        collation: outer_col_map.collation_at(idx),
-                    };
-                }
-            }
-            expr.clone()
-        }
-        Expr::Column(name) => {
-            let lower = name.to_ascii_lowercase();
-            if matches!(
-                inner_col_map.resolve(&lower),
-                Err(SqlError::ColumnNotFound(_))
-            ) {
-                if let Ok(idx) = outer_col_map.resolve(&lower) {
-                    return Expr::BoundColumn {
-                        value: outer_row[idx].clone(),
-                        collation: outer_col_map.collation_at(idx),
-                    };
-                }
-            }
-            expr.clone()
-        }
-        Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-            left: Box::new(bind(left)),
-            op: *op,
-            right: Box::new(bind(right)),
+/// Replaces each column by its place: the index in a row of `inner`, or, counted on from
+/// there, the index in the outer row.
+fn bind_columns(predicate: &mut Expr, inner: &TableSchema, ctx: &CorrelationCtx) {
+    let width = inner.columns.len();
+    let inner = inner.column_map();
+    let outer = ctx.outer_schema.column_map();
+    let of_inner = |index| Expr::InputRef {
+        index,
+        collation: Some(inner.collation_at(index)),
+    };
+    let of_outer = |name: &str| {
+        let index = outer.resolve(&name.to_ascii_lowercase()).ok()?;
+        Some(Expr::InputRef {
+            index: width + index,
+            collation: Some(outer.collation_at(index)),
+        })
+    };
+    predicate.replace(&mut |expr| match expr {
+        Expr::QualifiedColumn { table, column } => ctx
+            .matches_outer(&table.to_ascii_lowercase())
+            .then(|| of_outer(column))
+            .flatten()
+            .or_else(|| inner.resolve_qualified(table, column).ok().map(of_inner)),
+        Expr::Column(name) => match inner.resolve(&name.to_ascii_lowercase()) {
+            Ok(index) => Some(of_inner(index)),
+            Err(SqlError::ColumnNotFound(_)) => of_outer(name),
+            // The evaluation reports a name of two columns.
+            Err(_) => None,
         },
-        Expr::UnaryOp { op, expr: e } => Expr::UnaryOp {
-            op: *op,
-            expr: Box::new(bind(e)),
-        },
-        Expr::IsNull(expr) => Expr::IsNull(Box::new(bind(expr))),
-        Expr::IsNotNull(expr) => Expr::IsNotNull(Box::new(bind(expr))),
-        Expr::Function {
-            name,
-            args,
-            distinct,
-            filter,
-        } => Expr::Function {
-            name: name.clone(),
-            args: args.iter().map(bind).collect(),
-            distinct: *distinct,
-            filter: filter.as_deref().map(|filter| Box::new(bind(filter))),
-        },
-        Expr::InSubquery {
-            expr,
-            subquery,
-            negated,
-        } => Expr::InSubquery {
-            expr: Box::new(bind(expr)),
-            subquery: subquery.clone(),
-            negated: *negated,
-        },
-        Expr::InList {
-            expr,
-            list,
-            negated,
-        } => Expr::InList {
-            expr: Box::new(bind(expr)),
-            list: list.iter().map(bind).collect(),
-            negated: *negated,
-        },
-        Expr::InSet {
-            expr,
-            values,
-            families,
-            has_null,
-            negated,
-            collation,
-        } => Expr::InSet {
-            expr: Box::new(bind(expr)),
-            values: values.clone(),
-            families: *families,
-            has_null: *has_null,
-            negated: *negated,
-            collation: *collation,
-        },
-        Expr::Between {
-            expr,
-            low,
-            high,
-            negated,
-        } => Expr::Between {
-            expr: Box::new(bind(expr)),
-            low: Box::new(bind(low)),
-            high: Box::new(bind(high)),
-            negated: *negated,
-        },
-        Expr::IsDistinctFrom {
-            left,
-            right,
-            negated,
-        } => Expr::IsDistinctFrom {
-            left: Box::new(bind(left)),
-            right: Box::new(bind(right)),
-            negated: *negated,
-        },
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            negated,
-        } => Expr::Like {
-            expr: Box::new(bind(expr)),
-            pattern: Box::new(bind(pattern)),
-            escape: escape.as_ref().map(|expr| Box::new(bind(expr))),
-            negated: *negated,
-        },
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => Expr::Case {
-            operand: operand.as_ref().map(|expr| Box::new(bind(expr))),
-            conditions: conditions
-                .iter()
-                .map(|(condition, result)| (bind(condition), bind(result)))
-                .collect(),
-            else_result: else_result.as_ref().map(|expr| Box::new(bind(expr))),
-        },
-        Expr::Coalesce(args) => Expr::Coalesce(args.iter().map(bind).collect()),
-        Expr::Cast { expr, data_type } => Expr::Cast {
-            expr: Box::new(bind(expr)),
-            data_type: *data_type,
-        },
-        Expr::WindowFunction { name, args, spec } => {
-            let mut spec = spec.clone();
-            spec.partition_by = spec.partition_by.iter().map(bind).collect();
-            for item in &mut spec.order_by {
-                item.expr = bind(&item.expr);
-            }
-            if let Some(frame) = &mut spec.frame {
-                for bound in [&mut frame.start, &mut frame.end] {
-                    match bound {
-                        WindowFrameBound::Preceding(expr) | WindowFrameBound::Following(expr) => {
-                            **expr = bind(expr);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Expr::WindowFunction {
-                name: name.clone(),
-                args: args.iter().map(bind).collect(),
-                spec,
-            }
-        }
-        Expr::Collate { expr, collation } => Expr::Collate {
-            expr: Box::new(bind(expr)),
-            collation: *collation,
-        },
-        Expr::ArrayLiteral(values) => Expr::ArrayLiteral(values.iter().map(bind).collect()),
-        Expr::Quantified {
-            left,
-            op,
-            quantifier,
-            right,
-        } => Expr::Quantified {
-            left: Box::new(bind(left)),
-            op: *op,
-            quantifier: *quantifier,
-            right: match right {
-                QuantifiedRhs::Subquery(subquery) => QuantifiedRhs::Subquery(subquery.clone()),
-                QuantifiedRhs::Array(expr) => QuantifiedRhs::Array(Box::new(bind(expr))),
-            },
-        },
-        Expr::InputRef { .. }
-        | Expr::BoundColumn { .. }
-        | Expr::Literal(_)
-        | Expr::CountStar
-        | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_)
-        | Expr::Parameter(_)
-        | Expr::TypedNullRecord(_) => expr.clone(),
+        _ => None,
+    });
+}
+
+/// The outer row for a predicate with bound columns. Its places start at `first`, after those
+/// of the inner row.
+struct OuterRow<'a> {
+    values: &'a [Value],
+    first: usize,
+}
+
+impl InputResolver for OuterRow<'_> {
+    fn resolve(&self, index: usize, _: &EvalCtx<'_>) -> Result<Option<Value>> {
+        let index = index.checked_sub(self.first);
+        Ok(index.map(|index| self.values[index].clone()))
     }
 }
 
 /// The inner rows of a correlated EXISTS, found by an outer row's correlation
 /// values, and its correlation conjuncts other than those equalities, which a
-/// found row must also satisfy. Without such conjuncts a row holds only its
-/// correlation values.
+/// found row must also satisfy. Their columns are bound. Without such conjuncts
+/// a row holds only its correlation values.
 pub(super) struct ExistsRows {
     rows: KeyedRows,
     non_eq_predicates: Vec<Expr>,
@@ -1511,28 +1225,17 @@ impl ExistsRows {
         &self,
         candidates: &[&[Value]],
         outer_row: &[Value],
-        outer_col_map: &ColumnMap,
-        ctx: &CorrelationCtx,
         cancel: Option<&citadel::CancelToken>,
     ) -> Result<bool> {
-        if candidates.is_empty() {
-            return Ok(false);
-        }
-        let inner_col_map = self.inner_schema.column_map();
-        // The binding varies only with the outer row, so bind once for it.
-        let bound: Vec<_> = self
-            .non_eq_predicates
-            .iter()
-            .map(|pred| {
-                bind_outer_values_in_expr(pred, outer_row, outer_col_map, inner_col_map, ctx)
-            })
-            .collect();
+        let columns = self.inner_schema.column_map();
+        let outer = OuterRow {
+            values: outer_row,
+            first: self.inner_schema.columns.len(),
+        };
         any_cancellable(candidates, cancel, |inner_row| {
-            for predicate in &bound {
-                if !is_truthy(&eval_expr(
-                    predicate,
-                    &EvalCtx::new(inner_col_map, inner_row).with_cancel(cancel),
-                )?) {
+            let ctx = EvalCtx::new(columns, inner_row).with_cancel(cancel);
+            for predicate in &self.non_eq_predicates {
+                if !is_truthy(&eval_expr_with_resolver(predicate, &ctx, Some(&outer))?) {
                     return Ok(false);
                 }
             }
@@ -1593,12 +1296,15 @@ pub(super) fn decorrelate_exists_with_read(
     };
     let inner_schema = &inner_schema_owned;
 
-    let (_, non_eq) = strip_correlation_predicates(
+    let (_, mut non_eq) = strip_correlation_predicates(
         &subquery.where_clause,
         ctx,
         inner_schema,
         subquery.from_alias.as_deref(),
     );
+    for predicate in &mut non_eq {
+        bind_columns(predicate, inner_schema, ctx);
+    }
 
     let keys = inner_keys(corr_pairs, inner_schema)?;
     let rows = if non_eq.is_empty() {
@@ -2102,8 +1808,7 @@ pub(super) fn build_and_scan_correlated_with_read(
                     let candidates = ef.result.rows.matching(&corr_key, cancel)?;
                     !candidates.is_empty() && {
                         let row = decoded_row.complete(outer_schema, key, value, cancel)?;
-                        ef.result
-                            .satisfied_by(&candidates, row, &outer_col_map, ctx, cancel)?
+                        ef.result.satisfied_by(&candidates, row, cancel)?
                     }
                 } else {
                     ef.result.rows.contains(&corr_key, cancel)?
@@ -2298,19 +2003,12 @@ pub(super) fn handle_correlated_where_with_read(
                         decorrelate_exists_with_read(rtx, schema, subquery, &corr_pairs, ctx)?;
                     let outer_col_indices: Vec<usize> =
                         corr_pairs.iter().map(|p| p.outer_col_idx).collect();
-                    let outer_col_map = ColumnMap::new(&ctx.outer_schema.columns);
                     let is_negated = *negated;
                     retain_cancellable(rows, cancel, |outer_row| {
                         let key = values_at(outer_row, &outer_col_indices);
                         let found = if exists.reads_outer_row() {
                             let candidates = exists.rows.matching(&key, cancel)?;
-                            exists.satisfied_by(
-                                &candidates,
-                                outer_row,
-                                &outer_col_map,
-                                ctx,
-                                cancel,
-                            )?
+                            exists.satisfied_by(&candidates, outer_row, cancel)?
                         } else {
                             exists.rows.contains(&key, cancel)?
                         };

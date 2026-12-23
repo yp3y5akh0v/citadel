@@ -1,6 +1,37 @@
 //! Stable display names for expression projections.
 
-use super::{BinOp, Expr};
+use std::convert::Infallible;
+
+use super::{BinOp, Expr, SelectColumn};
+
+impl SelectColumn {
+    /// Changes the column's expression by `change`. Without an alias the column keeps the
+    /// name the query wrote.
+    pub(crate) fn try_rewrite<E>(
+        &mut self,
+        change: impl FnOnce(&mut Expr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Self::Expr { expr, alias } = self else {
+            return Ok(());
+        };
+        let written = alias.is_none().then(|| expr_display_name(expr));
+        change(expr)?;
+        if let Some(written) = written {
+            if written != expr_display_name(expr) {
+                *alias = Some(written);
+            }
+        }
+        Ok(())
+    }
+
+    /// `try_rewrite` by a change that cannot fail.
+    pub(crate) fn rewrite(&mut self, change: impl FnOnce(&mut Expr)) {
+        let Ok(()) = self.try_rewrite(|expr| {
+            change(expr);
+            Ok::<(), Infallible>(())
+        });
+    }
+}
 
 pub(crate) fn expr_display_name(expr: &Expr) -> String {
     match expr {

@@ -12,10 +12,13 @@ use crate::types::{Collation, DataType, Value};
 mod dml_aliases;
 mod expr_name;
 mod qualifiers;
+mod walk;
 pub(crate) use expr_name::expr_display_name;
 #[cfg(test)]
 pub(crate) use expr_name::op_symbol;
 use qualifiers::{resolve_qualifiers, resolve_trigger_body, RowValues, Unresolved};
+use walk::visit_statement;
+pub(crate) use walk::{visit_expr, Part, PartMut};
 
 #[derive(Debug, Clone)]
 pub enum Statement {
@@ -679,20 +682,6 @@ pub enum WindowFrameBound {
     UnboundedFollowing,
 }
 
-impl WindowFrameBound {
-    /// The offset of `n PRECEDING` or `n FOLLOWING`; the other bounds have none.
-    fn offset_mut(&mut self) -> Option<&mut Expr> {
-        match self {
-            WindowFrameBound::Preceding(offset) | WindowFrameBound::Following(offset) => {
-                Some(offset)
-            }
-            WindowFrameBound::UnboundedPreceding
-            | WindowFrameBound::CurrentRow
-            | WindowFrameBound::UnboundedFollowing => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Add,
@@ -737,20 +726,7 @@ pub enum UnaryOp {
 }
 
 pub fn has_subquery(expr: &Expr) -> bool {
-    let mut found = false;
-    visit_expr(expr, &mut |candidate| {
-        found |= matches!(
-            candidate,
-            Expr::InSubquery { .. }
-                | Expr::Exists { .. }
-                | Expr::ScalarSubquery(_)
-                | Expr::Quantified {
-                    right: QuantifiedRhs::Subquery(_),
-                    ..
-                }
-        );
-    });
-    found
+    expr.any(&mut |expr| expr.subquery().is_some())
 }
 
 pub fn parse_sql_expr(sql: &str) -> Result<Expr> {
@@ -1288,376 +1264,12 @@ fn find_with_no_data_suffix(stmt: &str) -> Option<usize> {
 
 pub fn count_params(stmt: &Statement) -> usize {
     let mut max_idx = 0usize;
-    visit_exprs_stmt(stmt, &mut |e| {
+    visit_statement(stmt, &mut |e| {
         if let Expr::Parameter(n) = e {
             max_idx = max_idx.max(*n);
         }
     });
     max_idx
-}
-
-fn visit_exprs_stmt(stmt: &Statement, visitor: &mut impl FnMut(&Expr)) {
-    match stmt {
-        Statement::Select(sq) => visit_exprs_query(sq, visitor),
-        Statement::Insert(ins) => {
-            visit_returning(&ins.returning, visitor);
-            match &ins.source {
-                InsertSource::Values(rows) => {
-                    for row in rows {
-                        for e in row {
-                            visit_expr(e, visitor);
-                        }
-                    }
-                }
-                InsertSource::Select(sq) => visit_exprs_query(sq, visitor),
-            }
-            if let Some(OnConflictClause {
-                action:
-                    OnConflictAction::DoUpdate {
-                        assignments,
-                        where_clause,
-                    },
-                ..
-            }) = &ins.on_conflict
-            {
-                for (_, expr) in assignments {
-                    visit_expr(expr, visitor);
-                }
-                if let Some(expr) = where_clause {
-                    visit_expr(expr, visitor);
-                }
-            }
-        }
-        Statement::Update(upd) => {
-            visit_returning(&upd.returning, visitor);
-            for (_, e) in &upd.assignments {
-                visit_expr(e, visitor);
-            }
-            if let Some(w) = &upd.where_clause {
-                visit_expr(w, visitor);
-            }
-        }
-        Statement::Delete(del) => {
-            visit_returning(&del.returning, visitor);
-            if let Some(w) = &del.where_clause {
-                visit_expr(w, visitor);
-            }
-        }
-        Statement::Explain { inner, .. } => visit_exprs_stmt(inner, visitor),
-        _ => {}
-    }
-}
-
-fn visit_exprs_query(query: &SelectQuery, visitor: &mut impl FnMut(&Expr)) {
-    for cte in &query.ctes {
-        visit_exprs_query_body(&cte.body, visitor);
-    }
-    visit_exprs_query_body(&query.body, visitor);
-}
-
-fn visit_returning(columns: &Option<Vec<SelectColumn>>, visitor: &mut impl FnMut(&Expr)) {
-    if let Some(columns) = columns {
-        for column in columns {
-            if let SelectColumn::Expr { expr, .. } = column {
-                visit_expr(expr, visitor);
-            }
-        }
-    }
-}
-
-fn visit_exprs_query_body(body: &QueryBody, visitor: &mut impl FnMut(&Expr)) {
-    match body {
-        QueryBody::Select(sel) => visit_exprs_select(sel, visitor),
-        QueryBody::Compound(comp) => {
-            visit_exprs_query_body(&comp.left, visitor);
-            visit_exprs_query_body(&comp.right, visitor);
-            for o in &comp.order_by {
-                visit_expr(&o.expr, visitor);
-            }
-            if let Some(l) = &comp.limit {
-                visit_expr(l, visitor);
-            }
-            if let Some(o) = &comp.offset {
-                visit_expr(o, visitor);
-            }
-        }
-        QueryBody::Insert(ins) => visit_exprs_stmt(&Statement::Insert((**ins).clone()), visitor),
-        QueryBody::Update(upd) => visit_exprs_stmt(&Statement::Update((**upd).clone()), visitor),
-        QueryBody::Delete(del) => visit_exprs_stmt(&Statement::Delete((**del).clone()), visitor),
-    }
-}
-
-fn visit_exprs_select(sel: &SelectStmt, visitor: &mut impl FnMut(&Expr)) {
-    if let Some(derived) = &sel.from_subquery {
-        visit_exprs_query(&derived.query, visitor);
-    }
-    if let Some(args) = &sel.from_args {
-        for arg in args {
-            visit_expr(arg, visitor);
-        }
-    }
-    if let Some(json_table) = &sel.from_json_table {
-        visit_expr(&json_table.source, visitor);
-    }
-    for col in &sel.columns {
-        if let SelectColumn::Expr { expr, .. } = col {
-            visit_expr(expr, visitor);
-        }
-    }
-    for j in &sel.joins {
-        if let Some(derived) = &j.subquery {
-            visit_exprs_query(&derived.query, visitor);
-        }
-        if let Some(args) = &j.table.args {
-            for arg in args {
-                visit_expr(arg, visitor);
-            }
-        }
-        if let Some(on) = &j.on_clause {
-            visit_expr(on, visitor);
-        }
-    }
-    if let Some(w) = &sel.where_clause {
-        visit_expr(w, visitor);
-    }
-    for o in &sel.order_by {
-        visit_expr(&o.expr, visitor);
-    }
-    if let Some(l) = &sel.limit {
-        visit_expr(l, visitor);
-    }
-    if let Some(o) = &sel.offset {
-        visit_expr(o, visitor);
-    }
-    for g in &sel.group_by {
-        visit_expr(g, visitor);
-    }
-    if let Some(h) = &sel.having {
-        visit_expr(h, visitor);
-    }
-}
-
-pub(crate) fn visit_expr(expr: &Expr, visitor: &mut impl FnMut(&Expr)) {
-    visitor(expr);
-    match expr {
-        Expr::BinaryOp { left, right, .. } => {
-            visit_expr(left, visitor);
-            visit_expr(right, visitor);
-        }
-        Expr::UnaryOp { expr: e, .. } | Expr::IsNull(e) | Expr::IsNotNull(e) => {
-            visit_expr(e, visitor);
-        }
-        Expr::Function { args, filter, .. } => {
-            for a in args {
-                visit_expr(a, visitor);
-            }
-            if let Some(filter) = filter {
-                visit_expr(filter, visitor);
-            }
-        }
-        Expr::Coalesce(args) => {
-            for a in args {
-                visit_expr(a, visitor);
-            }
-        }
-        Expr::InSubquery {
-            expr: e, subquery, ..
-        } => {
-            visit_expr(e, visitor);
-            visit_exprs_select(subquery, visitor);
-        }
-        Expr::InList { expr: e, list, .. } => {
-            visit_expr(e, visitor);
-            for l in list {
-                visit_expr(l, visitor);
-            }
-        }
-        Expr::Exists { subquery, .. } => visit_exprs_select(subquery, visitor),
-        Expr::ScalarSubquery(sq) => visit_exprs_select(sq, visitor),
-        Expr::InSet { expr: e, .. } => visit_expr(e, visitor),
-        Expr::IsDistinctFrom { left, right, .. } => {
-            visit_expr(left, visitor);
-            visit_expr(right, visitor);
-        }
-        Expr::Between {
-            expr: e, low, high, ..
-        } => {
-            visit_expr(e, visitor);
-            visit_expr(low, visitor);
-            visit_expr(high, visitor);
-        }
-        Expr::Like {
-            expr: e,
-            pattern,
-            escape,
-            ..
-        } => {
-            visit_expr(e, visitor);
-            visit_expr(pattern, visitor);
-            if let Some(esc) = escape {
-                visit_expr(esc, visitor);
-            }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            if let Some(op) = operand {
-                visit_expr(op, visitor);
-            }
-            for (cond, then) in conditions {
-                visit_expr(cond, visitor);
-                visit_expr(then, visitor);
-            }
-            if let Some(el) = else_result {
-                visit_expr(el, visitor);
-            }
-        }
-        Expr::Cast { expr: e, .. } => visit_expr(e, visitor),
-        Expr::Collate { expr: e, .. } => visit_expr(e, visitor),
-        Expr::WindowFunction { args, spec, .. } => {
-            for a in args {
-                visit_expr(a, visitor);
-            }
-            for p in &spec.partition_by {
-                visit_expr(p, visitor);
-            }
-            for o in &spec.order_by {
-                visit_expr(&o.expr, visitor);
-            }
-            if let Some(ref frame) = spec.frame {
-                if let WindowFrameBound::Preceding(e) | WindowFrameBound::Following(e) =
-                    &frame.start
-                {
-                    visit_expr(e, visitor);
-                }
-                if let WindowFrameBound::Preceding(e) | WindowFrameBound::Following(e) = &frame.end
-                {
-                    visit_expr(e, visitor);
-                }
-            }
-        }
-        Expr::ArrayLiteral(elems) => {
-            for e in elems {
-                visit_expr(e, visitor);
-            }
-        }
-        Expr::Quantified { left, right, .. } => {
-            visit_expr(left, visitor);
-            match right {
-                QuantifiedRhs::Subquery(sq) => visit_exprs_select(sq, visitor),
-                QuantifiedRhs::Array(e) => visit_expr(e, visitor),
-            }
-        }
-        Expr::InputRef { .. }
-        | Expr::BoundColumn { .. }
-        | Expr::Literal(_)
-        | Expr::Column(_)
-        | Expr::QualifiedColumn { .. }
-        | Expr::CountStar
-        | Expr::Parameter(_)
-        | Expr::TypedNullRecord(_) => {}
-    }
-}
-
-/// What an expression holds directly: an expression or a subquery.
-pub(crate) enum Part<'a> {
-    Expr(&'a mut Expr),
-    Subquery(&'a mut SelectStmt),
-}
-
-impl Expr {
-    /// Calls `visit` on each part this expression holds directly, in the order they are
-    /// written, and stops at the first error.
-    pub(crate) fn try_for_each_part_mut<E>(
-        &mut self,
-        visit: &mut impl FnMut(Part<'_>) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
-        match self {
-            Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
-                visit(Part::Expr(left))?;
-                visit(Part::Expr(right))
-            }
-            Expr::UnaryOp { expr, .. }
-            | Expr::IsNull(expr)
-            | Expr::IsNotNull(expr)
-            | Expr::Cast { expr, .. }
-            | Expr::Collate { expr, .. }
-            | Expr::InSet { expr, .. } => visit(Part::Expr(expr)),
-            Expr::Function { args, filter, .. } => args
-                .iter_mut()
-                .chain(filter.as_deref_mut())
-                .try_for_each(|expr| visit(Part::Expr(expr))),
-            Expr::Coalesce(exprs) | Expr::ArrayLiteral(exprs) => exprs
-                .iter_mut()
-                .try_for_each(|expr| visit(Part::Expr(expr))),
-            Expr::InList { expr, list, .. } => std::iter::once(&mut **expr)
-                .chain(list)
-                .try_for_each(|expr| visit(Part::Expr(expr))),
-            Expr::InSubquery { expr, subquery, .. } => {
-                visit(Part::Expr(expr))?;
-                visit(Part::Subquery(subquery))
-            }
-            Expr::Exists { subquery, .. } | Expr::ScalarSubquery(subquery) => {
-                visit(Part::Subquery(subquery))
-            }
-            Expr::Quantified { left, right, .. } => {
-                visit(Part::Expr(left))?;
-                match right {
-                    QuantifiedRhs::Subquery(subquery) => visit(Part::Subquery(subquery)),
-                    QuantifiedRhs::Array(array) => visit(Part::Expr(array)),
-                }
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } => [expr, low, high]
-                .into_iter()
-                .try_for_each(|expr| visit(Part::Expr(expr))),
-            Expr::Like {
-                expr,
-                pattern,
-                escape,
-                ..
-            } => [expr, pattern]
-                .into_iter()
-                .chain(escape)
-                .try_for_each(|expr| visit(Part::Expr(expr))),
-            Expr::Case {
-                operand,
-                conditions,
-                else_result,
-            } => operand
-                .as_deref_mut()
-                .into_iter()
-                .chain(
-                    conditions
-                        .iter_mut()
-                        .flat_map(|(condition, result)| [condition, result]),
-                )
-                .chain(else_result.as_deref_mut())
-                .try_for_each(|expr| visit(Part::Expr(expr))),
-            Expr::WindowFunction { args, spec, .. } => {
-                let bounds = spec
-                    .frame
-                    .iter_mut()
-                    .flat_map(|frame| [&mut frame.start, &mut frame.end]);
-                args.iter_mut()
-                    .chain(&mut spec.partition_by)
-                    .chain(spec.order_by.iter_mut().map(|item| &mut item.expr))
-                    .chain(bounds.filter_map(WindowFrameBound::offset_mut))
-                    .try_for_each(|expr| visit(Part::Expr(expr)))
-            }
-            Expr::Literal(_)
-            | Expr::BoundColumn { .. }
-            | Expr::InputRef { .. }
-            | Expr::Column(_)
-            | Expr::QualifiedColumn { .. }
-            | Expr::CountStar
-            | Expr::Parameter(_)
-            | Expr::TypedNullRecord(_) => Ok(()),
-        }
-    }
 }
 
 fn explain_option_bool(name: &str, arg: Option<&sp::Expr>) -> Result<bool> {
@@ -2729,43 +2341,43 @@ fn parse_ann_with_opts(with: &[sp::Expr]) -> Result<(crate::types::AnnMetric, Ve
     Ok((metric, filter_cols))
 }
 
-fn validate_partial_index_predicate(expr: &Expr) -> Result<()> {
-    let mut bad: Option<&'static str> = None;
-    visit_expr(expr, &mut |e| {
-        if bad.is_some() {
-            return;
-        }
-        match e {
-            Expr::ScalarSubquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
-                bad = Some("subqueries");
-            }
-            Expr::CountStar => bad = Some("aggregates"),
-            Expr::WindowFunction { .. } => bad = Some("window functions"),
-            Expr::Parameter(_) => bad = Some("bound parameters"),
-            Expr::QualifiedColumn { .. } => bad = Some("cross-table references"),
-            Expr::Function { name, args, .. } if is_aggregate_function(name, args.len()) => {
-                bad = Some("aggregates");
-            }
-            _ => {}
-        }
+fn validate_partial_index_predicate(predicate: &Expr) -> Result<()> {
+    let refuse = |what: &str| {
+        Err(SqlError::Unsupported(format!(
+            "partial index predicate cannot contain {what}"
+        )))
+    };
+    let mut unfit = None;
+    predicate.any(&mut |expr| {
+        unfit = unfit_for_index_predicate(expr);
+        unfit.is_some()
     });
-    if let Some(reason) = bad {
-        return Err(SqlError::Unsupported(format!(
-            "partial index predicate cannot contain {reason}"
-        )));
+    if let Some(what) = unfit {
+        return refuse(what);
     }
-    if let Some(violation) = non_immutable_parts(expr).into_iter().next() {
-        let reason = match violation {
-            NonImmutableExpr::VolatileFunction(_) => "non-deterministic functions",
-            NonImmutableExpr::SessionDependentJsonPath => {
-                "session-time-zone-dependent JSON path evaluation"
-            }
-        };
-        return Err(SqlError::Unsupported(format!(
-            "partial index predicate cannot contain {reason}"
-        )));
+    match non_immutable_parts(predicate).first() {
+        Some(NonImmutableExpr::VolatileFunction(_)) => refuse("non-deterministic functions"),
+        Some(NonImmutableExpr::SessionDependentJsonPath) => {
+            refuse("session-time-zone-dependent JSON path evaluation")
+        }
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// What `expr` is, apart from the expressions inside it, if it needs more than one row's values.
+fn unfit_for_index_predicate(expr: &Expr) -> Option<&'static str> {
+    if expr.subquery().is_some() {
+        return Some("subqueries");
+    }
+    if is_aggregate_call(expr) {
+        return Some("aggregates");
+    }
+    match expr {
+        Expr::WindowFunction { .. } => Some("window functions"),
+        Expr::Parameter(_) => Some("bound parameters"),
+        Expr::QualifiedColumn { .. } => Some("cross-table references"),
+        _ => None,
+    }
 }
 
 /// Whether a call of `name` with `arg_count` arguments is an aggregate. MIN
@@ -2779,74 +2391,29 @@ pub(crate) fn is_aggregate_function(name: &str, arg_count: usize) -> bool {
         || (matches!(u.as_str(), "JSON_OBJECT_AGG" | "JSONB_OBJECT_AGG") && arg_count == 2)
 }
 
+pub(crate) fn is_aggregate_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::CountStar => true,
+        Expr::Function { name, args, .. } => is_aggregate_function(name, args.len()),
+        _ => false,
+    }
+}
+
 /// Whether `expr` calls an aggregate over its query's rows. A subquery
 /// aggregates its own rows and a window function its window, but what a window
 /// function reads can be an aggregate, as in `SUM(COUNT(*)) OVER ()`.
 pub(crate) fn is_aggregate_expr(expr: &Expr) -> bool {
-    calls_outside_subqueries(expr, false)
+    expr.any(&mut is_aggregate_call)
+}
+
+pub(crate) fn has_window_function(expr: &Expr) -> bool {
+    expr.any(&mut |expr| matches!(expr, Expr::WindowFunction { .. }))
 }
 
 /// Whether `expr` calls an aggregate or a window function over its query's
 /// rows. A FILTER condition is evaluated for each row, so it may call neither.
 pub(crate) fn calls_aggregate_or_window(expr: &Expr) -> bool {
-    calls_outside_subqueries(expr, true)
-}
-
-fn calls_outside_subqueries(expr: &Expr, windows: bool) -> bool {
-    let calls = |expr: &Expr| calls_outside_subqueries(expr, windows);
-    match expr {
-        Expr::CountStar => true,
-        Expr::WindowFunction { args, spec, .. } => {
-            windows
-                || args.iter().chain(&spec.partition_by).any(calls)
-                || spec.order_by.iter().any(|item| calls(&item.expr))
-        }
-        Expr::Function { name, args, .. } => {
-            is_aggregate_function(name, args.len()) || args.iter().any(calls)
-        }
-        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
-            calls(left) || calls(right)
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. }
-        | Expr::InSet { expr, .. }
-        | Expr::InSubquery { expr, .. } => calls(expr),
-        Expr::InList { expr, list, .. } => calls(expr) || list.iter().any(calls),
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            operand.as_deref().is_some_and(calls)
-                || conditions.iter().any(|(c, r)| calls(c) || calls(r))
-                || else_result.as_deref().is_some_and(calls)
-        }
-        Expr::Coalesce(args) | Expr::ArrayLiteral(args) => args.iter().any(calls),
-        Expr::Between {
-            expr, low, high, ..
-        } => calls(expr) || calls(low) || calls(high),
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => calls(expr) || calls(pattern) || escape.as_deref().is_some_and(calls),
-        Expr::Quantified { left, right, .. } => {
-            calls(left) || matches!(right, QuantifiedRhs::Array(array) if calls(array))
-        }
-        Expr::Exists { .. }
-        | Expr::ScalarSubquery(_)
-        | Expr::Literal(_)
-        | Expr::InputRef { .. }
-        | Expr::BoundColumn { .. }
-        | Expr::Column(_)
-        | Expr::QualifiedColumn { .. }
-        | Expr::Parameter(_)
-        | Expr::TypedNullRecord(_) => false,
-    }
+    is_aggregate_expr(expr) || has_window_function(expr)
 }
 
 fn convert_create_trigger(ct: sp::CreateTrigger) -> Result<Statement> {

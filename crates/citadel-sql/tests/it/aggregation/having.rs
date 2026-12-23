@@ -1,16 +1,8 @@
 //! HAVING reads the columns of a group and, by a name that none of them has, the output
 //! columns. The select list is computed for the groups that it keeps.
 
-use citadel::{Argon2Profile, Database, DatabaseBuilder};
+use crate::answers::{database, shown};
 use citadel_sql::{Connection, SqlError, Value};
-
-fn database() -> Database {
-    DatabaseBuilder::new("")
-        .passphrase(b"having")
-        .argon2_profile(Argon2Profile::Iot)
-        .create_in_memory()
-        .unwrap()
-}
 
 fn setup(conn: &Connection<'_>) {
     for sql in [
@@ -21,19 +13,6 @@ fn setup(conn: &Connection<'_>) {
     ] {
         conn.execute(sql).unwrap();
     }
-}
-
-fn shown(conn: &Connection<'_>, sql: &str) -> Vec<String> {
-    let rows = conn
-        .query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        .rows;
-    rows.iter()
-        .map(|row| {
-            let values: Vec<String> = row.iter().map(ToString::to_string).collect();
-            values.join("|")
-        })
-        .collect()
 }
 
 /// A window function runs over the groups that HAVING keeps, which takes another way through

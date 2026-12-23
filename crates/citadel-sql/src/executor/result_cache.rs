@@ -13,8 +13,7 @@ use rustc_hash::{FxBuildHasher, FxHashSet};
 
 use crate::eval::Volatility;
 use crate::parser::{
-    BinOp, CompoundSelect, Expr, QueryBody, SelectColumn, SelectQuery, SelectStmt, SetOp,
-    Statement, WindowFrameBound,
+    BinOp, CompoundSelect, Expr, Part, QueryBody, SelectQuery, SelectStmt, SetOp, Statement,
 };
 use crate::schema::SchemaManager;
 use crate::types::{QueryResult, TableSchema, Value};
@@ -230,14 +229,8 @@ pub(super) fn is_table_materialization_cacheable(
 
 fn cacheable_table_materialization(ctx: &mut WalkCtx<'_>, table: &TableSchema) -> bool {
     table.columns.iter().all(|column| {
-        column
-            .default_expr
-            .as_ref()
-            .is_none_or_cacheable(ctx, cacheable_schema_expr)
-            && column
-                .generated_expr
-                .as_ref()
-                .is_none_or_cacheable(ctx, cacheable_schema_expr)
+        let mut computed = column.default_expr.iter().chain(&column.generated_expr);
+        computed.all(|expr| cacheable_schema_expr(ctx, expr))
     })
 }
 
@@ -299,17 +292,7 @@ fn cacheable_body(ctx: &mut WalkCtx<'_>, body: &QueryBody) -> bool {
 }
 
 fn cacheable_compound_tail(ctx: &mut WalkCtx<'_>, comp: &CompoundSelect) -> bool {
-    comp.order_by
-        .iter()
-        .all(|item| cacheable_expr(ctx, &item.expr))
-        && comp
-            .limit
-            .as_ref()
-            .is_none_or_cacheable(ctx, cacheable_expr)
-        && comp
-            .offset
-            .as_ref()
-            .is_none_or_cacheable(ctx, cacheable_expr)
+    comp.exprs().all(|expr| cacheable_expr(ctx, expr))
 }
 
 fn cacheable_select(ctx: &mut WalkCtx<'_>, sel: &SelectStmt) -> bool {
@@ -337,53 +320,8 @@ fn cacheable_select(ctx: &mut WalkCtx<'_>, sel: &SelectStmt) -> bool {
         } else if !cacheable_table_ref(ctx, &join.table.name) {
             return false;
         }
-        if let Some(on) = &join.on_clause {
-            if !cacheable_expr(ctx, on) {
-                return false;
-            }
-        }
     }
-
-    sel.columns.iter().all(|c| match c {
-        SelectColumn::Expr { expr, .. } => cacheable_expr(ctx, expr),
-        SelectColumn::AllColumns | SelectColumn::AllFromOld | SelectColumn::AllFromNew => true,
-    }) && sel
-        .where_clause
-        .as_ref()
-        .is_none_or_cacheable(ctx, cacheable_expr)
-        && sel.group_by.iter().all(|e| cacheable_expr(ctx, e))
-        && sel
-            .having
-            .as_ref()
-            .is_none_or_cacheable(ctx, cacheable_expr)
-        && sel.order_by.iter().all(|o| cacheable_expr(ctx, &o.expr))
-        && sel.limit.as_ref().is_none_or_cacheable(ctx, cacheable_expr)
-        && sel
-            .offset
-            .as_ref()
-            .is_none_or_cacheable(ctx, cacheable_expr)
-}
-
-/// `Option::is_none_or` with the walker context threaded through.
-trait OptionCacheable<T> {
-    fn is_none_or_cacheable(
-        &self,
-        ctx: &mut WalkCtx<'_>,
-        f: fn(&mut WalkCtx<'_>, &T) -> bool,
-    ) -> bool;
-}
-
-impl<T> OptionCacheable<T> for Option<&T> {
-    fn is_none_or_cacheable(
-        &self,
-        ctx: &mut WalkCtx<'_>,
-        f: fn(&mut WalkCtx<'_>, &T) -> bool,
-    ) -> bool {
-        match self {
-            Some(v) => f(ctx, v),
-            None => true,
-        }
-    }
+    sel.exprs().all(|expr| cacheable_expr(ctx, expr))
 }
 
 fn cacheable_table_ref(ctx: &mut WalkCtx<'_>, name: &str) -> bool {
@@ -425,118 +363,22 @@ fn cacheable_table_ref(ctx: &mut WalkCtx<'_>, name: &str) -> bool {
     false
 }
 
-fn cacheable_window_bound(ctx: &mut WalkCtx<'_>, bound: &WindowFrameBound) -> bool {
-    match bound {
-        WindowFrameBound::Preceding(expr) | WindowFrameBound::Following(expr) => {
-            cacheable_expr(ctx, expr)
-        }
-        WindowFrameBound::UnboundedPreceding
-        | WindowFrameBound::CurrentRow
-        | WindowFrameBound::UnboundedFollowing => true,
-    }
-}
-
 fn cacheable_expr(ctx: &mut WalkCtx<'_>, expr: &Expr) -> bool {
-    match expr {
+    let repeats = match expr {
         Expr::InputRef { .. } => false,
-        Expr::BoundColumn { .. }
-        | Expr::Literal(_)
-        | Expr::Column(_)
-        | Expr::QualifiedColumn { .. }
-        | Expr::Parameter(_)
-        | Expr::CountStar
-        | Expr::TypedNullRecord(_) => true,
-        Expr::Function { args, filter, .. } => {
-            Volatility::of_part(expr) == Volatility::Immutable
-                && args.iter().all(|a| cacheable_expr(ctx, a))
-                && filter.as_deref().is_none_or(|f| cacheable_expr(ctx, f))
-        }
-        Expr::BinaryOp { left, op, right } => {
-            // ANN index construction uses RNG; distance results can differ
-            // across otherwise-identical executions.
-            if matches!(
-                op,
-                BinOp::VectorL2 | BinOp::VectorInner | BinOp::VectorCosine
-            ) || Volatility::of_part(expr) != Volatility::Immutable
-            {
-                return false;
-            }
-            cacheable_expr(ctx, left) && cacheable_expr(ctx, right)
-        }
-        Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } | Expr::Collate { expr, .. } => {
-            cacheable_expr(ctx, expr)
-        }
-        Expr::IsNull(e) | Expr::IsNotNull(e) => cacheable_expr(ctx, e),
-        Expr::InSubquery { expr, subquery, .. } => {
-            cacheable_expr(ctx, expr) && cacheable_select(ctx, subquery)
-        }
-        Expr::Exists { subquery, .. } => cacheable_select(ctx, subquery),
-        Expr::ScalarSubquery(subquery) => cacheable_select(ctx, subquery),
-        Expr::InList { expr, list, .. } => {
-            cacheable_expr(ctx, expr) && list.iter().all(|e| cacheable_expr(ctx, e))
-        }
-        Expr::InSet { expr, .. } => cacheable_expr(ctx, expr),
-        Expr::Between {
-            expr, low, high, ..
-        } => cacheable_expr(ctx, expr) && cacheable_expr(ctx, low) && cacheable_expr(ctx, high),
-        Expr::IsDistinctFrom { left, right, .. } => {
-            cacheable_expr(ctx, left) && cacheable_expr(ctx, right)
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
+        // ANN index construction uses RNG; distance results can differ
+        // across otherwise-identical executions.
+        Expr::BinaryOp {
+            op: BinOp::VectorL2 | BinOp::VectorInner | BinOp::VectorCosine,
             ..
-        } => {
-            cacheable_expr(ctx, expr)
-                && cacheable_expr(ctx, pattern)
-                && match escape {
-                    Some(e) => cacheable_expr(ctx, e),
-                    None => true,
-                }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            (match operand {
-                Some(o) => cacheable_expr(ctx, o),
-                None => true,
-            }) && conditions
-                .iter()
-                .all(|(c, r)| cacheable_expr(ctx, c) && cacheable_expr(ctx, r))
-                && (match else_result {
-                    Some(e) => cacheable_expr(ctx, e),
-                    None => true,
-                })
-        }
-        Expr::Coalesce(items) | Expr::ArrayLiteral(items) => {
-            items.iter().all(|e| cacheable_expr(ctx, e))
-        }
-        Expr::WindowFunction { args, spec, .. } => {
-            args.iter().all(|a| cacheable_expr(ctx, a))
-                && spec
-                    .partition_by
-                    .iter()
-                    .all(|expr| cacheable_expr(ctx, expr))
-                && spec
-                    .order_by
-                    .iter()
-                    .all(|item| cacheable_expr(ctx, &item.expr))
-                && spec.frame.as_ref().is_none_or(|frame| {
-                    cacheable_window_bound(ctx, &frame.start)
-                        && cacheable_window_bound(ctx, &frame.end)
-                })
-        }
-        Expr::Quantified { left, right, .. } => {
-            cacheable_expr(ctx, left)
-                && match right {
-                    crate::parser::QuantifiedRhs::Subquery(sub) => cacheable_select(ctx, sub),
-                    crate::parser::QuantifiedRhs::Array(e) => cacheable_expr(ctx, e),
-                }
-        }
-    }
+        } => false,
+        _ => Volatility::of_part(expr) == Volatility::Immutable,
+    };
+    repeats
+        && expr.all_parts(|part| match part {
+            Part::Expr(part) => cacheable_expr(ctx, part),
+            Part::Subquery(subquery) => cacheable_select(ctx, subquery),
+        })
 }
 
 #[cfg(test)]

@@ -68,29 +68,32 @@ fn cacheable_accepts_pure_reads() {
 #[test]
 fn cacheable_refuses_volatile_and_unknown() {
     let s = schema_with_t();
-    assert!(!cacheable(&s, "SELECT RANDOM()"));
-    assert!(!cacheable(&s, "SELECT NOW()"));
-    assert!(!cacheable(&s, "SELECT CLOCK_TIMESTAMP()"));
-    assert!(!cacheable(&s, "SELECT DATE('now')"));
-    assert!(!cacheable(&s, "SELECT DATE(v) FROM t"));
-    assert!(!cacheable(&s, "SELECT v FROM missing_table"));
-    assert!(!cacheable(&s, "SELECT v FROM t WHERE v > RANDOM()"));
-    assert!(!cacheable(
-        &s,
-        "SELECT COUNT(*) FILTER (WHERE v > RANDOM()) FROM t"
-    ));
-    assert!(!cacheable(
-        &s,
-        "SELECT ROW_NUMBER() OVER (ORDER BY RANDOM()) FROM t"
-    ));
-    assert!(!cacheable(
-        &s,
-        "SELECT ROW_NUMBER() OVER (PARTITION BY RANDOM() ORDER BY v) FROM t"
-    ));
-    assert!(!cacheable(
-        &s,
-        "WITH x AS (SELECT NOW() AS n) SELECT n FROM x"
-    ));
+    for sql in [
+        "SELECT RANDOM()",
+        "SELECT NOW()",
+        "SELECT CLOCK_TIMESTAMP()",
+        "SELECT DATE('now')",
+        "SELECT DATE(v) FROM t",
+        "SELECT v FROM missing_table",
+        "SELECT v FROM t WHERE v > RANDOM()",
+        "SELECT v FROM t WHERE v BETWEEN 1 AND RANDOM()",
+        "SELECT v FROM t WHERE v = (SELECT RANDOM())",
+        "SELECT v FROM t WHERE v IN (SELECT RANDOM())",
+        "SELECT v FROM t WHERE v = ANY (SELECT RANDOM())",
+        "SELECT v FROM t WHERE EXISTS (SELECT 1 FROM t WHERE v > RANDOM())",
+        "SELECT v FROM t ORDER BY RANDOM()",
+        "SELECT v FROM t LIMIT RANDOM()",
+        "SELECT v FROM t UNION SELECT 1 LIMIT RANDOM()",
+        "SELECT COUNT(*) FILTER (WHERE v > RANDOM()) FROM t",
+        "SELECT ROW_NUMBER() OVER (ORDER BY RANDOM()) FROM t",
+        "SELECT ROW_NUMBER() OVER (PARTITION BY RANDOM() ORDER BY v) FROM t",
+        "WITH x AS (SELECT NOW() AS n) SELECT n FROM x",
+        "SELECT v <-> v FROM t",
+        "SELECT v <#> v FROM t",
+        "SELECT v <=> v FROM t",
+    ] {
+        assert!(!cacheable(&s, sql), "{sql}");
+    }
 }
 
 #[test]
