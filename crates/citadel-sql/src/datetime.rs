@@ -10,6 +10,7 @@ use jiff::civil::{Date as JDate, DateTime as JDateTime, Time as JTime};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp as JTimestamp, Unit, Zoned};
 
+mod iso8601;
 pub(crate) mod moment;
 mod time_format;
 
@@ -165,6 +166,10 @@ pub fn ts_to_date_floor(micros: i64) -> i32 {
 /// Parse an ISO 8601 DATE literal (`YYYY-MM-DD`, optional `BC` suffix, `'infinity'` / `'-infinity'`).
 pub fn parse_date(s: &str) -> Result<i32> {
     let trimmed = s.trim();
+    iso8601::date(trimmed).map_or_else(|| date_by_library(trimmed), Ok)
+}
+
+fn date_by_library(trimmed: &str) -> Result<i32> {
     let lower = trimmed.to_ascii_lowercase();
     if lower == "infinity" || lower == "+infinity" {
         return Ok(DATE_INFINITY_DAYS);
@@ -212,6 +217,10 @@ pub fn parse_date(s: &str) -> Result<i32> {
 /// Parse an ISO 8601 TIME literal (`HH:MM:SS[.ffffff]`).
 pub fn parse_time(s: &str) -> Result<i64> {
     let trimmed = s.trim();
+    iso8601::time(trimmed).map_or_else(|| time_by_library(trimmed), Ok)
+}
+
+fn time_by_library(trimmed: &str) -> Result<i64> {
     // Accept 24:00:00 as end-of-day sentinel (PG behavior).
     if trimmed == "24:00:00" || trimmed == "24:00:00.000000" {
         return Ok(MICROS_PER_DAY);
@@ -235,6 +244,10 @@ pub fn parse_timestamp(s: &str) -> Result<i64> {
 /// [`parse_timestamp`], and whether the text names a zone or an offset.
 fn parse_timestamp_and_zone(s: &str) -> Result<(i64, bool)> {
     let trimmed = s.trim();
+    iso8601::timestamp(trimmed).map_or_else(|| timestamp_by_library(trimmed), Ok)
+}
+
+fn timestamp_by_library(trimmed: &str) -> Result<(i64, bool)> {
     let lower = trimmed.to_ascii_lowercase();
     if lower == "infinity" || lower == "+infinity" {
         return Ok((TS_INFINITY_MICROS, false));

@@ -1467,6 +1467,14 @@ fn timestamps_parse_through_9999_and_round_fractions_as_postgresql() {
             "9999-12-30 22:00:01",
         ),
         (
+            "SELECT CAST('9999-12-31T23:59:59.999Z' AS TIMESTAMP)",
+            "9999-12-31 23:59:59.999000",
+        ),
+        (
+            "SELECT TIMESTAMP '9999-12-31 23:59:59-05:00'",
+            "10000-01-01 04:59:59",
+        ),
+        (
             "SELECT TIMESTAMP '2024-01-01 12:00:00.1234567'",
             "2024-01-01 12:00:00.123457",
         ),

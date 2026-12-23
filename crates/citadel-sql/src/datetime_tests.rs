@@ -1,3 +1,6 @@
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
 use super::*;
 
 #[test]
@@ -278,6 +281,66 @@ fn parse_timestamp_bc() {
 #[test]
 fn parse_timestamp_rejects_year_0() {
     assert!(parse_timestamp("0000-06-15 12:00:00").is_err());
+    assert!(parse_timestamp("0001-01-01T00:00:00+00:01").is_err());
+    assert!(parse_timestamp("0001-01-01T00:00:00-00:01").is_ok());
+}
+
+/// A date, a time or both, some with a field out of its range or with one wrong character.
+fn nearly_iso8601(rng: &mut StdRng) -> String {
+    let year = rng.gen_range(0..9_999);
+    let (month, day) = (rng.gen_range(0..=13), rng.gen_range(0..=32));
+    let (hour, minute) = (rng.gen_range(0..=24), rng.gen_range(0..=60));
+    let second = rng.gen_range(0..=60);
+    let digits = rng.gen_range(1..=10);
+    let fraction = rng.gen_range(0..10_u64.pow(digits as u32));
+    let seconds = match rng.gen_range(0..3) {
+        0 => String::new(),
+        1 => format!(":{second:02}"),
+        _ => format!(":{second:02}.{fraction:0digits$}"),
+    };
+    let sign = if rng.gen() { '+' } else { '-' };
+    let zone = match rng.gen_range(0..4) {
+        0 | 1 => String::new(),
+        2 => "Z".into(),
+        _ => format!("{sign}{:02}:{minute:02}", rng.gen_range(0..=24)),
+    };
+    let separator = if rng.gen() { ' ' } else { 'T' };
+    let date = format!("{year:04}-{month:02}-{day:02}");
+    let time = format!("{hour:02}:{minute:02}{seconds}");
+    let mut text = match rng.gen_range(0..4) {
+        0 => date,
+        1 => time,
+        _ => format!("{date}{separator}{time}{zone}"),
+    };
+    if rng.gen_range(0..4) == 0 {
+        let at = rng.gen_range(0..text.len());
+        let wrong = rng.gen_range(0..17);
+        text.replace_range(at..=at, &"0123456789-:. TZ+"[wrong..=wrong]);
+    }
+    text
+}
+
+#[test]
+fn a_usual_form_is_worth_what_the_library_makes_of_it() {
+    let mut rng = StdRng::seed_from_u64(20_261_222);
+    let [mut dates, mut times, mut timestamps] = [0; 3];
+    for _ in 0..30_000 {
+        let text = nearly_iso8601(&mut rng);
+        if let Some(date) = iso8601::date(&text) {
+            assert_eq!(date_by_library(&text).unwrap(), date, "{text}");
+            dates += 1;
+        }
+        if let Some(time) = iso8601::time(&text) {
+            assert_eq!(time_by_library(&text).unwrap(), time, "{text}");
+            times += 1;
+        }
+        if let Some(timestamp) = iso8601::timestamp(&text) {
+            assert_eq!(timestamp_by_library(&text).unwrap(), timestamp, "{text}");
+            timestamps += 1;
+        }
+    }
+    let read = [dates, times, timestamps];
+    assert!(read.iter().all(|read| *read > 4_000), "{read:?}");
 }
 
 #[test]
