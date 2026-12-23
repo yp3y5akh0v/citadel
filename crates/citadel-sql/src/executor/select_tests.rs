@@ -1675,7 +1675,7 @@ fn numeric_aggregate_states_match_generic_families_and_accumulation() {
                 distinct: false,
                 filter: None,
             };
-            let expected = eval_aggregate_expr(&expr, &column_map, &row_refs);
+            let expected = eval_aggregate_expr(&expr, &column_map, &row_refs, None);
             for representation in 0..4 {
                 let mut state = AggState::new(&op);
                 let mut accepted = 0;
@@ -1706,7 +1706,8 @@ fn numeric_aggregate_states_match_generic_families_and_accumulation() {
                             "{name} {values:?}"
                         );
                         let prefix =
-                            eval_aggregate_expr(&expr, &column_map, &row_refs[..accepted]).unwrap();
+                            eval_aggregate_expr(&expr, &column_map, &row_refs[..accepted], None)
+                                .unwrap();
                         assert_eq!(
                             state.finish().unwrap(),
                             prefix,

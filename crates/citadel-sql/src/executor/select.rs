@@ -4575,26 +4575,22 @@ pub(super) fn process_select(
 
     ctx.check()?;
 
-    if has_any_window_function(stmt) {
-        if let Some(GroupedWindowInput {
-            row_width,
-            rows: grouped_rows,
-            stmt: grouped_stmt,
-        }) = group_for_windows(&rows, ctx)?
-        {
-            return eval_window_select(
-                grouped_rows,
-                SelectCtx::new(columns, &grouped_stmt, ctx.cancel)
-                    .row_width(row_width)
-                    .with_resolver(ctx.resolver)
-                    .predicate_applied(true),
-            );
-        }
-        return eval_window_select(rows, ctx);
-    }
-
+    let has_windows = has_any_window_function(stmt);
     if is_grouped(stmt) {
-        return exec_aggregate(&rows, ctx);
+        if !has_windows {
+            return exec_aggregate(&rows, ctx);
+        }
+        let grouped = group_for_windows(&rows, ctx)?;
+        return eval_window_select(
+            grouped.rows,
+            SelectCtx::new(columns, &grouped.stmt, ctx.cancel)
+                .row_width(grouped.row_width)
+                .with_resolver(ctx.resolver)
+                .predicate_applied(true),
+        );
+    }
+    if has_windows {
+        return eval_window_select(rows, ctx);
     }
 
     if stmt.distinct {

@@ -191,6 +191,14 @@ fn an_ungrouped_aggregate_query_is_one_row_for_its_windows() {
             vec![int(0), int(1)],
         ),
         ("SELECT SUM(COUNT(*)) OVER () FROM sales", vec![int(6)]),
+        (
+            "SELECT RANK() OVER (ORDER BY COUNT(*)) FROM sales",
+            vec![int(1)],
+        ),
+        (
+            "SELECT ROW_NUMBER() OVER (PARTITION BY MAX(amount)) FROM sales",
+            vec![int(1)],
+        ),
     ] {
         assert_eq!(rows(&conn, sql), vec![expected], "{sql}");
     }
@@ -300,6 +308,8 @@ fn a_grouped_window_query_it_cannot_run_is_an_error() {
     for sql in [
         "SELECT *, ROW_NUMBER() OVER () FROM sales GROUP BY region",
         "SELECT region, ROW_NUMBER() OVER () AS rn FROM sales GROUP BY rn",
+        "SELECT region, ROW_NUMBER() OVER () AS rn FROM sales WHERE id < 0 GROUP BY rn",
+        "SELECT region FROM sales WHERE id < 0 GROUP BY ROW_NUMBER() OVER ()",
     ] {
         let result = conn.query(sql);
         assert!(

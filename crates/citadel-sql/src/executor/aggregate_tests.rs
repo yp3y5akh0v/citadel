@@ -172,7 +172,7 @@ fn eval_aggregate_expr_count_star() {
     let r2 = vec![i(2)];
     let r3 = vec![i(3)];
     let rows: Vec<&Vec<Value>> = vec![&r1, &r2, &r3];
-    let result = eval_aggregate_expr(&Expr::CountStar, &cm, &rows).unwrap();
+    let result = eval_aggregate_expr(&Expr::CountStar, &cm, &rows, None).unwrap();
     assert_eq!(result, i(3));
 }
 
@@ -190,7 +190,7 @@ fn eval_aggregate_expr_sum_integer() {
         distinct: false,
         filter: None,
     };
-    let result = eval_aggregate_expr(&e, &cm, &rows).unwrap();
+    let result = eval_aggregate_expr(&e, &cm, &rows, None).unwrap();
     assert_eq!(result, i(60));
 }
 
@@ -209,8 +209,7 @@ fn aggregate_materialization_honors_cancellation() {
     let token = citadel::CancelToken::new();
     token.cancel();
 
-    let err = eval_aggregate_expr_with_cancel(&expr, &cm, &rows, Some(&token), cs.len(), None)
-        .unwrap_err();
+    let err = eval_aggregate_expr(&expr, &cm, &rows, Some(&token)).unwrap_err();
 
     assert!(matches!(
         err,
@@ -267,7 +266,7 @@ fn aggregate_argument_passes_cancellation_into_scalar_evaluation() {
     let token = citadel::CancelToken::new();
     let _cancel = crate::fts::cancel_tokenize_after(token.clone(), 1);
 
-    let err = eval_aggregate_expr_with_cancel(&expr, &col_map, &rows, Some(&token), cs.len(), None)
+    let err = eval_aggregate_expr(&expr, &col_map, &rows, Some(&token))
         .expect_err("the aggregate argument discarded its cancellation token");
 
     assert!(matches!(

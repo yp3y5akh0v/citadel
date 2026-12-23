@@ -2780,7 +2780,8 @@ pub(crate) fn is_aggregate_function(name: &str, arg_count: usize) -> bool {
 }
 
 /// Whether `expr` calls an aggregate over its query's rows. A subquery
-/// aggregates its own rows and a window function its window.
+/// aggregates its own rows and a window function its window, but what a window
+/// function reads can be an aggregate, as in `SUM(COUNT(*)) OVER ()`.
 pub(crate) fn is_aggregate_expr(expr: &Expr) -> bool {
     calls_outside_subqueries(expr, false)
 }
@@ -2795,7 +2796,11 @@ fn calls_outside_subqueries(expr: &Expr, windows: bool) -> bool {
     let calls = |expr: &Expr| calls_outside_subqueries(expr, windows);
     match expr {
         Expr::CountStar => true,
-        Expr::WindowFunction { .. } => windows,
+        Expr::WindowFunction { args, spec, .. } => {
+            windows
+                || args.iter().chain(&spec.partition_by).any(calls)
+                || spec.order_by.iter().any(|item| calls(&item.expr))
+        }
         Expr::Function { name, args, .. } => {
             is_aggregate_function(name, args.len()) || args.iter().any(calls)
         }
