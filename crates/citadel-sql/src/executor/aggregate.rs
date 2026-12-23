@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::error::{Result, SqlError};
@@ -8,26 +9,22 @@ use crate::parser::*;
 use crate::types::*;
 
 use super::helpers::*;
+use super::window::has_window_function;
+use super::SelectCtx;
 
 /// Takes the same `(rows, ctx)` shape as `process_select`: it is the other
 /// post-scan entry point, over the same columns, statement and token.
-pub(super) fn exec_aggregate(
-    rows: &[Vec<Value>],
-    ctx: super::SelectCtx<'_>,
-) -> Result<ExecutionResult> {
-    let super::SelectCtx {
+pub(super) fn exec_aggregate(rows: &[Vec<Value>], ctx: SelectCtx<'_>) -> Result<ExecutionResult> {
+    let SelectCtx {
         columns,
         stmt,
         cancel,
-        resolver,
         ..
     } = ctx;
     check_cancel(cancel)?;
-    let col_map = ColumnMap::new(columns);
-    let group_exprs = resolve_group_by_exprs(&stmt.group_by, &stmt.columns, &col_map)?;
-    let groups = group_rows(rows, &group_exprs, &col_map, cancel, resolver)?;
+    let grouping = Grouping::new(ctx)?;
+    let col_map = &grouping.col_map;
 
-    let mut result_rows = Vec::new();
     let output_cols = build_output_columns(&stmt.columns, columns);
     let output_map = ColumnMap::new(&output_cols);
     let order_output_positions = stmt
@@ -41,87 +38,36 @@ pub(super) fn exec_aggregate(
         .zip(&order_output_positions)
         .map(|(item, output_position)| {
             output_position.map_or_else(
-                || expr_collation(&item.expr, &col_map),
+                || expr_collation(&item.expr, col_map),
                 |position| output_map.collation_at(position),
             )
         })
         .collect();
-    let mut result_sort_keys = Vec::with_capacity(groups.len());
 
-    for (group_idx, group_rows) in groups.iter().enumerate() {
-        check_cancel_at(cancel, group_idx)?;
-        let mut result_row = Vec::new();
-
-        for sel_col in &stmt.columns {
-            match sel_col {
-                SelectColumn::AllColumns | SelectColumn::AllFromOld | SelectColumn::AllFromNew => {
-                    return Err(SqlError::Unsupported("SELECT * with GROUP BY".into()));
-                }
-                SelectColumn::Expr { expr, .. } => {
-                    let val = eval_aggregate_expr_with_cancel(
-                        expr,
-                        &col_map,
-                        group_rows,
-                        cancel,
-                        ctx.row_width,
-                        resolver,
-                    )?;
-                    result_row.push(val);
-                }
-            }
-        }
-
-        if let Some(ref having) = stmt.having {
-            let passes = match eval_aggregate_expr_with_cancel(
-                having,
-                &col_map,
-                group_rows,
-                cancel,
-                ctx.row_width,
-                resolver,
-            ) {
-                Ok(val) => is_truthy(&val),
-                Err(SqlError::ColumnNotFound(_)) => {
-                    let output_map = ColumnMap::new(&output_cols);
-                    is_truthy(&eval_group_output(
-                        having,
-                        &EvalCtx::new(&output_map, &result_row).with_cancel(cancel),
-                        &col_map,
-                        group_rows,
-                        ctx.row_width,
-                        resolver,
-                    )?)
-                }
-                Err(e) => return Err(e),
-            };
-            if !passes {
-                continue;
-            }
-        }
-
+    let mut result_rows = Vec::new();
+    let mut result_sort_keys = Vec::new();
+    grouping.for_each_group(rows, |group| {
+        let row = grouping
+            .outputs
+            .iter()
+            .map(|output| group.value(output))
+            .collect::<Result<Vec<_>>>()?;
         if !stmt.order_by.is_empty() {
             let mut key = Vec::with_capacity(stmt.order_by.len());
             for (item, output_position) in stmt.order_by.iter().zip(&order_output_positions) {
-                let value = match output_position {
-                    Some(position) => result_row[*position].clone(),
-                    None => eval_aggregate_expr_with_cancel(
-                        &item.expr,
-                        &col_map,
-                        group_rows,
-                        cancel,
-                        ctx.row_width,
-                        resolver,
-                    )?,
-                };
-                key.push(value);
+                key.push(match output_position {
+                    Some(position) => row[*position].clone(),
+                    None => group.value(&item.expr)?,
+                });
             }
             result_sort_keys.push(key);
         }
-        result_rows.push(result_row);
-    }
+        result_rows.push(row);
+        Ok(())
+    })?;
 
     if stmt.distinct {
-        let out_colls = output_collations(&stmt.columns, &col_map);
+        let out_colls = output_collations(&stmt.columns, col_map);
         let mut seen: rustc_hash::FxHashSet<Vec<Value>> = rustc_hash::FxHashSet::default();
         if !stmt.order_by.is_empty() {
             let original_rows = std::mem::take(&mut result_rows);
@@ -176,21 +122,9 @@ pub(super) fn exec_aggregate(
         result_rows.truncate(limit);
     }
 
-    let col_names = stmt
-        .columns
-        .iter()
-        .map(|c| match c {
-            SelectColumn::AllColumns => "*".into(),
-            SelectColumn::AllFromOld => "old.*".into(),
-            SelectColumn::AllFromNew => "new.*".into(),
-            SelectColumn::Expr { alias: Some(a), .. } => a.clone(),
-            SelectColumn::Expr { expr, .. } => expr_display_name(expr),
-        })
-        .collect();
-
     check_cancel(cancel)?;
     Ok(ExecutionResult::Query(QueryResult {
-        columns: col_names,
+        columns: output_cols.into_iter().map(|column| column.name).collect(),
         rows: result_rows,
     }))
 }
@@ -213,107 +147,197 @@ pub(super) fn is_grouped(stmt: &SelectStmt) -> bool {
 /// What a grouped query's window functions run over. They run after GROUP BY
 /// and HAVING, so each row is a group HAVING keeps: the group's first row, or
 /// NULLs for the one group of an ungrouped query over no rows, followed by the
-/// value of each aggregate call.
+/// output columns that HAVING reads and by the value of each aggregate call.
 pub(super) struct GroupedWindowInput {
     pub(super) row_width: usize,
     pub(super) rows: Vec<Vec<Value>>,
-    /// Reads each aggregate call from its column. WHERE, GROUP BY and HAVING
-    /// are gone: the rows already reflect them.
+    /// Reads those values from their columns. WHERE, GROUP BY and HAVING are
+    /// gone: the rows already reflect them.
     pub(super) stmt: SelectStmt,
 }
 
-/// None when the query does not group.
+/// Groups the rows of a grouped query for its window functions.
 pub(super) fn group_for_windows(
     rows: &[Vec<Value>],
-    ctx: super::SelectCtx<'_>,
-) -> Result<Option<GroupedWindowInput>> {
-    let super::SelectCtx {
-        columns,
-        stmt,
-        cancel,
-        resolver,
-        ..
-    } = ctx;
-    // Ordinary window queries need no group map. Construct it only if an
-    // aggregate needs its collation or grouping itself is required.
-    let col_map = std::cell::LazyCell::new(|| ColumnMap::new(columns));
-    let collation = |expr: &Expr| expr_collation(expr, &col_map);
-    let mut select = stmt.clone();
+    ctx: SelectCtx<'_>,
+) -> Result<GroupedWindowInput> {
+    check_cancel(ctx.cancel)?;
+    let grouping = Grouping::new(ctx)?;
+    let collation = |expr: &Expr| expr_collation(expr, &grouping.col_map);
+    let first_call = ctx.row_width + grouping.read_by_having.len();
+    let mut select = ctx.stmt.clone();
     let mut calls = Vec::new();
-    for column in &mut select.columns {
+    for (column, output) in select.columns.iter_mut().zip(&grouping.outputs) {
         if let SelectColumn::Expr { expr, alias } = column {
-            let written = alias.is_none().then(|| expr_display_name(expr));
-            lift_aggregates(expr, &mut calls, ctx.row_width, &collation);
-            if let Some(written) = written {
-                if written != expr_display_name(expr) {
-                    *alias = Some(written);
-                }
-            }
+            let written = std::mem::replace(expr, output.clone().into_owned());
+            lift_aggregates(expr, &mut calls, first_call, &collation);
+            *alias = written_alias(alias, &written, expr);
         }
     }
     for item in &mut select.order_by {
-        lift_aggregates(&mut item.expr, &mut calls, ctx.row_width, &collation);
-    }
-    if calls.is_empty() && stmt.group_by.is_empty() && stmt.having.is_none() {
-        return Ok(None);
-    }
-    if stmt
-        .columns
-        .iter()
-        .any(|column| !matches!(column, SelectColumn::Expr { .. }))
-    {
-        return Err(SqlError::Unsupported("SELECT * with GROUP BY".into()));
-    }
-    check_cancel(cancel)?;
-    let group_exprs = resolve_group_by_exprs(&stmt.group_by, &stmt.columns, &col_map)?;
-    if group_exprs
-        .iter()
-        .any(|expr| super::window::has_window_function(expr))
-    {
-        return Err(SqlError::Unsupported("window functions in GROUP BY".into()));
-    }
-    let mut grouped = Vec::new();
-    let groups = group_rows(rows, &group_exprs, &col_map, cancel, resolver)?;
-    for (group_idx, group) in groups.iter().enumerate() {
-        check_cancel_at(cancel, group_idx)?;
-        if let Some(having) = &stmt.having {
-            if !having_keeps(
-                having,
-                stmt,
-                columns,
-                &col_map,
-                group,
-                cancel,
-                ctx.row_width,
-                resolver,
-            )? {
-                continue;
-            }
-        }
-        let mut row = match group.first() {
-            Some(first) => (*first).clone(),
-            None => vec![Value::Null; ctx.row_width],
-        };
-        for call in &calls {
-            row.push(eval_aggregate_expr_with_cancel(
-                call,
-                &col_map,
-                group,
-                cancel,
-                ctx.row_width,
-                resolver,
-            )?);
-        }
-        grouped.push(row);
+        lift_aggregates(&mut item.expr, &mut calls, first_call, &collation);
     }
     select.where_clause = None;
     select.group_by.clear();
     select.having = None;
-    Ok(Some(GroupedWindowInput {
-        row_width: ctx.row_width + calls.len(),
+
+    let mut grouped = Vec::new();
+    grouping.for_each_group(rows, |group| {
+        let values = calls
+            .iter()
+            .map(|call| group.value(call))
+            .collect::<Result<Vec<_>>>()?;
+        let mut row = group.row.into_owned();
+        row.extend(values);
+        grouped.push(row);
+        Ok(())
+    })?;
+    Ok(GroupedWindowInput {
+        row_width: first_call + calls.len(),
         rows: grouped,
         stmt: select,
-    }))
+    })
+}
+
+/// How a query groups its rows.
+struct Grouping<'a> {
+    ctx: SelectCtx<'a>,
+    col_map: ColumnMap,
+    keys: Vec<&'a Expr>,
+    having: Option<Expr>,
+    /// The output columns that HAVING reads. They are computed first, once for
+    /// each group, and stand behind the columns of the group's row.
+    read_by_having: Vec<&'a Expr>,
+    /// The select list, which reads those from the row.
+    outputs: Vec<Cow<'a, Expr>>,
+}
+
+impl<'a> Grouping<'a> {
+    fn new(ctx: SelectCtx<'a>) -> Result<Self> {
+        let stmt = ctx.stmt;
+        let col_map = ColumnMap::new(ctx.columns);
+        let keys = resolve_group_by_exprs(&stmt.group_by, &stmt.columns, &col_map)?;
+        if keys.iter().any(|key| has_window_function(key)) {
+            return Err(SqlError::Unsupported("window functions in GROUP BY".into()));
+        }
+        let outputs = stmt
+            .columns
+            .iter()
+            .map(|column| match column {
+                SelectColumn::Expr { expr, .. } => Ok(Cow::Borrowed(expr)),
+                _ => Err(SqlError::Unsupported("SELECT * with GROUP BY".into())),
+            })
+            .collect::<Result<_>>()?;
+        let mut grouping = Self {
+            ctx,
+            col_map,
+            keys,
+            having: None,
+            read_by_having: Vec::new(),
+            outputs,
+        };
+        if let Some(condition) = &stmt.having {
+            let mut condition = condition.clone();
+            grouping.read_outputs(&mut condition, false)?;
+            grouping.having = Some(condition);
+        }
+        Ok(grouping)
+    }
+
+    /// Follows the names in HAVING that lead to an output column. A subquery
+    /// binds the columns of the query around it, never an output column.
+    fn read_outputs(&mut self, expr: &mut Expr, in_aggregate: bool) -> Result<()> {
+        if let Expr::Column(name) = expr {
+            if let Some((position, output)) = self.output_named(name)? {
+                // An aggregate computes the output column for each row.
+                *expr = if in_aggregate {
+                    output.clone()
+                } else {
+                    self.place_in_row(position, output)
+                };
+            }
+            return Ok(());
+        }
+        let in_aggregate = in_aggregate || is_aggregate_call(expr);
+        expr.try_for_each_part_mut(&mut |part| match part {
+            Part::Expr(part) => self.read_outputs(part, in_aggregate),
+            Part::Subquery(_) => Ok(()),
+        })
+    }
+
+    /// The output column of this name, if no column of the query has the name.
+    /// A window function has no value yet, since windows run after HAVING.
+    fn output_named(&self, name: &str) -> Result<Option<(usize, &'a Expr)>> {
+        if !matches!(self.col_map.resolve(name), Err(SqlError::ColumnNotFound(_))) {
+            return Ok(None);
+        }
+        let mut output = None;
+        for (position, column) in self.ctx.stmt.columns.iter().enumerate() {
+            let SelectColumn::Expr { expr, alias } = column else {
+                continue;
+            };
+            let written = alias.clone().unwrap_or_else(|| expr_display_name(expr));
+            if !written.eq_ignore_ascii_case(name) || has_window_function(expr) {
+                continue;
+            }
+            if output.replace((position, expr)).is_some() {
+                return Err(SqlError::AmbiguousColumn(name.to_owned()));
+            }
+        }
+        Ok(output)
+    }
+
+    /// The place of an output column in the row of a group, for HAVING and for
+    /// the select list.
+    fn place_in_row(&mut self, position: usize, output: &'a Expr) -> Expr {
+        if let Cow::Borrowed(_) = self.outputs[position] {
+            self.outputs[position] = Cow::Owned(Expr::InputRef {
+                index: self.ctx.row_width + self.read_by_having.len(),
+                collation: Some(expr_collation(output, &self.col_map)),
+            });
+            self.read_by_having.push(output);
+        }
+        self.outputs[position].clone().into_owned()
+    }
+
+    /// Calls `visit` with each group that HAVING keeps, in group key order.
+    fn for_each_group(
+        &self,
+        rows: &[Vec<Value>],
+        mut visit: impl FnMut(Group<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let SelectCtx {
+            row_width,
+            cancel,
+            resolver,
+            ..
+        } = self.ctx;
+        let groups = group_rows(rows, &self.keys, &self.col_map, cancel, resolver)?;
+        for (group_idx, rows) in groups.iter().enumerate() {
+            check_cancel_at(cancel, group_idx)?;
+            let mut group = Group::new(rows, row_width, &self.col_map, cancel, resolver);
+            for output in &self.read_by_having {
+                let value = group.value(output)?;
+                group.row.to_mut().push(value);
+            }
+            let is_kept = match &self.having {
+                Some(condition) => is_truthy(&group.value(condition)?),
+                None => true,
+            };
+            if is_kept {
+                visit(group)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_aggregate_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::CountStar => true,
+        Expr::Function { name, args, .. } => is_aggregate_function(name, args.len()),
+        _ => false,
+    }
 }
 
 /// Replaces each aggregate call in `expr`, including those a window function
@@ -325,12 +349,7 @@ fn lift_aggregates(
     first: usize,
     collation: &impl Fn(&Expr) -> Collation,
 ) {
-    let aggregate = match expr {
-        Expr::CountStar => true,
-        Expr::Function { name, args, .. } => is_aggregate_function(name, args.len()),
-        _ => false,
-    };
-    if aggregate {
+    if is_aggregate_call(expr) {
         let column = Expr::InputRef {
             index: first + calls.len(),
             collation: Some(collation(expr)),
@@ -417,90 +436,6 @@ fn lift_aggregates(
         | Expr::Parameter(_)
         | Expr::TypedNullRecord(_) => {}
     }
-}
-
-/// Whether HAVING keeps a group. HAVING may name an output column, as it
-/// may without window functions; one that holds a window function has no
-/// value yet, since windows run after HAVING.
-#[allow(clippy::too_many_arguments)]
-fn having_keeps(
-    having: &Expr,
-    stmt: &SelectStmt,
-    columns: &[ColumnDef],
-    col_map: &ColumnMap,
-    group: &[&Vec<Value>],
-    cancel: Option<&citadel::CancelToken>,
-    row_width: usize,
-    resolver: Option<&dyn InputResolver>,
-) -> Result<bool> {
-    match eval_aggregate_expr_with_cancel(having, col_map, group, cancel, row_width, resolver) {
-        Ok(value) => Ok(is_truthy(&value)),
-        Err(SqlError::ColumnNotFound(_)) => {
-            let outputs: Vec<SelectColumn> = stmt
-                .columns
-                .iter()
-                .filter(|column| {
-                    matches!(column, SelectColumn::Expr { expr, .. }
-                        if !super::window::has_window_function(expr))
-                })
-                .cloned()
-                .collect();
-            let mut values = Vec::with_capacity(outputs.len());
-            for column in &outputs {
-                if let SelectColumn::Expr { expr, .. } = column {
-                    values.push(eval_aggregate_expr_with_cancel(
-                        expr, col_map, group, cancel, row_width, resolver,
-                    )?);
-                }
-            }
-            let output_columns = build_output_columns(&outputs, columns);
-            let output_map = ColumnMap::new(&output_columns);
-            let ctx = EvalCtx::new(&output_map, &values).with_cancel(cancel);
-            Ok(is_truthy(&eval_group_output(
-                having, &ctx, col_map, group, row_width, resolver,
-            )?))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// Output aliases resolve in the projected row, but a captured query still
-/// binds the original group's input columns.
-fn eval_group_output(
-    expr: &Expr,
-    output: &EvalCtx<'_>,
-    input_columns: &ColumnMap,
-    group: &[&Vec<Value>],
-    row_width: usize,
-    resolver: Option<&dyn InputResolver>,
-) -> Result<Value> {
-    let Some(resolver) = resolver else {
-        return eval_expr_with_resolver(expr, output, None);
-    };
-    struct GroupInput<'input, 'resolver> {
-        input: EvalCtx<'input>,
-        resolver: &'resolver dyn InputResolver,
-    }
-
-    impl InputResolver for GroupInput<'_, '_> {
-        fn resolve(&self, index: usize, _: &EvalCtx<'_>) -> Result<Option<Value>> {
-            self.resolver.resolve(index, &self.input)
-        }
-    }
-
-    let nulls;
-    let input_row: &[Value] = match group.first() {
-        Some(row) => row,
-        None => {
-            nulls = vec![Value::Null; row_width];
-            &nulls
-        }
-    };
-    let input = GroupInput {
-        input: EvalCtx::new(input_columns, input_row).with_cancel(output.cancel),
-        resolver,
-    };
-    eval_expr_with_resolver(expr, output, Some(&input))
 }
 
 /// Each group's rows, in group key order. Without GROUP BY every row is in
@@ -595,8 +530,9 @@ pub(super) fn eval_aggregate_expr(
     expr: &Expr,
     col_map: &ColumnMap,
     group_rows: &[&Vec<Value>],
+    cancel: Option<&citadel::CancelToken>,
 ) -> Result<Value> {
-    eval_aggregate_expr_with_cancel(expr, col_map, group_rows, None, col_map.len(), None)
+    Group::new(group_rows, col_map.len(), col_map, cancel, None).value(expr)
 }
 
 fn first_non_null_is_interval(
@@ -612,243 +548,122 @@ fn first_non_null_is_interval(
     Ok(false)
 }
 
-/// One group's value of `expr`. Each aggregate call reduces the group's rows,
-/// and the expression around the calls reads the group's first row, so columns
-/// keep their collations and every expression form evaluates as it does per row.
-fn eval_aggregate_expr_with_cancel(
-    expr: &Expr,
-    col_map: &ColumnMap,
-    group_rows: &[&Vec<Value>],
-    cancel: Option<&citadel::CancelToken>,
-    row_width: usize,
-    resolver: Option<&dyn InputResolver>,
-) -> Result<Value> {
-    check_cancel(cancel)?;
-    let reduced;
-    let expr = if is_aggregate_expr(expr) {
-        reduced = reduce_aggregates(expr, col_map, group_rows, cancel, resolver)?;
-        &reduced
-    } else {
-        expr
-    };
-    let nulls;
-    let row: &[Value] = match group_rows.first() {
-        Some(row) => row,
-        None => {
-            nulls = vec![Value::Null; row_width];
-            &nulls
-        }
-    };
-    eval_expr_with_resolver(
-        expr,
-        &EvalCtx::new(col_map, row).with_cancel(cancel),
-        resolver,
-    )
+/// A group of rows, and what computing an expression over it takes.
+struct Group<'a> {
+    rows: &'a [&'a Vec<Value>],
+    /// The row that is read outside aggregates: the first one, or NULLs if the
+    /// group has none.
+    row: Cow<'a, [Value]>,
+    col_map: &'a ColumnMap,
+    cancel: Option<&'a citadel::CancelToken>,
+    resolver: Option<&'a dyn InputResolver>,
 }
 
-/// A copy of `expr` with each aggregate call replaced by its value over the
-/// group. A subquery aggregates its own rows, so it is kept as it is.
-fn reduce_aggregates(
-    expr: &Expr,
-    col_map: &ColumnMap,
-    group_rows: &[&Vec<Value>],
-    cancel: Option<&citadel::CancelToken>,
-    resolver: Option<&dyn InputResolver>,
-) -> Result<Expr> {
-    let reduce = |expr: &Expr| reduce_aggregates(expr, col_map, group_rows, cancel, resolver);
-    let boxed = |expr: &Expr| reduce(expr).map(Box::new);
-    let all = |exprs: &[Expr]| exprs.iter().map(reduce).collect::<Result<Vec<_>>>();
-    Ok(match expr {
-        Expr::CountStar => Expr::Literal(Value::Integer(group_rows.len() as i64)),
-        Expr::Function {
-            name,
-            args,
-            distinct,
-            filter,
-        } if is_aggregate_function(name, args.len()) => Expr::Literal(aggregate_value(
-            name,
-            args,
-            *distinct,
-            filter.as_deref(),
+impl<'a> Group<'a> {
+    fn new(
+        rows: &'a [&'a Vec<Value>],
+        row_width: usize,
+        col_map: &'a ColumnMap,
+        cancel: Option<&'a citadel::CancelToken>,
+        resolver: Option<&'a dyn InputResolver>,
+    ) -> Self {
+        let row = match rows.first() {
+            Some(row) => Cow::Borrowed(row.as_slice()),
+            None => Cow::Owned(vec![Value::Null; row_width]),
+        };
+        Self {
+            rows,
+            row,
             col_map,
-            group_rows,
             cancel,
             resolver,
-        )?),
-        Expr::Function {
-            name,
-            args,
-            distinct,
-            filter,
-        } => Expr::Function {
-            name: name.clone(),
-            args: all(args)?,
-            distinct: *distinct,
-            filter: filter.clone(),
-        },
-        Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-            left: boxed(left)?,
-            op: *op,
-            right: boxed(right)?,
-        },
-        Expr::UnaryOp { op, expr } => Expr::UnaryOp {
-            op: *op,
-            expr: boxed(expr)?,
-        },
-        Expr::IsNull(expr) => Expr::IsNull(boxed(expr)?),
-        Expr::IsNotNull(expr) => Expr::IsNotNull(boxed(expr)?),
-        Expr::InSubquery {
-            expr,
-            subquery,
-            negated,
-        } => Expr::InSubquery {
-            expr: boxed(expr)?,
-            subquery: subquery.clone(),
-            negated: *negated,
-        },
-        Expr::InList {
-            expr,
-            list,
-            negated,
-        } => Expr::InList {
-            expr: boxed(expr)?,
-            list: all(list)?,
-            negated: *negated,
-        },
-        Expr::InSet {
-            expr,
-            values,
-            families,
-            has_null,
-            negated,
-            collation,
-        } => Expr::InSet {
-            expr: boxed(expr)?,
-            values: values.clone(),
-            families: *families,
-            has_null: *has_null,
-            negated: *negated,
-            collation: *collation,
-        },
-        Expr::Between {
-            expr,
-            low,
-            high,
-            negated,
-        } => Expr::Between {
-            expr: boxed(expr)?,
-            low: boxed(low)?,
-            high: boxed(high)?,
-            negated: *negated,
-        },
-        Expr::IsDistinctFrom {
-            left,
-            right,
-            negated,
-        } => Expr::IsDistinctFrom {
-            left: boxed(left)?,
-            right: boxed(right)?,
-            negated: *negated,
-        },
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            negated,
-        } => Expr::Like {
-            expr: boxed(expr)?,
-            pattern: boxed(pattern)?,
-            escape: escape.as_deref().map(boxed).transpose()?,
-            negated: *negated,
-        },
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => Expr::Case {
-            operand: operand.as_deref().map(boxed).transpose()?,
-            conditions: conditions
-                .iter()
-                .map(|(when, then)| Ok((reduce(when)?, reduce(then)?)))
-                .collect::<Result<_>>()?,
-            else_result: else_result.as_deref().map(boxed).transpose()?,
-        },
-        Expr::Coalesce(args) => Expr::Coalesce(all(args)?),
-        Expr::Cast { expr, data_type } => Expr::Cast {
-            expr: boxed(expr)?,
-            data_type: *data_type,
-        },
-        Expr::Collate { expr, collation } => Expr::Collate {
-            expr: boxed(expr)?,
-            collation: *collation,
-        },
-        Expr::ArrayLiteral(items) => Expr::ArrayLiteral(all(items)?),
-        Expr::Quantified {
-            left,
-            op,
-            quantifier,
-            right,
-        } => Expr::Quantified {
-            left: boxed(left)?,
-            op: *op,
-            quantifier: *quantifier,
-            right: match right {
-                QuantifiedRhs::Array(array) => QuantifiedRhs::Array(boxed(array)?),
-                QuantifiedRhs::Subquery(_) => right.clone(),
-            },
-        },
-        Expr::Literal(_)
-        | Expr::InputRef { .. }
-        | Expr::BoundColumn { .. }
-        | Expr::Column(_)
-        | Expr::QualifiedColumn { .. }
-        | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_)
-        | Expr::Parameter(_)
-        | Expr::WindowFunction { .. }
-        | Expr::TypedNullRecord(_) => expr.clone(),
-    })
-}
-
-/// The group's rows a FILTER condition holds for; NULL counts as false.
-fn filter_rows<'r>(
-    filter: &Expr,
-    col_map: &ColumnMap,
-    group_rows: &[&'r Vec<Value>],
-    cancel: Option<&citadel::CancelToken>,
-    resolver: Option<&dyn InputResolver>,
-) -> Result<Vec<&'r Vec<Value>>> {
-    let mut passing = Vec::with_capacity(group_rows.len());
-    for (row_idx, row) in group_rows.iter().enumerate() {
-        check_cancel_at(cancel, row_idx)?;
-        let ctx = EvalCtx::new(col_map, row).with_cancel(cancel);
-        if is_truthy(&eval_expr_with_resolver(filter, &ctx, resolver)?) {
-            passing.push(*row);
         }
     }
-    Ok(passing)
+
+    /// The group's value of `expr`. Each aggregate call reduces the group's rows,
+    /// and the expression around the calls reads the group's row, so columns keep
+    /// their collations and every expression form evaluates as it does per row.
+    fn value(&self, expr: &Expr) -> Result<Value> {
+        check_cancel(self.cancel)?;
+        if let Some(value) = self.aggregate(expr)? {
+            return Ok(value);
+        }
+        let mut expr = Cow::Borrowed(expr);
+        if is_aggregate_expr(&expr) {
+            self.reduce(expr.to_mut())?;
+        }
+        eval_expr_with_resolver(
+            &expr,
+            &EvalCtx::new(self.col_map, &self.row).with_cancel(self.cancel),
+            self.resolver,
+        )
+    }
+
+    /// Puts its value in the place of each aggregate call. A subquery aggregates
+    /// its own rows.
+    fn reduce(&self, expr: &mut Expr) -> Result<()> {
+        if let Some(value) = self.aggregate(expr)? {
+            *expr = Expr::Literal(value);
+            return Ok(());
+        }
+        expr.try_for_each_part_mut(&mut |part| match part {
+            Part::Expr(part) => self.reduce(part),
+            Part::Subquery(_) => Ok(()),
+        })
+    }
+
+    /// The value of `expr` if it is an aggregate call.
+    fn aggregate(&self, expr: &Expr) -> Result<Option<Value>> {
+        match expr {
+            Expr::CountStar => Ok(Some(Value::Integer(self.rows.len() as i64))),
+            Expr::Function {
+                name,
+                args,
+                distinct,
+                filter,
+            } if is_aggregate_function(name, args.len()) => {
+                aggregate_value(self, name, args, *distinct, filter.as_deref()).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The group's rows a FILTER condition holds for; NULL counts as false.
+    fn filtered(&self, filter: &Expr) -> Result<Vec<&'a Vec<Value>>> {
+        let mut passing = Vec::with_capacity(self.rows.len());
+        for (row_idx, row) in self.rows.iter().enumerate() {
+            check_cancel_at(self.cancel, row_idx)?;
+            let ctx = EvalCtx::new(self.col_map, row).with_cancel(self.cancel);
+            if is_truthy(&eval_expr_with_resolver(filter, &ctx, self.resolver)?) {
+                passing.push(*row);
+            }
+        }
+        Ok(passing)
+    }
 }
 
 /// The value of aggregate `name` over the group's rows, or over those its
 /// FILTER holds for.
-#[allow(clippy::too_many_arguments)]
 fn aggregate_value(
+    group: &Group<'_>,
     name: &str,
     args: &[Expr],
     distinct: bool,
     filter: Option<&Expr>,
-    col_map: &ColumnMap,
-    group_rows: &[&Vec<Value>],
-    cancel: Option<&citadel::CancelToken>,
-    resolver: Option<&dyn InputResolver>,
 ) -> Result<Value> {
+    let Group {
+        col_map,
+        cancel,
+        resolver,
+        ..
+    } = *group;
     let passing;
     let group_rows = match filter {
         Some(filter) => {
-            passing = filter_rows(filter, col_map, group_rows, cancel, resolver)?;
+            passing = group.filtered(filter)?;
             passing.as_slice()
         }
-        None => group_rows,
+        None => group.rows,
     };
     let func = name.to_ascii_uppercase();
     if func == "COUNT" && args.is_empty() {
