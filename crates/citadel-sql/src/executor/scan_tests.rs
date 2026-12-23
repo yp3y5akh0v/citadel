@@ -1042,6 +1042,46 @@ fn try_between_predicate_unknown_column_returns_none() {
     assert!(try_between_predicate(&expr, &ts).is_none());
 }
 
+#[test]
+fn a_comparison_with_any_constant_of_the_statement_reads_stored_bytes() {
+    let table = schema(
+        "t",
+        columns(&[("id", DataType::Integer), ("at", DataType::Timestamp)]),
+        vec![0],
+    );
+    let reads_bytes = |sql: &str| {
+        let condition = crate::parser::parse_sql_expr(sql).unwrap();
+        let params = [i(1), i(5)];
+        crate::eval::with_scoped_params(&params, || {
+            FastPredicate::try_new(&condition, &table).is_some()
+        })
+    };
+    for sql in [
+        "id > 1 + 2",
+        "id = $1 + 1",
+        "LENGTH('abc') <= id",
+        "id - $1 < $2",
+        "id BETWEEN $1 AND $2 + 1",
+        "at > NOW() - INTERVAL '1 day'",
+        "CURRENT_TIMESTAMP >= at",
+        "at > DATETIME('now', '-1 day')",
+        "at + INTERVAL '1 day' > NOW()",
+        "at BETWEEN NOW() - INTERVAL '1 day' AND NOW()",
+    ] {
+        assert!(reads_bytes(sql), "{sql}");
+    }
+    for sql in [
+        "id > RANDOM()",
+        "id > id - 1",
+        "at > CLOCK_TIMESTAMP()",
+        "at BETWEEN NOW() AND CLOCK_TIMESTAMP()",
+        "id > 1 / 0",
+        "1 + 1 > 1",
+    ] {
+        assert!(!reads_bytes(sql), "{sql}");
+    }
+}
+
 fn arithmetic_predicate_expr(
     operand: Expr,
     arithmetic: BinOp,
@@ -1542,28 +1582,63 @@ fn scan_predicate_passes_cancellation_into_scalar_evaluation() {
 
 #[test]
 fn a_planned_row_is_tested_only_against_what_its_plan_left_of_the_condition() {
-    let table = schema(
-        "t",
-        columns(&[("id", DataType::Integer), ("n", DataType::Integer)]),
-        vec![0],
-    );
+    let integers = |names: [&'static str; 4]| columns(&names.map(|name| (name, DataType::Integer)));
+    // One table has the key `id` and an index on `n` and `v`, the other the key `a`, `b`.
+    let mut table = schema("t", integers(["id", "n", "v", "w"]), vec![0]);
+    table.indices.push(IndexDef {
+        name: "t_n_v".into(),
+        keys: [1, 2]
+            .map(|idx| IndexKey::Column {
+                idx,
+                collate: Collation::Binary,
+            })
+            .into(),
+        unique: false,
+        predicate_sql: None,
+        predicate_expr: None,
+        kind: IndexKind::BTree,
+        ann_filter_cols: Vec::new(),
+    });
+    let pairs = schema("pairs", integers(["a", "b", "c", "d"]), vec![0, 1]);
     let parsed = |sql: &str| crate::parser::parse_sql_expr(sql).unwrap();
-    // A condition, and what a row its plan reads must still pass.
-    let cases = [
-        ("id = 5", None),
-        ("id >= 5 AND id < 9", None),
-        ("id BETWEEN 5 AND 9", None),
-        ("id IN (5, 9)", None),
-        ("id = 5 AND n = 1", Some("id = 5 AND n = 1")),
-        ("id >= 5 AND n = 1", Some("id >= 5 AND n = 1")),
-        ("id IN (5, 9) AND n = 1", Some("n = 1")),
-    ];
-    for (condition, left) in cases {
+    let left_of = |table: &TableSchema, condition: &str| {
         let where_clause = Some(parsed(condition));
-        let plan = planner::plan_select(&table, &where_clause);
-        let found = row_filter(&plan, &where_clause).map(|filter| format!("{filter:?}"));
-        let expected = left.map(|sql| format!("{:?}", parsed(sql)));
-        assert_eq!(found, expected, "{condition}: {plan:?}");
+        let plan = planner::plan_select(table, &where_clause);
+        assert!(!matches!(plan, ScanPlan::SeqScan), "{condition}");
+        row_filter(table, &plan, &where_clause).map(|filter| format!("{filter:?}"))
+    };
+    for (table, condition) in [
+        (&table, "id = 5"),
+        (&table, "id >= 5 AND id < 9"),
+        (&table, "id BETWEEN 5 AND 9"),
+        (&table, "id IN (5, 9)"),
+        (&table, "n = 1 + 1"),
+        (&table, "n > 1"),
+        (&table, "v < 9 AND n = 1 AND v BETWEEN 2 AND 8"),
+        (&table, "n = 1 AND v = 2 AND id >= 7"),
+        (&pairs, "a = 1"),
+        (&pairs, "a > 1"),
+        (&pairs, "a = 1 + 1 AND b >= 5 AND b < 9"),
+        (&pairs, "b = 2 AND a = 1"),
+    ] {
+        assert_eq!(left_of(table, condition), None, "{condition}");
+    }
+    let written = |sql: &str| Some(format!("{:?}", parsed(sql)));
+    assert_eq!(left_of(&table, "id IN (5, 9) AND n = 1"), written("n = 1"));
+    for (table, condition) in [
+        (&table, "id = 5 AND n = 1"),
+        (&table, "id >= 5 AND w = 1"),
+        (&table, "n = 1 AND w = 2"),
+        (&table, "n > 1 AND v = 2"),
+        (&table, "n = 1 AND n = 2"),
+        (&table, "n = 1 AND v IN (2, 5)"),
+        (&pairs, "a = 1 AND c = 2"),
+        (&pairs, "a = 1 AND b <> 2"),
+        (&pairs, "a = 1 AND b > 'x'"),
+        (&pairs, "a > 1 AND b = 2"),
+        (&pairs, "a = 1 AND b IN (2, 5)"),
+    ] {
+        assert_eq!(left_of(table, condition), written(condition), "{condition}");
     }
 }
 

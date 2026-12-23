@@ -746,34 +746,37 @@ fn candidate_keys(
 }
 
 /// Passes `visit` the stored rows that can satisfy the condition `plan` was made for, in
-/// primary-key order. `visit` applies the condition itself. Only an unbudgeted
-/// read can substitute a scan of the entire table for many point reads.
+/// primary-key order, each with whether it does. `test` is that condition. Only an
+/// unbudgeted read can substitute a scan of the entire table for many point reads.
 pub(super) fn visit_candidate_rows(
     txn: &mut impl TableRead,
     schema: &TableSchema,
     plan: &ScanPlan,
-    condition: Option<&Expr>,
-    mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    test: RowTest<'_>,
+    mut visit: impl FnMut(&[u8], &[u8], bool) -> Result<()>,
 ) -> Result<()> {
     let plan = usable_inverted_plan(txn, plan)?;
-    let keep = |key: &[u8], value: &[u8]| visit(key, value).map(|()| true);
-    let ScanPlan::IndexScan { .. } = plan else {
-        return visit_planned_rows(txn, schema, plan, condition, ReadOrder::Forward, None, keep);
+    let condition = test.condition;
+    let left = test.left_by(plan);
+    let mut offer = |test: &RowTest<'_>, key: &[u8], value: &[u8]| {
+        visit(key, value, test.passes(key, value)?).map(|()| true)
     };
+    let keep = |key: &[u8], value: &[u8]| offer(&left, key, value);
+    let fetches = matches!(plan, ScanPlan::IndexScan { .. });
     let ordered = planner::plan_preserves_pk_order(schema, plan);
-    if ordered && txn.has_read_budget() {
+    if !fetches || (ordered && txn.has_read_budget()) {
         return visit_planned_rows(txn, schema, plan, condition, ReadOrder::Forward, None, keep);
     }
+    let table = schema.name.as_bytes();
     let Some(batch) = candidate_keys(txn, schema, plan, condition)? else {
-        let table = ScanPlan::SeqScan;
-        return visit_planned_rows(txn, schema, &table, None, ReadOrder::Forward, None, keep);
+        return txn.scan(table, |key, value| offer(&test, key, value));
     };
     if ordered {
-        return txn.visit_keys(schema.name.as_bytes(), batch.keys(), keep);
+        return txn.visit_keys(table, batch.keys(), keep);
     }
     let cancel = txn.operation_token();
     let keys = sort_vec_unstable_by(batch.keys().collect(), cancel.as_ref(), Ord::cmp)?;
-    txn.visit_keys(schema.name.as_bytes(), keys, keep)
+    txn.visit_keys(table, keys, keep)
 }
 
 /// Older GIN and full-text indexes can lack postings for rows inserted
@@ -807,10 +810,12 @@ pub(super) fn usable_inverted_plan<'a>(
 }
 
 /// What a row `plan` reads must still pass to satisfy `where_clause`.
-fn row_filter<'a>(plan: &'a ScanPlan, where_clause: &'a Option<Expr>) -> Option<&'a Expr> {
-    if plan.covers_where() {
-        return None;
-    }
+fn row_filter<'a>(
+    schema: &TableSchema,
+    plan: &'a ScanPlan,
+    where_clause: &'a Option<Expr>,
+) -> Option<&'a Expr> {
+    let condition = where_clause.as_ref()?;
     match plan {
         ScanPlan::PkInList { residual, .. } => residual.as_ref(),
         ScanPlan::InvertedScan {
@@ -818,7 +823,7 @@ fn row_filter<'a>(plan: &'a ScanPlan, where_clause: &'a Option<Expr>) -> Option<
             recheck_needed,
             ..
         } => recheck_needed.then_some(recheck_expr),
-        _ => where_clause.as_ref(),
+        _ => (!planner::holds_condition(schema, plan, condition)).then_some(condition),
     }
 }
 
@@ -912,7 +917,7 @@ fn collect_planned_rows(
 ) -> Result<Vec<Vec<Value>>> {
     let cancel = txn.operation_token();
     let plan = usable_inverted_plan(txn, plan)?;
-    let filter = row_filter(plan, where_clause);
+    let filter = row_filter(schema, plan, where_clause);
     let order = limit.map_or(ReadOrder::Forward, |limit| limit.order);
     let limit = limit.map(|limit| limit.rows);
     let mut rows = Vec::new();
@@ -1460,6 +1465,14 @@ pub(super) struct RowTest<'a> {
 }
 
 impl RowTest<'_> {
+    /// What this test, of the condition `plan` was made for, leaves for the rows `plan` reads.
+    pub(super) fn left_by(&self, plan: &ScanPlan) -> Self {
+        let condition = self
+            .condition
+            .filter(|condition| !planner::holds_condition(self.schema, plan, condition));
+        Self { condition, ..*self }
+    }
+
     pub(super) fn passes(&self, key: &[u8], value: &[u8]) -> Result<bool> {
         match (self.condition, &self.stored.bytes) {
             (None, _) => Ok(true),
@@ -1489,7 +1502,7 @@ pub(super) fn visit_passing_rows(
     let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     let plan = usable_inverted_plan(txn, plan)?;
-    let condition = row_filter(plan, where_clause);
+    let condition = row_filter(schema, plan, where_clause);
     let stored = StoredCondition::new(condition, schema, cancel)?;
     let test = stored.on(schema, condition, cancel);
     visit_planned_rows(
@@ -1664,20 +1677,21 @@ impl BetweenPredicate {
 }
 
 pub(super) fn try_between_predicate(expr: &Expr, schema: &TableSchema) -> Option<BetweenPredicate> {
-    let (col_name, low, high, negated) = match expr {
-        Expr::Between {
-            expr: col_expr,
-            low,
-            high,
-            negated,
-        } => match (col_expr.as_ref(), low.as_ref(), high.as_ref()) {
-            (Expr::Column(name), Expr::Literal(lo), Expr::Literal(hi)) => {
-                (name.as_str(), lo.clone(), hi.clone(), *negated)
-            }
-            _ => return None,
-        },
-        _ => return None,
+    let Expr::Between {
+        expr: operand,
+        low,
+        high,
+        negated,
+    } = expr
+    else {
+        return None;
     };
+    let Expr::Column(col_name) = operand.as_ref() else {
+        return None;
+    };
+    let low = planner::resolve_literal(low)?;
+    let high = planner::resolve_literal(high)?;
+    let negated = *negated;
 
     let col_idx = schema.column_index(col_name)?;
     if matches!(
@@ -1745,27 +1759,17 @@ pub(super) fn try_between_predicate(expr: &Expr, schema: &TableSchema) -> Option
 }
 
 pub(super) fn try_simple_predicate(expr: &Expr, schema: &TableSchema) -> Option<SimplePredicate> {
-    // These raw predicates are constructed for one execution, never retained in
-    // a compiled plan. Bind only a parameter value, not an arbitrary expression;
-    // an absent/unsupported binding leaves evaluation to the ordinary path.
-    let (operand, mut op, literal, reversed) = match expr {
-        Expr::BinaryOp { left, op, right } => match (left.as_ref(), right.as_ref()) {
-            (operand, Expr::Literal(lit)) => (operand, *op, lit.clone(), false),
-            (Expr::Literal(lit), operand) => (operand, *op, lit.clone(), true),
-            (operand, Expr::Parameter(index)) => (
-                operand,
-                *op,
-                crate::eval::resolve_scoped_param(*index).ok()?,
-                false,
-            ),
-            (Expr::Parameter(index), operand) => (
-                operand,
-                *op,
-                crate::eval::resolve_scoped_param(*index).ok()?,
-                true,
-            ),
-            _ => return None,
-        },
+    let Expr::BinaryOp { left, op, right } = expr else {
+        return None;
+    };
+    // These raw predicates are constructed for one execution, never retained in a compiled
+    // plan, so a constant of the statement stands for its value.
+    let (operand, mut op, literal, reversed) = match (
+        planner::resolve_literal(left),
+        planner::resolve_literal(right),
+    ) {
+        (None, Some(literal)) => (left.as_ref(), *op, literal, false),
+        (Some(literal), None) => (right.as_ref(), *op, literal, true),
         _ => return None,
     };
 
@@ -1779,15 +1783,14 @@ pub(super) fn try_simple_predicate(expr: &Expr, schema: &TableSchema) -> Option<
     let (col_name, arithmetic) = match operand {
         Expr::Column(name) => (name.as_str(), None),
         Expr::BinaryOp { left, op, right } if matches!(op, BinOp::Add | BinOp::Sub) => {
-            let (Expr::Column(name), Expr::Literal(offset)) = (left.as_ref(), right.as_ref())
-            else {
+            let Expr::Column(name) = left.as_ref() else {
                 return None;
             };
             (
                 name.as_str(),
                 Some(Box::new(ArithmeticTransform {
                     op: *op,
-                    offset: offset.clone(),
+                    offset: planner::resolve_literal(right)?,
                     comparison_reversed: reversed,
                 })),
             )

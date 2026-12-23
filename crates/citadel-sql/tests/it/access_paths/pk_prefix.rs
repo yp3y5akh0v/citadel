@@ -797,8 +797,6 @@ fn residual_or_duplicate_conjuncts_do_not_promote_primary_key_prefixes() {
         "tenant = 1 AND id > 3 AND body = 'selected'",
         "tenant = 1 AND seq > 2",
         "tenant = 1 AND TRUE",
-        "tenant = 1 AND id = ABS(7)",
-        "tenant = CAST(1 AS INTEGER)",
     ] {
         let predicate = Some(citadel_sql::parser::parse_sql_expr(condition).unwrap());
         assert!(
@@ -806,9 +804,17 @@ fn residual_or_duplicate_conjuncts_do_not_promote_primary_key_prefixes() {
             "{condition}"
         );
     }
-    // A bound on the key column after the prefix is no residual: the prefix holds it, and
-    // with it the whole condition.
+    // A bound on the key column after the prefix is no residual, and neither is an equality
+    // with a computed constant: the prefix holds them, and with them the whole condition.
     for (condition, described) in [
+        (
+            "tenant = CAST(1 AS INTEGER)",
+            "USING PRIMARY KEY PREFIX (tenant = 1)",
+        ),
+        (
+            "tenant = 1 AND id = ABS(7)",
+            "USING PRIMARY KEY PREFIX (tenant = 1, id = 7)",
+        ),
         (
             "tenant = 1 AND id = 7 AND seq > 2",
             "USING PRIMARY KEY PREFIX (tenant = 1, id = 7, seq > 2)",

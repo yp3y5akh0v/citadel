@@ -258,7 +258,21 @@ fn a_planned_comparison_answers_as_the_same_comparison_evaluated_for_each_row() 
     let db = database();
     let conn = Connection::open(&db).unwrap();
     setup(&conn);
-    for constant in [
+    let rows: Vec<String> = (1..=20)
+        .map(|id| {
+            let name = ["x", "X", "y"][id % 3];
+            format!("({id}, {id}, '{name}', '2024-01-{id:02} 03:00:00', '2024-01-{id:02}')")
+        })
+        .collect();
+    for sql in [
+        "CREATE TABLE plain (id INTEGER PRIMARY KEY, n INTEGER, name TEXT, at TIMESTAMP, day DATE)"
+            .to_owned(),
+        format!("INSERT INTO plain VALUES {}", rows.join(", ")),
+        "INSERT INTO plain (id) VALUES (21)".to_owned(),
+    ] {
+        conn.execute(&sql).unwrap();
+    }
+    let numbers = [
         "4 + 1",
         "2.0 + 3",
         "2.5 + 3",
@@ -274,34 +288,54 @@ fn a_planned_comparison_answers_as_the_same_comparison_evaluated_for_each_row() 
         "ABS(-5)",
         "LENGTH('hello')",
         "CASE WHEN 1 = 2 THEN 4 ELSE 5 END",
+    ];
+    let texts = ["'x' || ''", "LOWER('X')", "UPPER('x')", "NULL || 'x'"];
+    let times = [
+        "'2024-01-05' || ''",
+        "'2024-01-05 ' || '03:00:00'",
+        "DATE '2024-01-04' + 1",
+        "DATE('2024-01-01', '+4 days')",
+        "DATETIME('2024-01-05', '+3 hours')",
+        "TIMESTAMP '2024-01-05 00:00:00' + INTERVAL '3 hours'",
+        "NULL || ''",
+        "'no ' || 'date'",
+    ];
+    for (table, column, constants) in [
+        ("t", "id", &numbers[..]),
+        ("t", "v", &numbers),
+        ("names", "name", &texts),
+        ("plain", "n", &numbers),
+        ("plain", "name", &texts),
+        ("plain", "at", &times),
+        ("plain", "day", &times),
     ] {
-        for comparison in ["=", "<>", "<", "<=", ">", ">="] {
-            for column in ["id", "v"] {
-                let planned =
-                    format!("SELECT id FROM t WHERE {column} {comparison} {constant} ORDER BY id");
-                let for_each_row = format!(
-                    "SELECT id FROM t WHERE {column} + 0 {comparison} {constant} ORDER BY id"
-                );
+        // Neither a plan nor a comparison of stored bytes takes a column out of a function.
+        let in_function = format!("COALESCE({column}, NULL)");
+        for constant in constants {
+            for comparison in [
+                "value = constant",
+                "value <> constant",
+                "value < constant",
+                "value <= constant",
+                "value > constant",
+                "value >= constant",
+                "constant < value",
+                "value BETWEEN constant AND constant",
+                "value NOT BETWEEN constant AND constant",
+            ] {
+                let comparison = comparison.replace("constant", constant);
+                let answer = |value: &str| {
+                    let condition = comparison.replace("value", value);
+                    let sql =
+                        format!("SELECT {column} FROM {table} WHERE {condition} ORDER BY {column}");
+                    format!("{:?}", conn.query(&sql))
+                };
                 assert_eq!(
-                    format!("{:?}", conn.query(&planned)),
-                    format!("{:?}", conn.query(&for_each_row)),
-                    "{planned}"
+                    answer(column),
+                    answer(&in_function),
+                    "{table}.{column}: {comparison}"
                 );
             }
-        }
-    }
-    for constant in ["'x' || ''", "LOWER('X')", "UPPER('x')", "NULL || 'x'"] {
-        for comparison in ["=", "<>", "<", ">="] {
-            let planned =
-                format!("SELECT name FROM names WHERE name {comparison} {constant} ORDER BY name");
-            let for_each_row = format!(
-                "SELECT name FROM names WHERE name || '' {comparison} {constant} ORDER BY name"
-            );
-            assert_eq!(
-                format!("{:?}", conn.query(&planned)),
-                format!("{:?}", conn.query(&for_each_row)),
-                "{planned}"
-            );
         }
     }
 }

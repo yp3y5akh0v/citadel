@@ -138,8 +138,9 @@ fn filtered_numeric_topk_matches_generic_ordering() {
             ("bucket BETWEEN 1 AND 3", true),
             ("bucket NOT BETWEEN 1 AND 3", true),
             ("bucket < 0", true),
-            ("bucket < -1", false),
+            ("bucket < -1", true),
             ("bucket + 1 >= 3", true),
+            ("bucket * 2 >= 4", false),
         ] {
             for suffix in [
                 "ASC NULLS FIRST",

@@ -15,7 +15,7 @@ use crate::eval::{
 };
 use crate::parser::*;
 use crate::planner::{
-    flatten_and, fts_ast_is_pure_phrase, index_scan_full_cover, key_columns_held,
+    flatten_and, fts_ast_is_pure_phrase, holds_condition, key_columns_held,
     plan_preserves_pk_order, plan_select, plan_select_inverted, ScanPlan,
 };
 use crate::schema::SchemaManager;
@@ -2741,8 +2741,9 @@ impl StreamAggPlan {
         {
             return Ok(None);
         }
-        let condition = where_clause.as_ref().filter(|_| !scan_plan.covers_where());
+        let condition = where_clause.as_ref();
         let test = self.condition.on(table_schema, condition, cancel);
+        let test = test.left_by(&scan_plan);
         let feed = self.raw_feed();
         let mut states: Vec<AggState> = self.ops.iter().map(|(op, _)| AggState::new(op)).collect();
         for &order in &ends.orders {
@@ -2780,8 +2781,7 @@ impl StreamAggPlan {
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<AggState>> {
         let scan_plan = plan_select(table_schema, where_clause);
-        // A key plan that holds the whole condition names only rows that pass it.
-        let condition = where_clause.as_ref().filter(|_| !scan_plan.covers_where());
+        let condition = where_clause.as_ref();
         if self.counts_rows() {
             let count = self.count_passing(txn, table_schema, &scan_plan, condition, cancel)?;
             return Ok(self
@@ -2793,14 +2793,13 @@ impl StreamAggPlan {
 
         let mut states: Vec<AggState> = self.ops.iter().map(|(op, _)| AggState::new(op)).collect();
         let feed = self.raw_feed();
-        self.visit_passing(
-            txn,
-            table_schema,
-            &scan_plan,
-            condition,
-            cancel,
-            |key, value| feed.try_feed(key, value, &mut states),
-        )?;
+        let test = self.condition.on(table_schema, condition, cancel);
+        visit_candidate_rows(txn, table_schema, &scan_plan, test, |key, value, passes| {
+            if passes {
+                feed.try_feed(key, value, &mut states)?;
+            }
+            Ok(())
+        })?;
         Ok(states)
     }
 
@@ -2828,30 +2827,11 @@ impl StreamAggPlan {
         // condition that about half the rows pass.
         let test = self.condition.on(table_schema, condition, cancel);
         let mut count = 0;
-        visit_candidate_rows(txn, table_schema, scan_plan, condition, |key, value| {
-            count += i64::from(test.passes(key, value)?);
+        visit_candidate_rows(txn, table_schema, scan_plan, test, |_, _, passes| {
+            count += i64::from(passes);
             Ok(())
         })?;
         Ok(count)
-    }
-
-    /// Visits the stored rows `scan_plan` names that pass `condition`.
-    fn visit_passing(
-        &self,
-        txn: &mut impl TableRead,
-        table_schema: &TableSchema,
-        scan_plan: &ScanPlan,
-        condition: Option<&Expr>,
-        cancel: Option<&CancelToken>,
-        mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
-    ) -> Result<()> {
-        let test = self.condition.on(table_schema, condition, cancel);
-        visit_candidate_rows(txn, table_schema, scan_plan, condition, |key, value| {
-            if test.passes(key, value)? {
-                visit(key, value)?;
-            }
-            Ok(())
-        })
     }
 
     pub(super) fn raw_feed(&self) -> RawFeed<'_> {
@@ -2912,7 +2892,8 @@ pub(super) struct StreamGroupByPlan {
     raw_targets: Vec<RawAggTarget>,
     nonpk_agg_defaults: Vec<Option<Value>>,
     output: Vec<(GroupByOutputCol, String)>,
-    where_pred: Option<SimplePredicate>,
+    /// The WHERE as it is tested on a stored row.
+    condition: StoredCondition,
     output_order: Option<StreamGroupOrder>,
 }
 
@@ -2932,16 +2913,6 @@ impl StreamGroupByPlan {
         {
             return Ok(None);
         }
-
-        let where_pred = stmt
-            .where_clause
-            .as_ref()
-            .map(|expr| try_simple_predicate(expr, schema));
-        // If WHERE exists but isn't a simple predicate, bail out
-        if stmt.where_clause.is_some() && where_pred.as_ref().unwrap().is_none() {
-            return Ok(None);
-        }
-        let where_pred = where_pred.flatten();
 
         let col_map = schema.column_map();
 
@@ -3120,7 +3091,7 @@ impl StreamGroupByPlan {
             raw_targets,
             nonpk_agg_defaults,
             output,
-            where_pred,
+            condition: StoredCondition::new(stmt.where_clause.as_ref(), schema, None)?,
             output_order,
         }))
     }
@@ -3169,32 +3140,22 @@ impl StreamGroupByPlan {
         };
 
         let scan_plan = plan_select(table_schema, where_clause);
-        // A key plan that holds the whole condition names only rows that pass it.
-        let condition = self
-            .where_pred
-            .as_ref()
-            .filter(|_| !scan_plan.covers_where());
-        visit_candidate_rows(
-            txn,
-            table_schema,
-            &scan_plan,
-            where_clause.as_ref(),
-            |key, value| {
-                if let Some(condition) = condition {
-                    if !condition.matches_raw(key, value)? {
-                        return Ok(());
-                    }
-                }
-                let states = match self.group_key(key, value)? {
-                    Some(group) => groups
-                        .entry(group)
-                        .or_insert_with(|| self.agg_ops.iter().map(AggState::new).collect()),
-                    None => null_group
-                        .get_or_insert_with(|| self.agg_ops.iter().map(AggState::new).collect()),
-                };
-                raw_feed.try_feed(key, value, states)
-            },
-        )?;
+        let test = self
+            .condition
+            .on(table_schema, where_clause.as_ref(), cancel);
+        visit_candidate_rows(txn, table_schema, &scan_plan, test, |key, value, passes| {
+            if !passes {
+                return Ok(());
+            }
+            let states = match self.group_key(key, value)? {
+                Some(group) => groups
+                    .entry(group)
+                    .or_insert_with(|| self.agg_ops.iter().map(AggState::new).collect()),
+                None => null_group
+                    .get_or_insert_with(|| self.agg_ops.iter().map(AggState::new).collect()),
+            };
+            raw_feed.try_feed(key, value, states)
+        })?;
         check_cancel(cancel)?;
 
         let col_names: Vec<String> = self.output.iter().map(|(_, name)| name.clone()).collect();
@@ -5042,13 +5003,10 @@ impl SimpleScanPlan {
         let cancel = rtx.cancel_token().cloned();
         let cancel = cancel.as_ref();
         let plan = plan_select_inverted(&self.table_schema, &self.where_expr);
-        if plan.covers_where() {
-            return self.project_plan_rows(rtx, &plan, cancel);
-        }
         let col_map = self.table_schema.column_map();
-        // A fully consumed WHERE needs no per-row re-eval on covered rows.
+        // A fully consumed WHERE needs no per-row re-eval.
         let where_for_scan = match &self.where_expr {
-            Some(w) if index_scan_full_cover(&self.table_schema, w, &plan) => &None,
+            Some(w) if holds_condition(&self.table_schema, &plan, w) => &None,
             other => other,
         };
         let emit_direct = match &self.proj {
@@ -5080,9 +5038,7 @@ impl SimpleScanPlan {
                 rows: out,
             });
         }
-        // The filter can be exact even when the output needs the base row.
-        // Project that row directly, just as for an exact primary-key range.
-        if where_for_scan.is_none() && matches!(plan, ScanPlan::IndexScan { .. }) {
+        if where_for_scan.is_none() {
             return self.project_plan_rows(rtx, &plan, cancel);
         }
         let decoder = self
