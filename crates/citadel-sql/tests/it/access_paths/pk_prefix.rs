@@ -1002,10 +1002,13 @@ fn prefix_result_cache_is_snapshot_bound_and_never_reused_by_writers() {
     setup(&conn);
     let sql = "SELECT dst FROM edges WHERE src = $1 LIMIT 3";
     let params = [Value::Integer(42)];
-    let cold = db.measure_scans();
-    let expected = conn.query_params(sql, &params).unwrap().rows;
-    assert_eq!(cold.rows_scanned(), 3);
-    drop(cold);
+    // The second execution is the one whose result is kept.
+    let [_, expected] = std::array::from_fn(|_| {
+        let cold = db.measure_scans();
+        let rows = conn.query_params(sql, &params).unwrap().rows;
+        assert_eq!(cold.rows_scanned(), 3);
+        rows
+    });
     for begin in [None, Some("BEGIN READ ONLY")] {
         if let Some(begin) = begin {
             conn.execute(begin).unwrap();

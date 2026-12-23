@@ -6,7 +6,10 @@
 //! `ActiveTxnRef::Read`, and [`is_result_cacheable`] admits only
 //! statements that are a pure function of (statement, params, generation).
 
-use rustc_hash::FxHashSet;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustc_hash::{FxBuildHasher, FxHashSet};
 
 use crate::eval::Volatility;
 use crate::parser::{
@@ -30,17 +33,21 @@ struct CachedResult {
 /// entry per prepared statement, capped by `RESULT_CACHE_MAX_BYTES`).
 pub(super) struct ResultCacheSlot {
     slot: parking_lot::RwLock<Option<CachedResult>>,
+    /// Hash of the generation and params last executed without a hit. A statement
+    /// whose params keep changing must not pay for a copy that nothing reads.
+    executed: AtomicU64,
     /// Generation whose result exceeded the cap; skips the O(result) size
     /// walk on every re-execution until a commit changes the data.
     /// `u64::MAX` = none.
-    rejected_gen: std::sync::atomic::AtomicU64,
+    rejected_gen: AtomicU64,
 }
 
 impl ResultCacheSlot {
     pub(super) fn new() -> Self {
         Self {
             slot: parking_lot::RwLock::new(None),
-            rejected_gen: std::sync::atomic::AtomicU64::new(u64::MAX),
+            executed: AtomicU64::new(0),
+            rejected_gen: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -54,9 +61,13 @@ impl ResultCacheSlot {
         }
     }
 
+    /// Keeps the result of the second execution in a row with the same generation and params.
     pub(super) fn store(&self, commit_gen: u64, params: &[Value], result: &QueryResult) {
-        use std::sync::atomic::Ordering;
         if self.rejected_gen.load(Ordering::Relaxed) == commit_gen {
+            return;
+        }
+        let execution = FxBuildHasher.hash_one((commit_gen, params));
+        if self.executed.swap(execution, Ordering::Relaxed) != execution {
             return;
         }
         if !within_cap(params, result) {
