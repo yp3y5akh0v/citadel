@@ -6,6 +6,7 @@ use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
 
 use crate::error::{Result, SqlError};
+use crate::eval::{applies_json_path, Volatility};
 use crate::types::{Collation, DataType, Value};
 
 mod dml_aliases;
@@ -2146,30 +2147,21 @@ enum NonImmutableExpr {
     SessionDependentJsonPath,
 }
 
-fn find_non_immutable_expr(expr: &Expr) -> Option<NonImmutableExpr> {
-    let mut violation = None;
-    visit_expr(expr, &mut |candidate| {
-        if violation.is_some() {
+/// The parts of an expression whose value can differ from one statement to the next.
+fn non_immutable_parts(expr: &Expr) -> Vec<NonImmutableExpr> {
+    let mut parts = Vec::new();
+    visit_expr(expr, &mut |part| {
+        if Volatility::of_part(part) < Volatility::Stable {
             return;
         }
-        match candidate {
-            Expr::Function { name, args, .. } => {
-                let upper = name.to_ascii_uppercase();
-                if crate::eval::is_volatile_function_expr(&upper, args) {
-                    violation = Some(NonImmutableExpr::VolatileFunction(name.clone()));
-                } else if crate::eval::is_session_dependent_jsonpath_function(&upper, args) {
-                    violation = Some(NonImmutableExpr::SessionDependentJsonPath);
-                }
+        parts.push(match part {
+            Expr::Function { name, .. } if !applies_json_path(part) => {
+                NonImmutableExpr::VolatileFunction(name.clone())
             }
-            Expr::BinaryOp { op, left, right }
-                if crate::eval::is_session_dependent_jsonpath_op(op, left, right) =>
-            {
-                violation = Some(NonImmutableExpr::SessionDependentJsonPath);
-            }
-            _ => {}
-        }
+            _ => NonImmutableExpr::SessionDependentJsonPath,
+        });
     });
-    violation
+    parts
 }
 
 pub(crate) fn expr_uses_parameters(expr: &Expr) -> bool {
@@ -2181,45 +2173,20 @@ pub(crate) fn expr_uses_parameters(expr: &Expr) -> bool {
 }
 
 pub(crate) fn expr_uses_session_dependent_jsonpath(expr: &Expr) -> bool {
-    let mut dependent = false;
-    visit_expr(expr, &mut |candidate| {
-        if dependent {
-            return;
-        }
-        match candidate {
-            Expr::Function { name, args, .. } => {
-                dependent = crate::eval::is_session_dependent_jsonpath_function(
-                    &name.to_ascii_uppercase(),
-                    args,
-                );
-            }
-            Expr::BinaryOp { op, left, right } => {
-                dependent = crate::eval::is_session_dependent_jsonpath_op(op, left, right);
-            }
-            _ => {}
-        }
-    });
-    dependent
+    let is_path = |part| matches!(part, NonImmutableExpr::SessionDependentJsonPath);
+    non_immutable_parts(expr).into_iter().any(is_path)
 }
 
 pub(crate) fn volatile_function_in_expr(expr: &Expr) -> Option<String> {
-    let mut volatile = None;
-    visit_expr(expr, &mut |candidate| {
-        if volatile.is_some() {
-            return;
-        }
-        if let Expr::Function { name, args, .. } = candidate {
-            let upper = name.to_ascii_uppercase();
-            if crate::eval::is_volatile_function_expr(&upper, args) {
-                volatile = Some(name.clone());
-            }
-        }
-    });
-    volatile
+    let mut parts = non_immutable_parts(expr).into_iter();
+    parts.find_map(|part| match part {
+        NonImmutableExpr::VolatileFunction(name) => Some(name),
+        NonImmutableExpr::SessionDependentJsonPath => None,
+    })
 }
 
 pub(crate) fn reject_non_immutable_expr(expr: &Expr, context: &str) -> Result<()> {
-    match find_non_immutable_expr(expr) {
+    match non_immutable_parts(expr).into_iter().next() {
         Some(NonImmutableExpr::VolatileFunction(name)) => Err(SqlError::Unsupported(format!(
             "volatile function {name}() not allowed in {context}"
         ))),
@@ -2776,12 +2743,8 @@ fn validate_partial_index_predicate(expr: &Expr) -> Result<()> {
             Expr::WindowFunction { .. } => bad = Some("window functions"),
             Expr::Parameter(_) => bad = Some("bound parameters"),
             Expr::QualifiedColumn { .. } => bad = Some("cross-table references"),
-            Expr::Function { name, args, .. } => {
-                if is_aggregate_function(name, args.len()) {
-                    bad = Some("aggregates");
-                } else if crate::eval::is_volatile_function_expr(&name.to_ascii_uppercase(), args) {
-                    bad = Some("non-deterministic functions");
-                }
+            Expr::Function { name, args, .. } if is_aggregate_function(name, args.len()) => {
+                bad = Some("aggregates");
             }
             _ => {}
         }
@@ -2791,7 +2754,7 @@ fn validate_partial_index_predicate(expr: &Expr) -> Result<()> {
             "partial index predicate cannot contain {reason}"
         )));
     }
-    if let Some(violation) = find_non_immutable_expr(expr) {
+    if let Some(violation) = non_immutable_parts(expr).into_iter().next() {
         let reason = match violation {
             NonImmutableExpr::VolatileFunction(_) => "non-deterministic functions",
             NonImmutableExpr::SessionDependentJsonPath => {

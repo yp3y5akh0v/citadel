@@ -1,15 +1,41 @@
 use super::*;
+use crate::datetime::{
+    fixed_timezone, with_session_timezone, with_txn_clock, MICROS_PER_HOUR, MICROS_PER_SEC,
+};
 use crate::types::{Collation, ColumnDef, DataType, IndexKind};
 
 #[test]
-fn literal_resolution_does_not_evaluate_volatile_or_contextual_expressions() {
+fn literal_resolution_takes_the_clock_and_the_zone_of_the_statement() {
+    let clock = 1_700_000_000 * MICROS_PER_SEC;
+    let zone = fixed_timezone(3_600).unwrap();
+    let resolve = |sql| resolve_literal(&crate::parser::parse_sql_expr(sql).unwrap());
+    with_session_timezone(zone, || {
+        with_txn_clock(Some(clock), || {
+            for (sql, expected) in [
+                ("NOW()", Value::Timestamp(clock)),
+                (
+                    "NOW() - INTERVAL '1 second'",
+                    Value::Timestamp(clock - MICROS_PER_SEC),
+                ),
+                ("UNIXEPOCH('now') + 1", Value::Integer(1_700_000_001)),
+                (
+                    "DATETIME(CAST('now' AS TEXT))",
+                    Value::Timestamp(clock + MICROS_PER_HOUR),
+                ),
+            ] {
+                assert_eq!(resolve(sql), Some(expected), "{sql}");
+            }
+        });
+    });
+}
+
+#[test]
+fn literal_resolution_does_not_evaluate_volatile_expressions() {
     for expression in [
         "RANDOM()",
         "ABS(RANDOM())",
-        "CAST(NOW() AS TEXT)",
+        "CLOCK_TIMESTAMP()",
         "TO_TSQUERY(CASE WHEN RANDOM() > 0 THEN 'cat' ELSE 'dog' END)",
-        "JSONB_PATH_QUERY_FIRST_TZ('{}'::JSONB, '$.a')",
-        "DATE(CAST('now' AS TEXT))",
     ] {
         let expression = crate::parser::parse_sql_expr(expression).unwrap();
         assert!(resolve_literal(&expression).is_none(), "{expression:?}");

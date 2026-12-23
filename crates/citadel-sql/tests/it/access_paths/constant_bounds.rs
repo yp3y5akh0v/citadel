@@ -1,5 +1,9 @@
 //! A value computed from a statement's constants is a constant to the planner: a key or a
 //! range it bounds reads the rows a literal would, and it compares as its expression does.
+//! The clock is such a constant, for it stands still during a statement.
+
+use std::thread::sleep;
+use std::time::Duration;
 
 use citadel::DatabaseBuilder;
 use citadel_sql::{Connection, Value};
@@ -29,6 +33,30 @@ fn setup(conn: &Connection<'_>) {
     conn.query("SELECT id FROM t WHERE id = 0").unwrap();
 }
 
+/// 240 rows an hour apart around now, in turn for each of 24 users: `at` and its `day` are
+/// indexed, and `seen` is `at` without an index.
+fn setup_events(conn: &Connection<'_>) {
+    let rows: Vec<String> = (0..240)
+        .map(|id| {
+            let at = format!("NOW() + INTERVAL '{} hours'", id - 120);
+            format!("({id}, {}, {at}, DATE({at}), {at})", id % 24)
+        })
+        .collect();
+    for sql in [
+        "CREATE TABLE users (id INTEGER PRIMARY KEY)".to_owned(),
+        "INSERT INTO users SELECT id - 1 FROM t WHERE id <= 24".to_owned(),
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, user_id INTEGER, at TIMESTAMP, day DATE, \
+         seen TIMESTAMP)"
+            .to_owned(),
+        "CREATE INDEX events_at ON events (at)".to_owned(),
+        "CREATE INDEX events_day ON events (day)".to_owned(),
+        format!("INSERT INTO events VALUES {}", rows.join(", ")),
+    ] {
+        conn.execute(&sql).unwrap();
+    }
+    conn.query("SELECT id FROM events WHERE id = 0").unwrap();
+}
+
 fn texts(values: &[&str]) -> Vec<Vec<Value>> {
     values
         .iter()
@@ -36,16 +64,24 @@ fn texts(values: &[&str]) -> Vec<Vec<Value>> {
         .collect()
 }
 
+/// The answer to a statement and how many rows it read.
+fn read(
+    db: &citadel::Database,
+    conn: &Connection<'_>,
+    sql: &str,
+    params: &[Value],
+) -> (String, u64) {
+    let scans = db.measure_scans();
+    let answer = format!("{:?}", conn.execute_params(sql, params));
+    (answer, scans.rows_scanned())
+}
+
 #[test]
 fn a_computed_bound_reads_the_rows_the_literal_it_equals_reads() {
     let db = database();
     let conn = Connection::open(&db).unwrap();
     setup(&conn);
-    let read = |sql: &str, params: &[Value]| {
-        let scans = db.measure_scans();
-        let answer = format!("{:?}", conn.execute_params(sql, params));
-        (answer, scans.rows_scanned())
-    };
+    let read = |sql: &str, params: &[Value]| read(&db, &conn, sql, params);
     for (computed, literal) in [
         (
             "SELECT v FROM t WHERE id = 4 + 1",
@@ -108,6 +144,113 @@ fn a_computed_bound_reads_the_rows_the_literal_it_equals_reads() {
             &[Value::Integer(80), Value::Integer(90)]
         ),
     );
+}
+
+#[test]
+fn a_bound_of_the_clock_reads_the_rows_the_time_it_equals_reads() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    setup_events(&conn);
+    // Every statement of a transaction sees the same time.
+    conn.execute("BEGIN").unwrap();
+    for (condition, bounds) in [
+        ("at > $1", &["NOW() - INTERVAL '10 hours'"][..]),
+        ("at >= $1", &["CURRENT_TIMESTAMP"]),
+        ("$1 > at", &["DATETIME('now', 'utc', '-4 days')"]),
+        ("at > $1", &["STATEMENT_TIMESTAMP() + INTERVAL '100 hours'"]),
+        (
+            "at BETWEEN $1 AND $2",
+            &["NOW() - INTERVAL '5 hours'", "NOW()"],
+        ),
+        ("day = $1", &["CURRENT_DATE"]),
+        ("day >= $1", &["DATE('now', '+3 days')"]),
+        ("day IN ($1, $2)", &["CURRENT_DATE", "CURRENT_DATE + 1"]),
+        ("at > $1 AND user_id = 3", &["NOW()"]),
+    ] {
+        let by_value = format!("SELECT id FROM events WHERE {condition} ORDER BY id");
+        let mut by_clock = by_value.clone();
+        let mut values = Vec::new();
+        for (number, bound) in (1..).zip(bounds) {
+            by_clock = by_clock.replace(&format!("${number}"), bound);
+            let value = conn.query(&format!("SELECT {bound}")).unwrap();
+            values.push(value.rows[0][0].clone());
+        }
+        let clock = read(&db, &conn, &by_clock, &[]);
+        assert_eq!(clock, read(&db, &conn, &by_value, &values), "{by_clock}");
+        assert!((1..240).contains(&clock.1), "{by_clock} reads {}", clock.1);
+    }
+    for (changed, rows) in [
+        (
+            "UPDATE events SET user_id = 0 WHERE at > NOW() + INTERVAL '117.5 hours'",
+            2,
+        ),
+        (
+            "DELETE FROM events WHERE at < NOW() - INTERVAL '118.5 hours'",
+            2,
+        ),
+    ] {
+        let (answer, read) = read(&db, &conn, changed, &[]);
+        assert_eq!(answer, format!("Ok(RowsAffected({rows}))"), "{changed}");
+        assert!(read < 10, "{changed} reads {read}");
+    }
+}
+
+#[test]
+fn a_prepared_bound_follows_the_clock() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    setup_events(&conn);
+    let statements = [
+        "SELECT id FROM events WHERE at <= NOW()",
+        "SELECT id FROM events WHERE seen <= NOW()",
+        "SELECT id, COUNT(*) FROM events WHERE seen <= NOW() GROUP BY id",
+        "SELECT e.id FROM events e JOIN users u ON u.id = e.user_id WHERE e.seen <= NOW()",
+        "UPDATE events SET user_id = 1 WHERE seen <= NOW() RETURNING id",
+    ]
+    .map(|sql| conn.prepare(sql).unwrap());
+    let due = || {
+        statements
+            .each_ref()
+            .map(|statement| statement.query_collect(&[]).unwrap().rows.len())
+    };
+    let before = due();
+    let soon = "NOW() + INTERVAL '30 milliseconds'";
+    conn.execute(&format!(
+        "INSERT INTO events (id, user_id, at, seen) VALUES (999, 1, {soon}, {soon})"
+    ))
+    .unwrap();
+    sleep(Duration::from_millis(40));
+    assert_eq!(due(), before.map(|count| count + 1));
+}
+
+#[test]
+fn a_bound_that_changes_within_the_statement_is_evaluated_for_each_row() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    setup_events(&conn);
+    for bound in ["id = ABS(RANDOM()) % 240", "at > CLOCK_TIMESTAMP()"] {
+        let sql = format!("SELECT id FROM events WHERE {bound}");
+        assert_eq!(read(&db, &conn, &sql, &[]).1, 240, "{sql}");
+    }
+}
+
+#[test]
+fn a_subquery_that_reads_the_clock_reads_its_table_once() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    setup_events(&conn);
+    let later = "SELECT 1 FROM events e WHERE e.user_id = u.id AND e.at > NOW()";
+    for (exists, expected) in [("EXISTS", 24), ("NOT EXISTS", 0)] {
+        let sql = format!("SELECT COUNT(*) FROM users u WHERE {exists} ({later})");
+        let rows = conn.query(&sql).unwrap().rows;
+        assert_eq!(rows, [[Value::Integer(expected)]], "{sql}");
+        let (_, read) = read(&db, &conn, &sql, &[]);
+        assert!(read <= 24 + 240, "{sql} reads {read}");
+    }
 }
 
 #[test]

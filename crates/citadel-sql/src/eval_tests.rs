@@ -351,16 +351,6 @@ fn jsonb_text_conversion_forwards_mid_decode_cancellation() {
 }
 
 #[test]
-fn literal_jsonpath_analysis_only_unwraps_text_preserving_operations() {
-    for sql in ["'$.x'", "CAST('$.x' AS TEXT)", "('$.x' COLLATE BINARY)"] {
-        let expr = crate::parser::parse_sql_expr(sql).unwrap();
-        assert_eq!(literal_jsonpath_text(&expr), Some("$.x"), "{sql}");
-    }
-    let expr = crate::parser::parse_sql_expr("CAST(CAST('$.x' AS TSQUERY) AS TEXT)").unwrap();
-    assert_eq!(literal_jsonpath_text(&expr), None);
-}
-
-#[test]
 fn text_search_constructor_types_and_default_configuration_match_evaluation() {
     let columns = ColumnMap::new(&[]);
     let context = EvalCtx::new(&columns, &[]);

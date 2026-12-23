@@ -10,8 +10,10 @@ use crate::types::{Collation, ColumnDef, CompactString, DataType, Value};
 
 mod date_functions;
 mod text_search;
+mod volatility;
 
-use date_functions::{ClockUse, DateFunction};
+use date_functions::DateFunction;
+pub(crate) use volatility::{applies_json_path, Volatility};
 
 #[derive(Debug)]
 pub struct ColumnMap {
@@ -2235,105 +2237,6 @@ fn parse_vector_literal(s: &str, expected_dim: u16) -> Result<std::sync::Arc<[f3
     Ok(std::sync::Arc::from(out.into_boxed_slice()))
 }
 
-/// Scalar functions whose result can differ across statements for identical
-/// arguments (wall clock, RNG, tzdb). Single source of truth for volatility;
-/// any function added to `eval_scalar_function` MUST be classified here.
-pub(crate) fn is_volatile_function(name_upper: &str, argc: usize) -> bool {
-    match name_upper {
-        "RANDOM"
-        | "RAND"
-        | "NOW"
-        | "CURRENT_TIMESTAMP"
-        | "LOCALTIMESTAMP"
-        | "CURRENT_DATE"
-        | "CURRENT_TIME"
-        | "LOCALTIME"
-        | "CLOCK_TIMESTAMP"
-        | "STATEMENT_TIMESTAMP"
-        | "TRANSACTION_TIMESTAMP"
-        | "AT_TIMEZONE" => true,
-        // 1-arg AGE measures from the current clock; 2-arg AGE is pure.
-        "AGE" => argc == 1,
-        _ => false,
-    }
-}
-
-fn date_function_clock_use(name_upper: &str, args: &[Expr]) -> ClockUse {
-    DateFunction::from_name(name_upper).map_or(ClockUse::Never, |function| function.clock_use(args))
-}
-
-/// Name volatility plus the date functions' ways to ask for the clock or the
-/// session's zone with a literal. A non-literal arg can ask via TEXT data at
-/// runtime; callers needing that guarantee must exclude those shapes themselves.
-pub(crate) fn is_volatile_function_expr(name_upper: &str, args: &[Expr]) -> bool {
-    is_volatile_function(name_upper, args.len())
-        || date_function_clock_use(name_upper, args) == ClockUse::Always
-}
-
-/// Function-local proof that evaluation is independent of the session zone,
-/// transaction/statement/live clocks, and JSONPath date context. Callers must
-/// also prove every argument; runtime text that can become `now` fails closed.
-/// RNG/tzdb volatility is conservatively excluded by the same shared rules.
-pub(crate) fn is_function_context_independent(name_upper: &str, args: &[Expr]) -> bool {
-    !is_volatile_function(name_upper, args.len())
-        && !is_session_dependent_jsonpath_function(name_upper, args)
-        && date_function_clock_use(name_upper, args) == ClockUse::Never
-}
-
-fn literal_jsonpath_text(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::Literal(Value::Text(path)) => Some(path),
-        Expr::Cast {
-            expr,
-            data_type: DataType::Text,
-        }
-        | Expr::Collate { expr, .. } => literal_jsonpath_text(expr),
-        _ => None,
-    }
-}
-
-fn jsonpath_argument_depends_on_session_context(expr: Option<&Expr>) -> bool {
-    let Some(path) = expr.and_then(literal_jsonpath_text) else {
-        // Parameters, columns and computed paths can contain a temporal method
-        // at runtime, so callers that need an immutable/cacheable answer must
-        // fail closed.
-        return true;
-    };
-    sql_json_path::JsonPath::new(path)
-        .map(|path| path.depends_on_session_context_without_tz())
-        // An invalid literal will fail at execution; treating it as dependent
-        // keeps validation conservative without duplicating parser errors here.
-        .unwrap_or(true)
-}
-
-/// Whether a SQL/JSON function call can depend on the session time zone or
-/// transaction date.
-///
-/// `_TZ` entry points are always classified as dependent. Standard entry
-/// points inspect their literal path; dynamic paths fail closed.
-pub(crate) fn is_session_dependent_jsonpath_function(name_upper: &str, args: &[Expr]) -> bool {
-    if matches!(
-        name_upper,
-        "JSONB_PATH_EXISTS_TZ"
-            | "JSONB_PATH_MATCH_TZ"
-            | "JSONB_PATH_QUERY_TZ"
-            | "JSONB_PATH_QUERY_FIRST_TZ"
-            | "JSONB_PATH_QUERY_ARRAY_TZ"
-    ) {
-        return true;
-    }
-    matches!(
-        name_upper,
-        "JSON_EXISTS"
-            | "JSON_VALUE"
-            | "JSON_QUERY"
-            | "JSONB_PATH_EXISTS"
-            | "JSONB_PATH_MATCH"
-            | "JSONB_PATH_QUERY_FIRST"
-            | "JSONB_PATH_QUERY_ARRAY"
-    ) && jsonpath_argument_depends_on_session_context(args.get(1))
-}
-
 /// A successful non-NULL result type, when it is fixed without schema binding.
 fn intrinsic_result_type(expr: &Expr) -> Option<DataType> {
     match expr {
@@ -2348,8 +2251,9 @@ fn intrinsic_result_type(expr: &Expr) -> Option<DataType> {
 }
 
 /// Whether an expression can be evaluated once for a statement without a row.
-/// Parameters are fixed for the statement; contextual functions and expression
-/// forms without a conservative proof must stay in the ordinary evaluator.
+/// Parameters, the clock and the time zone of the session are fixed for the
+/// statement; expression forms without a conservative proof must stay in the
+/// ordinary evaluator.
 pub(crate) fn is_statement_constant(expr: &Expr) -> bool {
     match expr {
         Expr::BoundColumn { .. }
@@ -2362,17 +2266,12 @@ pub(crate) fn is_statement_constant(expr: &Expr) -> bool {
         | Expr::IsNull(expr)
         | Expr::IsNotNull(expr)
         | Expr::InSet { expr, .. } => is_statement_constant(expr),
-        Expr::BinaryOp { left, op, right } => {
-            !is_session_dependent_jsonpath_op(op, left, right)
-                && is_statement_constant(left)
-                && is_statement_constant(right)
-        }
-        Expr::IsDistinctFrom { left, right, .. } => {
+        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
             is_statement_constant(left) && is_statement_constant(right)
         }
-        Expr::Function { name, args, .. } => {
-            let upper = name.to_ascii_uppercase();
-            is_function_context_independent(&upper, args) && args.iter().all(is_statement_constant)
+        Expr::Function { args, .. } => {
+            Volatility::of_part(expr) != Volatility::Volatile
+                && args.iter().all(is_statement_constant)
         }
         Expr::Coalesce(args) | Expr::ArrayLiteral(args) => args.iter().all(is_statement_constant),
         Expr::InList { expr, list, .. } => {
@@ -2417,26 +2316,6 @@ pub(crate) fn is_statement_constant(expr: &Expr) -> bool {
                 BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq
             ) && is_statement_constant(left)
                 && is_statement_constant(right)
-        }
-        _ => false,
-    }
-}
-
-/// Operator-local dependency; callers must also check both child expressions.
-pub(crate) fn is_session_dependent_jsonpath_op(op: &BinOp, left: &Expr, right: &Expr) -> bool {
-    match op {
-        BinOp::JsonPathExistsTz | BinOp::JsonPathMatchTz => true,
-        BinOp::JsonPathMatch
-            if intrinsic_result_type(left)
-                .is_some_and(|ty| !matches!(ty, DataType::Json | DataType::Jsonb))
-                || intrinsic_result_type(right).is_some_and(|ty| ty != DataType::Text) =>
-        {
-            // Only JSON/JSONB @@ TEXT dispatches to JSONPath; other pairs use
-            // full-text matching, propagate NULL, or return a type error.
-            false
-        }
-        BinOp::JsonPathExists | BinOp::JsonPathMatch => {
-            jsonpath_argument_depends_on_session_context(Some(right))
         }
         _ => false,
     }

@@ -2,6 +2,7 @@ use citadel::Database;
 use citadel_txn::write_txn::WriteTxn;
 
 use crate::error::{Result, SqlError};
+use crate::eval::{applies_json_path, Volatility};
 use crate::parser::{
     CreateMatviewStmt, DropMatviewStmt, Expr, QueryBody, RefreshMatviewStmt, SelectColumn,
     SelectQuery, SelectStmt,
@@ -635,7 +636,7 @@ fn reject_non_deterministic(sq: &SelectQuery) -> Result<()> {
             Expr::Function {
                 name, args, filter, ..
             } => {
-                if crate::eval::is_volatile_function_expr(&name.to_ascii_uppercase(), args) {
+                if Volatility::of_part(expr) >= Volatility::Stable && !applies_json_path(expr) {
                     return Err(SqlError::Unsupported(format!(
                         "non-deterministic function '{}' in matview definition",
                         name.to_ascii_lowercase()

@@ -1,6 +1,6 @@
 //! The date and time functions that take modifiers.
 
-use super::intrinsic_result_type;
+use super::{intrinsic_result_type, Volatility};
 use crate::datetime::moment::{distance_between, julian_day, Count, Modifier, Moment};
 use crate::datetime::{date_to_ts, is_infinity_ts, ts_split, ts_to_date_floor, MICROS_PER_SEC};
 use crate::error::{Result, SqlError};
@@ -16,15 +16,6 @@ pub(super) enum DateFunction {
     UnixEpoch,
     StrfTime,
     TimeDiff,
-}
-
-/// Whether a call reads the clock or the time zone of the session.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum ClockUse {
-    Never,
-    /// If one of its arguments turns out to be a text that asks for it.
-    IfAsked,
-    Always,
 }
 
 impl DateFunction {
@@ -53,21 +44,21 @@ impl DateFunction {
         }
     }
 
-    /// Apart from what its arguments do themselves.
-    pub(super) fn clock_use(self, args: &[Expr]) -> ClockUse {
+    /// Apart from the expressions in the arguments.
+    pub(super) fn volatility(self, args: &[Expr]) -> Volatility {
         let args = match self {
             Self::TimeDiff => {
-                let uses = args.iter().map(clock_use_of_time_value);
-                return uses.fold(ClockUse::Never, Ord::max);
+                let values = args.iter().map(volatility_of_time_value);
+                return values.fold(Volatility::Immutable, Ord::max);
             }
             Self::StrfTime => args.get(1..).unwrap_or_default(),
             _ => args,
         };
         let Some((value, modifiers)) = args.split_first() else {
-            return ClockUse::Always;
+            return Volatility::Stable;
         };
-        let modifiers = modifiers.iter().map(clock_use_of_modifier);
-        modifiers.fold(clock_use_of_time_value(value), Ord::max)
+        let modifiers = modifiers.iter().map(volatility_of_modifier);
+        modifiers.fold(volatility_of_time_value(value), Ord::max)
     }
 
     pub(super) fn evaluate(self, args: &[Value]) -> Result<Value> {
@@ -241,23 +232,23 @@ fn parse_modifier(value: &Value) -> Result<Modifier> {
     }
 }
 
-fn clock_use_of_time_value(expr: &Expr) -> ClockUse {
+fn volatility_of_time_value(expr: &Expr) -> Volatility {
     match expr {
-        Expr::Literal(Value::Text(text)) if is_now(text) || is_subsec(text) => ClockUse::Always,
-        Expr::Literal(_) => ClockUse::Never,
+        Expr::Literal(Value::Text(text)) if is_now(text) || is_subsec(text) => Volatility::Stable,
+        Expr::Literal(_) => Volatility::Immutable,
         expr => match intrinsic_result_type(expr) {
-            Some(DataType::Text) | None => ClockUse::IfAsked,
-            Some(_) => ClockUse::Never,
+            Some(DataType::Text) | None => Volatility::StableIfAsked,
+            Some(_) => Volatility::Immutable,
         },
     }
 }
 
-fn clock_use_of_modifier(expr: &Expr) -> ClockUse {
+fn volatility_of_modifier(expr: &Expr) -> Volatility {
     let Expr::Literal(value) = expr else {
-        return ClockUse::IfAsked;
+        return Volatility::StableIfAsked;
     };
     match parse_modifier(value) {
-        Ok(Modifier::LocalTime | Modifier::Utc) => ClockUse::Always,
-        _ => ClockUse::Never,
+        Ok(Modifier::LocalTime | Modifier::Utc) => Volatility::Stable,
+        _ => Volatility::Immutable,
     }
 }

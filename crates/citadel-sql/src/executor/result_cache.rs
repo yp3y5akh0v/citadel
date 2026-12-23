@@ -8,6 +8,7 @@
 
 use rustc_hash::FxHashSet;
 
+use crate::eval::Volatility;
 use crate::parser::{
     BinOp, CompoundSelect, Expr, QueryBody, SelectColumn, SelectQuery, SelectStmt, SetOp,
     Statement, WindowFrameBound,
@@ -434,11 +435,8 @@ fn cacheable_expr(ctx: &mut WalkCtx<'_>, expr: &Expr) -> bool {
         | Expr::Parameter(_)
         | Expr::CountStar
         | Expr::TypedNullRecord(_) => true,
-        Expr::Function {
-            name, args, filter, ..
-        } => {
-            let upper = name.to_ascii_uppercase();
-            crate::eval::is_function_context_independent(&upper, args)
+        Expr::Function { args, filter, .. } => {
+            Volatility::of_part(expr) == Volatility::Immutable
                 && args.iter().all(|a| cacheable_expr(ctx, a))
                 && filter.as_deref().is_none_or(|f| cacheable_expr(ctx, f))
         }
@@ -448,7 +446,7 @@ fn cacheable_expr(ctx: &mut WalkCtx<'_>, expr: &Expr) -> bool {
             if matches!(
                 op,
                 BinOp::VectorL2 | BinOp::VectorInner | BinOp::VectorCosine
-            ) || crate::eval::is_session_dependent_jsonpath_op(op, left, right)
+            ) || Volatility::of_part(expr) != Volatility::Immutable
             {
                 return false;
             }
@@ -505,9 +503,8 @@ fn cacheable_expr(ctx: &mut WalkCtx<'_>, expr: &Expr) -> bool {
         Expr::Coalesce(items) | Expr::ArrayLiteral(items) => {
             items.iter().all(|e| cacheable_expr(ctx, e))
         }
-        Expr::WindowFunction { name, args, spec } => {
-            !crate::eval::is_volatile_function(&name.to_ascii_uppercase(), args.len())
-                && args.iter().all(|a| cacheable_expr(ctx, a))
+        Expr::WindowFunction { args, spec, .. } => {
+            args.iter().all(|a| cacheable_expr(ctx, a))
                 && spec
                     .partition_by
                     .iter()
