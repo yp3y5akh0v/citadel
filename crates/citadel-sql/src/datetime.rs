@@ -10,6 +10,9 @@ use jiff::civil::{Date as JDate, DateTime as JDateTime, Time as JTime};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp as JTimestamp, Unit, Zoned};
 
+pub(crate) mod moment;
+mod time_format;
+
 pub const MICROS_PER_SEC: i64 = 1_000_000;
 pub const MICROS_PER_MIN: i64 = 60 * MICROS_PER_SEC;
 pub const MICROS_PER_HOUR: i64 = 60 * MICROS_PER_MIN;
@@ -226,13 +229,18 @@ pub fn parse_time(s: &str) -> Result<i64> {
 /// Accepts `Z`, fixed offsets (`+HH:MM`), and IANA zone names (`America/New_York`).
 /// `'infinity'` / `'-infinity'` map to sentinel values.
 pub fn parse_timestamp(s: &str) -> Result<i64> {
+    parse_timestamp_and_zone(s).map(|(micros, _)| micros)
+}
+
+/// [`parse_timestamp`], and whether the text names a zone or an offset.
+fn parse_timestamp_and_zone(s: &str) -> Result<(i64, bool)> {
     let trimmed = s.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower == "infinity" || lower == "+infinity" {
-        return Ok(TS_INFINITY_MICROS);
+        return Ok((TS_INFINITY_MICROS, false));
     }
     if lower == "-infinity" {
-        return Ok(TS_NEG_INFINITY_MICROS);
+        return Ok((TS_NEG_INFINITY_MICROS, false));
     }
 
     // Strip trailing " BC" (case-insensitive) same as parse_date.
@@ -249,13 +257,13 @@ pub fn parse_timestamp(s: &str) -> Result<i64> {
         if let Ok(z) = body.parse::<Zoned>() {
             let micros = zoned_micros(&z);
             reject_year_zero_ts(micros)?;
-            return Ok(micros);
+            return Ok((micros, true));
         }
         // Try as bare RFC 3339 / ISO 8601 with offset / Z.
         if let Ok(ts) = body.parse::<JTimestamp>() {
             let micros = zoned_micros(&ts.to_zoned(TimeZone::UTC));
             reject_year_zero_ts(micros)?;
-            return Ok(micros);
+            return Ok((micros, true));
         }
     }
 
@@ -272,7 +280,8 @@ pub fn parse_timestamp(s: &str) -> Result<i64> {
     ];
     for fmt in &parsers {
         if let Ok(dt) = JDateTime::strptime(fmt, body) {
-            return Ok(civil_micros(apply_bc_and_check_year_zero(dt, is_bc, body)?));
+            let dt = apply_bc_and_check_year_zero(dt, is_bc, body)?;
+            return Ok((civil_micros(dt), false));
         }
     }
     // Also try "IANA-zone-suffix" parsing: e.g. "2024-01-15 12:00:00 America/New_York".
@@ -291,7 +300,7 @@ pub fn parse_timestamp(s: &str) -> Result<i64> {
                         }
                         return dt
                             .to_zoned(tz.clone())
-                            .map(|z| zoned_micros(&z))
+                            .map(|z| (zoned_micros(&z), true))
                             .map_err(|e| {
                                 SqlError::InvalidTimestampLiteral(format!("{body}: {e}"))
                             });
@@ -1003,19 +1012,24 @@ pub fn add_interval_to_timestamp(ts: i64, months: i32, days: i32, micros: i64) -
     // PG order: the months (keeping the day inside the month), then the days,
     // then the time, each with its own sign.
     let (date_days, time) = ts_split(ts);
-    let mut day = i64::from(date_days);
-    if months != 0 {
-        let (year, month, day_of_month) = civil_from_days(day);
-        let month_count = year * 12 + i64::from(month) - 1 + i64::from(months);
-        let (year, month) = (
-            month_count.div_euclid(12),
-            month_count.rem_euclid(12) as u8 + 1,
-        );
-        day = days_from_civil(year, month, day_of_month.min(days_in_month(year, month)));
-    }
+    let (day, _) = add_months(i64::from(date_days), i64::from(months));
     // Month shifting an i32 day by i32 months, then adding i32 days, stays
     // inside i64 days. Its timestamp and the time adjustment need i128.
     timestamp_from_parts(day + i64::from(days), i128::from(time) + i128::from(micros))
+}
+
+/// Moves a day by whole months, at most to the end of the month it comes to. Also gives the
+/// days by which its day of the month runs past that end.
+fn add_months(day: i64, months: i64) -> (i64, i64) {
+    if months == 0 {
+        return (day, 0);
+    }
+    let (year, month, day_of_month) = civil_from_days(day);
+    let months = year * 12 + i64::from(month) - 1 + months;
+    let (year, month) = (months.div_euclid(12), months.rem_euclid(12) as u8 + 1);
+    let last = days_in_month(year, month);
+    let day = days_from_civil(year, month, day_of_month.min(last));
+    (day, i64::from(day_of_month.saturating_sub(last)))
 }
 
 /// PG rule: DATE + INTERVAL always yields TIMESTAMP.
@@ -1712,13 +1726,19 @@ pub(crate) fn date_trunc_timestamp_in_zone(unit: &str, ts: i64, zone: &str) -> R
             .checked_sub(offset)
             .ok_or_else(|| SqlError::InvalidValue("date_trunc timestamp overflow".into()));
     }
-    let civil = JTimestamp::from_microsecond(truncated)
+    instant_shown_as(truncated, zone)
+}
+
+/// When the clocks of a zone show a time. Of a time that comes twice the first counts, and one
+/// that is skipped is read with the offset from before the gap.
+fn instant_shown_as(micros: i64, zone: TimeZone) -> Result<i64> {
+    let shown = JTimestamp::from_microsecond(micros)
         .map_err(|error| SqlError::InvalidValue(error.to_string()))?
         .to_zoned(TimeZone::UTC)
         .datetime();
-    civil
+    shown
         .to_zoned(zone)
-        .map(|rounded| rounded.timestamp().as_microsecond())
+        .map(|zoned| zoned.timestamp().as_microsecond())
         .map_err(|error| SqlError::InvalidValue(error.to_string()))
 }
 
@@ -1753,8 +1773,9 @@ fn date_trunc_interval(unit: &str, months: i32, days: i32, micros: i64) -> Resul
     }
 }
 
+/// Writes a date or a timestamp in a format such as `%Y-%m-%d %H:%M`.
 pub fn strftime(fmt: &str, v: &Value) -> Result<String> {
-    let ts_micros = match v {
+    let micros = match v {
         Value::Null => return Ok(String::new()),
         Value::Timestamp(t) => *t,
         Value::Date(d) => date_to_ts(*d)?,
@@ -1766,47 +1787,7 @@ pub fn strftime(fmt: &str, v: &Value) -> Result<String> {
             })
         }
     };
-    let z = JTimestamp::from_microsecond(ts_micros)
-        .map_err(|e| SqlError::InvalidValue(format!("ts: {e}")))?
-        .to_zoned(TimeZone::UTC);
-    // Rewrite %J, %f, %s — not supported by jiff — before formatting.
-    let mut prepared = String::with_capacity(fmt.len());
-    let mut chars = fmt.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            match chars.peek() {
-                Some('J') => {
-                    chars.next();
-                    // Julian Day 2440587.5 = 1970-01-01 00:00:00 UTC (Julian days start at noon).
-                    let julian = ts_to_date_floor(ts_micros) as f64
-                        + 2_440_587.5
-                        + (ts_split(ts_micros).1 as f64) / (MICROS_PER_DAY as f64);
-                    prepared.push_str(&format!("{julian}"));
-                }
-                Some('f') => {
-                    chars.next();
-                    let subsec = ts_split(ts_micros).1 % MICROS_PER_SEC;
-                    prepared.push_str(&format!("{:06}", subsec));
-                }
-                Some('s') => {
-                    chars.next();
-                    prepared.push_str(&format!("{}", ts_micros / MICROS_PER_SEC));
-                }
-                Some(&next) => {
-                    prepared.push('%');
-                    prepared.push(next);
-                    chars.next();
-                }
-                None => prepared.push('%'),
-            }
-        } else {
-            prepared.push(c);
-        }
-    }
-    // Display is non-lenient: an unknown directive makes it fail, and `to_string` on a
-    // failing Display panics. Format fallibly so a bad format string is a SQL error.
-    jiff::fmt::strtime::format(&prepared, &z)
-        .map_err(|e| SqlError::InvalidValue(format!("strftime: invalid format '{fmt}': {e}")))
+    time_format::format(micros, fmt, false)
 }
 
 /// Session-agnostic util used by eval.rs for SQL INTERVAL comparison normalization.

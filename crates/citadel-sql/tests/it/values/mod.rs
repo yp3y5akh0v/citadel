@@ -2,6 +2,7 @@
 
 mod blob_literals;
 mod date_bin;
+mod date_functions;
 mod date_trunc_timezone;
 mod datetime;
 mod datetime_torture;

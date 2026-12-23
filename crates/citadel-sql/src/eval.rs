@@ -8,7 +8,10 @@ use crate::error::{Result, SqlError};
 use crate::parser::{BinOp, Expr, QuantifiedRhs, UnaryOp};
 use crate::types::{Collation, ColumnDef, CompactString, DataType, Value};
 
+mod date_functions;
 mod text_search;
+
+use date_functions::{ClockUse, DateFunction};
 
 #[derive(Debug)]
 pub struct ColumnMap {
@@ -2255,19 +2258,16 @@ pub(crate) fn is_volatile_function(name_upper: &str, argc: usize) -> bool {
     }
 }
 
-/// Name volatility plus the DATE/TIME/DATETIME clock forms (zero-arg or a
-/// literal 'now'). A non-literal arg can reach 'now' via TEXT data at runtime;
-/// callers needing that guarantee must exclude those shapes themselves.
+fn date_function_clock_use(name_upper: &str, args: &[Expr]) -> ClockUse {
+    DateFunction::from_name(name_upper).map_or(ClockUse::Never, |function| function.clock_use(args))
+}
+
+/// Name volatility plus the date functions' ways to ask for the clock or the
+/// session's zone with a literal. A non-literal arg can ask via TEXT data at
+/// runtime; callers needing that guarantee must exclude those shapes themselves.
 pub(crate) fn is_volatile_function_expr(name_upper: &str, args: &[Expr]) -> bool {
-    if is_volatile_function(name_upper, args.len()) {
-        return true;
-    }
-    matches!(name_upper, "DATE" | "TIME" | "DATETIME")
-        && match args.first() {
-            None => true,
-            Some(Expr::Literal(Value::Text(s))) => s.trim().eq_ignore_ascii_case("now"),
-            Some(_) => false,
-        }
+    is_volatile_function(name_upper, args.len())
+        || date_function_clock_use(name_upper, args) == ClockUse::Always
 }
 
 /// Function-local proof that evaluation is independent of the session zone,
@@ -2275,10 +2275,9 @@ pub(crate) fn is_volatile_function_expr(name_upper: &str, args: &[Expr]) -> bool
 /// also prove every argument; runtime text that can become `now` fails closed.
 /// RNG/tzdb volatility is conservatively excluded by the same shared rules.
 pub(crate) fn is_function_context_independent(name_upper: &str, args: &[Expr]) -> bool {
-    !is_volatile_function_expr(name_upper, args)
+    !is_volatile_function(name_upper, args.len())
         && !is_session_dependent_jsonpath_function(name_upper, args)
-        && (!matches!(name_upper, "DATE" | "TIME" | "DATETIME")
-            || matches!(args.first(), Some(Expr::Literal(_))))
+        && date_function_clock_use(name_upper, args) == ClockUse::Never
 }
 
 fn literal_jsonpath_text(expr: &Expr) -> Option<&str> {
@@ -3161,166 +3160,6 @@ fn eval_scalar_function(name: &str, args: &[Expr], ctx: &EvalFrame<'_, '_>) -> R
             }
             Ok(Value::Boolean(evaluated[0].is_finite_temporal()))
         }
-        "DATE" => {
-            if evaluated.is_empty() {
-                return crate::datetime::today_days().map(Value::Date);
-            }
-            if evaluated[0].is_null() {
-                return Ok(Value::Null);
-            }
-            let d = match &evaluated[0] {
-                Value::Date(d) => *d,
-                Value::Timestamp(t) => crate::datetime::ts_to_date_floor(*t),
-                Value::Text(s) if s.eq_ignore_ascii_case("now") => crate::datetime::today_days()?,
-                Value::Text(s) => crate::datetime::parse_date(s)?,
-                Value::Integer(n) => crate::datetime::ts_to_date_floor(unix_seconds_to_ts(*n)?),
-                other => {
-                    return Err(SqlError::TypeMismatch {
-                        expected: "TIMESTAMP, DATE, TEXT, or INTEGER".into(),
-                        got: other.data_type().to_string(),
-                    })
-                }
-            };
-            Ok(Value::Date(d))
-        }
-        "TIME" => {
-            if evaluated.is_empty() {
-                return crate::datetime::current_time_micros().map(Value::Time);
-            }
-            if evaluated[0].is_null() {
-                return Ok(Value::Null);
-            }
-            let t = match &evaluated[0] {
-                Value::Time(t) => *t,
-                // As PostgreSQL's cast, an infinite timestamp has no time of day.
-                Value::Timestamp(t) if crate::datetime::is_infinity_ts(*t) => {
-                    return Ok(Value::Null)
-                }
-                Value::Timestamp(t) => crate::datetime::ts_split(*t).1,
-                Value::Text(s) if s.eq_ignore_ascii_case("now") => {
-                    crate::datetime::current_time_micros()?
-                }
-                Value::Text(s) => crate::datetime::parse_time(s)?,
-                other => {
-                    return Err(SqlError::TypeMismatch {
-                        expected: "TIMESTAMP, TIME, or TEXT".into(),
-                        got: other.data_type().to_string(),
-                    })
-                }
-            };
-            Ok(Value::Time(t))
-        }
-        "DATETIME" => {
-            if evaluated.is_empty() {
-                return crate::datetime::current_local_timestamp_micros().map(Value::Timestamp);
-            }
-            if evaluated[0].is_null() {
-                return Ok(Value::Null);
-            }
-            let t = match &evaluated[0] {
-                Value::Timestamp(t) => *t,
-                Value::Date(d) => crate::datetime::date_to_ts(*d)?,
-                Value::Text(s) if s.eq_ignore_ascii_case("now") => {
-                    crate::datetime::current_local_timestamp_micros()?
-                }
-                Value::Text(s) => crate::datetime::parse_timestamp(s)?,
-                Value::Integer(n) => unix_seconds_to_ts(*n)?,
-                other => {
-                    return Err(SqlError::TypeMismatch {
-                        expected: "TIMESTAMP, DATE, TEXT, or INTEGER".into(),
-                        got: other.data_type().to_string(),
-                    })
-                }
-            };
-            Ok(Value::Timestamp(t))
-        }
-        "STRFTIME" => {
-            if evaluated.len() < 2 {
-                return Err(SqlError::InvalidValue(
-                    "STRFTIME requires format + value".into(),
-                ));
-            }
-            if evaluated.iter().take(2).any(|v| v.is_null()) {
-                return Ok(Value::Null);
-            }
-            let fmt = match &evaluated[0] {
-                Value::Text(s) => s.to_string(),
-                _ => {
-                    return Err(SqlError::TypeMismatch {
-                        expected: "TEXT format".into(),
-                        got: evaluated[0].data_type().to_string(),
-                    })
-                }
-            };
-            let out = crate::datetime::strftime(&fmt, &evaluated[1])?;
-            Ok(Value::Text(out.into()))
-        }
-        "JULIANDAY" => {
-            if evaluated.is_empty() {
-                return Err(SqlError::InvalidValue(
-                    "JULIANDAY requires at least 1 argument".into(),
-                ));
-            }
-            if evaluated[0].is_null() {
-                return Ok(Value::Null);
-            }
-            let micros = finite_ts_of(&evaluated[0], "JULIANDAY")?;
-            let (days, tmicros) = crate::datetime::ts_split(micros);
-            // Julian Day 2440587.5 = 1970-01-01 00:00:00 UTC (Julian days start at noon).
-            let julian =
-                days as f64 + 2_440_587.5 + tmicros as f64 / crate::datetime::MICROS_PER_DAY as f64;
-            Ok(Value::Real(julian))
-        }
-        "UNIXEPOCH" => {
-            if evaluated.is_empty() {
-                return Err(SqlError::InvalidValue(
-                    "UNIXEPOCH requires at least 1 argument".into(),
-                ));
-            }
-            if evaluated[0].is_null() {
-                return Ok(Value::Null);
-            }
-            let micros = finite_ts_of(&evaluated[0], "UNIXEPOCH")?;
-            let subsec = evaluated
-                .get(1)
-                .and_then(|v| {
-                    if let Value::Text(s) = v {
-                        Some(s.to_string())
-                    } else {
-                        None
-                    }
-                })
-                .map(|s| s.eq_ignore_ascii_case("subsec") || s.eq_ignore_ascii_case("subsecond"))
-                .unwrap_or(false);
-            if subsec {
-                Ok(Value::Real(
-                    micros as f64 / crate::datetime::MICROS_PER_SEC as f64,
-                ))
-            } else {
-                Ok(Value::Integer(micros / crate::datetime::MICROS_PER_SEC))
-            }
-        }
-        "TIMEDIFF" => {
-            check_args(name, &evaluated, 2)?;
-            if evaluated.iter().any(|v| v.is_null()) {
-                return Ok(Value::Null);
-            }
-            let a = ts_of(&evaluated[0])?;
-            let b = ts_of(&evaluated[1])?;
-            let (days, micros) = crate::datetime::subtract_timestamps(a, b)?;
-            let sign = if days < 0 || (days == 0 && micros < 0) {
-                "-"
-            } else {
-                "+"
-            };
-            let abs_days = days.unsigned_abs() as i64;
-            let abs_us = micros.unsigned_abs() as i64;
-            // PG-compat format string: "(+|-)YYYY-MM-DD HH:MM:SS.SSS", days-only.
-            let (h, m, s, us) = crate::datetime::micros_to_hmsn(abs_us);
-            Ok(Value::Text(
-                format!("{sign}{abs_days:04}-00-00 {h:02}:{m:02}:{s:02}.{us:06}").into(),
-            ))
-        }
         "AT_TIMEZONE" => {
             check_args(name, &evaluated, 2)?;
             if evaluated.iter().any(|v| v.is_null()) {
@@ -3651,10 +3490,15 @@ fn eval_scalar_function(name: &str, args: &[Expr], ctx: &EvalFrame<'_, '_>) -> R
         "NUMNODE" => fts_numnode(&evaluated, ctx.cancel),
         "SETWEIGHT" => fts_setweight(&evaluated, ctx.cancel),
         "STRIP" => fts_strip(&evaluated, ctx.cancel),
-        _ => match text_search::Constructor::from_name(name) {
-            Some(constructor) => constructor.evaluate(&evaluated, ctx.cancel),
-            None => Err(SqlError::Unsupported(format!("scalar function: {name}"))),
-        },
+        _ => {
+            if let Some(function) = DateFunction::from_name(name) {
+                function.evaluate(&evaluated)
+            } else if let Some(constructor) = text_search::Constructor::from_name(name) {
+                constructor.evaluate(&evaluated, ctx.cancel)
+            } else {
+                Err(SqlError::Unsupported(format!("scalar function: {name}")))
+            }
+        }
     }
 }
 
@@ -3900,24 +3744,6 @@ fn ts_of(v: &Value) -> Result<i64> {
             got: v.data_type().to_string(),
         }),
     }
-}
-
-/// [`ts_of`] for a function with no result at infinity.
-fn finite_ts_of(v: &Value, function: &str) -> Result<i64> {
-    let ts = ts_of(v)?;
-    if crate::datetime::is_infinity_ts(ts) {
-        return Err(SqlError::InvalidValue(format!(
-            "{function} is not defined for infinite timestamps"
-        )));
-    }
-    Ok(ts)
-}
-
-/// Unix epoch seconds as a timestamp (µs UTC).
-fn unix_seconds_to_ts(seconds: i64) -> Result<i64> {
-    seconds
-        .checked_mul(crate::datetime::MICROS_PER_SEC)
-        .ok_or_else(|| SqlError::InvalidValue("timestamp out of range".into()))
 }
 
 fn int_arg(v: &Value, label: &str) -> Result<i64> {
