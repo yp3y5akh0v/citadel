@@ -35,6 +35,7 @@ mod topk;
 pub(crate) mod triggers;
 mod update;
 mod view;
+mod view_changes;
 pub(crate) mod watch;
 mod window;
 pub use ann_persist::AnnSegmentInfo;

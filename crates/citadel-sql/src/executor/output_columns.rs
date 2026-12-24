@@ -142,7 +142,7 @@ fn source_columns(
 
 /// The columns of one relation of a FROM or a JOIN: of a derived table, or of what `name`
 /// stands for.
-fn relation_columns(
+pub(super) fn relation_columns(
     schema: &SchemaManager,
     ctes: &CteContext,
     derived: Option<&DerivedTable>,

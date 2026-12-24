@@ -1,10 +1,13 @@
+use super::output_columns::relation_columns;
+use super::CteContext;
 use crate::error::{Result, SqlError};
+use crate::eval::ColumnMap;
 use crate::parser::{
     CreateTriggerStmt, DropTriggerStmt, Expr, Statement, TriggerEvent, TriggerGranularity,
     TriggerTiming,
 };
 use crate::schema::SchemaManager;
-use crate::types::{Collation, ExecutionResult, TriggerDef, Value};
+use crate::types::{ExecutionResult, TableSchema, TriggerDef, Value};
 
 pub(super) const MAX_TRIGGER_DEPTH: usize = 32;
 
@@ -146,14 +149,15 @@ fn validate_trigger_shape(stmt: &CreateTriggerStmt, schema: &SchemaManager) -> R
             if !target_is_table && !target_is_view {
                 return Err(SqlError::TableNotFound(stmt.target.clone()));
             }
+            if target_is_view && stmt.granularity == TriggerGranularity::ForEachRow {
+                return Err(SqlError::Unsupported(
+                    "BEFORE and AFTER triggers on a view must be FOR EACH STATEMENT".into(),
+                ));
+            }
         }
     }
 
-    for ev in &stmt.events {
-        match ev {
-            TriggerEvent::Insert | TriggerEvent::Update(_) | TriggerEvent::Delete => {}
-        }
-    }
+    check_update_columns(stmt, schema)?;
 
     // Public AST callers can supply the expression and persisted SQL separately.
     // Validate both: the trigger fires from the stored SQL.
@@ -192,13 +196,30 @@ fn validate_trigger_shape(stmt: &CreateTriggerStmt, schema: &SchemaManager) -> R
     Ok(())
 }
 
-/// The rows of a firing: OLD and NEW as the event has them, and their columns. A statement
-/// trigger has neither row and no columns.
+/// Refuses `UPDATE OF` a column that the table or view does not have.
+fn check_update_columns(stmt: &CreateTriggerStmt, schema: &SchemaManager) -> Result<()> {
+    let ctes = CteContext::default();
+    let Some(columns) = relation_columns(schema, &ctes, None, &stmt.target) else {
+        return Ok(());
+    };
+    let columns = ColumnMap::new(&columns);
+    let updated = stmt.events.iter().flat_map(|event| match event {
+        TriggerEvent::Update(names) => names.as_slice(),
+        TriggerEvent::Insert | TriggerEvent::Delete => &[],
+    });
+    for name in updated {
+        columns.resolve(&name.to_ascii_lowercase())?;
+    }
+    Ok(())
+}
+
+/// The rows of a firing: OLD and NEW as the event has them, and the table they are of. A
+/// statement trigger has none of these.
 #[derive(Default)]
 struct TriggerBindings<'a> {
     old_row: Option<&'a [Value]>,
     new_row: Option<&'a [Value]>,
-    columns: &'a [crate::types::ColumnDef],
+    table: Option<&'a TableSchema>,
 }
 
 impl TriggerBindings<'_> {
@@ -210,17 +231,15 @@ impl TriggerBindings<'_> {
         } else {
             self.new_row
         };
-        let index = self
-            .columns
-            .iter()
-            .position(|candidate| candidate.name.eq_ignore_ascii_case(column));
-        values
-            .zip(index)
-            .map(|(values, index)| Expr::BoundColumn {
-                value: values[index].clone(),
-                collation: self.columns[index].collation,
-            })
-            .ok_or_else(|| SqlError::ColumnNotFound(column.to_ascii_lowercase()))
+        let column = column.to_ascii_lowercase();
+        let Some((values, table)) = values.zip(self.table) else {
+            return Err(SqlError::ColumnNotFound(column));
+        };
+        let index = table.column_map().resolve(&column)?;
+        Ok(Expr::BoundColumn {
+            value: values[index].clone(),
+            collation: table.columns[index].collation,
+        })
     }
 }
 
@@ -246,31 +265,6 @@ pub(crate) enum FireEvent<'a> {
     Insert,
     Update { changed_columns: &'a [String] },
     Delete,
-}
-
-/// Synthetic ColumnDef list for a view's OLD/NEW binding — types default to Text since
-/// OLD/NEW lookups return the underlying `Value` directly and never consult them.
-pub(crate) fn view_columns_from_aliases(aliases: &[String]) -> Vec<crate::types::ColumnDef> {
-    aliases
-        .iter()
-        .enumerate()
-        .map(|(i, name)| crate::types::ColumnDef {
-            name: name.to_ascii_lowercase(),
-            data_type: crate::types::DataType::Text,
-            nullable: true,
-            position: i as u16,
-            default_expr: None,
-            default_sql: None,
-            check_expr: None,
-            check_sql: None,
-            check_name: None,
-            is_with_timezone: false,
-            generated_expr: None,
-            generated_sql: None,
-            generated_kind: None,
-            collation: Collation::Binary,
-        })
-        .collect()
 }
 
 pub(crate) fn has_instead_of(schema: &SchemaManager, target: &str, event: FireEvent<'_>) -> bool {
@@ -336,46 +330,39 @@ impl FiredTriggers {
     }
 }
 
-/// Returns `Ok(true)` if an INSTEAD OF trigger handled the event — caller skips real DML.
-#[allow(clippy::too_many_arguments)]
+/// Fires the triggers of `table`, or of the view it stands for, on a row that changes.
 pub(crate) fn fire_row_triggers(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     schema: &SchemaManager,
-    target: &str,
+    table: &TableSchema,
     timing: TriggerTiming,
     event: FireEvent<'_>,
     old_row: Option<&[Value]>,
     new_row: Option<&[Value]>,
-    table_cols: &[crate::types::ColumnDef],
-) -> Result<bool> {
+) -> Result<()> {
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
     let _guard = enter_trigger()?;
     let candidates = schema
-        .triggers_for(target)
+        .triggers_for(&table.name)
         .iter()
         .filter(|t| row_trigger_matches(t, timing, event));
     let bindings = TriggerBindings {
         old_row,
         new_row,
-        columns: table_cols,
+        table: Some(table),
     };
 
-    let mut handled_instead_of = false;
     for td in candidates {
         let pre_when_pass = match &td.when_sql {
             None => true,
             Some(when_sql) => evaluate_when(schema, when_sql, &bindings, cancel)?,
         };
-        if !pre_when_pass {
-            continue;
-        }
-        execute_trigger_body(wtx, schema, &td.body_sql, Some(&bindings))?;
-        if td.timing == TriggerTiming::InsteadOf {
-            handled_instead_of = true;
+        if pre_when_pass {
+            execute_trigger_body(wtx, schema, &td.body_sql, Some(&bindings))?;
         }
     }
-    Ok(handled_instead_of)
+    Ok(())
 }
 
 fn evaluate_when(
@@ -385,10 +372,12 @@ fn evaluate_when(
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<bool> {
     let when_expr = schema.trigger_condition(when_sql)?;
-    let col_map = crate::eval::ColumnMap::new(bindings.columns);
+    let no_columns = ColumnMap::new(&[]);
     let row_for_default = bindings.new_row.or(bindings.old_row).unwrap_or(&[]);
     let ctx = crate::eval::EvalCtx::with_old_new(
-        &col_map,
+        bindings
+            .table
+            .map_or(&no_columns, |table| table.column_map()),
         row_for_default,
         bindings.old_row,
         bindings.new_row,
@@ -400,20 +389,18 @@ fn evaluate_when(
 
 /// `REFERENCING NEW/OLD TABLE AS` is materialized as ephemeral real tables in `wtx`
 /// so any scan path resolves them; aliases live on a per-thread stack for the body's run.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn fire_statement_triggers(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     schema: &SchemaManager,
-    target: &str,
+    table: &TableSchema,
     timing: TriggerTiming,
     event: FireEvent<'_>,
-    table_cols: &[crate::types::ColumnDef],
     old_rows: &[Vec<Value>],
     new_rows: &[Vec<Value>],
 ) -> Result<()> {
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
-    let candidates = schema.triggers_for(target).iter().filter(|t| {
+    let candidates = schema.triggers_for(&table.name).iter().filter(|t| {
         t.enabled
             && t.timing == timing
             && t.granularity == TriggerGranularity::ForEachStatement
@@ -427,28 +414,19 @@ pub(crate) fn fire_statement_triggers(
                 continue;
             }
         }
-        let mut storages: Vec<Vec<u8>> = Vec::new();
+        let mut storages: Vec<String> = Vec::new();
         let mut aliases: rustc_hash::FxHashMap<String, String> = rustc_hash::FxHashMap::default();
-        if let Some(ref tt) = td.referencing {
-            if let Some(new_alias) = tt.new_table_alias.as_ref() {
-                let storage = format!(
-                    "__trans_{}_{}_new",
-                    td.name.to_ascii_lowercase(),
-                    transition_seq()
-                );
-                provision_transition_table(wtx, schema, &storage, target, table_cols, new_rows)?;
-                aliases.insert(new_alias.to_ascii_lowercase(), storage.clone());
-                storages.push(storage.into_bytes());
-            }
-            if let Some(old_alias) = tt.old_table_alias.as_ref() {
-                let storage = format!(
-                    "__trans_{}_{}_old",
-                    td.name.to_ascii_lowercase(),
-                    transition_seq()
-                );
-                provision_transition_table(wtx, schema, &storage, target, table_cols, old_rows)?;
-                aliases.insert(old_alias.to_ascii_lowercase(), storage.clone());
-                storages.push(storage.into_bytes());
+        if let Some(tt) = &td.referencing {
+            for (alias, side, rows) in [
+                (&tt.new_table_alias, "new", new_rows),
+                (&tt.old_table_alias, "old", old_rows),
+            ] {
+                let Some(alias) = alias else { continue };
+                let trigger = td.name.to_ascii_lowercase();
+                let storage = format!("__trans_{trigger}_{}_{side}", transition_seq());
+                provision_transition_table(wtx, schema, &storage, table, rows)?;
+                aliases.insert(alias.to_ascii_lowercase(), storage.clone());
+                storages.push(storage);
             }
         }
         let _trans_guard = if aliases.is_empty() {
@@ -461,11 +439,8 @@ pub(crate) fn fire_statement_triggers(
 
         drop(_trans_guard);
         for storage in &storages {
-            let storage_str = std::str::from_utf8(storage).map_err(|_| {
-                SqlError::Unsupported("invalid utf8 in transition storage name".into())
-            })?;
-            schema.unregister_transition_schema(storage_str);
-            let _ = wtx.drop_table(storage);
+            schema.unregister_transition_schema(storage);
+            let _ = wtx.drop_table(storage.as_bytes());
         }
         body_res?;
     }
@@ -487,28 +462,17 @@ fn provision_transition_table(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     schema: &SchemaManager,
     storage_name: &str,
-    target_name: &str,
-    table_cols: &[crate::types::ColumnDef],
+    table: &TableSchema,
     rows: &[Vec<Value>],
 ) -> Result<()> {
-    let ts = match schema.get(target_name) {
-        Some(t) => crate::types::TableSchema::new(
-            storage_name.to_string(),
-            t.columns.clone(),
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-        ),
-        None => crate::types::TableSchema::new(
-            storage_name.to_string(),
-            table_cols.to_vec(),
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-        ),
-    };
+    let ts = TableSchema::new(
+        storage_name.to_string(),
+        table.columns.clone(),
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    );
     // Transition rows encode every logical column, including the base PK.
     ts.validate_storage_layout()?;
     wtx.create_table(storage_name.as_bytes())

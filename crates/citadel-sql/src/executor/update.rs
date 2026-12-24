@@ -18,16 +18,15 @@ use super::row_editor::RowEditor;
 use super::row_mutation;
 use super::row_update::{RowUpdate, RowUpdater, UpdateScratch};
 use super::scan::{collect_keyed_rows_write, copy_passing_rows, KeyRanges, ReadOrder};
-use super::triggers::{self, FireEvent};
-use super::view::rows_of_view;
+use super::triggers::FireEvent;
+use super::view_changes::update_view;
 use super::CteContext;
 use crate::encoding::encode_composite_key_into;
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, ColumnMap, EvalCtx};
-use crate::parser::{BinOp, Expr, Statement, TriggerTiming, UpdateStmt};
+use crate::parser::{BinOp, Expr, Statement, UpdateStmt};
 use crate::planner::{plan_select, ScanPlan};
 use crate::schema::SchemaManager;
-use crate::types::{ExecutionResult, TableSchema, Value, ViewDef};
+use crate::types::{ExecutionResult, TableSchema, Value};
 
 pub struct CompiledUpdate {
     /// The name that the table is stored under.
@@ -323,11 +322,11 @@ pub(super) fn exec_update_in_txn(
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
     let event = FireEvent::Update {
-        changed_columns: &[],
+        changed_columns: &stmt.assigned_columns(),
     };
     let table = match relation_to_change(schema, &stmt.table, event)? {
         Relation::Table(table) => table,
-        Relation::View(view) => return update_view(wtx, schema, view, stmt),
+        Relation::View(view) => return update_view(wtx, schema, view, stmt, event),
     };
     let ctes = CteContext::default();
     let ctx = CorrelationCtx {
@@ -403,53 +402,6 @@ pub(super) fn exec_update_in_txn(
         Some(&mut bind),
         refresh_bound,
     )
-}
-
-/// Fires the INSTEAD OF triggers of a view for each row that the UPDATE names.
-fn update_view(
-    wtx: &mut WriteTxn<'_>,
-    schema: &SchemaManager,
-    view: &ViewDef,
-    stmt: &UpdateStmt,
-) -> Result<ExecutionResult> {
-    let (names, rows) = rows_of_view(wtx, schema, view, &stmt.where_clause)?;
-    let columns = triggers::view_columns_from_aliases(&names);
-    let col_map = ColumnMap::new(&columns);
-    let cancel = wtx.cancel_token().cloned();
-    let targets: Vec<(usize, &Expr)> = stmt
-        .assignments
-        .iter()
-        .map(|(column, expr)| {
-            let mut names = names.iter();
-            let position = names.position(|name| name.eq_ignore_ascii_case(column));
-            let position = position.ok_or_else(|| SqlError::ColumnNotFound(column.clone()))?;
-            Ok((position, expr))
-        })
-        .collect::<Result<_>>()?;
-    let assigned = stmt.assignments.iter().map(|(column, _)| column.clone());
-    let changed_columns: Vec<String> = assigned.collect();
-
-    let count = rows.len() as u64;
-    for old in rows {
-        let mut new = old.clone();
-        for (position, expr) in &targets {
-            let ctx = EvalCtx::new(&col_map, &old).with_cancel(cancel.as_ref());
-            new[*position] = eval_expr(expr, &ctx)?;
-        }
-        triggers::fire_row_triggers(
-            wtx,
-            schema,
-            &view.name,
-            TriggerTiming::InsteadOf,
-            FireEvent::Update {
-                changed_columns: &changed_columns,
-            },
-            Some(&old),
-            Some(&new),
-            &columns,
-        )?;
-    }
-    Ok(ExecutionResult::RowsAffected(count))
 }
 
 #[cfg(test)]

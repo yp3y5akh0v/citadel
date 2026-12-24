@@ -109,15 +109,9 @@ impl<'a> Target<'a> {
         old_rows: &[Vec<Value>],
         new_rows: &[Vec<Value>],
     ) -> Result<()> {
+        let event = event(self.changed_columns.as_deref());
         triggers::fire_statement_triggers(
-            wtx,
-            schema,
-            &self.table.name,
-            timing,
-            event(self.changed_columns.as_deref()),
-            &self.table.columns,
-            old_rows,
-            new_rows,
+            wtx, schema, self.table, timing, event, old_rows, new_rows,
         )
     }
 
@@ -128,17 +122,9 @@ impl<'a> Target<'a> {
         timing: TriggerTiming,
         row: &RowChange,
     ) -> Result<()> {
-        triggers::fire_row_triggers(
-            wtx,
-            schema,
-            &self.table.name,
-            timing,
-            event(self.changed_columns.as_deref()),
-            Some(&row.old),
-            row.new.as_deref(),
-            &self.table.columns,
-        )?;
-        Ok(())
+        let event = event(self.changed_columns.as_deref());
+        let (old, new) = (Some(&row.old[..]), row.new.as_deref());
+        triggers::fire_row_triggers(wtx, schema, self.table, timing, event, old, new)
     }
 }
 
@@ -304,8 +290,7 @@ pub(super) fn update_rows(
         Some(_) => Mutation::BoundUpdate,
         None => Mutation::Update(vec![Cow::Borrowed(&stmt.assignments)]),
     };
-    let names = stmt.assignments.iter().map(|(name, _)| name.clone());
-    let target = Rc::new(Target::new(schema, table, Some(names.collect()))?);
+    let target = Rc::new(Target::new(schema, table, Some(stmt.assigned_columns()))?);
     let operation = Operation::new(target, mutation, changes, stmt.returning.is_some());
     let bind = bind.filter(|_| refresh_bound);
     let mut checks = Vec::new();

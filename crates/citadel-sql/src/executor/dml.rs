@@ -23,7 +23,9 @@ use super::helpers::*;
 use super::output_columns::body_output_collations;
 use super::row_editor::RowEditor;
 use super::row_update::{RowUpdate, RowUpdater, UpdateScratch};
-use super::triggers::{FireEvent, FiredTriggers};
+use super::select::{LateralIo, WriteIo};
+use super::triggers::{fire_row_triggers, fire_statement_triggers, FireEvent, FiredTriggers};
+use super::view_changes::insert_into_view;
 use super::{CteContext, CteRows};
 
 /// Classify an INSERT for cache invalidation: a pure append (single-INTEGER pk,
@@ -64,6 +66,28 @@ fn insert_select_rows(result: QueryResult, expected: usize) -> Result<Vec<Vec<Va
         )));
     }
     Ok(result.rows)
+}
+
+/// The rows of the query that an INSERT reads, `width` values each. `ctes` are those of the
+/// statement that the INSERT is a part of.
+pub(super) fn insert_source_rows(
+    wtx: &mut WriteTxn<'_>,
+    schema: &SchemaManager,
+    query: &SelectQuery,
+    ctes: &CteContext,
+    width: usize,
+) -> Result<Vec<Vec<Value>>> {
+    let result = WriteIo { wtx }.exec_select(schema, query, ctes)?;
+    insert_select_rows(result, width)
+}
+
+pub(super) fn check_value_count(expected: usize, given: usize) -> Result<()> {
+    if given != expected {
+        return Err(SqlError::InvalidValue(format!(
+            "expected {expected} values, got {given}"
+        )));
+    }
+    Ok(())
 }
 
 fn bind_selected_row(
@@ -721,7 +745,9 @@ fn exec_insert_in_txn_impl(
 
     let table_schema = match relation_to_change(schema, &stmt.table, FireEvent::Insert)? {
         Relation::Table(table) => table,
-        Relation::View(view) => return insert_into_view(wtx, schema, view, stmt, params),
+        Relation::View(view) => {
+            return insert_into_view(wtx, schema, view, stmt, params, outer_ctes);
+        }
     };
     let strict = table_schema.is_strict();
     if table_schema.has_ann_index() {
@@ -866,23 +892,10 @@ fn exec_insert_in_txn_impl(
         .is_some()
         .then(|| table_schema.column_map());
 
-    let cancel = wtx.cancel_token().cloned();
     let mut select_rows = match &stmt.source {
-        InsertSource::Select(sq) => {
-            let insert_ctes = super::materialize_all_ctes_with_outer(
-                &sq.ctes,
-                sq.recursive,
-                outer_ctes,
-                cancel.as_ref(),
-                &mut |body, ctx| {
-                    let result = exec_query_body_write(wtx, schema, body, ctx)?;
-                    let collations =
-                        body_output_collations(schema, ctx, body, result.columns.len());
-                    Ok(CteRows::new(result, collations))
-                },
-            )?;
-            let qr = exec_query_body_write(wtx, schema, &sq.body, &insert_ctes)?;
-            Some(insert_select_rows(qr, col_indices.len())?)
+        InsertSource::Select(query) => {
+            let width = col_indices.len();
+            Some(insert_source_rows(wtx, schema, query, outer_ctes, width)?)
         }
         InsertSource::Values(_) => None,
     };
@@ -908,17 +921,16 @@ fn exec_insert_in_txn_impl(
     let fired = FiredTriggers::new(schema, &table_schema.name, FireEvent::Insert);
     // What AFTER STATEMENT triggers read.
     let mut new_rows: Vec<Vec<Value>> = Vec::new();
+    let fire_statement = |wtx: &mut WriteTxn<'_>, timing: TriggerTiming, new: &[Vec<Value>]| {
+        let event = FireEvent::Insert;
+        fire_statement_triggers(wtx, schema, table_schema, timing, event, &[], new)
+    };
+    let fire_row = |wtx: &mut WriteTxn<'_>, timing: TriggerTiming, new: &[Value]| {
+        let event = FireEvent::Insert;
+        fire_row_triggers(wtx, schema, table_schema, timing, event, None, Some(new))
+    };
     if fired.before_statement {
-        super::triggers::fire_statement_triggers(
-            wtx,
-            schema,
-            &table_schema.name,
-            crate::parser::TriggerTiming::Before,
-            FireEvent::Insert,
-            &table_schema.columns,
-            &[],
-            &[],
-        )?;
+        fire_statement(wtx, TriggerTiming::Before, &[])?;
     }
 
     let mut conflict_updates = match compiled_conflict.as_deref() {
@@ -980,13 +992,7 @@ fn exec_insert_in_txn_impl(
                 }
             } else {
                 let value_row = &value_rows[idx];
-                if value_row.len() != col_indices.len() {
-                    return Err(SqlError::InvalidValue(format!(
-                        "expected {} values, got {}",
-                        col_indices.len(),
-                        value_row.len()
-                    )));
-                }
+                check_value_count(col_indices.len(), value_row.len())?;
                 for (i, expr) in value_row.iter().enumerate() {
                     let val = match expr {
                         Expr::Parameter(n) => params
@@ -1093,16 +1099,7 @@ fn exec_insert_in_txn_impl(
         let undecided = references.check(wtx, schema, &bufs.row, last, &mut bufs.fk_key_buf)?;
 
         if fired.before_row {
-            super::triggers::fire_row_triggers(
-                wtx,
-                schema,
-                &table_schema.name,
-                crate::parser::TriggerTiming::Before,
-                FireEvent::Insert,
-                None,
-                Some(&bufs.row),
-                &table_schema.columns,
-            )?;
+            fire_row(wtx, TriggerTiming::Before, &bufs.row)?;
         }
 
         for (j, &i) in pk_indices.iter().enumerate() {
@@ -1176,16 +1173,7 @@ fn exec_insert_in_txn_impl(
                     )?;
                 }
                 if fired.after_row {
-                    super::triggers::fire_row_triggers(
-                        wtx,
-                        schema,
-                        &table_schema.name,
-                        crate::parser::TriggerTiming::After,
-                        FireEvent::Insert,
-                        None,
-                        Some(&bufs.row),
-                        &table_schema.columns,
-                    )?;
+                    fire_row(wtx, TriggerTiming::After, &bufs.row)?;
                 }
                 if fired.after_statement {
                     new_rows.push(bufs.row.clone());
@@ -1263,16 +1251,7 @@ fn exec_insert_in_txn_impl(
                             new_rows.push(bufs.row.clone());
                         }
                         if fired.after_row {
-                            super::triggers::fire_row_triggers(
-                                wtx,
-                                schema,
-                                &table_schema.name,
-                                crate::parser::TriggerTiming::After,
-                                FireEvent::Insert,
-                                None,
-                                Some(&bufs.row),
-                                &table_schema.columns,
-                            )?;
+                            fire_row(wtx, TriggerTiming::After, &bufs.row)?;
                         }
                     }
                     InsertRowOutcome::Updated { rows } => {
@@ -1302,16 +1281,7 @@ fn exec_insert_in_txn_impl(
         updates.after_rows(wtx)?;
     }
     if fired.after_statement {
-        super::triggers::fire_statement_triggers(
-            wtx,
-            schema,
-            &table_schema.name,
-            crate::parser::TriggerTiming::After,
-            FireEvent::Insert,
-            &table_schema.columns,
-            &[],
-            &new_rows,
-        )?;
+        fire_statement(wtx, TriggerTiming::After, &new_rows)?;
     }
     if let Some(updates) = conflict_updates {
         updates.finish(wtx)?;
@@ -2826,138 +2796,6 @@ impl CompiledPlan for CompiledInsert {
             Some(c) => !c.is_trivial_fast && c.needs_scoped_params,
             None => true,
         }
-    }
-}
-
-/// Fires the INSTEAD OF triggers of a view for each row that the INSERT gives.
-fn insert_into_view(
-    wtx: &mut WriteTxn<'_>,
-    schema: &SchemaManager,
-    view: &ViewDef,
-    stmt: &InsertStmt,
-    params: &[Value],
-) -> Result<ExecutionResult> {
-    // CREATE VIEW without explicit aliases stores an empty vec; derive at runtime.
-    let resolved_aliases: Vec<String> = if view.column_aliases.is_empty() {
-        derive_view_columns(wtx, schema, &view.name)?
-    } else {
-        view.column_aliases.clone()
-    };
-    let view_cols = super::triggers::view_columns_from_aliases(&resolved_aliases);
-    let alias_map: rustc_hash::FxHashMap<String, usize> = resolved_aliases
-        .iter()
-        .enumerate()
-        .map(|(i, name)| (name.to_ascii_lowercase(), i))
-        .collect();
-    let cancel = wtx.cancel_token().cloned();
-
-    let target_positions: Vec<usize> = if stmt.columns.is_empty() {
-        (0..resolved_aliases.len()).collect()
-    } else {
-        stmt.columns
-            .iter()
-            .map(|c| {
-                alias_map
-                    .get(&c.to_ascii_lowercase())
-                    .copied()
-                    .ok_or_else(|| SqlError::ColumnNotFound(c.clone()))
-            })
-            .collect::<Result<_>>()?
-    };
-
-    let source_rows: Vec<Vec<Value>> = match &stmt.source {
-        InsertSource::Values(rows) => {
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                if row.len() != target_positions.len() {
-                    return Err(SqlError::InvalidValue(format!(
-                        "expected {} values, got {}",
-                        target_positions.len(),
-                        row.len()
-                    )));
-                }
-                let mut vals = Vec::with_capacity(row.len());
-                for expr in row {
-                    let v = match expr {
-                        Expr::Parameter(n) => params
-                            .get(n - 1)
-                            .cloned()
-                            .ok_or_else(|| SqlError::Parse(format!("unbound parameter ${n}")))?,
-                        Expr::Literal(v) => v.clone(),
-                        other => eval_const_expr_with_cancel(other, cancel.as_ref())?,
-                    };
-                    vals.push(v);
-                }
-                out.push(vals);
-            }
-            out
-        }
-        InsertSource::Select(sq) => {
-            let empty_ctes = CteContext::default();
-            let qr = exec_query_body_write(wtx, schema, &sq.body, &empty_ctes)?;
-            insert_select_rows(qr, target_positions.len())?
-        }
-    };
-
-    let mut count: u64 = 0;
-    for row in source_rows {
-        if row.len() != target_positions.len() {
-            return Err(SqlError::InvalidValue(format!(
-                "expected {} values, got {}",
-                target_positions.len(),
-                row.len()
-            )));
-        }
-        let mut new_row = vec![Value::Null; resolved_aliases.len()];
-        for (slot, val) in target_positions.iter().zip(row) {
-            new_row[*slot] = val;
-        }
-        super::triggers::fire_row_triggers(
-            wtx,
-            schema,
-            &view.name,
-            crate::parser::TriggerTiming::InsteadOf,
-            FireEvent::Insert,
-            None,
-            Some(&new_row),
-            &view_cols,
-        )?;
-        count += 1;
-    }
-    Ok(ExecutionResult::RowsAffected(count))
-}
-
-fn derive_view_columns(
-    wtx: &mut WriteTxn<'_>,
-    schema: &SchemaManager,
-    view_name: &str,
-) -> Result<Vec<String>> {
-    use crate::parser::{QueryBody, SelectColumn, SelectQuery, SelectStmt};
-    let sel = SelectStmt {
-        columns: vec![SelectColumn::AllColumns],
-        from: view_name.to_string(),
-        from_alias: None,
-        from_subquery: None,
-        from_args: None,
-        from_json_table: None,
-        joins: vec![],
-        distinct: false,
-        where_clause: None,
-        order_by: vec![],
-        limit: Some(Expr::Literal(Value::Integer(1))),
-        offset: None,
-        group_by: vec![],
-        having: None,
-    };
-    let sq = SelectQuery {
-        ctes: vec![],
-        recursive: false,
-        body: QueryBody::Select(Box::new(sel)),
-    };
-    let qr = super::cte::exec_select_query_in_txn(wtx, schema, &sq)?;
-    match qr {
-        ExecutionResult::Query(q) => Ok(q.columns),
-        _ => Ok(Vec::new()),
     }
 }
 

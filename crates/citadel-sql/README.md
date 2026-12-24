@@ -104,7 +104,7 @@ JSON and JSONB support path operators, `JSON_TABLE`, `JSON_EXISTS`,
 | Schema | `STRICT` and `TEMP` tables, stored and virtual generated columns, views, materialized views, `REFRESH ... CONCURRENTLY` |
 | Queries | Inner and outer joins, `CROSS`, `LATERAL`, `ANY`, `ALL`, recursive CTEs, set operations, window functions, arrays |
 | Writes | `INSERT ... ON CONFLICT`, `UPDATE`, `DELETE`, `TRUNCATE`, `RETURNING` with `OLD` and `NEW` aliases, data-modifying CTEs |
-| Triggers | Row and statement triggers, transition tables, `WHEN`, `UPDATE OF`, `ENABLE TRIGGER` and `DISABLE TRIGGER` |
+| Triggers | Row and statement triggers, `INSTEAD OF` on views, transition tables, `WHEN`, `UPDATE OF`, `ENABLE TRIGGER` and `DISABLE TRIGGER` |
 | Transactions | `BEGIN READ ONLY`, `BEGIN READ WRITE`, savepoints, `SET LOCAL TIME ZONE` |
 | Catalog | `information_schema`, `pg_timezone_names`, `pg_timezone_abbrevs`, `pg_matviews`, `SHOW TRIGGERS`, `SHOW MATERIALIZED VIEWS` |
 
@@ -173,6 +173,10 @@ An `UPDATE` changes all of its rows before their keys are compared, so
 Children follow their own parent through such a change. Row triggers fire around
 each row by itself. Rows that take each other's keys change together instead, after
 all of their `BEFORE` triggers and before any of their `AFTER` triggers.
+
+`INSERT`, `UPDATE` and `DELETE` on a view run its `INSTEAD OF` triggers once for each
+row. A statement works out all of its rows before the first of these triggers runs,
+and `RETURNING` gives these rows. `ON CONFLICT` on a view is an error.
 
 `REINDEX` or `REINDEX DATABASE` rebuilds all indexes. `REINDEX TABLE name` rebuilds
 a table's indexes, and `REINDEX INDEX name` rebuilds one index. `REINDEX name`
