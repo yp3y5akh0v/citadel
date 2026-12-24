@@ -194,7 +194,7 @@ impl<'a> Normalizer<'a> {
     fn merged(&self, query: &SelectStmt) -> Option<SelectStmt> {
         let stored;
         let (source, aliases): (&SelectQuery, &[String]) = match &query.from_subquery {
-            Some(derived) if query.joins.is_empty() && !derived.lateral => (&derived.query, &[]),
+            Some(derived) if query.joins.is_empty() => (&derived.query, &[]),
             Some(_) => return None,
             None => {
                 let view = self.schema.get_view(self.only_stored(query)?)?;
