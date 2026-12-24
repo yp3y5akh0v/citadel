@@ -6,6 +6,7 @@ mod is_distinct_from;
 mod order_by_alias;
 mod order_by_distinct;
 mod order_by_ordinal;
+mod plain_names;
 mod qualified_columns;
 mod shared_columns;
 mod truth_tests;
