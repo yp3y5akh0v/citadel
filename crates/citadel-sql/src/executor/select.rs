@@ -29,6 +29,7 @@ use super::dml::*;
 use super::helpers::*;
 use super::join::KeyedRows;
 use super::key_source::KeySource;
+use super::output_columns::{body_output_collations, query_output_collations};
 use super::projection::*;
 use super::scan::*;
 pub(super) use super::topk::TopKScanPlan;
@@ -3436,8 +3437,7 @@ fn materialize_derived(
     io: &mut dyn LateralIo,
 ) -> Result<CteRows> {
     let result = io.exec_select(schema, &derived.query, ctes)?;
-    let collations =
-        super::dml::query_output_collations(schema, ctes, &derived.query, result.columns.len());
+    let collations = query_output_collations(schema, ctes, &derived.query, result.columns.len());
     Ok(CteRows::new(result, collations))
 }
 
@@ -3495,6 +3495,52 @@ pub(super) fn table_function_args(stmt: &SelectStmt) -> Result<Option<&[Expr]>> 
     }
 }
 
+/// The columns of a table function or JSON_TABLE in the FROM of `stmt`, which
+/// its arguments do not change. `None` when the FROM names a relation.
+pub(super) fn made_columns(
+    schema: &SchemaManager,
+    stmt: &SelectStmt,
+    cancel: Option<&CancelToken>,
+) -> Result<Option<Vec<String>>> {
+    let Some(args) = table_function_args(stmt)? else {
+        let json_table = stmt.from_json_table.as_ref();
+        return Ok(json_table.map(|spec| crate::json::json_table_column_names(&spec.columns)));
+    };
+    let upper_name = stmt.from.to_ascii_uppercase();
+    if makes_records(&upper_name) {
+        let table = record_table(schema, &upper_name, args)?;
+        let names = table.columns.iter().map(|column| column.name.clone());
+        return Ok(Some(names.collect()));
+    }
+    // These built-in JSON SRFs have fixed output schemas. A NULL argument
+    // requests that schema and no rows; caller expressions are never run.
+    let (columns, _) = crate::json::dispatch_srf_with_cancel(&stmt.from, &[Value::Null], cancel)?;
+    Ok(Some(columns))
+}
+
+fn makes_records(upper_name: &str) -> bool {
+    matches!(
+        upper_name,
+        "JSONB_POPULATE_RECORD" | "JSONB_POPULATE_RECORDSET"
+    )
+}
+
+/// The table whose rows a populate function makes, which its first argument names.
+fn record_table<'s>(
+    schema: &'s SchemaManager,
+    upper_name: &str,
+    args: &[Expr],
+) -> Result<&'s TableSchema> {
+    let Some(Expr::TypedNullRecord(table)) = args.first() else {
+        return Err(SqlError::InvalidValue(format!(
+            "{upper_name}: first argument must be NULL::table_type"
+        )));
+    };
+    schema.get(table).ok_or_else(|| {
+        SqlError::TableNotFound(format!("row type '{table}' (used in {upper_name})"))
+    })
+}
+
 /// A table function or JSON_TABLE in the FROM of `stmt`, run: `stmt` reading
 /// its rows by its alias, and `ctes` with the relation holding them. `None`
 /// when the FROM names a relation.
@@ -3544,7 +3590,7 @@ fn table_function_rows(
     cancel: Option<&CancelToken>,
 ) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
     let upper_name = name.to_ascii_uppercase();
-    if let "JSONB_POPULATE_RECORD" | "JSONB_POPULATE_RECORDSET" = upper_name.as_str() {
+    if makes_records(&upper_name) {
         return populate_record_dispatch(&upper_name, args, schema, cancel);
     }
     let col_map = ColumnMap::new(&[]);
@@ -3570,19 +3616,7 @@ fn populate_record_dispatch(
             "{upper_name} requires 2 arguments: NULL::table_type, jsonb"
         )));
     }
-    let table_name = match &args_exprs[0] {
-        Expr::TypedNullRecord(name) => name,
-        _ => {
-            return Err(SqlError::InvalidValue(format!(
-                "{upper_name}: first argument must be NULL::table_type"
-            )))
-        }
-    };
-    let target_schema = schema
-        .get(&table_name.to_ascii_lowercase())
-        .ok_or_else(|| {
-            SqlError::TableNotFound(format!("row type '{table_name}' (used in {upper_name})"))
-        })?;
+    let target_schema = record_table(schema, upper_name, args_exprs)?;
     let col_map = ColumnMap::new(&[]);
     let jsonb_val = eval_expr(
         &args_exprs[1],
@@ -3972,8 +4006,7 @@ fn lateral_output_source(
     derived: &DerivedTable,
     columns: Vec<String>,
 ) -> Result<LateralSource> {
-    let collations =
-        super::dml::query_output_collations(schema, ctes, &derived.query, columns.len());
+    let collations = query_output_collations(schema, ctes, &derived.query, columns.len());
     let shape = CteRows::shape(columns, collations);
     let table = super::cte::build_cte_schema(&derived.alias, &shape)?;
     Ok(LateralSource::new(&derived.alias, table))
@@ -5835,12 +5868,8 @@ fn build_compound_plan_static(
 
     // This lane is only reached for a query with no WITH clause, so there is nothing for a
     // branch to reference besides real tables.
-    let key_colls = super::dml::body_output_collations(
-        schema,
-        &CteContext::default(),
-        &comp.left,
-        columns.len(),
-    );
+    let key_colls =
+        body_output_collations(schema, &CteContext::default(), &comp.left, columns.len());
     Some(CompoundPlanStatic {
         op: comp.op.clone(),
         all: comp.all,

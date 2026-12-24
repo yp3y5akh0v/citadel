@@ -9,3 +9,4 @@ mod collation_aggregate_window;
 mod collation_comparisons;
 mod collation_grouping;
 mod collation_recursive_cte;
+mod shown_collations;

@@ -1,3 +1,4 @@
+use super::super::output_columns::body_output_collations;
 use super::super::CteRows;
 use super::binding::{bind_outer, OuterScope};
 use super::*;
@@ -122,12 +123,8 @@ impl Extractor<'_> {
         let Expr::ScalarSubquery(query_shape) = shape else {
             unreachable!()
         };
-        let collation = super::super::dml::body_output_collations(
-            self.schema,
-            self.ctes,
-            &QueryBody::Select(query_shape),
-            1,
-        )[0];
+        let collation =
+            body_output_collations(self.schema, self.ctes, &QueryBody::Select(query_shape), 1)[0];
         let index = self.first + self.captures.len();
         self.captures.push(Capture {
             cache_row_value: !positions.is_empty() && calls_volatile(&node),

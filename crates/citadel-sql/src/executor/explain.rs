@@ -15,7 +15,7 @@ use super::join::{
 use super::scan::{page_is_covered, predicate_scan, IndexEntries};
 use super::select::{choose_strategy, select_would_cover, table_function_args, Strategy};
 use super::triggers::FireEvent;
-use super::view::{rows_to_change, try_fuse_view, view_query, ViewScope};
+use super::view::{rows_to_change, try_fuse_view, ViewScope};
 use super::virtual_table;
 use super::window::has_any_window_function;
 
@@ -453,7 +453,8 @@ fn explain_item(
         }
         Source::View(view) => {
             let _scope = ViewScope::enter(view)?;
-            ("VIEW", explain_query(ctx, &view_query(view)?, &[])?)
+            let query = ctx.schema.view_query(view)?;
+            ("VIEW", explain_query(ctx, &query, &[])?)
         }
         // It runs once per row of the items before it, with a plan for each of them.
         Source::Derived(derived) if derived.lateral => ("LATERAL SUBQUERY", Vec::new()),

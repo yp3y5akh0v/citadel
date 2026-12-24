@@ -8,6 +8,9 @@ use citadel::{Database, SqlCacheHandle};
 use parking_lot::Mutex;
 
 use crate::error::{Result, SqlError};
+use crate::parser::{
+    parse_sql, parse_sql_expr, parse_unresolved_multi, Expr, SelectQuery, Statement,
+};
 use crate::system_tables::{self, VirtualTable};
 use crate::types::{ForeignKeySchemaEntry, MatviewDef, TableSchema, TriggerDef, ViewDef};
 
@@ -235,9 +238,11 @@ pub struct SchemaManager {
     /// Reverse FK index, rebuilt lazily whenever the schema generation changes.
     fk_children_cache: FkChildrenCache,
     /// The WHEN conditions of the triggers that fired, as parsed.
-    trigger_conditions: std::cell::RefCell<ParseMemo<crate::parser::Expr>>,
+    trigger_conditions: std::cell::RefCell<ParseMemo<Expr>>,
     /// The bodies of the triggers that fired, as parsed.
-    trigger_bodies: std::cell::RefCell<ParseMemo<Vec<crate::parser::Statement>>>,
+    trigger_bodies: std::cell::RefCell<ParseMemo<Vec<Statement>>>,
+    /// The queries of the views that were read, as parsed.
+    view_queries: std::cell::RefCell<ParseMemo<SelectQuery>>,
 }
 
 #[derive(Clone)]
@@ -288,6 +293,7 @@ impl SchemaManager {
             fk_children_cache: std::cell::RefCell::new(None),
             trigger_conditions: std::cell::RefCell::default(),
             trigger_bodies: std::cell::RefCell::default(),
+            view_queries: std::cell::RefCell::default(),
         }
     }
 
@@ -872,6 +878,16 @@ impl SchemaManager {
         self.catalogs.views.get(lower_cow(name).as_ref())
     }
 
+    /// The query that defines a view, parsed from its stored SQL once in a schema generation.
+    pub(crate) fn view_query(&self, view: &ViewDef) -> Result<Arc<SelectQuery>> {
+        let parse = |sql: &str| match parse_sql(sql)? {
+            Statement::Select(query) => Ok(*query),
+            _ => Err(SqlError::InvalidValue("view body is not a SELECT".into())),
+        };
+        let mut queries = self.view_queries.borrow_mut();
+        queries.get(self.generation, &view.sql, parse)
+    }
+
     pub fn register_view(&mut self, view: ViewDef) {
         let lower = view.name.to_ascii_lowercase();
         self.catalogs_mut().views.insert(lower, view);
@@ -906,22 +922,16 @@ impl SchemaManager {
     }
 
     /// A trigger's WHEN condition, parsed from its stored SQL once in a schema generation.
-    pub(crate) fn trigger_condition(&self, sql: &str) -> Result<Arc<crate::parser::Expr>> {
-        self.trigger_conditions.borrow_mut().get(
-            self.generation,
-            sql,
-            crate::parser::parse_sql_expr,
-        )
+    pub(crate) fn trigger_condition(&self, sql: &str) -> Result<Arc<Expr>> {
+        let mut conditions = self.trigger_conditions.borrow_mut();
+        conditions.get(self.generation, sql, parse_sql_expr)
     }
 
     /// A trigger's body, parsed from its stored SQL once in a schema generation. Its
     /// qualified columns are as written: each firing resolves a copy.
-    pub(crate) fn trigger_body(&self, sql: &str) -> Result<Arc<Vec<crate::parser::Statement>>> {
-        self.trigger_bodies.borrow_mut().get(
-            self.generation,
-            sql,
-            crate::parser::parse_unresolved_multi,
-        )
+    pub(crate) fn trigger_body(&self, sql: &str) -> Result<Arc<Vec<Statement>>> {
+        let mut bodies = self.trigger_bodies.borrow_mut();
+        bodies.get(self.generation, sql, parse_unresolved_multi)
     }
 
     pub fn register_trigger(&mut self, trig: TriggerDef) {

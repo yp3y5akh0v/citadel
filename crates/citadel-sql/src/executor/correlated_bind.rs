@@ -1,4 +1,6 @@
-use super::super::view::view_query;
+use super::super::join::validate_join_sources;
+use super::super::select::made_columns;
+use super::super::virtual_name;
 use super::*;
 
 #[derive(Default)]
@@ -228,7 +230,7 @@ impl Binder<'_> {
                     "recursive view in correlation scope".into(),
                 ));
             }
-            let mut query = view_query(view)?;
+            let mut query = SelectQuery::clone(&*self.schema.view_query(view)?);
             // A stored view is a closed catalog definition, not a capture of
             // the caller's CTEs or outer-row values.
             let caller_ctes = std::mem::take(&mut self.ctes);
@@ -245,43 +247,17 @@ impl Binder<'_> {
             }
             return Ok(columns);
         }
-        let canonical = match lower.as_str() {
-            "timezone_names" => "pg_timezone_names",
-            "timezone_abbrevs" => "pg_timezone_abbrevs",
-            other => other,
-        };
-        if self.schema.get_virtual(canonical).is_some() {
+        let registered = virtual_name(&lower);
+        if self.schema.get_virtual(registered).is_some() {
             // Builtins publish their columns with the registered instance.
             // A custom source without metadata still needs qualified names to
             // distinguish its columns from an enclosing mutation row.
             return Ok(self
                 .schema
-                .virtual_columns(canonical)
+                .virtual_columns(registered)
                 .map(|columns| columns.iter().map(|name| (*name).to_owned()).collect()));
         }
         Err(SqlError::TableNotFound(name.to_owned()))
-    }
-
-    fn function_columns(&self, name: &str, args: &[Expr]) -> Result<Option<Vec<String>>> {
-        if matches!(
-            name.to_ascii_uppercase().as_str(),
-            "JSONB_POPULATE_RECORD" | "JSONB_POPULATE_RECORDSET"
-        ) {
-            let Some(Expr::TypedNullRecord(table)) = args.first() else {
-                return Err(SqlError::InvalidValue(format!(
-                    "{name}: first argument must be NULL::table_type"
-                )));
-            };
-            let table = self
-                .schema
-                .get(&table.to_ascii_lowercase())
-                .ok_or_else(|| SqlError::TableNotFound(table.clone()))?;
-            return Ok(Some(table.columns.iter().map(|c| c.name.clone()).collect()));
-        }
-        // These built-in JSON SRFs have fixed output schemas. A NULL argument
-        // requests that schema and no rows; caller expressions are never run.
-        crate::json::dispatch_srf_with_cancel(name, &[Value::Null], self.cancel.as_ref())
-            .map(|(columns, _)| Some(columns))
     }
 
     fn query(&mut self, query: &mut SelectQuery, visit: bool) -> Result<Option<Vec<String>>> {
@@ -390,77 +366,32 @@ impl Binder<'_> {
 
     fn select_impl(&mut self, query: &mut SelectStmt, visit: bool) -> Result<Option<Vec<String>>> {
         check_cancel(self.cancel.as_ref())?;
+        validate_join_sources(query)?;
         self.query_depth += 1;
         self.scopes.push(Scope::default());
         let joined = !query.joins.is_empty();
         let mut source_columns = Some(Vec::new());
-        let (qualifier, columns) = if let Some(derived) = &mut query.from_subquery {
-            (derived.alias.clone(), self.derived(derived, visit)?)
-        } else if let Some(args) = &mut query.from_args {
-            if visit {
-                for arg in args.iter_mut() {
-                    self.expr(arg)?;
-                }
+        if visit {
+            let args = query.from_args.iter_mut().flatten();
+            let json = query.from_json_table.iter_mut();
+            for expr in args.chain(json.map(|spec| &mut spec.source)) {
+                self.expr(expr)?;
             }
-            (
-                query.from_alias.as_ref().unwrap_or(&query.from).clone(),
-                self.function_columns(&query.from, args)?,
-            )
-        } else if let Some(spec) = &mut query.from_json_table {
-            if visit {
-                self.expr(&mut spec.source)?;
-            }
-            fn names(columns: &[JsonTableCol], out: &mut Vec<String>) {
-                for column in columns {
-                    match column {
-                        JsonTableCol::Named { name, .. } | JsonTableCol::Ordinality { name } => {
-                            out.push(name.clone())
-                        }
-                        JsonTableCol::Nested { columns, .. } => names(columns, out),
-                    }
-                }
-            }
-            let mut columns = Vec::new();
-            names(&spec.columns, &mut columns);
-            (
-                query.from_alias.as_ref().unwrap_or(&query.from).clone(),
-                Some(columns),
-            )
-        } else {
-            (
-                query.from_alias.as_ref().unwrap_or(&query.from).clone(),
-                self.relation_columns(&query.from)?,
-            )
+        }
+        let made = made_columns(self.schema, query, self.cancel.as_ref())?;
+        let columns = match &mut query.from_subquery {
+            Some(derived) => self.derived(derived, visit)?,
+            None if made.is_some() => made,
+            None => self.relation_columns(&query.from)?,
         };
-        self.add_source(&qualifier, columns, joined, &mut source_columns);
+        self.add_source(query.source_name(), columns, joined, &mut source_columns);
         for join in &mut query.joins {
-            let (qualifier, columns) = if let Some(derived) = &mut join.subquery {
-                (derived.alias.clone(), self.derived(derived, visit)?)
-            } else if let Some(args) = &mut join.table.args {
-                if visit {
-                    for arg in args.iter_mut() {
-                        self.expr(arg)?;
-                    }
-                }
-                (
-                    join.table
-                        .alias
-                        .as_ref()
-                        .unwrap_or(&join.table.name)
-                        .clone(),
-                    self.function_columns(&join.table.name, args)?,
-                )
-            } else {
-                (
-                    join.table
-                        .alias
-                        .as_ref()
-                        .unwrap_or(&join.table.name)
-                        .clone(),
-                    self.relation_columns(&join.table.name)?,
-                )
+            let columns = match &mut join.subquery {
+                Some(derived) => self.derived(derived, visit)?,
+                None => self.relation_columns(&join.table.name)?,
             };
-            self.add_source(&qualifier, columns, joined, &mut source_columns);
+            let name = join.table.alias.as_deref().unwrap_or(&join.table.name);
+            self.add_source(name, columns, joined, &mut source_columns);
             // ON sees this join and its preceding sources, never later joins.
             if visit {
                 if let Some(expr) = &mut join.on_clause {

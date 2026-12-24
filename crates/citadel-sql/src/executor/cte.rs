@@ -8,6 +8,7 @@ use crate::schema::SchemaManager;
 use crate::types::*;
 
 use super::aggregate::*;
+use super::output_columns::body_output_collations;
 use super::{CteContext, CteRows};
 
 pub(super) fn exec_select_query_with_read(
@@ -45,8 +46,7 @@ pub(super) fn exec_nested_query_with_read(
         cancel.as_ref(),
         &mut |body, ctx| {
             let result = super::exec_query_body_with_read_qr(rtx, schema, body, ctx)?;
-            let collations =
-                super::dml::body_output_collations(schema, ctx, body, result.columns.len());
+            let collations = body_output_collations(schema, ctx, body, result.columns.len());
             Ok(CteRows::new(result, collations))
         },
     )?;
@@ -92,8 +92,7 @@ pub(super) fn exec_nested_query_in_txn(
         cancel.as_ref(),
         &mut |body, ctx| {
             let result = super::exec_query_body_write(wtx, schema, body, ctx)?;
-            let collations =
-                super::dml::body_output_collations(schema, ctx, body, result.columns.len());
+            let collations = body_output_collations(schema, ctx, body, result.columns.len());
             Ok(CteRows::new(result, collations))
         },
     )?;

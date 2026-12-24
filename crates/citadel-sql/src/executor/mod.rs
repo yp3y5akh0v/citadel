@@ -19,6 +19,7 @@ mod insert_copy;
 mod join;
 mod key_source;
 pub(crate) mod matviews;
+mod output_columns;
 mod projection;
 mod reindex;
 mod result_cache;
@@ -832,12 +833,16 @@ fn virtual_table<'a>(
     if schema.get(name).is_some() || schema.get_view(name).is_some() {
         return None;
     }
-    let canonical = match name {
+    schema.get_virtual(virtual_name(name))
+}
+
+/// The name that the virtual table called `name` is registered under.
+fn virtual_name(name: &str) -> &str {
+    match name {
         "timezone_names" => "pg_timezone_names",
         "timezone_abbrevs" => "pg_timezone_abbrevs",
         other => other,
-    };
-    schema.get_virtual(canonical)
+    }
 }
 
 fn try_virtual_table(

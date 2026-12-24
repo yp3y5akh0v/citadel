@@ -91,9 +91,18 @@ pub(super) fn build_joined_columns(tables: &[(String, &TableSchema)]) -> Vec<Col
 
 pub(super) fn extend_joined_columns(out: &mut Vec<ColumnDef>, table: &(String, &TableSchema)) {
     let (alias, schema) = table;
-    out.reserve(schema.columns.len());
+    extend_qualified_columns(out, alias, &schema.columns);
+}
+
+/// Appends `columns`, each named behind the qualifier `alias`.
+pub(super) fn extend_qualified_columns(
+    out: &mut Vec<ColumnDef>,
+    alias: &str,
+    columns: &[ColumnDef],
+) {
+    out.reserve(columns.len());
     let alias_lc = alias.to_ascii_lowercase();
-    for (pos, col) in (out.len() as u16..).zip(schema.columns.iter()) {
+    for (pos, col) in (out.len() as u16..).zip(columns) {
         let mut name = String::with_capacity(alias_lc.len() + 1 + col.name.len());
         name.push_str(&alias_lc);
         name.push('.');

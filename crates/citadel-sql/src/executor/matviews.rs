@@ -12,6 +12,7 @@ use crate::types::{
     Collation, ColumnDef, DataType, ExecutionResult, MatviewDef, TableSchema, Value,
 };
 
+use super::output_columns::query_output_collations;
 use super::table_writes::TableWrites;
 
 pub(super) fn exec_create_matview_in_txn(
@@ -50,7 +51,7 @@ pub(super) fn exec_create_matview_in_txn(
     };
 
     let backing_table = MatviewDef::backing_table_name(&name_lower);
-    let collations = super::dml::query_output_collations(
+    let collations = query_output_collations(
         schema,
         &super::CteContext::default(),
         &stmt.select_parsed,
