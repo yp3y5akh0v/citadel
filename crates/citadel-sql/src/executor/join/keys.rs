@@ -579,11 +579,10 @@ mod tests {
                 .map(|column| KeyPair {
                     outer: column,
                     inner: column,
-                    left_is_outer: true,
                 })
                 .collect(),
-            pure: true,
             key_colls: collations.to_vec(),
+            columns: None,
         }
     }
 

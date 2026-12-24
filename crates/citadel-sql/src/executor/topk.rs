@@ -12,7 +12,6 @@ use crate::types::*;
 use super::aggregate::is_grouped;
 use super::helpers::*;
 use super::scan::{FastPredicate, OrderProbe, ReadOrder, TableRead};
-use super::select::resolve_simple_col;
 use super::window::has_any_window_function;
 
 enum SortTarget {
@@ -157,7 +156,9 @@ fn topk_simple_sort_column(expr: &Expr, col_map: &ColumnMap) -> Option<(usize, O
         Expr::Collate { expr, collation } => (expr.as_ref(), Some(*collation)),
         other => (other, None),
     };
-    resolve_simple_col(expr, col_map).map(|index| (index, explicit_collation))
+    col_map
+        .column(expr)
+        .map(|index| (index, explicit_collation))
 }
 
 fn topk_ordinal_sort_column(

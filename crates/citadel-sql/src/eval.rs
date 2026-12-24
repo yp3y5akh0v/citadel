@@ -15,63 +15,70 @@ mod volatility;
 use date_functions::DateFunction;
 pub(crate) use volatility::{applies_json_path, Volatility};
 
-#[derive(Debug)]
+/// The places of a row's columns by their names.
+#[derive(Clone, Debug)]
 pub struct ColumnMap {
-    exact: FxHashMap<String, ShortMatch>,
-    short: FxHashMap<String, ShortMatch>,
+    exact: FxHashMap<String, Found>,
+    short: FxHashMap<String, Found>,
     collations: Vec<Collation>,
     has_folding_collation: bool,
 }
 
+/// The places of the columns that have one name.
 #[derive(Clone, Debug)]
-enum ShortMatch {
-    Unique(usize),
-    Ambiguous,
+enum Found {
+    One(usize),
+    Several(Vec<usize>),
 }
 
-impl Clone for ColumnMap {
-    fn clone(&self) -> Self {
-        Self {
-            exact: self.exact.clone(),
-            short: self.short.clone(),
-            collations: self.collations.clone(),
-            has_folding_collation: self.has_folding_collation,
+impl Found {
+    fn add(&mut self, place: usize) {
+        match self {
+            Self::One(first) => *self = Self::Several(vec![*first, place]),
+            Self::Several(places) => places.push(place),
+        }
+    }
+
+    fn places(&self) -> &[usize] {
+        match self {
+            Self::One(place) => std::slice::from_ref(place),
+            Self::Several(places) => places,
         }
     }
 }
 
+fn add_place(names: &mut FxHashMap<String, Found>, name: String, place: usize) {
+    names
+        .entry(name)
+        .and_modify(|found| found.add(place))
+        .or_insert(Found::One(place));
+}
+
 impl ColumnMap {
     pub fn new(columns: &[ColumnDef]) -> Self {
-        let mut exact = FxHashMap::with_capacity_and_hasher(columns.len() * 2, Default::default());
-        let mut short: FxHashMap<String, ShortMatch> =
-            FxHashMap::with_capacity_and_hasher(columns.len(), Default::default());
-        let mut collations = Vec::with_capacity(columns.len());
-
-        for (i, col) in columns.iter().enumerate() {
-            let lower = col.name.to_ascii_lowercase();
-            exact
-                .entry(lower.clone())
-                .and_modify(|entry| *entry = ShortMatch::Ambiguous)
-                .or_insert(ShortMatch::Unique(i));
-
-            let unqualified = if let Some(dot) = lower.rfind('.') {
-                &lower[dot + 1..]
-            } else {
-                &lower
-            };
-            short
-                .entry(unqualified.to_string())
-                .and_modify(|e| *e = ShortMatch::Ambiguous)
-                .or_insert(ShortMatch::Unique(i));
-            collations.push(col.collation);
+        let mut exact = FxHashMap::with_capacity_and_hasher(columns.len(), Default::default());
+        let mut short = FxHashMap::with_capacity_and_hasher(columns.len(), Default::default());
+        // `SELECT t.id` makes a column that is called `t.id`. A join calls it `v.t.id` when its
+        // source is `v`, and `v.id` finds it unless `v` has another `id`.
+        let mut of_sources = FxHashMap::default();
+        for (place, column) in columns.iter().enumerate() {
+            let name = column.name.to_ascii_lowercase();
+            let (before, own) = name.rsplit_once('.').unwrap_or(("", &name));
+            if let Some((source, _)) = before.split_once('.') {
+                add_place(&mut of_sources, format!("{source}.{own}"), place);
+            }
+            add_place(&mut short, own.to_owned(), place);
+            add_place(&mut exact, name, place);
         }
-
-        let has_folding_collation = collations.iter().copied().any(Collation::folds_text);
+        for (name, found) in of_sources {
+            exact.entry(name).or_insert(found);
+        }
+        let collations: Vec<_> = columns.iter().map(|column| column.collation).collect();
         Self {
             exact,
             short,
+            has_folding_collation: collations.iter().copied().any(Collation::folds_text),
             collations,
-            has_folding_collation,
         }
     }
 
@@ -88,41 +95,60 @@ impl ColumnMap {
         self.has_folding_collation
     }
 
+    /// The columns called `name`, else those whose names end in `.name`.
+    fn named(&self, name: &str) -> Option<&Found> {
+        self.exact.get(name).or_else(|| self.short.get(name))
+    }
+
     pub(crate) fn resolve(&self, name: &str) -> Result<usize> {
-        match self.exact.get(name) {
-            Some(ShortMatch::Unique(idx)) => return Ok(*idx),
-            Some(ShortMatch::Ambiguous) => {
-                return Err(SqlError::AmbiguousColumn(name.to_string()));
-            }
-            None => {}
-        }
-        match self.short.get(name) {
-            Some(ShortMatch::Unique(idx)) => Ok(*idx),
-            Some(ShortMatch::Ambiguous) => Err(SqlError::AmbiguousColumn(name.to_string())),
+        match self.named(name) {
+            Some(Found::One(place)) => Ok(*place),
+            Some(Found::Several(_)) => Err(SqlError::AmbiguousColumn(name.to_string())),
             None => Err(SqlError::ColumnNotFound(name.to_string())),
         }
     }
 
     pub(crate) fn resolve_qualified(&self, table: &str, column: &str) -> Result<usize> {
-        let qualified = format!("{table}.{column}");
-        match self.exact.get(&qualified) {
-            Some(ShortMatch::Unique(idx)) => return Ok(*idx),
-            Some(ShortMatch::Ambiguous) => {
-                return Err(SqlError::AmbiguousColumn(qualified));
-            }
-            None => {}
+        let name = format!("{table}.{column}");
+        // A query can have a column that is called `t.id`: `d."t.id"` names it by its complete
+        // label, in a row of `d` alone as in a joined one.
+        match self.exact.get(&name).or_else(|| self.exact.get(column)) {
+            Some(Found::One(place)) => Ok(*place),
+            Some(Found::Several(_)) => Err(SqlError::AmbiguousColumn(name)),
+            None => match self.short.get(column) {
+                Some(Found::One(place)) => Ok(*place),
+                _ => Err(SqlError::ColumnNotFound(name)),
+            },
         }
-        // A derived projection can have a literal name such as `t.id`.
-        // Qualifying that name as d."t.id" must retain the complete label.
-        match self.exact.get(column) {
-            Some(ShortMatch::Unique(idx)) => return Ok(*idx),
-            Some(ShortMatch::Ambiguous) => return Err(SqlError::AmbiguousColumn(qualified)),
-            None => {}
+    }
+
+    /// The place of the column that `expr` names, if it names one.
+    pub(crate) fn column(&self, expr: &Expr) -> Option<usize> {
+        match expr {
+            Expr::Column(name) => self.resolve(name).ok(),
+            Expr::QualifiedColumn { table, column } => self.resolve_qualified(table, column).ok(),
+            _ => None,
         }
-        match self.short.get(column) {
-            Some(ShortMatch::Unique(idx)) => Ok(*idx),
-            _ => Err(SqlError::ColumnNotFound(format!("{table}.{column}"))),
-        }
+    }
+
+    /// The places of the columns that `expr` reads, in their order. Of an ambiguous name they
+    /// are all that it can mean, so that it stays ambiguous in a row of these columns alone.
+    pub(crate) fn read_by(&self, expr: &Expr) -> Vec<usize> {
+        let mut places = Vec::new();
+        expr.for_each(&mut |part| {
+            let found = match part {
+                Expr::Column(name) => self.named(name),
+                Expr::QualifiedColumn { table, column } => self
+                    .exact
+                    .get(&format!("{table}.{column}"))
+                    .or_else(|| self.named(column)),
+                _ => None,
+            };
+            places.extend_from_slice(found.map_or(&[], Found::places));
+        });
+        places.sort_unstable();
+        places.dedup();
+        places
     }
 }
 
@@ -873,11 +899,9 @@ fn column_collation(expr: &Expr, col_map: &ColumnMap) -> Option<Collation> {
     match expr {
         Expr::BoundColumn { collation, .. } => Some(*collation),
         Expr::InputRef { collation, .. } => *collation,
-        Expr::Column(name) => col_map.resolve(name).ok().map(|i| col_map.collation_at(i)),
-        Expr::QualifiedColumn { table, column } => col_map
-            .resolve_qualified(table, column)
-            .ok()
-            .map(|i| col_map.collation_at(i)),
+        Expr::Column(_) | Expr::QualifiedColumn { .. } => col_map
+            .column(expr)
+            .map(|place| col_map.collation_at(place)),
         // A CAST-wrapped column still counts as a column for implicit collation;
         // Neg/Not must not inherit it. Interval length stays with the interval type.
         Expr::Cast { expr, data_type } => column_collation(expr, col_map).filter(|&collation| {
@@ -3768,57 +3792,7 @@ fn current_time_precision(name: &str, args: &[Value]) -> Result<Option<u32>> {
 }
 
 pub fn referenced_columns(expr: &Expr, columns: &[ColumnDef]) -> Vec<usize> {
-    let mut indices = Vec::new();
-    expr.for_each(&mut |expr| add_column_ref(expr, columns, &mut indices));
-    indices.sort_unstable();
-    indices.dedup();
-    indices
-}
-
-fn add_column_ref(expr: &Expr, columns: &[ColumnDef], out: &mut Vec<usize>) {
-    match expr {
-        // A column of exactly this name is the one it means. Without one it may mean any
-        // column it ends, and resolution must see them all to call the name ambiguous.
-        Expr::Column(name) => {
-            for (i, c) in columns.iter().enumerate() {
-                if c.name == *name {
-                    out.push(i);
-                    break;
-                }
-                if c.name.len() > name.len()
-                    && c.name.as_bytes()[c.name.len() - name.len() - 1] == b'.'
-                    && c.name.ends_with(name.as_str())
-                {
-                    out.push(i);
-                }
-            }
-        }
-        Expr::QualifiedColumn { table, column } => {
-            let mut found: Option<usize> = None;
-            let mut bare_match: Option<usize> = None;
-            let mut bare_count = 0usize;
-            for (i, c) in columns.iter().enumerate() {
-                if c.name.len() == table.len() + 1 + column.len()
-                    && c.name.as_bytes()[table.len()] == b'.'
-                    && c.name.starts_with(table.as_str())
-                    && c.name.ends_with(column.as_str())
-                {
-                    found = Some(i);
-                    break;
-                }
-                if c.name == *column {
-                    bare_match = Some(i);
-                    bare_count += 1;
-                }
-            }
-            if let Some(idx) = found {
-                out.push(idx);
-            } else if bare_count == 1 {
-                out.push(bare_match.unwrap());
-            }
-        }
-        _ => {}
-    }
+    ColumnMap::new(columns).read_by(expr)
 }
 
 pub fn is_truthy(val: &Value) -> bool {

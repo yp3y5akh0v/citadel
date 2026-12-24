@@ -129,14 +129,14 @@ pub(super) fn exec_select_in_txn(
 
     if !stmt.joins.is_empty() {
         if !stmt_has_subquery(stmt) {
-            return super::exec_select_join_in_txn(wtx, schema, stmt);
+            return super::exec_select_join(wtx, schema, stmt);
         }
         if let Some(result) = exec_correlated_join_in_txn(wtx, schema, stmt, ctes)? {
             return Ok(result);
         }
         let materialized =
             materialize_stmt(stmt, &mut |sub| exec_subquery_write(wtx, schema, sub, ctes))?;
-        return super::exec_select_join_in_txn(wtx, schema, &materialized);
+        return super::exec_select_join(wtx, schema, &materialized);
     }
 
     let user_name = stmt.from.to_ascii_lowercase();

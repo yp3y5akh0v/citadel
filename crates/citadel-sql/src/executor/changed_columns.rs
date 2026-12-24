@@ -1,6 +1,5 @@
 //! The columns a statement can change, and what depends on them beside the rows.
 
-use crate::eval::referenced_columns;
 use crate::parser::Expr;
 use crate::schema::SchemaManager;
 use crate::types::{ForeignKeySchemaEntry, IndexDef, TableSchema};
@@ -45,12 +44,12 @@ impl<'a> ChangedColumns<'a> {
     }
 
     pub(super) fn are_read_by(&self, expr: &Expr) -> bool {
-        self.contain_any(referenced_columns(expr, &self.table.columns))
+        self.contain_any(self.table.column_map().read_by(expr))
     }
 
     /// Whether the entry of a row can change, or whether it has one.
     pub(super) fn reach_index(&self, index: &IndexDef) -> bool {
-        self.contain_any(index.read_columns(&self.table.columns))
+        self.contain_any(index.read_columns(self.table.column_map()))
     }
 
     /// Whether they are part of the primary key, or of a foreign key on either of its sides.

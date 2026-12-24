@@ -1042,7 +1042,6 @@ impl JoinSources {
                     outer_rows,
                     &mut inner_rows,
                     join,
-                    &combined_cols,
                     outer_col_count,
                     inner_col_count,
                     None,

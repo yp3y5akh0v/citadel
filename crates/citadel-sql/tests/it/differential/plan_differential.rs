@@ -146,7 +146,7 @@ const WORDS: &[&str] = &["ash", "Ash", "ASH", "birch", "Birch", "cedar", "elm", 
 
 /// A view of `items` in which `g` and `h`, and `a` and `b`, have the names of each other.
 const EXCHANGED: &str = "CREATE VIEW exchanged AS \
-    SELECT id, code, r, items.h AS g, g AS h, t, b AS a, items.a AS b, c, d, n, z \
+    SELECT items.id, code, r, items.h AS g, g AS h, t, b AS a, items.a AS b, c, items.d, n, z \
     FROM items WHERE items.b IS NOT NULL OR g > 1";
 
 /// What a read of `items` can take its rows from instead: the text before its SELECT and the
