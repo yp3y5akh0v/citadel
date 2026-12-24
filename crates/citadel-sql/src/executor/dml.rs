@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use citadel_buffer::btree::{UpsertAction, UpsertOutcome};
-use citadel_txn::read_txn::ReadView;
 use citadel_txn::write_txn::WriteTxn;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -18,12 +17,14 @@ use crate::schema::SchemaManager;
 
 use super::compile::CompiledPlan;
 use super::correlated::RowExpressions;
+use super::cte::nested_query_rows;
 use super::fk::NewReferences;
 use super::helpers::*;
 use super::output_columns::body_output_collations;
+use super::query_read::QueryRead;
 use super::row_editor::RowEditor;
 use super::row_update::{RowUpdate, RowUpdater, UpdateScratch};
-use super::select::{LateralIo, WriteIo};
+use super::select::exec_select;
 use super::triggers::{fire_row_triggers, fire_statement_triggers, FireEvent, FiredTriggers};
 use super::view_changes::insert_into_view;
 use super::{CteContext, CteRows};
@@ -77,7 +78,7 @@ pub(super) fn insert_source_rows(
     ctes: &CteContext,
     width: usize,
 ) -> Result<Vec<Vec<Value>>> {
-    let result = WriteIo { wtx }.exec_select(schema, query, ctes)?;
+    let result = nested_query_rows(wtx, schema, query, ctes)?;
     insert_select_rows(result, width)
 }
 
@@ -211,41 +212,16 @@ pub(super) fn materialize_stmt(
 /// A subquery's rows carry the collation of the columns they were selected from, because
 /// `x IN (SELECT y ...)` has to compare the way `x = y` does - and there the collation may
 /// come from `y` rather than from `x`.
-fn subquery_rows(
+pub(super) fn exec_subquery(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
-    ctes: &CteContext,
     stmt: &SelectStmt,
-    result: ExecutionResult,
-) -> CteRows {
-    let ExecutionResult::Query(result) = result else {
-        return CteRows::binary(QueryResult {
-            columns: vec![],
-            rows: vec![],
-        });
-    };
+    ctes: &CteContext,
+) -> Result<CteRows> {
     let body = QueryBody::Select(Box::new(stmt.clone()));
+    let result = query_body_rows(txn, schema, &body, ctes)?;
     let collations = body_output_collations(schema, ctes, &body, result.columns.len());
-    CteRows::new(result, collations)
-}
-
-pub(super) fn exec_subquery_with_read(
-    rtx: &mut ReadView<'_, '_>,
-    schema: &SchemaManager,
-    stmt: &SelectStmt,
-    ctes: &CteContext,
-) -> Result<CteRows> {
-    let result = super::exec_select_with_read(rtx, schema, stmt, ctes)?;
-    Ok(subquery_rows(schema, ctes, stmt, result))
-}
-
-pub(super) fn exec_subquery_write(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    schema: &SchemaManager,
-    stmt: &SelectStmt,
-    ctes: &CteContext,
-) -> Result<CteRows> {
-    let result = super::exec_select_in_txn(wtx, schema, stmt, ctes)?;
-    Ok(subquery_rows(schema, ctes, stmt, result))
+    Ok(CteRows::new(result, collations))
 }
 
 pub(super) fn update_has_subquery(stmt: &UpdateStmt) -> bool {
@@ -304,112 +280,42 @@ pub(super) fn materialize_insert(
     Ok(stmt)
 }
 
-pub(super) fn exec_query_body_with_read(
-    rtx: &mut ReadView<'_, '_>,
+pub(super) fn exec_query_body(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     body: &QueryBody,
     ctes: &CteContext,
 ) -> Result<ExecutionResult> {
     match body {
-        QueryBody::Select(sel) => super::exec_select_with_read(rtx, schema, sel, ctes),
-        QueryBody::Compound(comp) => exec_compound_select_with_read(rtx, schema, comp, ctes),
-        QueryBody::Insert(_) | QueryBody::Update(_) | QueryBody::Delete(_) => Err(
-            SqlError::Unsupported("DML CTE bodies require an active write transaction".into()),
-        ),
+        QueryBody::Select(sel) => exec_select(txn, schema, sel, ctes),
+        QueryBody::Compound(comp) => {
+            let left = query_body_rows(txn, schema, &comp.left, ctes)?;
+            let right = query_body_rows(txn, schema, &comp.right, ctes)?;
+            let cancel = txn.operation_token();
+            apply_set_operation(schema, ctes, comp, left, right, cancel.as_ref())
+        }
+        QueryBody::Insert(ins) => {
+            txn.change(|wtx| exec_insert_in_txn_with_ctes(wtx, schema, ins, &[], ctes))
+        }
+        QueryBody::Update(upd) => txn.change(|wtx| super::exec_update_in_txn(wtx, schema, upd)),
+        QueryBody::Delete(del) => txn.change(|wtx| super::exec_delete_in_txn(wtx, schema, del)),
     }
 }
 
-pub(super) fn exec_query_body_in_txn(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    schema: &SchemaManager,
-    body: &QueryBody,
-    ctes: &CteContext,
-) -> Result<ExecutionResult> {
-    match body {
-        QueryBody::Select(sel) => super::exec_select_in_txn(wtx, schema, sel, ctes),
-        QueryBody::Compound(comp) => exec_compound_select_in_txn(wtx, schema, comp, ctes),
-        QueryBody::Insert(ins) => exec_insert_in_txn_with_ctes(wtx, schema, ins, &[], ctes),
-        QueryBody::Update(upd) => super::exec_update_in_txn(wtx, schema, upd),
-        QueryBody::Delete(del) => super::exec_delete_in_txn(wtx, schema, del),
-    }
-}
-
-pub(super) fn exec_query_body_with_read_qr(
-    rtx: &mut ReadView<'_, '_>,
+/// The rows a query body answers with, which are none for a change without RETURNING.
+pub(super) fn query_body_rows(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     body: &QueryBody,
     ctes: &CteContext,
 ) -> Result<QueryResult> {
-    match exec_query_body_with_read(rtx, schema, body, ctes)? {
-        ExecutionResult::Query(qr) => Ok(qr),
-        _ => Ok(QueryResult {
+    match exec_query_body(txn, schema, body, ctes)? {
+        ExecutionResult::Query(rows) => Ok(rows),
+        ExecutionResult::RowsAffected(_) | ExecutionResult::Ok => Ok(QueryResult {
             columns: vec![],
             rows: vec![],
         }),
     }
-}
-
-pub(super) fn exec_query_body_write(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    schema: &SchemaManager,
-    body: &QueryBody,
-    ctes: &CteContext,
-) -> Result<QueryResult> {
-    match exec_query_body_in_txn(wtx, schema, body, ctes)? {
-        ExecutionResult::Query(qr) => Ok(qr),
-        _ => Ok(QueryResult {
-            columns: vec![],
-            rows: vec![],
-        }),
-    }
-}
-
-pub(super) fn exec_compound_select_with_read(
-    rtx: &mut ReadView<'_, '_>,
-    schema: &SchemaManager,
-    comp: &CompoundSelect,
-    ctes: &CteContext,
-) -> Result<ExecutionResult> {
-    let cancel = rtx.cancel_token().cloned();
-    let left_qr = match exec_query_body_with_read(rtx, schema, &comp.left, ctes)? {
-        ExecutionResult::Query(qr) => qr,
-        _ => QueryResult {
-            columns: vec![],
-            rows: vec![],
-        },
-    };
-    let right_qr = match exec_query_body_with_read(rtx, schema, &comp.right, ctes)? {
-        ExecutionResult::Query(qr) => qr,
-        _ => QueryResult {
-            columns: vec![],
-            rows: vec![],
-        },
-    };
-    apply_set_operation(schema, ctes, comp, left_qr, right_qr, cancel.as_ref())
-}
-
-pub(super) fn exec_compound_select_in_txn(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    schema: &SchemaManager,
-    comp: &CompoundSelect,
-    ctes: &CteContext,
-) -> Result<ExecutionResult> {
-    let cancel = wtx.cancel_token().cloned();
-    let left_qr = match exec_query_body_in_txn(wtx, schema, &comp.left, ctes)? {
-        ExecutionResult::Query(qr) => qr,
-        _ => QueryResult {
-            columns: vec![],
-            rows: vec![],
-        },
-    };
-    let right_qr = match exec_query_body_in_txn(wtx, schema, &comp.right, ctes)? {
-        ExecutionResult::Query(qr) => qr,
-        _ => QueryResult {
-            columns: vec![],
-            rows: vec![],
-        },
-    };
-    apply_set_operation(schema, ctes, comp, left_qr, right_qr, cancel.as_ref())
 }
 
 pub(super) fn apply_set_operation(
@@ -736,7 +642,7 @@ fn exec_insert_in_txn_impl(
     let stmt = if has_sub {
         let cancel = wtx.cancel_token().cloned();
         materialized = materialize_insert(stmt, schema, params, cancel.as_ref(), &mut |sub| {
-            exec_subquery_write(wtx, schema, sub, &empty_ctes)
+            exec_subquery(wtx, schema, sub, &empty_ctes)
         })?;
         &materialized
     } else {

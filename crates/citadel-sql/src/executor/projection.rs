@@ -36,6 +36,17 @@ pub(super) enum StreamProj {
 }
 
 impl StreamProj {
+    /// Project rows that are already decoded.
+    pub(super) fn project_rows(
+        &self,
+        rows: Vec<Vec<Value>>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<Vec<Value>>> {
+        rows.into_iter()
+            .map(|mut row| self.project_decoded(&mut row, cancel))
+            .collect()
+    }
+
     /// Project an already decoded row, transferring owned values where possible.
     /// Column/expression projections retain the scratch allocation for reuse.
     pub(super) fn project_decoded(

@@ -57,15 +57,18 @@ fn cloned_cte_context_shares_materialized_rows() {
 
 #[test]
 fn build_cte_schema_columns_from_query_result() {
+    let names = ["a", "b", "c", "d", "e"];
     let qr = QueryResult {
-        columns: vec!["a".into(), "b".into()],
+        columns: names.map(String::from).to_vec(),
         rows: vec![],
     };
     let ts = build_cte_schema("c", &CteRows::binary(qr)).unwrap();
     assert_eq!(ts.name, "c");
-    assert_eq!(ts.columns.len(), 2);
-    assert_eq!(ts.columns[0].name, "a");
-    assert_eq!(ts.columns[1].name, "b");
+    assert_eq!(ts.columns.len(), names.len());
+    for (position, (column, name)) in ts.columns.iter().zip(names).enumerate() {
+        assert_eq!(column.name, name);
+        assert_eq!(usize::from(column.position), position);
+    }
 }
 
 #[test]

@@ -1,5 +1,3 @@
-use citadel_txn::read_txn::ReadView;
-
 use crate::error::{Result, SqlError};
 use crate::eval::{eval_expr, is_truthy, ColumnMap, EvalCtx};
 use crate::parser::*;
@@ -7,89 +5,56 @@ use crate::schema::SchemaManager;
 use crate::types::*;
 
 use super::aggregate::*;
+use super::dml::{exec_query_body, query_body_rows};
 use super::output_columns::body_output_collations;
+use super::query_read::QueryRead;
 use super::{CteContext, CteRows};
 
-pub(super) fn exec_select_query_with_read(
-    rtx: &mut ReadView<'_, '_>,
+pub(super) fn exec_select_query(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     sq: &SelectQuery,
 ) -> Result<ExecutionResult> {
-    if any_dml_cte(sq) {
-        return Err(SqlError::Unsupported(
-            "DML CTE bodies require an active write transaction".into(),
-        ));
-    }
-    exec_nested_query_with_read(rtx, schema, sq, &CteContext::default())
+    exec_nested_query(txn, schema, sq, &CteContext::default())
 }
 
 /// A query whose own CTEs are defined over `outer`, the CTEs of the statement
 /// a derived table is part of.
-pub(super) fn exec_nested_query_with_read(
-    rtx: &mut ReadView<'_, '_>,
+fn exec_nested_query(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     sq: &SelectQuery,
     outer: &CteContext,
 ) -> Result<ExecutionResult> {
     if sq.ctes.is_empty() {
-        return super::exec_query_body_with_read(rtx, schema, &sq.body, outer);
+        return exec_query_body(txn, schema, &sq.body, outer);
     }
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let ctes = materialize_all_ctes_with_outer(
         &sq.ctes,
         sq.recursive,
         outer,
         cancel.as_ref(),
         &mut |body, ctx| {
-            let result = super::exec_query_body_with_read_qr(rtx, schema, body, ctx)?;
+            let result = query_body_rows(txn, schema, body, ctx)?;
             let collations = body_output_collations(schema, ctx, body, result.columns.len());
             Ok(CteRows::new(result, collations))
         },
     )?;
-    super::exec_query_body_with_read(rtx, schema, &sq.body, &ctes)
+    exec_query_body(txn, schema, &sq.body, &ctes)
 }
 
-fn any_dml_cte(sq: &SelectQuery) -> bool {
-    sq.ctes.iter().any(|cte| {
-        matches!(
-            &cte.body,
-            QueryBody::Insert(_) | QueryBody::Update(_) | QueryBody::Delete(_)
-        )
-    })
-}
-
-pub(super) fn exec_select_query_in_txn(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
+/// The rows of a query inside a FROM clause or an INSERT. `ctes` are those of its statement.
+pub(super) fn nested_query_rows(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
-    sq: &SelectQuery,
-) -> Result<ExecutionResult> {
-    exec_nested_query_in_txn(wtx, schema, sq, &CteContext::default())
-}
-
-/// A query whose own CTEs are defined over `outer`, the CTEs of the statement
-/// a derived table is part of.
-pub(super) fn exec_nested_query_in_txn(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    schema: &SchemaManager,
-    sq: &SelectQuery,
-    outer: &CteContext,
-) -> Result<ExecutionResult> {
-    if sq.ctes.is_empty() {
-        return super::exec_query_body_in_txn(wtx, schema, &sq.body, outer);
+    query: &SelectQuery,
+    ctes: &CteContext,
+) -> Result<QueryResult> {
+    match exec_nested_query(txn, schema, query, ctes)? {
+        ExecutionResult::Query(rows) => Ok(rows),
+        _ => Err(SqlError::Plan("expected Query result".into())),
     }
-    let cancel = wtx.cancel_token().cloned();
-    let ctes = materialize_all_ctes_with_outer(
-        &sq.ctes,
-        sq.recursive,
-        outer,
-        cancel.as_ref(),
-        &mut |body, ctx| {
-            let result = super::exec_query_body_write(wtx, schema, body, ctx)?;
-            let collations = body_output_collations(schema, ctx, body, result.columns.len());
-            Ok(CteRows::new(result, collations))
-        },
-    )?;
-    super::exec_query_body_in_txn(wtx, schema, &sq.body, &ctes)
 }
 
 pub(super) fn materialize_all_ctes_with_outer(

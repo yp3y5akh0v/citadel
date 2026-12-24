@@ -1,4 +1,3 @@
-use citadel_txn::read_txn::ReadView;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::error::{Result, SqlError};
@@ -10,11 +9,17 @@ use crate::planner::{conjunction, flatten_and};
 use crate::schema::SchemaManager;
 use crate::types::*;
 
+use super::cte::build_cte_schema;
+use super::dml::exec_subquery;
 use super::helpers::{
     check_cancel, check_cancel_at, decode_full_row_with_cancel, PartialDecodeCtx,
     StoredColumnDecoder,
 };
 use super::join::{KeyedRowIndex, KeyedRows};
+use super::query_read::QueryRead;
+use super::scan::{collect_rows, collect_table, TableRead};
+use super::select::exec_select;
+use super::view::view_rows;
 use super::window::has_any_window_function;
 use super::CteContext;
 
@@ -106,7 +111,7 @@ pub(super) fn materialize_closed_subqueries(
         if binding::bind_predicate(wtx, schema, &mut candidate, ctx, None)? {
             Ok(None)
         } else {
-            super::dml::exec_subquery_write(wtx, schema, query, ctx.ctes).map(Some)
+            exec_subquery(wtx, schema, query, ctx.ctes).map(Some)
         }
     })
 }
@@ -196,13 +201,10 @@ impl<'db> SetRowBinder<'db> {
                         ctes,
                         &ctx,
                         &mut |query| match snapshot.as_mut() {
-                            Some(snapshot) => super::dml::exec_subquery_with_read(
-                                &mut snapshot.view(),
-                                schema,
-                                query,
-                                ctes,
-                            ),
-                            None => super::dml::exec_subquery_write(wtx, schema, query, ctes),
+                            Some(snapshot) => {
+                                exec_subquery(&mut snapshot.view(), schema, query, ctes)
+                            }
+                            None => exec_subquery(wtx, schema, query, ctes),
                         },
                     )?)
                 } else {
@@ -236,7 +238,7 @@ pub(super) fn filter_mutation_correlated_rows<T>(
     let mut predicate = predicate.clone();
     materialize_closed_subqueries(wtx, schema, &mut predicate, ctx)?;
     if complete_exists_semijoin(&predicate, ctx, schema) {
-        return exists_semijoin_write(wtx, schema, &predicate, ctx, rows, values);
+        return exists_semijoin(wtx, schema, &predicate, ctx, rows, values);
     }
     let cancel = wtx.cancel_token().cloned();
     let columns = ctx.outer_schema.column_map();
@@ -255,7 +257,7 @@ pub(super) fn filter_mutation_correlated_rows<T>(
             schema,
             ctx.ctes,
             &row,
-            &mut |query| super::dml::exec_subquery_write(wtx, schema, query, ctx.ctes),
+            &mut |query| exec_subquery(wtx, schema, query, ctx.ctes),
         )?))
     })?;
     Ok(None)
@@ -506,15 +508,15 @@ fn any_cancellable<T>(
     Ok(false)
 }
 
-pub(super) fn handle_correlated_select_with_read(
-    rtx: &mut ReadView<'_, '_>,
+pub(super) fn handle_correlated_select(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     stmt: &SelectStmt,
     ctx: &CorrelationCtx,
     rows: &mut [Vec<Value>],
     row_width: &mut usize,
 ) -> Result<SelectStmt> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     check_cancel(cancel)?;
     let mut stmt = stmt.clone();
@@ -528,7 +530,7 @@ pub(super) fn handle_correlated_select_with_read(
         else {
             continue;
         };
-        let Some(values) = scalar_for_all_rows(rtx, schema, subquery, ctx, rows, cancel)? else {
+        let Some(values) = scalar_for_all_rows(txn, schema, subquery, ctx, rows, cancel)? else {
             continue;
         };
         let slot = Expr::InputRef {
@@ -554,7 +556,7 @@ pub(super) fn handle_correlated_select_with_read(
 /// The value of a correlated scalar subquery for each of `rows`. None unless one run of it
 /// serves them all.
 fn scalar_for_all_rows(
-    rtx: &mut ReadView<'_, '_>,
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     subquery: &SelectStmt,
     ctx: &CorrelationCtx,
@@ -574,12 +576,12 @@ fn scalar_for_all_rows(
     if corr_pairs.is_empty() || has_residual_correlation(subquery, ctx, inner) {
         return Ok(None);
     }
-    let by_key = decorrelate_scalar_with_read(rtx, schema, subquery, &corr_pairs, ctx, &shape)?;
+    let by_key = decorrelate_scalar(txn, schema, subquery, &corr_pairs, ctx, &shape)?;
     hashed_scalar_values(&by_key, rows, &corr_pairs, &shape, cancel)
 }
 
-pub(super) fn resolve_inner_schema_with_read(
-    rtx: &mut ReadView<'_, '_>,
+fn resolve_inner_schema(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     name: &str,
 ) -> Result<TableSchema> {
@@ -587,8 +589,7 @@ pub(super) fn resolve_inner_schema_with_read(
         return Ok(ts.clone());
     }
     if let Some(vd) = schema.get_view(name) {
-        let qr = super::exec_view_with_read(rtx, schema, vd)?;
-        return super::build_view_schema(name, &qr);
+        return build_cte_schema(name, &view_rows(txn, schema, vd)?);
     }
     Err(SqlError::TableNotFound(name.to_string()))
 }
@@ -1123,25 +1124,24 @@ impl ExistsRows {
     }
 }
 
-pub(super) fn decorrelate_exists_with_read(
-    rtx: &mut ReadView<'_, '_>,
+fn decorrelate_exists(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     subquery: &SelectStmt,
     corr_pairs: &[CorrEqPair],
     ctx: &CorrelationCtx,
 ) -> Result<ExistsRows> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     check_cancel(cancel)?;
     let inner_name = subquery.from.to_ascii_lowercase();
 
     let (inner_schema_owned, inner_rows) = if let Some(ts) = schema.get(&inner_name) {
         let (inner_where, _) = strip_correlation_predicates(subquery, ctx, ts);
-        let (rows, _) = super::collect_rows_with_read(rtx, ts, &inner_where, None)?;
-        (ts.clone(), rows)
+        (ts.clone(), collect_rows(txn, ts, &inner_where)?)
     } else if let Some(vd) = schema.get_view(&inner_name) {
-        let vqr = super::exec_view_with_read(rtx, schema, vd)?;
-        let vs = super::build_view_schema(&inner_name, &vqr)?;
+        let vqr = view_rows(txn, schema, vd)?;
+        let vs = build_cte_schema(&inner_name, &vqr)?;
         let (inner_where, _) = strip_correlation_predicates(subquery, ctx, &vs);
         let col_map = ColumnMap::new(&vs.columns);
         let rows: Vec<Vec<Value>> = if let Some(ref w) = inner_where {
@@ -1187,15 +1187,15 @@ pub(super) fn decorrelate_exists_with_read(
 
 /// Decorrelate IN/NOT IN subquery: its rows, found by correlation values and
 /// by the selected value, which compares under `value_collation`.
-pub(super) fn decorrelate_in_with_read(
-    rtx: &mut ReadView<'_, '_>,
+fn decorrelate_in(
+    txn: &mut impl TableRead,
     schema: &SchemaManager,
     subquery: &SelectStmt,
     corr_pairs: &[CorrEqPair],
     ctx: &CorrelationCtx,
     value_collation: Collation,
 ) -> Result<InRows> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     check_cancel(cancel)?;
     let inner_name = subquery.from.to_ascii_lowercase();
@@ -1210,7 +1210,7 @@ pub(super) fn decorrelate_in_with_read(
     let in_col_idx = in_subquery_value_column_index(in_expr, inner_schema)?;
 
     let (inner_where, _) = strip_correlation_predicates(subquery, ctx, inner_schema);
-    let (inner_rows, _) = super::collect_rows_with_read(rtx, inner_schema, &inner_where, None)?;
+    let inner_rows = collect_rows(txn, inner_schema, &inner_where)?;
 
     let keys = inner_keys(corr_pairs, inner_schema)?;
     let key_columns: Vec<usize> = keys.iter().map(|&(column, _)| column).collect();
@@ -1236,15 +1236,15 @@ pub(super) fn decorrelate_in_with_read(
 /// Decorrelate scalar subquery: each group of an aggregate, or each row of a
 /// plain value, as its correlation values then the value, found by the
 /// correlation values.
-pub(super) fn decorrelate_scalar_with_read(
-    rtx: &mut ReadView<'_, '_>,
+fn decorrelate_scalar(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     subquery: &SelectStmt,
     corr_pairs: &[CorrEqPair],
     ctx: &CorrelationCtx,
     shape: &HashedScalar,
 ) -> Result<KeyedRows> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     check_cancel(cancel)?;
     let inner_name = subquery.from.to_ascii_lowercase();
@@ -1296,7 +1296,7 @@ pub(super) fn decorrelate_scalar_with_read(
     };
 
     let empty_ctes = CteContext::default();
-    let qr = match super::exec_select_with_read(rtx, schema, &rewritten, &empty_ctes)? {
+    let qr = match exec_select(txn, schema, &rewritten, &empty_ctes)? {
         ExecutionResult::Query(qr) => qr,
         _ => return Err(SqlError::Plan("expected Query result".into())),
     };
@@ -1308,38 +1308,18 @@ pub(super) fn decorrelate_scalar_with_read(
     KeyedRows::build(qr.rows, &keys, cancel)
 }
 
-/// The correlation values a subquery finds in its table, read in a write transaction.
-fn decorrelate_exists_write(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    subquery: &SelectStmt,
-    inner_schema: &TableSchema,
-    corr_pairs: &[CorrEqPair],
-    ctx: &CorrelationCtx,
-) -> Result<KeyedRows> {
-    let cancel = wtx.cancel_token().cloned();
-    let cancel = cancel.as_ref();
-    check_cancel(cancel)?;
-    let (inner_where, _) = strip_correlation_predicates(subquery, ctx, inner_schema);
-    let (inner_rows, _) = super::collect_rows_write(wtx, inner_schema, &inner_where, None)?;
-    let keys = inner_keys(corr_pairs, inner_schema)?;
-    let key_rows = distinct_keys(&inner_rows, &keys, cancel)?;
-    let rows = KeyedRows::build(key_rows, &leading_keys(&keys), cancel)?;
-    check_cancel(cancel)?;
-    Ok(rows)
-}
-
 /// The semijoin for a predicate `complete_exists_semijoin` accepts: each
 /// EXISTS conjunct filters `rows` by its hashed correlation keys, and the
 /// conjuncts without a subquery are returned for the caller to evaluate.
-fn exists_semijoin_write<T>(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
+fn exists_semijoin<T>(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     predicate: &Expr,
     ctx: &CorrelationCtx,
     rows: &mut Vec<T>,
     row_values: impl Fn(&T) -> &[Value],
 ) -> Result<Option<Expr>> {
-    let cancel = wtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     let mut remaining = Vec::new();
 
@@ -1352,11 +1332,11 @@ fn exists_semijoin_write<T>(
             .get(&subquery.from)
             .ok_or_else(|| SqlError::TableNotFound(subquery.from.clone()))?;
         let corr_pairs = correlation_pairs(subquery, ctx, inner_schema);
-        let inner_rows = decorrelate_exists_write(wtx, subquery, inner_schema, &corr_pairs, ctx)?;
+        let exists = decorrelate_exists(txn, schema, subquery, &corr_pairs, ctx)?;
         let outer_columns: Vec<usize> = corr_pairs.iter().map(|pair| pair.outer_col_idx).collect();
         retain_cancellable(rows, cancel, |item| {
             let key = values_at(row_values(item), &outer_columns);
-            Ok(inner_rows.contains(&key, cancel)? != *negated)
+            Ok(exists.rows.contains(&key, cancel)? != *negated)
         })?;
     }
 
@@ -1401,22 +1381,18 @@ pub(super) fn has_correlated_where(
 }
 
 /// Decorrelate + partial-decode scan: only fully decode rows matching correlation.
-pub(super) fn build_and_scan_correlated_with_read(
-    rtx: &mut ReadView<'_, '_>,
+pub(super) fn build_and_scan_correlated(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     stmt: &SelectStmt,
     outer_schema: &TableSchema,
     ctx: &CorrelationCtx,
 ) -> Result<(Vec<Vec<Value>>, Option<Expr>)> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     check_cancel(cancel)?;
-    let where_clause = match &stmt.where_clause {
-        Some(w) => w,
-        None => {
-            let (rows, _) = super::collect_rows_with_read(rtx, outer_schema, &None, None)?;
-            return Ok((rows, None));
-        }
+    let Some(where_clause) = &stmt.where_clause else {
+        return Ok((collect_table(txn, outer_schema, None)?, None));
     };
 
     let conjuncts = flatten_and(where_clause);
@@ -1430,17 +1406,14 @@ pub(super) fn build_and_scan_correlated_with_read(
             Expr::Exists { subquery, negated }
                 if hashable_exists(subquery) && is_correlated_subquery(subquery, ctx, schema) =>
             {
-                let inner_schema = resolve_inner_schema_with_read(
-                    rtx,
-                    schema,
-                    &subquery.from.to_ascii_lowercase(),
-                )?;
+                let inner_schema =
+                    resolve_inner_schema(txn, schema, &subquery.from.to_ascii_lowercase())?;
                 let corr_pairs = correlation_pairs(subquery, ctx, &inner_schema);
                 if corr_pairs.is_empty() {
                     remaining_conjuncts.push((*conj).clone());
                     continue;
                 }
-                let result = decorrelate_exists_with_read(rtx, schema, subquery, &corr_pairs, ctx)?;
+                let result = decorrelate_exists(txn, schema, subquery, &corr_pairs, ctx)?;
                 let outer_col_indices: Vec<usize> =
                     corr_pairs.iter().map(|p| p.outer_col_idx).collect();
                 exists_filters.push(ExistsFilter {
@@ -1454,11 +1427,8 @@ pub(super) fn build_and_scan_correlated_with_read(
                 subquery,
                 negated,
             } if !has_subquery(expr) && is_correlated_subquery(subquery, ctx, schema) => {
-                let inner_schema = resolve_inner_schema_with_read(
-                    rtx,
-                    schema,
-                    &subquery.from.to_ascii_lowercase(),
-                )?;
+                let inner_schema =
+                    resolve_inner_schema(txn, schema, &subquery.from.to_ascii_lowercase())?;
                 let corr_pairs = correlation_pairs(subquery, ctx, &inner_schema);
                 if corr_pairs.is_empty()
                     || !hashable_in(schema, subquery, &inner_schema)
@@ -1470,14 +1440,8 @@ pub(super) fn build_and_scan_correlated_with_read(
                 let selected_collation = in_subquery_value_collation(subquery, &inner_schema)?;
                 let value_collation = crate::eval::operand_collation(expr, &outer_col_map)
                     .unwrap_or(selected_collation);
-                let rows = decorrelate_in_with_read(
-                    rtx,
-                    schema,
-                    subquery,
-                    &corr_pairs,
-                    ctx,
-                    value_collation,
-                )?;
+                let rows =
+                    decorrelate_in(txn, schema, subquery, &corr_pairs, ctx, value_collation)?;
                 let outer_col_indices: Vec<usize> =
                     corr_pairs.iter().map(|p| p.outer_col_idx).collect();
                 let operand_column = match expr.as_ref() {
@@ -1505,12 +1469,11 @@ pub(super) fn build_and_scan_correlated_with_read(
 
     // If no optimizable filters, fall back to generic path
     if exists_filters.is_empty() && in_filters.is_empty() {
-        let (mut rows, _) = super::collect_rows_with_read(rtx, outer_schema, &None, None)?;
-        let remaining = handle_correlated_where_with_read(rtx, schema, stmt, ctx, &mut rows)?;
+        let mut rows = collect_table(txn, outer_schema, None)?;
+        let remaining = handle_correlated_where(txn, schema, stmt, ctx, &mut rows)?;
         return Ok((rows, remaining));
     }
 
-    let lower = &outer_schema.name;
     let mut needed_columns = Vec::new();
     for ef in &exists_filters {
         for &oci in &ef.outer_col_indices {
@@ -1539,8 +1502,6 @@ pub(super) fn build_and_scan_correlated_with_read(
     });
 
     let mut rows: Vec<Vec<Value>> = Vec::new();
-    let mut scan_err: Option<SqlError> = None;
-
     let mut col_vals: Vec<(usize, Value)> = Vec::with_capacity(needed_columns.len());
     let key_capacity = exists_filters
         .iter()
@@ -1554,107 +1515,63 @@ pub(super) fn build_and_scan_correlated_with_read(
         .unwrap_or(0);
     let mut corr_key = Vec::with_capacity(key_capacity + usize::from(!in_filters.is_empty()));
 
-    rtx.table_scan_raw(lower.as_bytes(), |key, value| {
+    txn.scan(outer_schema.name.as_bytes(), |key, value| {
         let mut decoded_row = CorrelatedRow::default();
         // Extract only the correlation columns from raw bytes (fast partial decode)
         col_vals.clear();
         if let Some(raw_columns) = &raw_columns {
             for (&column, decoder) in needed_columns.iter().zip(raw_columns) {
-                match decoder.decode(key, value) {
-                    Ok(value) => col_vals.push((column, value)),
-                    Err(error) => {
-                        scan_err = Some(error);
-                        return false;
-                    }
-                }
+                col_vals.push((column, decoder.decode(key, value)?));
             }
         } else if let Some((keys, remaining)) = &partial {
-            match keys.decode_with_cancel(key, value, cancel) {
-                Ok(row) => {
-                    col_vals.extend(
-                        needed_columns
-                            .iter()
-                            .map(|&column| (column, row[column].clone())),
-                    );
-                    decoded_row.values = Some(row);
-                    decoded_row.remaining = Some(remaining);
-                }
-                Err(error) => {
-                    scan_err = Some(error);
-                    return false;
-                }
-            }
+            let row = keys.decode_with_cancel(key, value, cancel)?;
+            let columns = needed_columns.iter();
+            col_vals.extend(columns.map(|&column| (column, row[column].clone())));
+            decoded_row.values = Some(row);
+            decoded_row.remaining = Some(remaining);
         }
-        let passes = (|| -> Result<bool> {
-            for ef in &exists_filters {
-                partial_values_into(&col_vals, &ef.outer_col_indices, &mut corr_key);
-                let found = if ef.result.reads_outer_row() {
-                    let candidates = ef.result.rows.matching(&corr_key, cancel)?;
-                    !candidates.is_empty() && {
-                        let row = decoded_row.complete(outer_schema, key, value, cancel)?;
-                        ef.result.satisfied_by(&candidates, row, cancel)?
-                    }
-                } else {
-                    ef.result.rows.contains(&corr_key, cancel)?
-                };
-                if ef.negated == found {
-                    return Ok(false);
-                }
-            }
-            for inf in &in_filters {
-                partial_values_into(&col_vals, &inf.outer_col_indices, &mut corr_key);
-                let passes = inf.rows.passes(&mut corr_key, inf.negated, cancel, || {
-                    if let Some((column, decoder)) = &inf.operand_column {
-                        check_cancel(cancel)?;
-                        if decoded_row.values.is_none() {
-                            if let Some((_, value)) =
-                                col_vals.iter().find(|(index, _)| index == column)
-                            {
-                                return Ok(value.clone());
-                            }
-                            return decoder.decode(key, value);
-                        }
-                    }
+        for ef in &exists_filters {
+            partial_values_into(&col_vals, &ef.outer_col_indices, &mut corr_key);
+            let found = if ef.result.reads_outer_row() {
+                let candidates = ef.result.rows.matching(&corr_key, cancel)?;
+                !candidates.is_empty() && {
                     let row = decoded_row.complete(outer_schema, key, value, cancel)?;
-                    eval_expr(
-                        &inf.in_expr,
-                        &EvalCtx::new(&outer_col_map, row).with_cancel(cancel),
-                    )
-                })?;
-                if !passes {
-                    return Ok(false);
+                    ef.result.satisfied_by(&candidates, row, cancel)?
                 }
-            }
-            Ok(true)
-        })();
-        match passes {
-            Ok(false) => true,
-            Ok(true) => {
-                // Reuse a full decode a filter performed, or decode once now for
-                // the output.
-                match decoded_row.into_complete(outer_schema, key, value, cancel) {
-                    Ok(row) => {
-                        rows.push(row);
-                        true
-                    }
-                    Err(error) => {
-                        scan_err = Some(error);
-                        false
-                    }
-                }
-            }
-            Err(e) => {
-                scan_err = Some(e);
-                false
+            } else {
+                ef.result.rows.contains(&corr_key, cancel)?
+            };
+            if ef.negated == found {
+                return Ok(true);
             }
         }
-    })
-    .map_err(SqlError::Storage)?;
-
-    if let Some(e) = scan_err {
-        return Err(e);
-    }
-
+        for inf in &in_filters {
+            partial_values_into(&col_vals, &inf.outer_col_indices, &mut corr_key);
+            let passes = inf.rows.passes(&mut corr_key, inf.negated, cancel, || {
+                if let Some((column, decoder)) = &inf.operand_column {
+                    check_cancel(cancel)?;
+                    if decoded_row.values.is_none() {
+                        if let Some((_, value)) = col_vals.iter().find(|(index, _)| index == column)
+                        {
+                            return Ok(value.clone());
+                        }
+                        return decoder.decode(key, value);
+                    }
+                }
+                let row = decoded_row.complete(outer_schema, key, value, cancel)?;
+                eval_expr(
+                    &inf.in_expr,
+                    &EvalCtx::new(&outer_col_map, row).with_cancel(cancel),
+                )
+            })?;
+            if !passes {
+                return Ok(true);
+            }
+        }
+        // Reuse a full decode a filter performed, or decode once now for the output.
+        rows.push(decoded_row.into_complete(outer_schema, key, value, cancel)?);
+        Ok(true)
+    })?;
     check_cancel(cancel)?;
 
     Ok((rows, conjunction(remaining_conjuncts)))
@@ -1729,14 +1646,14 @@ struct InFilter {
     negated: bool,
 }
 
-pub(super) fn handle_correlated_where_with_read(
-    rtx: &mut ReadView<'_, '_>,
+pub(super) fn handle_correlated_where(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     stmt: &SelectStmt,
     ctx: &CorrelationCtx,
     rows: &mut Vec<Vec<Value>>,
 ) -> Result<Option<Expr>> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     check_cancel(cancel)?;
     let where_clause = match &stmt.where_clause {
@@ -1751,18 +1668,14 @@ pub(super) fn handle_correlated_where_with_read(
         match conj {
             Expr::Exists { subquery, negated } => {
                 if hashable_exists(subquery) && is_correlated_subquery(subquery, ctx, schema) {
-                    let inner_schema = resolve_inner_schema_with_read(
-                        rtx,
-                        schema,
-                        &subquery.from.to_ascii_lowercase(),
-                    )?;
+                    let inner_schema =
+                        resolve_inner_schema(txn, schema, &subquery.from.to_ascii_lowercase())?;
                     let corr_pairs = correlation_pairs(subquery, ctx, &inner_schema);
                     if corr_pairs.is_empty() {
                         remaining_conjuncts.push(conj.clone());
                         continue;
                     }
-                    let exists =
-                        decorrelate_exists_with_read(rtx, schema, subquery, &corr_pairs, ctx)?;
+                    let exists = decorrelate_exists(txn, schema, subquery, &corr_pairs, ctx)?;
                     let outer_col_indices: Vec<usize> =
                         corr_pairs.iter().map(|p| p.outer_col_idx).collect();
                     let is_negated = *negated;
@@ -1786,11 +1699,8 @@ pub(super) fn handle_correlated_where_with_read(
                 negated,
             } => {
                 if !has_subquery(in_expr) && is_correlated_subquery(subquery, ctx, schema) {
-                    let inner_schema = resolve_inner_schema_with_read(
-                        rtx,
-                        schema,
-                        &subquery.from.to_ascii_lowercase(),
-                    )?;
+                    let inner_schema =
+                        resolve_inner_schema(txn, schema, &subquery.from.to_ascii_lowercase())?;
                     let corr_pairs = correlation_pairs(subquery, ctx, &inner_schema);
                     if corr_pairs.is_empty()
                         || !hashable_in(schema, subquery, &inner_schema)
@@ -1803,14 +1713,8 @@ pub(super) fn handle_correlated_where_with_read(
                     let selected_collation = in_subquery_value_collation(subquery, &inner_schema)?;
                     let value_collation = crate::eval::operand_collation(in_expr, &col_map)
                         .unwrap_or(selected_collation);
-                    let in_rows = decorrelate_in_with_read(
-                        rtx,
-                        schema,
-                        subquery,
-                        &corr_pairs,
-                        ctx,
-                        value_collation,
-                    )?;
+                    let in_rows =
+                        decorrelate_in(txn, schema, subquery, &corr_pairs, ctx, value_collation)?;
                     let outer_col_indices: Vec<usize> =
                         corr_pairs.iter().map(|p| p.outer_col_idx).collect();
                     let is_negated = *negated;
@@ -1843,8 +1747,8 @@ pub(super) fn handle_correlated_where_with_read(
                             });
                             let values = match shape {
                                 Some(shape) => {
-                                    let by_key = decorrelate_scalar_with_read(
-                                        rtx,
+                                    let by_key = decorrelate_scalar(
+                                        txn,
                                         schema,
                                         sub,
                                         &corr_pairs,

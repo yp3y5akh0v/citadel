@@ -1,4 +1,3 @@
-use citadel_txn::read_txn::ReadView;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
@@ -1041,40 +1040,6 @@ pub(super) fn table_alias_or_name(name: &str, alias: &Option<String>) -> String 
     }
 }
 
-pub(super) fn collect_all_rows_raw(
-    rtx: &mut citadel_txn::read_txn::ReadView<'_, '_>,
-    table_schema: &TableSchema,
-) -> Result<Vec<Vec<Value>>> {
-    let cancel = rtx.cancel_token().cloned();
-    let cancel = cancel.as_ref();
-    let lower_name = &table_schema.name;
-    let entry_count = rtx.table_entry_count(lower_name.as_bytes()).unwrap_or(0) as usize;
-    let mut rows = Vec::with_capacity(entry_count);
-    let mut scan_err: Option<SqlError> = None;
-    rtx.table_scan_raw(lower_name.as_bytes(), |key, value| {
-        match decode_full_row_with_cancel(table_schema, key, value, cancel) {
-            Ok(row) => rows.push(row),
-            Err(e) => {
-                scan_err = Some(e);
-                return false;
-            }
-        }
-        true
-    })
-    .map_err(SqlError::Storage)?;
-    if let Some(e) = scan_err {
-        return Err(e);
-    }
-    Ok(rows)
-}
-
-pub(super) fn collect_all_rows_write(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    table_schema: &TableSchema,
-) -> Result<Vec<Vec<Value>>> {
-    collect_rows_write(wtx, table_schema, &None, None).map(|(rows, _)| rows)
-}
-
 /// What a join of stored tables does on every run of its statement.
 pub(super) struct JoinPlan {
     /// The columns that the statement reads of each table.
@@ -1143,100 +1108,6 @@ impl JoinPlan {
     }
 }
 
-pub(super) fn collect_rows_partial(
-    rtx: &mut citadel_txn::read_txn::ReadView<'_, '_>,
-    table_schema: &TableSchema,
-    needed: &[usize],
-) -> Result<Vec<Vec<Value>>> {
-    let cancel = rtx.cancel_token().cloned();
-    let cancel = cancel.as_ref();
-    if needed.len() == table_schema.columns.len() {
-        return collect_all_rows_raw(rtx, table_schema);
-    }
-    let ctx = PartialDecodeCtx::new_with_cancel(table_schema, needed, cancel)?;
-    collect_rows_partial_with_ctx(rtx, table_schema, &ctx, None, cancel)
-}
-
-pub(super) fn collect_rows_partial_with_ctx(
-    rtx: &mut citadel_txn::read_txn::ReadView<'_, '_>,
-    table_schema: &TableSchema,
-    ctx: &PartialDecodeCtx,
-    cached_count: Option<&std::sync::OnceLock<u64>>,
-    cancel: Option<&citadel::CancelToken>,
-) -> Result<Vec<Vec<Value>>> {
-    let lower_name = &table_schema.name;
-    let entry_count = match cached_count {
-        Some(cell) => {
-            *cell.get_or_init(|| rtx.table_entry_count(lower_name.as_bytes()).unwrap_or(0))
-        }
-        None => rtx.table_entry_count(lower_name.as_bytes()).unwrap_or(0),
-    } as usize;
-    let mut rows = Vec::with_capacity(entry_count);
-    let mut scan_err: Option<SqlError> = None;
-    rtx.table_scan_raw(lower_name.as_bytes(), |key, value| {
-        match ctx.decode_with_cancel(key, value, cancel) {
-            Ok(row) => rows.push(row),
-            Err(e) => {
-                scan_err = Some(e);
-                return false;
-            }
-        }
-        true
-    })
-    .map_err(SqlError::Storage)?;
-    if let Some(e) = scan_err {
-        return Err(e);
-    }
-    Ok(rows)
-}
-
-pub(super) fn collect_rows_partial_write(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    table_schema: &TableSchema,
-    needed: &[usize],
-) -> Result<Vec<Vec<Value>>> {
-    let cancel = wtx.cancel_token().cloned();
-    let cancel = cancel.as_ref();
-    if needed.len() == table_schema.columns.len() {
-        return collect_all_rows_write(wtx, table_schema);
-    }
-    let ctx = PartialDecodeCtx::new_with_cancel(table_schema, needed, cancel)?;
-    collect_rows_partial_write_with_ctx(wtx, table_schema, &ctx, None, cancel)
-}
-
-pub(super) fn collect_rows_partial_write_with_ctx(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    table_schema: &TableSchema,
-    ctx: &PartialDecodeCtx,
-    cached_count: Option<&std::sync::OnceLock<u64>>,
-    cancel: Option<&citadel::CancelToken>,
-) -> Result<Vec<Vec<Value>>> {
-    let lower_name = &table_schema.name;
-    let entry_count = match cached_count {
-        Some(cell) => {
-            *cell.get_or_init(|| wtx.table_entry_count(lower_name.as_bytes()).unwrap_or(0))
-        }
-        None => wtx.table_entry_count(lower_name.as_bytes()).unwrap_or(0),
-    } as usize;
-    let mut rows = Vec::with_capacity(entry_count);
-    let mut scan_err: Option<SqlError> = None;
-    wtx.table_scan_from(lower_name.as_bytes(), b"", |key, value| {
-        match ctx.decode_with_cancel(key, value, cancel) {
-            Ok(row) => rows.push(row),
-            Err(e) => {
-                scan_err = Some(e);
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    })
-    .map_err(SqlError::Storage)?;
-    if let Some(e) = scan_err {
-        return Err(e);
-    }
-    Ok(rows)
-}
-
 /// A join's base tables in row order, each with the name that qualifies its
 /// columns.
 pub(super) fn join_tables<'a>(
@@ -1259,7 +1130,7 @@ pub(super) fn join_tables<'a>(
 
 /// A join of stored tables whose subqueries, if any, ran before it.
 pub(super) fn exec_select_join(
-    txn: &mut impl JoinRead,
+    txn: &mut impl TableRead,
     schema: &SchemaManager,
     stmt: &SelectStmt,
 ) -> Result<ExecutionResult> {
@@ -1270,100 +1141,27 @@ pub(super) fn exec_select_join(
     super::process_select(rows, super::SelectCtx::new(&columns, stmt, cancel.as_ref()))
 }
 
-/// What a join reads its base tables through: a read view or a write transaction.
-pub(super) trait JoinRead: TableRead {
-    /// Every row of a table, decoded in full or only in the `needed` columns.
-    fn join_table_rows(
-        &mut self,
-        schema: &TableSchema,
-        needed: Option<&[usize]>,
-    ) -> Result<Vec<Vec<Value>>>;
-    /// The rows `plan` reads, decoded as `join_table_rows` does. `filter` is the condition
-    /// the plan was made for, when it was made for one.
-    fn join_planned_rows(
-        &mut self,
-        schema: &TableSchema,
-        needed: Option<&[usize]>,
-        filter: &Option<Expr>,
-        plan: ScanPlan,
-    ) -> Result<Vec<Vec<Value>>>;
-}
-
-impl JoinRead for ReadView<'_, '_> {
-    fn join_table_rows(
-        &mut self,
-        schema: &TableSchema,
-        needed: Option<&[usize]>,
-    ) -> Result<Vec<Vec<Value>>> {
-        match needed {
-            Some(needed) => collect_rows_partial(self, schema, needed),
-            None => collect_all_rows_raw(self, schema),
-        }
-    }
-
-    fn join_planned_rows(
-        &mut self,
-        schema: &TableSchema,
-        needed: Option<&[usize]>,
-        filter: &Option<Expr>,
-        plan: ScanPlan,
-    ) -> Result<Vec<Vec<Value>>> {
-        let cancel = self.cancel_token().cloned();
-        let decode = planned_decode_plan(schema, needed, filter, cancel.as_ref())?;
-        let decoder = decode
-            .as_ref()
-            .map(|decode| decode.bind(schema, filter.as_ref()));
-        let (rows, _) =
-            collect_rows_with_read_decoded(self, schema, filter, None, plan, decoder.as_ref())?;
-        Ok(rows)
-    }
-}
-
-impl JoinRead for citadel_txn::write_txn::WriteTxn<'_> {
-    fn join_table_rows(
-        &mut self,
-        schema: &TableSchema,
-        needed: Option<&[usize]>,
-    ) -> Result<Vec<Vec<Value>>> {
-        match needed {
-            Some(needed) => collect_rows_partial_write(self, schema, needed),
-            None => collect_all_rows_write(self, schema),
-        }
-    }
-
-    fn join_planned_rows(
-        &mut self,
-        schema: &TableSchema,
-        needed: Option<&[usize]>,
-        filter: &Option<Expr>,
-        plan: ScanPlan,
-    ) -> Result<Vec<Vec<Value>>> {
-        let cancel = self.cancel_token().cloned();
-        let decode = planned_decode_plan(schema, needed, filter, cancel.as_ref())?;
-        let decoder = decode
-            .as_ref()
-            .map(|decode| decode.bind(schema, filter.as_ref()));
-        let (rows, _) =
-            collect_rows_write_decoded(self, schema, filter, None, plan, decoder.as_ref())?;
-        Ok(rows)
-    }
-}
-
-/// How a planned read decodes its rows: the `needed` columns alone, or in full without them.
-fn planned_decode_plan(
+/// The rows that `plan` reads, decoded in full or only in the `needed` columns. `filter` is
+/// the condition the plan was made for, when it was made for one.
+fn planned_rows(
+    txn: &mut impl TableRead,
     schema: &TableSchema,
     needed: Option<&[usize]>,
     filter: &Option<Expr>,
-    cancel: Option<&citadel::CancelToken>,
-) -> Result<Option<SelectScanDecodePlan>> {
-    needed
+    plan: ScanPlan,
+) -> Result<Vec<Vec<Value>>> {
+    let cancel = txn.operation_token();
+    let cancel = cancel.as_ref();
+    let decode = needed
         .map(|needed| SelectScanDecodePlan::partial(schema, needed, filter.as_ref(), cancel))
-        .transpose()
+        .transpose()?;
+    let decoder = decode.as_ref().map(|decode| decode.bind(schema));
+    collect_rows_decoded(txn, schema, filter, None, plan, decoder.as_ref())
 }
 
 /// The FROM table's rows a join starts from, and whether they come in primary-key order.
 pub(super) fn from_table_rows(
-    txn: &mut impl JoinRead,
+    txn: &mut impl TableRead,
     stmt: &SelectStmt,
     tables: &[(String, &TableSchema)],
     needed: Option<&[usize]>,
@@ -1371,11 +1169,11 @@ pub(super) fn from_table_rows(
     let schema = tables[0].1;
     let filter = from_table_filter(stmt, tables);
     if filter.is_none() {
-        return Ok((txn.join_table_rows(schema, needed)?, true));
+        return Ok((collect_table(txn, schema, needed)?, true));
     }
     let plan = plan_select(schema, &filter);
     let in_key_order = plan_preserves_pk_order(schema, &plan);
-    let rows = txn.join_planned_rows(schema, needed, &filter, plan)?;
+    let rows = planned_rows(txn, schema, needed, &filter, plan)?;
     Ok((rows, in_key_order))
 }
 
@@ -1519,7 +1317,7 @@ pub(super) fn key_fetch_is_cheaper(outer_len: usize, inner_entries: u64) -> bool
 /// The key pair by which a join step with `outer_len` rows on its left fetches its inner
 /// table: its `key_fetch_pair`, when the lookups are the cheaper read.
 pub(super) fn fetches_by_key(
-    txn: &mut impl JoinRead,
+    txn: &mut impl TableRead,
     join: &JoinClause,
     equi: &EquiJoin,
     inner_schema: &TableSchema,
@@ -1535,7 +1333,7 @@ pub(super) fn fetches_by_key(
 /// The key lookups that fetch every inner row a join step can match, when the step
 /// `fetches_by_key` and no left-side key has to be converted to compare.
 fn inner_key_plan(
-    txn: &mut impl JoinRead,
+    txn: &mut impl TableRead,
     join: &JoinClause,
     equi: &EquiJoin,
     inner_schema: &TableSchema,
@@ -1557,7 +1355,7 @@ fn inner_key_plan(
 /// The joined rows with the columns that describe them. A plan limits the
 /// decoded columns to the ones the statement reads.
 pub(super) fn join_rows(
-    txn: &mut impl JoinRead,
+    txn: &mut impl TableRead,
     stmt: &SelectStmt,
     all_tables: &[(String, &TableSchema)],
     plan: Option<&JoinPlan>,
@@ -1569,7 +1367,7 @@ pub(super) fn join_rows(
 
 /// Joins the statement's other tables, in order, to the FROM table's rows.
 pub(super) fn join_steps(
-    txn: &mut impl JoinRead,
+    txn: &mut impl TableRead,
     stmt: &SelectStmt,
     all_tables: &[(String, &TableSchema)],
     mut outer_rows: Vec<Vec<Value>>,
@@ -1617,8 +1415,8 @@ pub(super) fn join_steps(
         };
         let needed = plan.map(|plan| plan.needed[ji + 1].as_slice());
         let mut inner_rows = match inner_key_plan(txn, join, equi, inner_schema, &outer_rows)? {
-            Some(scan) => txn.join_planned_rows(inner_schema, needed, &None, scan)?,
-            None => txn.join_table_rows(inner_schema, needed)?,
+            Some(scan) => planned_rows(txn, inner_schema, needed, &None, scan)?,
+            None => collect_table(txn, inner_schema, needed)?,
         };
         outer_rows = exec_join_step(
             outer_rows,

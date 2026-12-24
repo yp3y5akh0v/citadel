@@ -1,13 +1,10 @@
-use citadel::DatabaseBuilder;
+use citadel::Database;
 use citadel_sql::{Connection, Value};
 
-use crate::answers::shown;
+use crate::answers::{database, shown, INTERPRETED};
 
 const ORDERS: i64 = 512;
 const CUSTOMERS: i64 = 64;
-
-/// Keeps a statement from compiling, so that the interpreter runs it.
-const INTERPRETED: &str = "WITH unused AS (SELECT 1) ";
 
 /// How a statement reaches the join: the compiled plan or the interpreter, each on a snapshot
 /// and in a write transaction, and the plan in a read transaction.
@@ -18,14 +15,6 @@ const MODES: [(Option<&str>, &str); 5] = [
     (Some("BEGIN"), ""),
     (Some("BEGIN"), INTERPRETED),
 ];
-
-fn database() -> citadel::Database {
-    DatabaseBuilder::new("")
-        .passphrase(b"test-passphrase")
-        .argon2_profile(citadel::Argon2Profile::Iot)
-        .create_in_memory()
-        .unwrap()
-}
 
 /// Orders 8, 16, ... have no customer; customers 49 to 64 have no order.
 fn setup(conn: &Connection<'_>) {
@@ -72,11 +61,7 @@ fn outcome(conn: &Connection<'_>, sql: &str) -> Result<Vec<Vec<Value>>, String> 
 
 /// Runs `sql` in every mode and returns the rows each mode answered with the rows it scanned.
 /// `MODE` in the statement becomes the mode's number, so no mode reuses another's plan.
-fn in_every_mode(
-    db: &citadel::Database,
-    conn: &Connection<'_>,
-    sql: &str,
-) -> Vec<(Vec<Vec<Value>>, u64)> {
+fn in_every_mode(db: &Database, conn: &Connection<'_>, sql: &str) -> Vec<(Vec<Vec<Value>>, u64)> {
     MODES
         .iter()
         .enumerate()

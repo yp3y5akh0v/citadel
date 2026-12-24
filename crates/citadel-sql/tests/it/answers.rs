@@ -3,6 +3,9 @@
 use citadel::{Argon2Profile, Database, DatabaseBuilder};
 use citadel_sql::Connection;
 
+/// Keeps a query from compiling, so that the interpreter runs it.
+pub const INTERPRETED: &str = "WITH unused AS (SELECT 1) ";
+
 pub fn database() -> Database {
     DatabaseBuilder::new("")
         .passphrase(b"answers")

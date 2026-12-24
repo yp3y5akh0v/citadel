@@ -10,7 +10,7 @@ use super::compile::{ActiveTxnRef, CompiledPlan};
 use super::correlated::{
     filter_mutation_correlated_rows, mutation_has_correlated_where, CorrelationCtx,
 };
-use super::dml::{delete_has_subquery, exec_subquery_write, materialize_delete};
+use super::dml::{delete_has_subquery, exec_subquery, materialize_delete};
 use super::helpers::{
     filter_keyed_rows, project_returning, relation_to_change, truncate_index, PartialDecodeCtx,
     Relation,
@@ -313,9 +313,7 @@ pub(super) fn exec_delete_in_txn(
     };
     let materialized;
     let stmt = if delete_has_subquery(stmt) {
-        materialized = materialize_delete(stmt, &mut |sub| {
-            exec_subquery_write(wtx, schema, sub, &ctes)
-        })?;
+        materialized = materialize_delete(stmt, &mut |sub| exec_subquery(wtx, schema, sub, &ctes))?;
         &materialized
     } else {
         stmt

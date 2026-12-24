@@ -518,9 +518,9 @@ impl AnnTopKPlan {
         }))
     }
 
-    pub(super) fn execute_with_read(
+    pub(super) fn execute(
         &self,
-        rtx: &mut dyn AnnScan,
+        txn: &mut dyn AnnScan,
         schema: &SchemaManager,
         stmt: &SelectStmt,
         table_schema: &TableSchema,
@@ -534,15 +534,15 @@ impl AnnTopKPlan {
             }
             // PRISM excludes absent vectors and ranks a zero cosine row at distance 1.
             // The SQL scalar path preserves NULL placement, filters, limits and offsets.
-            let cached = self.load_or_build_index(rtx, schema, &cache_key, table_schema)?;
+            let cached = self.load_or_build_index(txn, schema, &cache_key, table_schema)?;
             let Some(cached) = cached.filter(|c| !c.has_null_distances) else {
                 return VectorTopKPlan::from_stmt(stmt, self.k, self.offset).execute(
-                    rtx,
+                    txn,
                     table_schema,
                     stmt,
                 );
             };
-            match self.run_query(rtx, &cached, stmt, table_schema, !force_rebuild)? {
+            match self.run_query(txn, &cached, stmt, table_schema, !force_rebuild)? {
                 RunOutcome::Done(result) => return Ok(result),
                 RunOutcome::Rebuild => force_rebuild = true,
             }

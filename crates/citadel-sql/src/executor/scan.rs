@@ -316,7 +316,6 @@ pub(super) struct SelectScanDecodePlan {
 
 pub(super) struct SelectScanDecoder<'a> {
     plan: &'a SelectScanDecodePlan,
-    where_clause: Option<&'a Expr>,
     col_map: &'a ColumnMap,
 }
 
@@ -372,14 +371,9 @@ impl SelectScanDecodePlan {
         Ok(Self { output, predicate })
     }
 
-    pub(super) fn bind<'a>(
-        &'a self,
-        schema: &'a TableSchema,
-        where_clause: Option<&'a Expr>,
-    ) -> SelectScanDecoder<'a> {
+    pub(super) fn bind<'a>(&'a self, schema: &'a TableSchema) -> SelectScanDecoder<'a> {
         SelectScanDecoder {
             plan: self,
-            where_clause,
             col_map: schema.column_map(),
         }
     }
@@ -441,76 +435,113 @@ fn read_scan_row(
     Ok(Some(row))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_step(
-    schema: &TableSchema,
-    key: &[u8],
-    value: &[u8],
-    compiled: Option<&CompiledExpr>,
-    simple_pred: Option<&SimplePredicate>,
-    between_pred: Option<&BetweenPredicate>,
-    jsonb_pred: Option<&JsonbContainsPredicate<'_>>,
-    col_map: Option<&ColumnMap>,
-    partial_ctx: Option<&PartialDecodeCtx>,
-    projection: Option<&SelectScanDecoder<'_>>,
-    cancel: Option<&CancelToken>,
-) -> Result<Option<Vec<Value>>> {
-    let decode_output = || match projection {
-        Some(projection) => projection
-            .plan
-            .output
-            .decode_with_cancel(key, value, cancel),
-        None => decode_full_row_with_cancel(schema, key, value, cancel),
-    };
-    if let Some(pred) = simple_pred {
-        return if pred.matches_raw(key, value)? {
-            decode_output().map(Some)
-        } else {
-            Ok(None)
+/// How a scan tests the rows that it decodes.
+enum ScanTest<'a> {
+    Nothing,
+    JsonbContains(JsonbContainsPredicate<'a>),
+    /// On the columns that a projection decodes first.
+    Projected(&'a Expr),
+    /// On the columns that the condition reads, decoded before the others if there are others.
+    Compiled(CompiledExpr<'a>, Option<Box<PartialDecodeCtx>>),
+}
+
+impl<'a> ScanTest<'a> {
+    fn new(
+        schema: &'a TableSchema,
+        condition: Option<&'a Expr>,
+        projected: bool,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Self> {
+        let Some(condition) = condition else {
+            return Ok(Self::Nothing);
         };
-    }
-    if let Some(pred) = between_pred {
-        return if pred.matches_raw(key, value)? {
-            decode_output().map(Some)
-        } else {
-            Ok(None)
-        };
-    }
-    if let Some(pred) = jsonb_pred {
-        return match pred.matches_raw(value, cancel)? {
-            Some(true) => decode_output().map(Some),
-            Some(false) => Ok(None),
-            // Missing or differently typed stored values need the same
-            // default/virtual materialization and operator semantics as an
-            // ordinary scan. Keep that work in the existing row evaluator.
-            None => read_scan_row(schema, key, value, Some(pred.expr), projection, cancel),
-        };
-    }
-    if let Some(projection) = projection {
-        return projection.read(key, value, projection.where_clause, cancel);
-    }
-    match (compiled, col_map, partial_ctx) {
-        (Some(pred), Some(map), Some(pctx)) => {
-            let partial = pctx.decode_with_cancel(key, value, cancel)?;
-            if is_truthy(&pred.eval(&EvalCtx::new(map, &partial).with_cancel(cancel))?) {
-                Ok(Some(
-                    pctx.complete_with_cancel(partial, key, value, cancel)?,
-                ))
-            } else {
-                Ok(None)
-            }
+        if let Some(contains) = try_jsonb_contains_predicate(condition, schema) {
+            return Ok(Self::JsonbContains(contains));
         }
-        (Some(pred), Some(map), None) => {
-            let row = decode_full_row_with_cancel(schema, key, value, cancel)?;
-            if is_truthy(&pred.eval(&EvalCtx::new(map, &row).with_cancel(cancel))?) {
-                Ok(Some(row))
-            } else {
-                Ok(None)
-            }
+        if projected {
+            return Ok(Self::Projected(condition));
         }
-        _ => Ok(Some(decode_full_row_with_cancel(
-            schema, key, value, cancel,
-        )?)),
+        let columns = schema.column_map();
+        let read = columns.read_by(condition);
+        let first = (read.len() < schema.columns.len())
+            .then(|| PartialDecodeCtx::new_with_cancel(schema, &read, cancel))
+            .transpose()?;
+        let condition = CompiledExpr::compile(condition, columns);
+        Ok(Self::Compiled(condition, first.map(Box::new)))
+    }
+}
+
+/// Decodes the rows of a scan that pass its condition.
+struct ScanReader<'a> {
+    schema: &'a TableSchema,
+    projection: Option<&'a SelectScanDecoder<'a>>,
+    test: ScanTest<'a>,
+    cancel: Option<&'a CancelToken>,
+}
+
+impl<'a> ScanReader<'a> {
+    fn new(
+        schema: &'a TableSchema,
+        condition: Option<&'a Expr>,
+        projection: Option<&'a SelectScanDecoder<'a>>,
+        cancel: Option<&'a CancelToken>,
+    ) -> Result<Self> {
+        Ok(Self {
+            schema,
+            projection,
+            test: ScanTest::new(schema, condition, projection.is_some(), cancel)?,
+            cancel,
+        })
+    }
+
+    /// The row of an entry, or `None` for one that fails the condition.
+    fn read(&self, key: &[u8], value: &[u8]) -> Result<Option<Vec<Value>>> {
+        let condition = match &self.test {
+            ScanTest::Nothing => None,
+            ScanTest::Projected(condition) => Some(*condition),
+            ScanTest::JsonbContains(contains) => match contains.matches_raw(value, self.cancel)? {
+                Some(true) => None,
+                Some(false) => return Ok(None),
+                // Missing or differently typed stored values need the same
+                // default/virtual materialization and operator semantics as an
+                // ordinary scan. Keep that work in the existing row evaluator.
+                None => Some(contains.expr),
+            },
+            ScanTest::Compiled(condition, first) => {
+                return self.read_compiled(key, value, condition, first.as_deref())
+            }
+        };
+        read_scan_row(
+            self.schema,
+            key,
+            value,
+            condition,
+            self.projection,
+            self.cancel,
+        )
+    }
+
+    fn read_compiled(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        condition: &CompiledExpr<'_>,
+        first: Option<&PartialDecodeCtx>,
+    ) -> Result<Option<Vec<Value>>> {
+        let row = match first {
+            Some(columns) => columns.decode_with_cancel(key, value, self.cancel)?,
+            None => decode_full_row_with_cancel(self.schema, key, value, self.cancel)?,
+        };
+        let ctx = EvalCtx::new(self.schema.column_map(), &row).with_cancel(self.cancel);
+        if !is_truthy(&condition.eval(&ctx)?) {
+            return Ok(None);
+        }
+        match first {
+            Some(columns) => columns
+                .complete_with_cancel(row, key, value, self.cancel)
+                .map(Some),
+            None => Ok(Some(row)),
+        }
     }
 }
 
@@ -843,10 +874,9 @@ pub(super) fn predicate_scan(
     schema: &TableSchema,
     stmt: &SelectStmt,
     limit: Option<&ScanLimit>,
-    allow_inverted: bool,
 ) -> ScanPlan {
     let order = limit.map_or(&[][..], |limit| limit.columns.as_slice());
-    planner::plan_select_ordered(schema, &stmt.where_clause, allow_inverted, order)
+    planner::plan_select_ordered(schema, &stmt.where_clause, true, order)
 }
 
 /// Whether a read under `limit` takes its rows in the plan's own order, as one under no
@@ -924,24 +954,38 @@ fn collect_planned_rows(
     Ok(rows)
 }
 
-pub(super) fn collect_rows_with_read(
-    rtx: &mut ReadView<'_, '_>,
+/// Every row of a table, decoded in full or only in the `needed` columns.
+pub(super) fn collect_table(
+    txn: &mut impl TableRead,
     table_schema: &TableSchema,
-    where_clause: &Option<Expr>,
-    limit: Option<&ScanLimit>,
-) -> Result<(Vec<Vec<Value>>, bool)> {
-    let plan = planner::plan_select_inverted(table_schema, where_clause);
-    collect_rows_with_read_planned(rtx, table_schema, where_clause, limit, plan)
+    needed: Option<&[usize]>,
+) -> Result<Vec<Vec<Value>>> {
+    let cancel = txn.operation_token();
+    let cancel = cancel.as_ref();
+    let partial = needed
+        .filter(|needed| needed.len() < table_schema.columns.len())
+        .map(|needed| PartialDecodeCtx::new_with_cancel(table_schema, needed, cancel))
+        .transpose()?;
+    let table = table_schema.name.as_bytes();
+    let mut rows = Vec::with_capacity(txn.row_count(table)? as usize);
+    txn.scan(table, |key, value| {
+        rows.push(match &partial {
+            Some(columns) => columns.decode_with_cancel(key, value, cancel)?,
+            None => decode_full_row_with_cancel(table_schema, key, value, cancel)?,
+        });
+        Ok(true)
+    })?;
+    Ok(rows)
 }
 
-pub(super) fn collect_rows_with_read_planned(
-    rtx: &mut ReadView<'_, '_>,
+/// The rows of a table that pass `where_clause`, decoded.
+pub(super) fn collect_rows(
+    txn: &mut impl TableRead,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
-    limit: Option<&ScanLimit>,
-    plan: ScanPlan,
-) -> Result<(Vec<Vec<Value>>, bool)> {
-    collect_rows_with_read_decoded(rtx, table_schema, where_clause, limit, plan, None)
+) -> Result<Vec<Vec<Value>>> {
+    let plan = planner::plan_select_inverted(table_schema, where_clause);
+    collect_rows_decoded(txn, table_schema, where_clause, None, plan, None)
 }
 
 /// The limit of a page and the columns its statement reads, for a page an index may serve
@@ -991,23 +1035,22 @@ fn covered_page_rows(
     covered_index_rows(txn, schema, plan, condition, &needed, Some(limit), None)
 }
 
-pub(super) fn collect_select_rows_with_read(
-    rtx: &mut ReadView<'_, '_>,
+/// The rows of a table that `stmt` goes on with: those that pass its WHERE clause.
+pub(super) fn collect_select_rows(
+    txn: &mut impl TableRead,
     table_schema: &TableSchema,
     stmt: &SelectStmt,
     limit: Option<&ScanLimit>,
     plan: ScanPlan,
-) -> Result<(Vec<Vec<Value>>, bool)> {
-    let cancel = rtx.cancel_token().cloned();
+) -> Result<Vec<Vec<Value>>> {
+    let cancel = txn.operation_token();
     let decode_plan = SelectScanDecodePlan::new(table_schema, stmt, cancel.as_ref())?;
-    let projection = decode_plan
-        .as_ref()
-        .map(|plan| plan.bind(table_schema, stmt.where_clause.as_ref()));
-    if let Some(rows) = covered_page_rows(rtx, table_schema, stmt, limit, &plan)? {
-        return Ok((rows, true));
+    let projection = decode_plan.as_ref().map(|decode| decode.bind(table_schema));
+    if let Some(rows) = covered_page_rows(txn, table_schema, stmt, limit, &plan)? {
+        return Ok(rows);
     }
-    collect_rows_with_read_decoded(
-        rtx,
+    collect_rows_decoded(
+        txn,
         table_schema,
         &stmt.where_clause,
         limit,
@@ -1016,121 +1059,59 @@ pub(super) fn collect_select_rows_with_read(
     )
 }
 
-pub(super) fn collect_rows_with_read_decoded(
-    rtx: &mut ReadView<'_, '_>,
+/// The rows that `plan` reads and that pass `where_clause`, the condition it was made for.
+pub(super) fn collect_rows_decoded(
+    txn: &mut impl TableRead,
     table_schema: &TableSchema,
     where_clause: &Option<Expr>,
     limit: Option<&ScanLimit>,
     plan: ScanPlan,
     projection: Option<&SelectScanDecoder<'_>>,
-) -> Result<(Vec<Vec<Value>>, bool)> {
+) -> Result<Vec<Vec<Value>>> {
     if limit.is_some_and(|page| page.rows == 0) {
-        return Ok((Vec::new(), true));
+        return Ok(Vec::new());
     }
-    let cancel = rtx.cancel_token().cloned();
-    let cancel = cancel.as_ref();
-    let lower_name = &table_schema.name;
-    let columns = &table_schema.columns;
     let limit = limit.filter(|limit| limit.fits(table_schema, &plan));
-
-    match plan {
-        ScanPlan::SeqScan if reads_forward(limit) => {
-            let limit = limit.map(|limit| limit.rows);
-            let simple_pred = where_clause
-                .as_ref()
-                .and_then(|expr| try_simple_predicate(expr, table_schema));
-            let between_pred = if simple_pred.is_none() {
-                where_clause
-                    .as_ref()
-                    .and_then(|expr| try_between_predicate(expr, table_schema))
-            } else {
-                None
-            };
-            let jsonb_pred = if simple_pred.is_none() && between_pred.is_none() {
-                where_clause
-                    .as_ref()
-                    .and_then(|expr| try_jsonb_contains_predicate(expr, table_schema))
-            } else {
-                None
-            };
-            let needs_generic_eval = where_clause.is_some()
-                && simple_pred.is_none()
-                && between_pred.is_none()
-                && jsonb_pred.is_none();
-
-            let col_map = needs_generic_eval.then(|| table_schema.column_map());
-            let partial_ctx = if needs_generic_eval {
-                if let Some(expr) = where_clause.as_ref() {
-                    let needed = table_schema.column_map().read_by(expr);
-                    if needed.len() < columns.len() {
-                        Some(PartialDecodeCtx::new_with_cancel(
-                            table_schema,
-                            &needed,
-                            cancel,
-                        )?)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let compiled = match (col_map, where_clause.as_ref()) {
-                (Some(cm), Some(expr)) => Some(CompiledExpr::compile(expr, cm)),
-                _ => None,
-            };
-
-            let entry_count = rtx.table_entry_count(lower_name.as_bytes()).unwrap_or(0) as usize;
-            let capacity = if where_clause.is_some() {
-                entry_count / 4
-            } else {
-                entry_count
-            };
-            // A read that ends at a limit keeps no more rows than it.
-            let capacity = limit.map_or(capacity, |limit| limit.min(capacity));
-            let mut rows = Vec::with_capacity(capacity);
-            let mut scan_err: Option<SqlError> = None;
-
-            rtx.table_scan_raw(lower_name.as_bytes(), |key, value| {
-                let step = scan_step(
-                    table_schema,
-                    key,
-                    value,
-                    compiled.as_ref(),
-                    simple_pred.as_ref(),
-                    between_pred.as_ref(),
-                    jsonb_pred.as_ref(),
-                    col_map,
-                    partial_ctx.as_ref(),
-                    projection,
-                    cancel,
-                );
-                match step {
-                    Ok(Some(row)) => rows.push(row),
-                    Ok(None) => {}
-                    Err(e) => {
-                        scan_err = Some(e);
-                        return false;
-                    }
-                }
-                limit.is_none_or(|n| rows.len() < n)
-            })
-            .map_err(SqlError::Storage)?;
-            if let Some(e) = scan_err {
-                return Err(e);
-            }
-            Ok((rows, where_clause.is_some()))
-        }
-
-        // A plan that names its rows by key or index filters them as it reads, and so does
-        // a read of the table from its end.
-        planned => {
-            collect_planned_rows(rtx, table_schema, where_clause, limit, &planned, projection)
-                .map(|rows| (rows, true))
-        }
+    if matches!(plan, ScanPlan::SeqScan) && reads_forward(limit) {
+        let limit = limit.map(|limit| limit.rows);
+        return collect_scanned_rows(txn, table_schema, where_clause.as_ref(), limit, projection);
     }
+    // A plan that names its rows by key or index filters them as it reads, and so does
+    // a read of the table from its end.
+    collect_planned_rows(txn, table_schema, where_clause, limit, &plan, projection)
+}
+
+/// The rows of a table that pass `condition`, from the first row on, at most `limit` of them.
+fn collect_scanned_rows(
+    txn: &mut impl TableRead,
+    schema: &TableSchema,
+    condition: Option<&Expr>,
+    limit: Option<usize>,
+    projection: Option<&SelectScanDecoder<'_>>,
+) -> Result<Vec<Vec<Value>>> {
+    let cancel = txn.operation_token();
+    let bytes_test = condition.and_then(|condition| FastPredicate::try_new(condition, schema));
+    let left = condition.filter(|_| bytes_test.is_none());
+    let reader = ScanReader::new(schema, left, projection, cancel.as_ref())?;
+    let table = schema.name.as_bytes();
+    let entry_count = txn.row_count(table)? as usize;
+    let capacity = if condition.is_some() {
+        entry_count / 4
+    } else {
+        entry_count
+    };
+    // A read that ends at a limit keeps no more rows than it.
+    let mut rows = Vec::with_capacity(limit.map_or(capacity, |limit| limit.min(capacity)));
+    txn.scan(table, |key, value| {
+        if let Some(predicate) = &bytes_test {
+            if !predicate.matches_raw(key, value)? {
+                return Ok(true);
+            }
+        }
+        rows.extend(reader.read(key, value)?);
+        Ok(limit.is_none_or(|limit| rows.len() < limit))
+    })?;
+    Ok(rows)
 }
 
 fn inverted_intersect_candidates(
@@ -1216,191 +1197,6 @@ fn sorted_intersect_unchecked(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<Vec<u8>> {
         }
     }
     out
-}
-
-pub(super) fn collect_rows_write(
-    wtx: &mut WriteTxn<'_>,
-    table_schema: &TableSchema,
-    where_clause: &Option<Expr>,
-    limit: Option<&ScanLimit>,
-) -> Result<(Vec<Vec<Value>>, bool)> {
-    let plan = planner::plan_select(table_schema, where_clause);
-    collect_rows_write_decoded(wtx, table_schema, where_clause, limit, plan, None)
-}
-
-pub(super) fn collect_select_rows_write(
-    wtx: &mut WriteTxn<'_>,
-    table_schema: &TableSchema,
-    stmt: &SelectStmt,
-    limit: Option<&ScanLimit>,
-    plan: ScanPlan,
-) -> Result<(Vec<Vec<Value>>, bool)> {
-    let cancel = wtx.cancel_token().cloned();
-    let decode_plan = SelectScanDecodePlan::new(table_schema, stmt, cancel.as_ref())?;
-    let projection = decode_plan
-        .as_ref()
-        .map(|plan| plan.bind(table_schema, stmt.where_clause.as_ref()));
-    if let Some(rows) = covered_page_rows(wtx, table_schema, stmt, limit, &plan)? {
-        return Ok((rows, true));
-    }
-    collect_rows_write_decoded(
-        wtx,
-        table_schema,
-        &stmt.where_clause,
-        limit,
-        plan,
-        projection.as_ref(),
-    )
-}
-
-pub(super) fn collect_rows_write_decoded(
-    wtx: &mut WriteTxn<'_>,
-    table_schema: &TableSchema,
-    where_clause: &Option<Expr>,
-    limit: Option<&ScanLimit>,
-    plan: ScanPlan,
-    projection: Option<&SelectScanDecoder<'_>>,
-) -> Result<(Vec<Vec<Value>>, bool)> {
-    if limit.is_some_and(|page| page.rows == 0) {
-        return Ok((Vec::new(), true));
-    }
-    let cancel = wtx.cancel_token().cloned();
-    let cancel = cancel.as_ref();
-    let lower_name = &table_schema.name;
-    let columns = &table_schema.columns;
-    let decode =
-        |key: &[u8], value: &[u8]| decode_full_row_with_cancel(table_schema, key, value, cancel);
-    let limit = limit.filter(|limit| limit.fits(table_schema, &plan));
-
-    match plan {
-        ScanPlan::SeqScan if reads_forward(limit) => {
-            let limit = limit.map(|limit| limit.rows);
-            if let Some(projection) = projection {
-                let fast_pred = where_clause
-                    .as_ref()
-                    .and_then(|expr| FastPredicate::try_new(expr, table_schema));
-                let mut rows = Vec::new();
-                let mut scan_err = None;
-                wtx.table_scan_from(lower_name.as_bytes(), b"", |key, value| {
-                    let result = match &fast_pred {
-                        Some(pred) => pred.matches_raw(key, value).and_then(|matched| {
-                            if matched {
-                                projection.read(key, value, None, cancel)
-                            } else {
-                                Ok(None)
-                            }
-                        }),
-                        None => projection.read(key, value, where_clause.as_ref(), cancel),
-                    };
-                    match result {
-                        Ok(Some(row)) => rows.push(row),
-                        Ok(None) => {}
-                        Err(error) => scan_err = Some(error),
-                    }
-                    Ok(scan_err.is_none() && limit.is_none_or(|n| rows.len() < n))
-                })
-                .map_err(SqlError::Storage)?;
-                if let Some(error) = scan_err {
-                    return Err(error);
-                }
-                return Ok((rows, where_clause.is_some()));
-            }
-            let simple_pred = where_clause
-                .as_ref()
-                .and_then(|expr| try_simple_predicate(expr, table_schema));
-
-            if let Some(ref pred) = simple_pred {
-                let mut rows = Vec::new();
-                let mut scan_err: Option<SqlError> = None;
-                wtx.table_scan_from(lower_name.as_bytes(), b"", |key, value| {
-                    match pred.matches_raw(key, value) {
-                        Ok(true) => match decode(key, value) {
-                            Ok(row) => rows.push(row),
-                            Err(e) => scan_err = Some(e),
-                        },
-                        Ok(false) => {}
-                        Err(e) => scan_err = Some(e),
-                    }
-                    let keep_going = scan_err.is_none() && limit.is_none_or(|n| rows.len() < n);
-                    Ok(keep_going)
-                })
-                .map_err(SqlError::Storage)?;
-                if let Some(e) = scan_err {
-                    return Err(e);
-                }
-                return Ok((rows, true));
-            }
-
-            let mut rows = Vec::new();
-            let mut scan_err: Option<SqlError> = None;
-
-            let col_map = table_schema.column_map();
-            let partial_ctx = if let Some(expr) = where_clause.as_ref() {
-                let needed = col_map.read_by(expr);
-                if needed.len() < columns.len() {
-                    Some(PartialDecodeCtx::new_with_cancel(
-                        table_schema,
-                        &needed,
-                        cancel,
-                    )?)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            wtx.table_scan_from(lower_name.as_bytes(), b"", |key, value| {
-                match (&where_clause, &partial_ctx) {
-                    (Some(expr), Some(ctx)) => match ctx.decode_with_cancel(key, value, cancel) {
-                        Ok(partial) => match eval_expr(
-                            expr,
-                            &EvalCtx::new(col_map, &partial).with_cancel(cancel),
-                        ) {
-                            Ok(val) if is_truthy(&val) => {
-                                match ctx.complete_with_cancel(partial, key, value, cancel) {
-                                    Ok(row) => rows.push(row),
-                                    Err(e) => scan_err = Some(e),
-                                }
-                            }
-                            Err(e) => scan_err = Some(e),
-                            _ => {}
-                        },
-                        Err(e) => scan_err = Some(e),
-                    },
-                    (Some(expr), None) => match decode(key, value) {
-                        Ok(row) => {
-                            match eval_expr(expr, &EvalCtx::new(col_map, &row).with_cancel(cancel))
-                            {
-                                Ok(val) if is_truthy(&val) => rows.push(row),
-                                Err(e) => scan_err = Some(e),
-                                _ => {}
-                            }
-                        }
-                        Err(e) => scan_err = Some(e),
-                    },
-                    _ => match decode(key, value) {
-                        Ok(row) => rows.push(row),
-                        Err(e) => scan_err = Some(e),
-                    },
-                }
-                let keep_going = scan_err.is_none() && limit.is_none_or(|n| rows.len() < n);
-                Ok(keep_going)
-            })
-            .map_err(SqlError::Storage)?;
-            if let Some(e) = scan_err {
-                return Err(e);
-            }
-            Ok((rows, where_clause.is_some()))
-        }
-
-        // A plan that names its rows by key or index filters them as it reads, and so does
-        // a read of the table from its end.
-        planned => {
-            collect_planned_rows(wtx, table_schema, where_clause, limit, &planned, projection)
-                .map(|rows| (rows, true))
-        }
-    }
 }
 
 /// A condition as a reader tests it on stored rows: on a row's bytes when the condition
