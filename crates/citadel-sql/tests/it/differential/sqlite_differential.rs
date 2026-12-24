@@ -141,6 +141,17 @@ fn text_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
+/// A SELECT without its ORDER BY.
+struct Core {
+    sql: String,
+    types: Vec<Ty>,
+    /// What ORDER BY calls each output.
+    outputs: Vec<String>,
+    /// The columns ORDER BY can read besides its outputs: none after DISTINCT,
+    /// which merges rows.
+    cols: Vec<Col>,
+}
+
 struct Gen {
     rng: StdRng,
     aliases: usize,
@@ -596,17 +607,37 @@ impl Gen {
         }
     }
 
-    /// ORDER BY every output column, then possibly LIMIT and OFFSET.
-    fn order_by(&mut self, width: usize) -> String {
-        let terms: Vec<String> = (1..=width)
-            .map(|position| {
+    /// The select list of `exprs` and what ORDER BY calls each: its alias if
+    /// it gets one, else its position.
+    fn select_list(&mut self, exprs: &[String]) -> (String, Vec<String>) {
+        let (items, names): (Vec<String>, Vec<String>) = exprs
+            .iter()
+            .zip(1..)
+            .map(|(expr, position)| {
+                if self.rng.one_in(2) {
+                    (format!("{expr} AS o{position}"), format!("o{position}"))
+                } else {
+                    (expr.clone(), position.to_string())
+                }
+            })
+            .unzip();
+        (items.join(", "), names)
+    }
+
+    /// ORDER BY every output column, after `first` if there is one, then
+    /// possibly LIMIT and OFFSET.
+    fn order_by(&mut self, first: Option<String>, outputs: Vec<String>) -> String {
+        let terms: Vec<String> = first
+            .into_iter()
+            .chain(outputs)
+            .map(|key| {
                 let direction = if self.rng.one_in(2) { " DESC" } else { "" };
                 let nulls = match self.rng.below(3) {
                     0 => " NULLS FIRST",
                     1 => " NULLS LAST",
                     _ => "",
                 };
-                format!("{position}{direction}{nulls}")
+                format!("{key}{direction}{nulls}")
             })
             .collect();
         let mut clause = format!(" ORDER BY {}", terms.join(", "));
@@ -683,10 +714,10 @@ impl Gen {
             .unzip()
     }
 
-    fn select_core(&mut self, types: Option<&[Ty]>) -> (String, Vec<Ty>) {
+    fn select_core(&mut self, types: Option<&[Ty]>) -> Core {
         let (from, cols) = self.source();
         let width = types.map_or(1 + self.rng.below(3), <[Ty]>::len);
-        let (exprs, tys) = match types {
+        let (exprs, output_types) = match types {
             Some(types) => (
                 types
                     .iter()
@@ -696,20 +727,23 @@ impl Gen {
             ),
             None => self.outputs(&cols, width),
         };
-        let distinct = if types.is_none() && self.rng.one_in(4) {
-            "DISTINCT "
-        } else {
-            ""
-        };
         let filter = if self.rng.one_in(5) {
             String::new()
         } else {
             format!(" WHERE {}", self.predicate(&cols, 2))
         };
-        (
-            format!("SELECT {distinct}{} FROM {from}{filter}", exprs.join(", ")),
-            tys,
-        )
+        let (distinct, cols) = if types.is_none() && self.rng.one_in(4) {
+            ("DISTINCT ", Vec::new())
+        } else {
+            ("", cols)
+        };
+        let (list, outputs) = self.select_list(&exprs);
+        Core {
+            sql: format!("SELECT {distinct}{list} FROM {from}{filter}"),
+            types: output_types,
+            outputs,
+            cols,
+        }
     }
 
     fn aggregate_query(&mut self) -> String {
@@ -744,13 +778,14 @@ impl Gen {
         } else {
             format!(" WHERE {}", self.predicate(&cols, 2))
         };
-        let outputs: Vec<String> = keys
+        let exprs: Vec<String> = keys
             .iter()
             .chain(&aggregates)
             .chain(&window)
             .cloned()
             .collect();
-        let mut sql = format!("SELECT {} FROM {from}{filter}", outputs.join(", "));
+        let (list, outputs) = self.select_list(&exprs);
+        let mut sql = format!("SELECT {list} FROM {from}{filter}");
         if !keys.is_empty() {
             sql.push_str(&format!(" GROUP BY {}", keys.join(", ")));
             if self.rng.one_in(2) {
@@ -775,7 +810,8 @@ impl Gen {
                 sql.push_str(&format!(" HAVING {having}"));
             }
         }
-        let order = self.order_by(outputs.len());
+        let first = self.rng.one_in(4).then(|| self.aggregate_window(&cols));
+        let order = self.order_by(first, outputs);
         sql + &order
     }
 
@@ -798,22 +834,27 @@ impl Gen {
     }
 
     fn query_over_tables(&mut self) -> String {
-        let (body, width) = match self.rng.below(6) {
+        let (body, first, outputs) = match self.rng.below(6) {
             0..=2 => {
-                let (core, tys) = self.select_core(None);
-                (core, tys.len())
+                let core = self.select_core(None);
+                let first = self.rng.one_in(4).then(|| self.window(&core.cols));
+                (core.sql, first, core.outputs)
             }
             3 | 4 => return self.aggregate_query(),
             _ => {
-                let (left, tys) = self.select_core(None);
-                let (right, _) = self.select_core(Some(&tys));
+                let left = self.select_core(None);
+                let right = self.select_core(Some(&left.types));
                 let op = self
                     .rng
                     .pick(&["UNION", "UNION ALL", "INTERSECT", "EXCEPT"]);
-                (format!("{left} {op} {right}"), tys.len())
+                (
+                    format!("{} {op} {}", left.sql, right.sql),
+                    None,
+                    left.outputs,
+                )
             }
         };
-        let order = self.order_by(width);
+        let order = self.order_by(first, outputs);
         body + &order
     }
 

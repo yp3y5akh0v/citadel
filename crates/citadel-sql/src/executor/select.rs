@@ -1665,17 +1665,7 @@ pub(super) fn compute_scan_limit(
     stmt: &SelectStmt,
     table_schema: &TableSchema,
 ) -> Option<ScanLimit> {
-    if !stmt.group_by.is_empty() || stmt.distinct || stmt.having.is_some() {
-        return None;
-    }
-    if has_any_window_function(stmt) {
-        return None;
-    }
-    let has_aggregates = stmt.columns.iter().any(|c| match c {
-        SelectColumn::Expr { expr, .. } => is_aggregate_expr(expr),
-        _ => false,
-    });
-    if has_aggregates {
+    if stmt.distinct || is_grouped(stmt) || has_any_window_function(stmt) {
         return None;
     }
     let limit = stmt.limit.as_ref()?;

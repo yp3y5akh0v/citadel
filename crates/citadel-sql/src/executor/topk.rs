@@ -9,6 +9,7 @@ use crate::eval::ColumnMap;
 use crate::parser::*;
 use crate::types::*;
 
+use super::aggregate::is_grouped;
 use super::helpers::*;
 use super::scan::{FastPredicate, OrderProbe, ReadOrder, TableRead};
 use super::select::resolve_simple_col;
@@ -223,23 +224,11 @@ impl TopKScanPlan {
     pub(super) fn try_new(stmt: &SelectStmt, schema: &TableSchema) -> Result<Option<Self>> {
         if stmt.order_by.len() != 1
             || stmt.limit.is_none()
-            || !stmt.group_by.is_empty()
-            || stmt.having.is_some()
             || !stmt.joins.is_empty()
             || stmt.distinct
+            || is_grouped(stmt)
+            || has_any_window_function(stmt)
         {
-            return Ok(None);
-        }
-
-        if has_any_window_function(stmt) {
-            return Ok(None);
-        }
-
-        let has_aggregates = stmt.columns.iter().any(|c| match c {
-            SelectColumn::Expr { expr, .. } => is_aggregate_expr(expr),
-            _ => false,
-        });
-        if has_aggregates {
             return Ok(None);
         }
 

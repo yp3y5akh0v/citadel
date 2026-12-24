@@ -1651,6 +1651,21 @@ pub(super) fn order_by_uses_projected_output(item: &OrderByItem) -> bool {
     item.output_name.is_some() || item.output_ordinal.is_some()
 }
 
+/// The expressions a SELECT computes for its output: those of the select list
+/// and those it sorts by. An item that sorts by an output column reads that
+/// column.
+pub(super) fn computed_exprs(stmt: &SelectStmt) -> impl Iterator<Item = &Expr> {
+    let columns = stmt.columns.iter().filter_map(|column| match column {
+        SelectColumn::Expr { expr, .. } => Some(expr),
+        SelectColumn::AllColumns | SelectColumn::AllFromOld | SelectColumn::AllFromNew => None,
+    });
+    let sort_keys = stmt
+        .order_by
+        .iter()
+        .filter(|item| !order_by_uses_projected_output(item));
+    columns.chain(sort_keys.map(|item| &item.expr))
+}
+
 pub(super) fn validate_order_by_ordinals(
     order_by: &[OrderByItem],
     output_width: usize,

@@ -76,11 +76,9 @@ fn take_window_aggregate_steps() -> usize {
     WINDOW_AGGREGATE_STEPS.with(|count| count.replace(0))
 }
 
+/// Whether the select list or ORDER BY calls a window function.
 pub(super) fn has_any_window_function(stmt: &SelectStmt) -> bool {
-    stmt.columns.iter().any(|c| match c {
-        SelectColumn::Expr { expr, .. } => has_window_function(expr),
-        _ => false,
-    })
+    computed_exprs(stmt).any(has_window_function)
 }
 
 /// Extract window functions, replacing each with an unnamed input reference.
@@ -948,15 +946,18 @@ pub(super) fn eval_window_select(
     let col_map = ColumnMap::new(columns);
     let mut slot_counter = ctx.row_width;
     let mut all_extracted: Vec<(String, Vec<Expr>, WindowSpec)> = Vec::new();
-    let mut rewritten_columns = stmt.columns.clone();
-    for column in &mut rewritten_columns {
-        column.rewrite(|expr| {
-            extract_window_fns(expr, &mut slot_counter, &mut all_extracted, &col_map);
-        });
+    let mut extract = |expr: &mut Expr| {
+        extract_window_fns(expr, &mut slot_counter, &mut all_extracted, &col_map);
+    };
+    // The statement that reads each window function from its slot in the row.
+    let mut windowed = stmt.clone();
+    for column in &mut windowed.columns {
+        column.rewrite(&mut extract);
     }
-
-    if all_extracted.is_empty() {
-        return super::process_select(rows, ctx.predicate_applied(false));
+    for item in &mut windowed.order_by {
+        if !order_by_uses_projected_output(item) {
+            extract(&mut item.expr);
+        }
     }
 
     let frames = all_extracted
@@ -1325,26 +1326,9 @@ pub(super) fn eval_window_select(
 
     ctx.check()?;
 
-    let rewritten_stmt = SelectStmt {
-        columns: rewritten_columns,
-        from: stmt.from.clone(),
-        from_alias: stmt.from_alias.clone(),
-        from_subquery: stmt.from_subquery.clone(),
-        from_args: stmt.from_args.clone(),
-        from_json_table: stmt.from_json_table.clone(),
-        joins: stmt.joins.clone(),
-        distinct: stmt.distinct,
-        where_clause: None,
-        order_by: stmt.order_by.clone(),
-        limit: stmt.limit.clone(),
-        offset: stmt.offset.clone(),
-        group_by: vec![],
-        having: None,
-    };
-
     super::process_select(
         rows,
-        super::SelectCtx::new(columns, &rewritten_stmt, ctx.cancel)
+        super::SelectCtx::new(columns, &windowed, ctx.cancel)
             .row_width(slot_counter)
             .with_resolver(resolver)
             .predicate_applied(true),

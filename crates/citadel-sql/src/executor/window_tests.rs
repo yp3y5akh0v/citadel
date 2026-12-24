@@ -108,30 +108,22 @@ fn window_functions_are_found_in_every_kind_of_expression() {
 }
 
 #[test]
-fn has_any_window_function_on_select() {
-    let mut sel = empty_select();
-    sel.columns = vec![SelectColumn::Expr {
-        expr: empty_window_fn("ROW_NUMBER"),
-        alias: None,
-    }];
-    assert!(has_any_window_function(&sel));
-}
-
-#[test]
-fn has_any_window_function_no_window_columns_returns_false() {
-    let mut sel = empty_select();
-    sel.columns = vec![SelectColumn::Expr {
-        expr: Expr::Column("x".into()),
-        alias: None,
-    }];
-    assert!(!has_any_window_function(&sel));
-}
-
-#[test]
-fn has_any_window_function_all_columns_ignored() {
-    let mut sel = empty_select();
-    sel.columns = vec![SelectColumn::AllColumns];
-    assert!(!has_any_window_function(&sel));
+fn a_statement_calls_window_functions_in_its_select_list_and_its_order() {
+    for (sql, expected) in [
+        ("SELECT x FROM t", false),
+        ("SELECT * FROM t ORDER BY x", false),
+        ("SELECT (SELECT RANK() OVER ()) FROM t", false),
+        ("SELECT x, ROW_NUMBER() OVER () FROM t", true),
+        ("SELECT * FROM t ORDER BY x, ROW_NUMBER() OVER ()", true),
+    ] {
+        let Statement::Select(query) = crate::parser::parse_sql(sql).unwrap() else {
+            panic!("expected a SELECT: {sql}");
+        };
+        let QueryBody::Select(select) = query.body else {
+            panic!("expected a plain SELECT: {sql}");
+        };
+        assert_eq!(has_any_window_function(&select), expected, "{sql}");
+    }
 }
 
 #[test]

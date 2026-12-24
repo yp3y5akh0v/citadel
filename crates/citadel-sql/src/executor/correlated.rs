@@ -15,6 +15,7 @@ use super::helpers::{
     StoredColumnDecoder,
 };
 use super::join::{KeyedRowIndex, KeyedRows};
+use super::window::has_any_window_function;
 use super::CteContext;
 
 #[path = "correlated_bind.rs"]
@@ -719,10 +720,11 @@ pub(super) fn materialize_join_conditions(
 }
 
 /// Hash decorrelation reproduces a subquery only when it reads one source
-/// through conjuncts, with no nested query, grouping, ordering or limit, and
-/// no volatile call, which each outer row's run evaluates anew.
+/// through conjuncts, with no nested query, grouping, window, ordering or
+/// limit, and no volatile call, which each outer row's run evaluates anew.
 fn hashable_shape(query: &SelectStmt) -> bool {
     query.joins.is_empty()
+        && !has_any_window_function(query)
         && query.from_subquery.is_none()
         && query.from_args.is_none()
         && query.from_json_table.is_none()
