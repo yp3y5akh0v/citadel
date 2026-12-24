@@ -1,3 +1,4 @@
+use super::super::view::view_query;
 use super::*;
 
 #[derive(Default)]
@@ -227,11 +228,7 @@ impl Binder<'_> {
                     "recursive view in correlation scope".into(),
                 ));
             }
-            let aliases = view.column_aliases.clone();
-            let parsed = crate::parser::parse_sql(&view.sql)?;
-            let Statement::Select(mut query) = parsed else {
-                return Err(SqlError::Unsupported("view query must be SELECT".into()));
-            };
+            let mut query = view_query(view)?;
             // A stored view is a closed catalog definition, not a capture of
             // the caller's CTEs or outer-row values.
             let caller_ctes = std::mem::take(&mut self.ctes);
@@ -242,8 +239,8 @@ impl Binder<'_> {
             self.views.remove(&lower);
             let mut columns = result?;
             if let Some(columns) = &mut columns {
-                for (column, alias) in columns.iter_mut().zip(aliases) {
-                    *column = alias;
+                for (column, alias) in columns.iter_mut().zip(&view.column_aliases) {
+                    column.clone_from(alias);
                 }
             }
             return Ok(columns);

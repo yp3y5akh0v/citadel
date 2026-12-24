@@ -39,7 +39,7 @@ fn a_qualified_column_of_one_table_is_read_as_the_plain_one() {
             &["3", "30"],
         ),
         (
-            "WITH c AS (SELECT t.a FROM t WHERE t.b > 10) SELECT a FROM c ORDER BY a",
+            "WITH c AS (SELECT t.a FROM t WHERE t.b > 10 LIMIT 5) SELECT a FROM c ORDER BY a",
             &["1", "2"],
         ),
     ] {

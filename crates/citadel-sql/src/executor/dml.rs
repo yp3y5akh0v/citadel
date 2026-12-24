@@ -903,23 +903,10 @@ fn exec_insert_in_txn_impl(
         stmt
     };
 
-    let view_lookup_key = stmt.table.to_ascii_lowercase();
-    if let Some(view_def) = schema.get_view(&view_lookup_key) {
-        if super::triggers::has_instead_of(schema, &view_lookup_key, FireEvent::Insert) {
-            let aliases = view_def.column_aliases.clone();
-            return exec_instead_of_view_insert_in_txn(
-                wtx,
-                schema,
-                &view_lookup_key,
-                &aliases,
-                stmt,
-                params,
-            );
-        }
-        return Err(SqlError::CannotModifyView(stmt.table.clone()));
-    }
-
-    let table_schema = writable_table(schema, &stmt.table)?;
+    let table_schema = match relation_to_change(schema, &stmt.table, FireEvent::Insert)? {
+        Relation::Table(table) => table,
+        Relation::View(view) => return insert_into_view(wtx, schema, view, stmt, params),
+    };
     let strict = table_schema.is_strict();
     if table_schema.has_ann_index() {
         super::ann_persist::purge_segment(wtx, &table_schema.name)?;
@@ -3026,19 +3013,19 @@ impl CompiledPlan for CompiledInsert {
     }
 }
 
-fn exec_instead_of_view_insert_in_txn(
+/// Fires the INSTEAD OF triggers of a view for each row that the INSERT gives.
+fn insert_into_view(
     wtx: &mut WriteTxn<'_>,
     schema: &SchemaManager,
-    view_name: &str,
-    aliases: &[String],
+    view: &ViewDef,
     stmt: &InsertStmt,
     params: &[Value],
 ) -> Result<ExecutionResult> {
     // CREATE VIEW without explicit aliases stores an empty vec; derive at runtime.
-    let resolved_aliases: Vec<String> = if aliases.is_empty() {
-        derive_view_columns(wtx, schema, view_name)?
+    let resolved_aliases: Vec<String> = if view.column_aliases.is_empty() {
+        derive_view_columns(wtx, schema, &view.name)?
     } else {
-        aliases.to_vec()
+        view.column_aliases.clone()
     };
     let view_cols = super::triggers::view_columns_from_aliases(&resolved_aliases);
     let alias_map: rustc_hash::FxHashMap<String, usize> = resolved_aliases
@@ -3112,7 +3099,7 @@ fn exec_instead_of_view_insert_in_txn(
         super::triggers::fire_row_triggers(
             wtx,
             schema,
-            view_name,
+            &view.name,
             crate::parser::TriggerTiming::InsteadOf,
             FireEvent::Insert,
             None,

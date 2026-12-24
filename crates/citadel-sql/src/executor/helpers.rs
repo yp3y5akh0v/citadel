@@ -19,6 +19,7 @@ use crate::schema::SchemaManager;
 use crate::types::*;
 
 use super::projection::projection_column_names;
+use super::triggers::{has_instead_of, FireEvent};
 
 /// Uses the shared exhaustive expression visitor and the same function/path
 /// classification as constant evaluation and result caching. Parameters remain
@@ -1301,16 +1302,33 @@ pub(super) fn encode_stored_row(
     crate::encoding::encode_row(physical_values)
 }
 
-/// The table that a statement names to change its rows.
-pub(super) fn writable_table<'s>(schema: &'s SchemaManager, name: &str) -> Result<&'s TableSchema> {
-    let stored_name = name.to_ascii_lowercase();
-    if schema.get_matview(&stored_name).is_some() {
+/// What a statement names to change its rows.
+pub(super) enum Relation<'s> {
+    Table(&'s TableSchema),
+    /// A view whose INSTEAD OF triggers make the change.
+    View(&'s ViewDef),
+}
+
+/// The table or view `name`, for a statement that changes it by `event`.
+pub(super) fn relation_to_change<'s>(
+    schema: &'s SchemaManager,
+    name: &str,
+    event: FireEvent<'_>,
+) -> Result<Relation<'s>> {
+    if let Some(view) = schema.get_view(name) {
+        if !has_instead_of(schema, name, event) {
+            return Err(SqlError::CannotModifyView(name.into()));
+        }
+        return Ok(Relation::View(view));
+    }
+    if schema.get_matview(name).is_some() {
         return Err(SqlError::CannotModifyView(format!(
             "materialized view '{name}' is read-only — use REFRESH MATERIALIZED VIEW"
         )));
     }
     schema
-        .get(&stored_name)
+        .get(name)
+        .map(Relation::Table)
         .ok_or_else(|| SqlError::TableNotFound(name.into()))
 }
 

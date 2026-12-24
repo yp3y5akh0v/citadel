@@ -4,16 +4,24 @@ use crate::planner::{self, ScanPlan};
 use crate::schema::SchemaManager;
 use crate::types::*;
 
+use super::aggregate::is_grouped;
+use super::cte::try_fuse_cte;
 use super::dml::stmt_has_subquery;
 use super::helpers::*;
+use super::join::{
+    build_joined_columns, compute_equi_join_meta, extend_joined_columns, from_table_filter,
+    join_tables, key_fetch_is_cheaper, key_fetch_pair, validate_join_sources,
+};
 use super::scan::{page_is_covered, predicate_scan, IndexEntries};
-use super::select::{select_would_cover, Strategy};
+use super::select::{choose_strategy, select_would_cover, table_function_args, Strategy};
+use super::triggers::FireEvent;
+use super::view::{rows_to_change, try_fuse_view, view_query, ViewScope};
+use super::virtual_table;
 use super::window::has_any_window_function;
 
-/// How EXPLAIN learns a table's size. `Ok(None)` for anything with no catalog
-/// descriptor to read: a CTE, a view, or a table that does not exist. The
-/// result stays fallible so cancellation cannot be mistaken for an unknown
-/// estimate.
+/// How EXPLAIN learns a table's size. `Ok(None)` for a table with no catalog
+/// descriptor to read. The result stays fallible so cancellation cannot be
+/// mistaken for an unknown estimate.
 pub(super) type RowCountFn<'a> = &'a mut dyn FnMut(&str) -> Result<Option<u64>>;
 
 /// What an ANALYZE run observed. Flat rather than a tree mirroring the plan: a
@@ -73,21 +81,9 @@ pub(super) struct ExplainCtx<'a> {
 }
 
 impl ExplainCtx<'_> {
-    /// The exact entry count for `table`, or `None` when it has no descriptor.
-    fn row_count(&mut self, table: &str) -> Result<Option<u64>> {
-        let storage_name = self
-            .schema
-            .get(table)
-            .map_or(table, |table_schema| table_schema.name.as_str());
-        (self.rows)(storage_name)
-    }
-
-    /// Borrow the context for a nested call without moving it.
-    fn reborrow(&mut self) -> ExplainCtx<'_> {
-        ExplainCtx {
-            schema: self.schema,
-            rows: &mut *self.rows,
-        }
+    /// The exact entry count of `table`, or `None` when it has no descriptor.
+    fn row_count(&mut self, table: &TableSchema) -> Result<Option<u64>> {
+        (self.rows)(&table.name)
     }
 }
 
@@ -108,48 +104,10 @@ pub(super) fn attach_measurement(result: &mut ExecutionResult, measured: &Measur
 
 pub(super) fn explain(ctx: &mut ExplainCtx<'_>, stmt: &Statement) -> Result<ExecutionResult> {
     let lines = match stmt {
-        Statement::Select(sq) => {
-            let mut lines = Vec::new();
-            let cte_names: Vec<&str> = sq.ctes.iter().map(|c| c.name.as_str()).collect();
-            for cte in &sq.ctes {
-                lines.push(format!("WITH {} AS", cte.name));
-                lines.extend(
-                    explain_query_body_cte(ctx, &cte.body, &cte_names)?
-                        .into_iter()
-                        .map(|l| format!("  {l}")),
-                );
-            }
-            lines.extend(explain_query_body_cte(ctx, &sq.body, &cte_names)?);
-            lines
-        }
-        Statement::Insert(ins) => match &ins.source {
-            InsertSource::Values(rows) => {
-                vec![format!(
-                    "INSERT INTO {} ({} rows)",
-                    ins.table.to_ascii_lowercase(),
-                    rows.len()
-                )]
-            }
-            InsertSource::Select(sq) => {
-                let mut lines = vec![format!(
-                    "INSERT INTO {} ... SELECT",
-                    ins.table.to_ascii_lowercase()
-                )];
-                let cte_names: Vec<&str> = sq.ctes.iter().map(|c| c.name.as_str()).collect();
-                for cte in &sq.ctes {
-                    lines.push(format!("  WITH {} AS", cte.name));
-                    lines.extend(
-                        explain_query_body_cte(ctx, &cte.body, &cte_names)?
-                            .into_iter()
-                            .map(|l| format!("    {l}")),
-                    );
-                }
-                lines.extend(explain_query_body_cte(ctx, &sq.body, &cte_names)?);
-                lines
-            }
-        },
-        Statement::Update(upd) => explain_dml(ctx, &upd.table, &upd.where_clause, "UPDATE")?,
-        Statement::Delete(del) => explain_dml(ctx, &del.table, &del.where_clause, "DELETE FROM")?,
+        Statement::Select(query) => explain_query(ctx, query, &[])?,
+        Statement::Insert(insert) => explain_insert(ctx, insert, &[])?,
+        Statement::Update(update) => explain_update(ctx, update)?,
+        Statement::Delete(delete) => explain_delete(ctx, delete)?,
         Statement::AlterTable(at) => {
             let desc = match &at.op {
                 AlterTableOp::AddColumn { column, .. } => {
@@ -210,311 +168,428 @@ pub(super) fn explain(ctx: &mut ExplainCtx<'_>, stmt: &Statement) -> Result<Exec
     }))
 }
 
-pub(super) fn explain_dml(
+fn explain_insert(
     ctx: &mut ExplainCtx<'_>,
-    table: &str,
-    where_clause: &Option<Expr>,
-    verb: &str,
+    insert: &InsertStmt,
+    ctes: &[&str],
 ) -> Result<Vec<String>> {
-    let lower = table.to_ascii_lowercase();
-    let table_schema = ctx
-        .schema
-        .get(&lower)
-        .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
-    let plan = planner::plan_select(table_schema, where_clause);
-    let rows = ctx.row_count(&table_schema.name)?;
-    let scan_line = format_scan_line(&lower, &None, &plan, table_schema, rows);
-    Ok(vec![format!("{verb} {}", scan_line)])
-}
-
-pub(super) fn explain_query_body_cte(
-    ctx: &mut ExplainCtx<'_>,
-    body: &QueryBody,
-    cte_names: &[&str],
-) -> Result<Vec<String>> {
-    match body {
-        QueryBody::Select(sel) => explain_select_cte(ctx, sel, cte_names),
-        QueryBody::Compound(comp) => {
-            let op_name = match (&comp.op, comp.all) {
-                (SetOp::Union, true) => "UNION ALL",
-                (SetOp::Union, false) => "UNION",
-                (SetOp::Intersect, true) => "INTERSECT ALL",
-                (SetOp::Intersect, false) => "INTERSECT",
-                (SetOp::Except, true) => "EXCEPT ALL",
-                (SetOp::Except, false) => "EXCEPT",
-            };
-            let mut lines = vec![op_name.to_string()];
-            let left_lines = explain_query_body_cte(ctx, &comp.left, cte_names)?;
-            for l in left_lines {
-                lines.push(format!("  {l}"));
-            }
-            let right_lines = explain_query_body_cte(ctx, &comp.right, cte_names)?;
-            for l in right_lines {
-                lines.push(format!("  {l}"));
-            }
+    // An INSERT that cannot run has no plan.
+    relation_to_change(ctx.schema, &insert.table, FireEvent::Insert)?;
+    let target = insert.table.to_ascii_lowercase();
+    match &insert.source {
+        InsertSource::Values(rows) => {
+            let mut lines = vec![format!("INSERT INTO {target} ({} rows)", rows.len())];
+            explain_subqueries(rows.iter().flatten(), &mut lines);
             Ok(lines)
         }
-        QueryBody::Insert(ins) => Ok(vec![format!("INSERT INTO {}", ins.table)]),
-        QueryBody::Update(upd) => Ok(vec![format!("UPDATE {}", upd.table)]),
-        QueryBody::Delete(del) => Ok(vec![format!("DELETE FROM {}", del.table)]),
+        InsertSource::Select(query) => {
+            let mut lines = vec![format!("INSERT INTO {target} ... SELECT")];
+            lines.extend(explain_query(ctx, query, ctes)?);
+            Ok(lines)
+        }
     }
 }
 
-pub(super) fn explain_select_cte(
+fn explain_update(ctx: &mut ExplainCtx<'_>, update: &UpdateStmt) -> Result<Vec<String>> {
+    let event = FireEvent::Update {
+        changed_columns: &[],
+    };
+    let mut lines = explain_change(ctx, "UPDATE", &update.table, event, &update.where_clause)?;
+    let values = update.assignments.iter().map(|(_, value)| value);
+    explain_subqueries(values, &mut lines);
+    Ok(lines)
+}
+
+fn explain_delete(ctx: &mut ExplainCtx<'_>, delete: &DeleteStmt) -> Result<Vec<String>> {
+    explain_change(
+        ctx,
+        "DELETE FROM",
+        &delete.table,
+        FireEvent::Delete,
+        &delete.where_clause,
+    )
+}
+
+/// How a statement finds the rows that it changes.
+fn explain_change(
+    ctx: &mut ExplainCtx<'_>,
+    verb: &str,
+    target: &str,
+    event: FireEvent<'_>,
+    where_clause: &Option<Expr>,
+) -> Result<Vec<String>> {
+    let mut lines = match relation_to_change(ctx.schema, target, event)? {
+        Relation::Table(table) => {
+            let plan = planner::plan_select(table, where_clause);
+            let rows = ctx.row_count(table)?;
+            let mut lines = vec![format_scan_line(target, &None, &plan, table, rows)];
+            explain_subqueries(where_clause, &mut lines);
+            lines
+        }
+        Relation::View(view) => explain_select(ctx, &rows_to_change(view, where_clause), &[])?,
+    };
+    lines[0] = format!("{verb} {}", lines[0]);
+    Ok(lines)
+}
+
+/// The CTEs that a query defines, then the query. `ctes` are the names of those around it.
+fn explain_query(
+    ctx: &mut ExplainCtx<'_>,
+    query: &SelectQuery,
+    ctes: &[&str],
+) -> Result<Vec<String>> {
+    if let Some(merged) = try_fuse_cte(query) {
+        return explain_body(ctx, &merged, ctes);
+    }
+    let own: Vec<&str> = query.ctes.iter().map(|cte| cte.name.as_str()).collect();
+    let mut lines = Vec::new();
+    for (position, cte) in query.ctes.iter().enumerate() {
+        // A CTE sees those before it, and itself only in WITH RECURSIVE.
+        let seen = &own[..position + usize::from(query.recursive)];
+        lines.push(format!("WITH {} AS", cte.name));
+        lines.extend(indented(explain_body(
+            ctx,
+            &cte.body,
+            &[ctes, seen].concat(),
+        )?));
+    }
+    lines.extend(explain_body(ctx, &query.body, &[ctes, &own].concat())?);
+    Ok(lines)
+}
+
+fn indented(lines: Vec<String>) -> impl Iterator<Item = String> {
+    lines.into_iter().map(|line| format!("  {line}"))
+}
+
+fn explain_body(ctx: &mut ExplainCtx<'_>, body: &QueryBody, ctes: &[&str]) -> Result<Vec<String>> {
+    match body {
+        QueryBody::Select(select) => explain_select(ctx, select, ctes),
+        QueryBody::Compound(compound) => explain_compound(ctx, compound, ctes),
+        QueryBody::Insert(insert) => explain_insert(ctx, insert, ctes),
+        QueryBody::Update(update) => explain_update(ctx, update),
+        QueryBody::Delete(delete) => explain_delete(ctx, delete),
+    }
+}
+
+fn explain_compound(
+    ctx: &mut ExplainCtx<'_>,
+    compound: &CompoundSelect,
+    ctes: &[&str],
+) -> Result<Vec<String>> {
+    let operation = match (&compound.op, compound.all) {
+        (SetOp::Union, true) => "UNION ALL",
+        (SetOp::Union, false) => "UNION",
+        (SetOp::Intersect, true) => "INTERSECT ALL",
+        (SetOp::Intersect, false) => "INTERSECT",
+        (SetOp::Except, true) => "EXCEPT ALL",
+        (SetOp::Except, false) => "EXCEPT",
+    };
+    let mut lines = vec![operation.to_string()];
+    for arm in [&compound.left, &compound.right] {
+        lines.extend(indented(explain_body(ctx, arm, ctes)?));
+    }
+    explain_page(
+        &compound.order_by,
+        &compound.offset,
+        &compound.limit,
+        &mut lines,
+    );
+    Ok(lines)
+}
+
+fn explain_select(
     ctx: &mut ExplainCtx<'_>,
     stmt: &SelectStmt,
-    cte_names: &[&str],
+    ctes: &[&str],
 ) -> Result<Vec<String>> {
-    let schema = ctx.schema;
-    let mut lines = Vec::new();
-
-    if stmt.from.is_empty() {
-        lines.push("CONSTANT ROW".into());
-        return Ok(lines);
+    validate_join_sources(stmt)?;
+    let mut lines = match explain_from(ctx, stmt, ctes)? {
+        Start::Whole(lines) => return Ok(lines),
+        Start::Read(lines) => lines,
+    };
+    explain_subqueries(stmt.exprs(), &mut lines);
+    if !stmt.group_by.is_empty() {
+        lines.push("GROUP BY".into());
+    } else if is_grouped(stmt) {
+        lines.push("AGGREGATE".into());
     }
-
-    let lower_from = stmt.from.to_ascii_lowercase();
-
-    if cte_names
-        .iter()
-        .any(|n| n.eq_ignore_ascii_case(&lower_from))
-    {
-        lines.push(format!("SCAN CTE {lower_from}"));
-        for join in &stmt.joins {
-            let jname = join.table.name.to_ascii_lowercase();
-            if cte_names.iter().any(|n| n.eq_ignore_ascii_case(&jname)) {
-                lines.push(format!("SCAN CTE {jname}"));
-            } else {
-                let js = schema
-                    .get(&jname)
-                    .ok_or_else(|| SqlError::TableNotFound(join.table.name.clone()))?;
-                let jp = planner::plan_select(js, &None);
-                let n = ctx.row_count(&js.name)?;
-                lines.push(format_scan_line(&jname, &join.table.alias, &jp, js, n));
-            }
-        }
-        if !stmt.joins.is_empty() {
-            lines.push("NESTED LOOP".into());
-        }
-        if has_any_window_function(stmt) {
-            lines.push("WINDOW".into());
-        }
-        if !stmt.group_by.is_empty() {
-            lines.push("GROUP BY".into());
-        }
-        if stmt.distinct {
-            lines.push("DISTINCT".into());
-        }
-        if !stmt.order_by.is_empty() {
-            lines.push("SORT".into());
-        }
-        if stmt.limit.is_some() {
-            lines.push("LIMIT".into());
-        }
-        return Ok(lines);
-    }
-
-    if let Some(view_def) = schema.get_view(&lower_from) {
-        if let Ok(Some(fused)) =
-            super::try_fuse_view(stmt, schema, view_def, cte_names.iter().copied())
-        {
-            // Fused — explain against real table
-            return explain_select_cte(&mut ctx.reborrow(), &fused, cte_names);
-        }
-        lines.push(format!("SCAN VIEW {lower_from}"));
-        if !stmt.order_by.is_empty() {
-            lines.push("SORT".into());
-        }
-        if stmt.limit.is_some() {
-            lines.push("LIMIT".into());
-        }
-        return Ok(lines);
-    }
-
-    let from_schema = schema
-        .get(&lower_from)
-        .ok_or_else(|| SqlError::TableNotFound(stmt.from.clone()))?;
-
-    if stmt.joins.is_empty() {
-        // The same decision the executor acts on. Without this, a query that
-        // runs a fused streaming aggregate was described here as an ordinary
-        // scan plus an aggregate step - a plan that never runs.
-        let n = ctx.row_count(&from_schema.name)?;
-        let strategy =
-            super::select::choose_strategy(stmt, from_schema, || Ok(n.unwrap_or_default()))?;
-        if let Strategy::TopKScan(topk) = &strategy {
-            if let Some(probe) = topk.order_probe(from_schema, || Ok(n.unwrap_or_default()))? {
-                lines.push(format!(
-                    "TRY FIRST {} ENTRIES {}, ELSE",
-                    probe.entries,
-                    planner::describe_plan(&probe.plan, from_schema)
-                ));
-            }
-        }
-        let planned;
-        let plan = match &strategy {
-            Strategy::Scan {
-                order: Some(scan), ..
-            } => scan.as_ref(),
-            Strategy::Scan { limit, .. } => {
-                planned = predicate_scan(from_schema, stmt, limit.as_ref(), false);
-                &planned
-            }
-            _ => {
-                planned = planner::plan_select(from_schema, &stmt.where_clause);
-                &planned
-            }
-        };
-        let mut line = format_scan_line(&lower_from, &stmt.from_alias, plan, from_schema, n);
-        if reads_index_alone(schema, from_schema, stmt, &strategy, plan) {
-            line.push_str(" COVERING");
-        }
-        match strategy.label() {
-            // A fused strategy is one node: it does the scan and everything
-            // above it in a single pass, so it is reported as one line rather
-            // than as a scan with separate steps stacked on top.
-            Some(label) => {
-                lines.push(format!("{label} over {line}"));
-                if stmt.limit.is_some() {
-                    lines.push("LIMIT".into());
-                }
-                return Ok(lines);
-            }
-            None => lines.push(line),
-        }
-    } else {
-        // What the executor decides for a join of base tables: the filter it reads the first
-        // table through, and the tables a small enough left side fetches by key.
-        let joins_a_cte = stmt.joins.iter().any(|join| {
-            cte_names
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&join.table.name))
-        });
-        let tables = if joins_a_cte {
-            None
-        } else {
-            super::join_tables(schema, stmt).ok()
-        };
-        let from_filter = tables
-            .as_deref()
-            .and_then(|tables| super::from_table_filter(stmt, tables));
-        let from_plan = planner::plan_select(from_schema, &from_filter);
-        let n = ctx.row_count(&from_schema.name)?;
-        lines.push(format_scan_line(
-            &lower_from,
-            &stmt.from_alias,
-            &from_plan,
-            from_schema,
-            n,
-        ));
-
-        // The most rows the left side can hold, for as long as key reads keep that known.
-        let mut left_rows = match &from_plan {
-            ScanPlan::PkLookup { .. } => Some(1),
-            ScanPlan::PkInList { keys, .. } => Some(keys.len()),
-            _ => None,
-        };
-        let mut combined = tables
-            .as_deref()
-            .map(|tables| super::build_joined_columns(&tables[..1]));
-        for (ji, join) in stmt.joins.iter().enumerate() {
-            let inner_lower = join.table.name.to_ascii_lowercase();
-            if cte_names
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(&inner_lower))
-            {
-                lines.push(format!("SCAN CTE {inner_lower}"));
-                continue;
-            }
-            let inner_schema = schema
-                .get(&inner_lower)
-                .ok_or_else(|| SqlError::TableNotFound(join.table.name.clone()))?;
-            let n = ctx.row_count(&inner_schema.name)?;
-            let key_fetch = match (tables.as_deref(), combined.as_mut(), left_rows, n) {
-                (Some(tables), Some(combined), Some(left), Some(entries)) => {
-                    super::extend_joined_columns(combined, &tables[ji + 1]);
-                    let outer_col_count = combined.len() - inner_schema.columns.len();
-                    let equi = super::compute_equi_join_meta(join, combined, outer_col_count);
-                    super::key_fetch_pair(join, &equi, inner_schema)
-                        .filter(|_| super::key_fetch_is_cheaper(left, entries))
-                        .map(|pair| {
-                            format!(
-                                "USING PRIMARY KEY ({} = {})",
-                                inner_schema.columns[pair.inner].name, combined[pair.outer].name
-                            )
-                        })
-                }
-                _ => None,
-            };
-            match key_fetch {
-                Some(desc) => {
-                    lines.push(format_read_line(&inner_lower, &join.table.alias, &desc, n))
-                }
-                None => {
-                    left_rows = None;
-                    let inner_plan = planner::plan_select(inner_schema, &None);
-                    lines.push(format_scan_line(
-                        &inner_lower,
-                        &join.table.alias,
-                        &inner_plan,
-                        inner_schema,
-                        n,
-                    ));
-                }
-            }
-        }
-
-        let join_type_str = match stmt.joins.last().map(|j| j.join_type) {
-            Some(JoinType::Left) => "LEFT JOIN",
-            Some(JoinType::Right) => "RIGHT JOIN",
-            Some(JoinType::Cross) => "CROSS JOIN",
-            Some(JoinType::FullOuter) => "FULL OUTER JOIN",
-            _ => "NESTED LOOP",
-        };
-        lines.push(join_type_str.into());
-    }
-
-    if stmt.where_clause.is_some() && stmt.joins.is_empty() {
-        let plan = planner::plan_select(from_schema, &stmt.where_clause);
-        if matches!(plan, ScanPlan::SeqScan) {
-            lines.push("FILTER".into());
-        }
-    }
-
-    explain_subqueries(stmt, &mut lines);
-
     if has_any_window_function(stmt) {
         lines.push("WINDOW".into());
     }
-
-    if !stmt.group_by.is_empty() {
-        lines.push("GROUP BY".into());
-    }
-
     if stmt.distinct {
         lines.push("DISTINCT".into());
     }
+    explain_page(&stmt.order_by, &stmt.offset, &stmt.limit, &mut lines);
+    Ok(lines)
+}
 
-    if !stmt.order_by.is_empty() {
+/// The steps that a query ends with.
+fn explain_page(
+    order_by: &[OrderByItem],
+    offset: &Option<Expr>,
+    limit: &Option<Expr>,
+    lines: &mut Vec<String>,
+) {
+    if !order_by.is_empty() {
         lines.push("SORT".into());
     }
-
-    if let Some(ref offset_expr) = stmt.offset {
-        if let Ok(n) = eval_const_int(offset_expr) {
-            lines.push(format!("OFFSET {n}"));
-        } else {
-            lines.push("OFFSET".into());
+    for (step, count) in [("OFFSET", offset), ("LIMIT", limit)] {
+        if let Some(count) = count {
+            lines.push(match eval_const_int(count) {
+                Ok(n) => format!("{step} {n}"),
+                Err(_) => step.into(),
+            });
         }
     }
+}
 
-    if let Some(ref limit_expr) = stmt.limit {
-        if let Ok(n) = eval_const_int(limit_expr) {
-            lines.push(format!("LIMIT {n}"));
-        } else {
-            lines.push("LIMIT".into());
+/// How a query begins.
+enum Start {
+    /// With a plan that does all of it.
+    Whole(Vec<String>),
+    /// With a read, for the steps that follow.
+    Read(Vec<String>),
+}
+
+fn explain_from(ctx: &mut ExplainCtx<'_>, stmt: &SelectStmt, ctes: &[&str]) -> Result<Start> {
+    if !stmt.joins.is_empty() {
+        return explain_join(ctx, stmt, ctes).map(Start::Read);
+    }
+    let mut lines = if stmt.from.is_empty() {
+        vec!["CONSTANT ROW".into()]
+    } else {
+        let item = FromItem::first(ctx.schema, stmt, ctes)?;
+        match item.source {
+            Source::Table(table) => return explain_table(ctx, stmt, table),
+            Source::View(view) => {
+                let names = ctes.iter().copied();
+                if let Some(merged) = try_fuse_view(stmt, ctx.schema, view, names)? {
+                    return explain_select(ctx, &merged, ctes).map(Start::Whole);
+                }
+            }
+            Source::Derived(_) | Source::Rows(_) => {}
         }
+        explain_item(ctx, &item, ctes)?
+    };
+    lines.extend(stmt.where_clause.as_ref().map(|_| "FILTER".into()));
+    Ok(Start::Read(lines))
+}
+
+struct FromItem<'a> {
+    name: &'a str,
+    alias: &'a Option<String>,
+    source: Source<'a>,
+}
+
+/// What an item of FROM reads.
+enum Source<'a> {
+    Table(&'a TableSchema),
+    View(&'a ViewDef),
+    Derived(&'a DerivedTable),
+    /// Rows without a plan of their own, by what gives them.
+    Rows(&'static str),
+}
+
+impl<'a> FromItem<'a> {
+    fn first(schema: &'a SchemaManager, stmt: &'a SelectStmt, ctes: &[&str]) -> Result<Self> {
+        let source = if let Some(derived) = &stmt.from_subquery {
+            Source::Derived(derived)
+        } else if table_function_args(stmt)?.is_some() {
+            Source::Rows("FUNCTION")
+        } else if stmt.from_json_table.is_some() {
+            Source::Rows("JSON_TABLE")
+        } else {
+            Source::named(schema, &stmt.from, ctes)?
+        };
+        Ok(Self {
+            name: &stmt.from,
+            alias: &stmt.from_alias,
+            source,
+        })
     }
 
+    fn joined(schema: &'a SchemaManager, join: &'a JoinClause, ctes: &[&str]) -> Result<Self> {
+        let source = match &join.subquery {
+            Some(derived) => Source::Derived(derived),
+            None => Source::named(schema, &join.table.name, ctes)?,
+        };
+        Ok(Self {
+            name: &join.table.name,
+            alias: &join.table.alias,
+            source,
+        })
+    }
+}
+
+impl<'a> Source<'a> {
+    /// What `name` stands for. A CTE hides a table or view of its name, and these hide a
+    /// system table.
+    fn named(schema: &'a SchemaManager, name: &str, ctes: &[&str]) -> Result<Self> {
+        if ctes.iter().any(|cte| cte.eq_ignore_ascii_case(name)) {
+            return Ok(Self::Rows("CTE"));
+        }
+        if let Some(view) = schema.get_view(name) {
+            return Ok(Self::View(view));
+        }
+        if let Some(table) = schema.get(name) {
+            return Ok(Self::Table(table));
+        }
+        virtual_table(&name.to_ascii_lowercase(), schema)
+            .map(|_| Self::Rows("SYSTEM TABLE"))
+            .ok_or_else(|| SqlError::TableNotFound(name.to_owned()))
+    }
+}
+
+/// An item that is read as a whole, then the plan of the query that gives its rows.
+fn explain_item(
+    ctx: &mut ExplainCtx<'_>,
+    item: &FromItem<'_>,
+    ctes: &[&str],
+) -> Result<Vec<String>> {
+    let (kind, inside) = match item.source {
+        Source::Table(table) => {
+            let rows = ctx.row_count(table)?;
+            return Ok(vec![format_read_line(item.name, item.alias, "", rows)]);
+        }
+        Source::View(view) => {
+            let _scope = ViewScope::enter(view)?;
+            ("VIEW", explain_query(ctx, &view_query(view)?, &[])?)
+        }
+        // It runs once per row of the items before it, with a plan for each of them.
+        Source::Derived(derived) if derived.lateral => ("LATERAL SUBQUERY", Vec::new()),
+        Source::Derived(derived) => ("SUBQUERY", explain_query(ctx, &derived.query, ctes)?),
+        Source::Rows(kind) => (kind, Vec::new()),
+    };
+    let mut lines = vec![format!("SCAN {kind} {}", shown_name(item.name, item.alias))];
+    lines.extend(indented(inside));
+    Ok(lines)
+}
+
+fn explain_table(
+    ctx: &mut ExplainCtx<'_>,
+    stmt: &SelectStmt,
+    table: &TableSchema,
+) -> Result<Start> {
+    let mut lines = Vec::new();
+    // The same decision the executor acts on. Without this, a query that
+    // runs a fused streaming aggregate was described here as an ordinary
+    // scan plus an aggregate step - a plan that never runs.
+    let n = ctx.row_count(table)?;
+    let strategy = choose_strategy(stmt, table, || Ok(n.unwrap_or_default()))?;
+    if let Strategy::TopKScan(topk) = &strategy {
+        if let Some(probe) = topk.order_probe(table, || Ok(n.unwrap_or_default()))? {
+            lines.push(format!(
+                "TRY FIRST {} ENTRIES {}, ELSE",
+                probe.entries,
+                planner::describe_plan(&probe.plan, table)
+            ));
+        }
+    }
+    let planned;
+    let plan = match &strategy {
+        Strategy::Scan {
+            order: Some(scan), ..
+        } => scan.as_ref(),
+        Strategy::Scan { limit, .. } => {
+            planned = predicate_scan(table, stmt, limit.as_ref(), false);
+            &planned
+        }
+        _ => {
+            planned = planner::plan_select(table, &stmt.where_clause);
+            &planned
+        }
+    };
+    let mut line = format_scan_line(&stmt.from, &stmt.from_alias, plan, table, n);
+    if reads_index_alone(ctx.schema, table, stmt, &strategy, plan) {
+        line.push_str(" COVERING");
+    }
+    // A fused strategy is one node: it does the scan and everything
+    // above it in a single pass, so it is reported as one line rather
+    // than as a scan with separate steps stacked on top.
+    if let Some(label) = strategy.label() {
+        lines.push(format!("{label} over {line}"));
+        lines.extend(stmt.limit.as_ref().map(|_| "LIMIT".into()));
+        return Ok(Start::Whole(lines));
+    }
+    lines.push(line);
+    if stmt.where_clause.is_some() {
+        let plan = planner::plan_select(table, &stmt.where_clause);
+        lines.extend(matches!(plan, ScanPlan::SeqScan).then(|| "FILTER".into()));
+    }
+    Ok(Start::Read(lines))
+}
+
+fn explain_join(ctx: &mut ExplainCtx<'_>, stmt: &SelectStmt, ctes: &[&str]) -> Result<Vec<String>> {
+    let schema = ctx.schema;
+    let joined = stmt.joins.iter();
+    let items = std::iter::once(FromItem::first(schema, stmt, ctes))
+        .chain(joined.map(|join| FromItem::joined(schema, join, ctes)))
+        .collect::<Result<Vec<_>>>()?;
+    let is_table = |item: &FromItem<'_>| matches!(item.source, Source::Table(_));
+    let mut lines = if items.iter().all(is_table) {
+        explain_table_join(ctx, stmt)?
+    } else {
+        let plans = items.iter().map(|item| explain_item(ctx, item, ctes));
+        plans.collect::<Result<Vec<_>>>()?.concat()
+    };
+    let join_type_str = match stmt.joins.last().map(|j| j.join_type) {
+        Some(JoinType::Left) => "LEFT JOIN",
+        Some(JoinType::Right) => "RIGHT JOIN",
+        Some(JoinType::Cross) => "CROSS JOIN",
+        Some(JoinType::FullOuter) => "FULL OUTER JOIN",
+        _ => "NESTED LOOP",
+    };
+    lines.push(join_type_str.into());
+    Ok(lines)
+}
+
+/// What the executor decides for a join of base tables: the filter it reads the first
+/// table through, and the tables a small enough left side fetches by key.
+fn explain_table_join(ctx: &mut ExplainCtx<'_>, stmt: &SelectStmt) -> Result<Vec<String>> {
+    let tables = join_tables(ctx.schema, stmt)?;
+    let (_, from) = tables[0];
+    let from_plan = planner::plan_select(from, &from_table_filter(stmt, &tables));
+    let n = ctx.row_count(from)?;
+    let mut lines = vec![format_scan_line(
+        &stmt.from,
+        &stmt.from_alias,
+        &from_plan,
+        from,
+        n,
+    )];
+    // The most rows the left side can hold, for as long as key reads keep that known.
+    let mut left_rows = match &from_plan {
+        ScanPlan::PkLookup { .. } => Some(1),
+        ScanPlan::PkInList { keys, .. } => Some(keys.len()),
+        _ => None,
+    };
+    let mut combined = build_joined_columns(&tables[..1]);
+    for (join, table) in stmt.joins.iter().zip(&tables[1..]) {
+        let (_, inner) = table;
+        let n = ctx.row_count(inner)?;
+        let outer_col_count = combined.len();
+        extend_joined_columns(&mut combined, table);
+        let fetched_by = left_rows.zip(n).and_then(|(left, entries)| {
+            let equi = compute_equi_join_meta(join, &combined, outer_col_count);
+            key_fetch_pair(join, &equi, inner).filter(|_| key_fetch_is_cheaper(left, entries))
+        });
+        let desc = match fetched_by {
+            Some(pair) => {
+                let (key, value) = (&inner.columns[pair.inner], &combined[pair.outer]);
+                format!("USING PRIMARY KEY ({} = {})", key.name, value.name)
+            }
+            None => {
+                left_rows = None;
+                String::new()
+            }
+        };
+        lines.push(format_read_line(
+            &join.table.name,
+            &join.table.alias,
+            &desc,
+            n,
+        ));
+    }
     Ok(lines)
 }
 
@@ -541,9 +616,9 @@ fn reads_index_alone(
     page_is_covered(table, stmt, limit, plan) || select_would_cover(schema, stmt)
 }
 
-/// One line for each subquery of the query itself. Those inside a subquery are its own.
-pub(super) fn explain_subqueries(stmt: &SelectStmt, lines: &mut Vec<String>) {
-    for expr in stmt.exprs() {
+/// One line for each subquery in `exprs`. Those inside a subquery are its own.
+fn explain_subqueries<'e>(exprs: impl IntoIterator<Item = &'e Expr>, lines: &mut Vec<String>) {
+    for expr in exprs {
         expr.for_each(&mut |expr| {
             if expr.subquery().is_some() {
                 lines.push("SUBQUERY".into());
@@ -552,40 +627,41 @@ pub(super) fn explain_subqueries(stmt: &SelectStmt, lines: &mut Vec<String>) {
     }
 }
 
-pub(super) fn format_scan_line(
-    table_name: &str,
+fn format_scan_line(
+    name: &str,
     alias: &Option<String>,
     plan: &ScanPlan,
     table_schema: &TableSchema,
     rows: Option<u64>,
 ) -> String {
     let desc = planner::describe_plan(plan, table_schema);
-    format_read_line(table_name, alias, &desc, rows)
+    format_read_line(name, alias, &desc, rows)
 }
 
 /// A table's line under `desc`, the words for how it is read: none for a full scan.
-fn format_read_line(
-    table_name: &str,
-    alias: &Option<String>,
-    desc: &str,
-    rows: Option<u64>,
-) -> String {
-    let alias_part = match alias {
-        Some(a) if !a.eq_ignore_ascii_case(table_name) => {
-            format!(" AS {}", a.to_ascii_lowercase())
-        }
-        _ => String::new(),
-    };
+fn format_read_line(name: &str, alias: &Option<String>, desc: &str, rows: Option<u64>) -> String {
+    let table = shown_name(name, alias);
 
     // The count is the table's exact size from the catalog, never an estimate
     // of what the line returns. On a full scan those are the same number, so it
     // reads as `rows=N`; on a search they are not, so it says what N is instead
     // of implying the search returns that many.
     match (desc.is_empty(), rows) {
-        (true, Some(n)) => format!("SCAN TABLE {table_name}{alias_part} rows={n}"),
-        (true, None) => format!("SCAN TABLE {table_name}{alias_part}"),
-        (false, Some(n)) => format!("SEARCH TABLE {table_name}{alias_part} {desc} of {n} rows"),
-        (false, None) => format!("SEARCH TABLE {table_name}{alias_part} {desc}"),
+        (true, Some(n)) => format!("SCAN TABLE {table} rows={n}"),
+        (true, None) => format!("SCAN TABLE {table}"),
+        (false, Some(n)) => format!("SEARCH TABLE {table} {desc} of {n} rows"),
+        (false, None) => format!("SEARCH TABLE {table} {desc}"),
+    }
+}
+
+/// An item of FROM by its name and by the alias that the query gives it.
+fn shown_name(name: &str, alias: &Option<String>) -> String {
+    let name = name.to_ascii_lowercase();
+    match alias {
+        Some(alias) if !alias.eq_ignore_ascii_case(&name) => {
+            format!("{name} AS {}", alias.to_ascii_lowercase())
+        }
+        _ => name,
     }
 }
 

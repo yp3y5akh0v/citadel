@@ -12,7 +12,8 @@ use super::correlated::{
 };
 use super::dml::{delete_has_subquery, exec_subquery_write, materialize_delete};
 use super::helpers::{
-    filter_keyed_rows, project_returning, truncate_index, writable_table, PartialDecodeCtx,
+    filter_keyed_rows, project_returning, relation_to_change, truncate_index, PartialDecodeCtx,
+    Relation,
 };
 use super::key_source::KeySource;
 use super::returning::{ChangedRows, Returning};
@@ -27,7 +28,7 @@ use crate::error::{Result, SqlError};
 use crate::parser::{DeleteStmt, Expr, Statement, TriggerTiming};
 use crate::planner::{plan_select, ScanPlan};
 use crate::schema::SchemaManager;
-use crate::types::{ExecutionResult, TableSchema, Value};
+use crate::types::{ExecutionResult, TableSchema, Value, ViewDef};
 
 pub struct CompiledDelete {
     /// The name that the table is stored under.
@@ -278,14 +279,10 @@ pub(super) fn exec_delete_in_txn(
 ) -> Result<ExecutionResult> {
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
-    let name = stmt.table.to_ascii_lowercase();
-    if let Some(view) = schema.get_view(&name) {
-        if !triggers::has_instead_of(schema, &name, FireEvent::Delete) {
-            return Err(SqlError::CannotModifyView(stmt.table.clone()));
-        }
-        return delete_from_view(wtx, schema, &name, &view.column_aliases, stmt);
-    }
-    let table = writable_table(schema, &stmt.table)?;
+    let table = match relation_to_change(schema, &stmt.table, FireEvent::Delete)? {
+        Relation::Table(table) => table,
+        Relation::View(view) => return delete_from_view(wtx, schema, view, stmt),
+    };
     let ctes = CteContext::default();
     let ctx = CorrelationCtx {
         outer_schema: table,
@@ -331,6 +328,7 @@ pub(super) fn exec_delete_in_txn(
     let rows = match correlated_rows {
         Some(rows) => filter_keyed_rows(rows, &stmt.where_clause, table.column_map(), cancel)?,
         None => {
+            let name = stmt.table.to_ascii_lowercase();
             if let Some(result) = try_truncate(wtx, schema, table, &name, stmt)? {
                 return Ok(result);
             }
@@ -347,18 +345,17 @@ pub(super) fn exec_delete_in_txn(
 fn delete_from_view(
     wtx: &mut WriteTxn<'_>,
     schema: &SchemaManager,
-    view: &str,
-    aliases: &[String],
+    view: &ViewDef,
     stmt: &DeleteStmt,
 ) -> Result<ExecutionResult> {
-    let (names, rows) = rows_of_view(wtx, schema, view, aliases, &stmt.where_clause)?;
+    let (names, rows) = rows_of_view(wtx, schema, view, &stmt.where_clause)?;
     let columns = triggers::view_columns_from_aliases(&names);
     let count = rows.len() as u64;
     for old in rows {
         triggers::fire_row_triggers(
             wtx,
             schema,
-            view,
+            &view.name,
             TriggerTiming::InsteadOf,
             FireEvent::Delete,
             Some(&old),

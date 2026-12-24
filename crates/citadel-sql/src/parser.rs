@@ -396,7 +396,7 @@ pub struct JoinClause {
     pub on_clause: Option<Expr>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SelectStmt {
     pub columns: Vec<SelectColumn>,
     pub from: String,
