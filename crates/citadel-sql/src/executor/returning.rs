@@ -2,7 +2,7 @@
 
 use citadel::CancelToken;
 
-use super::cte::reads_qualified_column;
+use super::helpers::reads_qualified_column;
 use super::projection::{
     build_stream_proj, decode_and_project, projection_column_names, StreamProj,
 };

@@ -1,5 +1,6 @@
 use super::*;
 use crate::eval::ColumnMap;
+use crate::executor::normalize::normalize_select;
 use crate::parser::{Expr, SelectColumn, SelectStmt};
 use crate::types::{Collation, ColumnDef, DataType, ExecutionResult, Value};
 
@@ -2232,11 +2233,13 @@ fn a_key_lookup_on_a_merged_view_compiles_to_the_point_lane_of_its_table() {
         conn.execute(sql).unwrap();
     }
     let schema = SchemaManager::load(&db).unwrap();
-    let lane = build_select_lane(
-        &schema,
-        &agg_select_stmt("SELECT name, code FROM shown WHERE code = $1"),
-    )
-    .expect("a merged view keeps the compiled lane");
+    let compiled = |sql: &str| {
+        let mut select = agg_select_stmt(sql);
+        normalize_select(&schema, &mut select);
+        build_select_lane(&schema, &select)
+    };
+    let lane = compiled("SELECT name, code FROM shown WHERE code = $1")
+        .expect("a merged view keeps the compiled lane");
     assert!(matches!(lane, CompiledSelectLane::Point(_)));
     crate::eval::with_scoped_params(&[i(2)], || {
         let found = lane.run(&mut db.begin_read().view()).unwrap();
@@ -2244,6 +2247,5 @@ fn a_key_lookup_on_a_merged_view_compiles_to_the_point_lane_of_its_table() {
         assert_eq!(found.rows, vec![vec![Value::Text("two".into()), i(2)]]);
     });
     // A column the view does not show leaves the query to the interpreter, which refuses it.
-    let hidden = agg_select_stmt("SELECT hidden FROM shown WHERE code = $1");
-    assert!(build_select_lane(&schema, &hidden).is_none());
+    assert!(compiled("SELECT hidden FROM shown WHERE code = $1").is_none());
 }

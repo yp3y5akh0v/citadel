@@ -11,16 +11,14 @@ use crate::types::{Collation, DataType, Value};
 
 mod dml_aliases;
 mod expr_name;
-mod plain_names;
 mod qualifiers;
 mod walk;
 pub(crate) use expr_name::expr_display_name;
 #[cfg(test)]
 pub(crate) use expr_name::op_symbol;
-pub(crate) use plain_names::drop_qualifiers;
 use qualifiers::{resolve_qualifiers, resolve_trigger_body, RowValues, Unresolved};
 use walk::visit_statement;
-pub(crate) use walk::{visit_expr, Part, PartMut};
+pub(crate) use walk::{visit_expr, walk_body, Node, Part, PartMut};
 
 #[derive(Debug, Clone)]
 pub enum Statement {
@@ -396,6 +394,19 @@ pub struct JoinClause {
     pub on_clause: Option<Expr>,
 }
 
+impl JoinClause {
+    /// What the query calls the source that it joins: its alias, if it has one.
+    pub(crate) fn source_name(&self) -> &str {
+        self.table.alias.as_deref().unwrap_or(&self.table.name)
+    }
+
+    /// The table, view or CTE that it joins, unless the source is of another kind.
+    fn relation(&self) -> Option<&str> {
+        let is_relation = self.subquery.is_none() && self.table.args.is_none();
+        is_relation.then_some(self.table.name.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SelectStmt {
     pub columns: Vec<SelectColumn>,
@@ -418,6 +429,33 @@ impl SelectStmt {
     /// What the query calls the source after FROM: its alias, if it has one.
     pub(crate) fn source_name(&self) -> &str {
         self.from_alias.as_deref().unwrap_or(&self.from)
+    }
+
+    /// What the query calls each of its sources.
+    pub(crate) fn source_names(&self) -> impl Iterator<Item = &str> {
+        let first = (!self.from.is_empty()).then(|| self.source_name());
+        let joined = self.joins.iter().map(JoinClause::source_name);
+        first.into_iter().chain(joined)
+    }
+
+    /// The table, view or CTE after FROM, unless the source is of another kind.
+    fn first_relation(&self) -> Option<&str> {
+        let is_relation = !self.from.is_empty()
+            && self.from_subquery.is_none()
+            && self.from_args.is_none()
+            && self.from_json_table.is_none();
+        is_relation.then_some(self.from.as_str())
+    }
+
+    /// The table, view or CTE that the query reads, if it has no other source.
+    pub(crate) fn only_relation(&self) -> Option<&str> {
+        self.first_relation().filter(|_| self.joins.is_empty())
+    }
+
+    /// The tables, views and CTEs in the FROM clause.
+    pub(crate) fn relations(&self) -> impl Iterator<Item = &str> {
+        let joined = self.joins.iter().filter_map(JoinClause::relation);
+        self.first_relation().into_iter().chain(joined)
     }
 }
 
@@ -2999,7 +3037,10 @@ fn convert_from_relation(relation: &sp::TableFactor) -> Result<FromRelation> {
                 Some(a) => a.name.value.clone(),
                 None => return Err(SqlError::Unsupported("derived table requires alias".into())),
             };
-            let inner = convert_select_query(subquery)?;
+            let mut inner = convert_select_query(subquery)?;
+            if *lateral {
+                name_columns(&mut inner.body);
+            }
             if matches!(
                 &inner.body,
                 QueryBody::Insert(_) | QueryBody::Update(_) | QueryBody::Delete(_)
@@ -3050,6 +3091,27 @@ fn convert_from_relation(relation: &sp::TableFactor) -> Result<FromRelation> {
             Ok((alias_name, None, None, None, Some(Box::new(spec))))
         }
         _ => Err(SqlError::Unsupported("non-table FROM source".into())),
+    }
+}
+
+/// Names the columns of a LATERAL query that are columns of its sources: `SELECT t.a` makes a
+/// column `a`.
+fn name_columns(body: &mut QueryBody) {
+    match body {
+        QueryBody::Select(select) => {
+            for item in &mut select.columns {
+                if let SelectColumn::Expr {
+                    expr: Expr::QualifiedColumn { column, .. },
+                    alias: alias @ None,
+                } = item
+                {
+                    *alias = Some(column.clone());
+                }
+            }
+        }
+        // The first arm names the columns of a compound.
+        QueryBody::Compound(compound) => name_columns(&mut compound.left),
+        QueryBody::Insert(_) | QueryBody::Update(_) | QueryBody::Delete(_) => {}
     }
 }
 

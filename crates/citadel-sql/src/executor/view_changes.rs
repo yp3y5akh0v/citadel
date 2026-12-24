@@ -35,9 +35,9 @@ pub(super) fn insert_into_view(
     // One row is enough to learn the columns.
     let first_row = SelectStmt {
         limit: Some(Expr::Literal(Value::Integer(1))),
-        ..rows_to_change(view, &None)
+        ..rows_to_change(schema, view, &None)
     };
-    let (view, _) = shown_rows(wtx, schema, &first_row)?;
+    let (view, _) = shown_rows(wtx, schema, view, &first_row)?;
     let places = if stmt.columns.is_empty() {
         (0..view.columns.len()).collect()
     } else {
@@ -74,7 +74,8 @@ pub(super) fn update_view(
     stmt: &UpdateStmt,
     event: FireEvent<'_>,
 ) -> Result<ExecutionResult> {
-    let (view, old_rows) = shown_rows(wtx, schema, &rows_to_change(view, &stmt.where_clause))?;
+    let query = rows_to_change(schema, view, &stmt.where_clause);
+    let (view, old_rows) = shown_rows(wtx, schema, view, &query)?;
     let places = column_places(&view, stmt.assignments.iter().map(|(name, _)| name))?;
     let ctes = CteContext::default();
     let ctx = CorrelationCtx {
@@ -106,19 +107,21 @@ pub(super) fn delete_from_view(
     view: &ViewDef,
     stmt: &DeleteStmt,
 ) -> Result<ExecutionResult> {
-    let (view, old_rows) = shown_rows(wtx, schema, &rows_to_change(view, &stmt.where_clause))?;
+    let query = rows_to_change(schema, view, &stmt.where_clause);
+    let (view, old_rows) = shown_rows(wtx, schema, view, &query)?;
     let rows = old_rows.into_iter().map(|old| (Some(old), None)).collect();
     change(wtx, schema, &view, FireEvent::Delete, rows, &stmt.returning)
 }
 
-/// The rows that `select` reads of a view, and the view as a table with its columns.
+/// The rows that `query` reads of `view`, and the view as a table with its columns.
 fn shown_rows(
     wtx: &mut WriteTxn<'_>,
     schema: &SchemaManager,
-    select: &SelectStmt,
+    view: &ViewDef,
+    query: &SelectStmt,
 ) -> Result<(TableSchema, Vec<Vec<Value>>)> {
-    let rows = exec_subquery_write(wtx, schema, select, &CteContext::default())?;
-    let view = build_cte_schema(&select.from, &rows)?;
+    let rows = exec_subquery_write(wtx, schema, query, &CteContext::default())?;
+    let view = build_cte_schema(&view.name, &rows)?;
     Ok((view, rows.result.rows))
 }
 

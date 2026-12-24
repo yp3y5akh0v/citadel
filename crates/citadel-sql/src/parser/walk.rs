@@ -225,6 +225,19 @@ impl SelectStmt {
             .chain(&self.limit)
             .chain(&self.offset)
     }
+
+    /// The expressions of the query itself besides its select list.
+    pub(crate) fn clauses_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        let joins = self.joins.iter_mut();
+        joins
+            .filter_map(|join| join.on_clause.as_mut())
+            .chain(&mut self.where_clause)
+            .chain(&mut self.group_by)
+            .chain(&mut self.having)
+            .chain(self.order_by.iter_mut().map(|item| &mut item.expr))
+            .chain(&mut self.limit)
+            .chain(&mut self.offset)
+    }
 }
 
 impl CompoundSelect {
@@ -235,39 +248,61 @@ impl CompoundSelect {
     }
 }
 
+/// What a walk through a statement comes by.
+pub(crate) enum Node<'a> {
+    Expr(&'a Expr),
+    Select(&'a SelectStmt),
+}
+
 /// Calls `visitor` on `expr` and then on the expressions inside it, those of subqueries too.
 pub(crate) fn visit_expr(expr: &Expr, visitor: &mut impl FnMut(&Expr)) {
-    visitor(expr);
+    walk_expr(expr, &mut only_exprs(visitor));
+}
+
+/// `visit_expr` for every expression of a statement.
+pub(super) fn visit_statement(stmt: &Statement, visitor: &mut impl FnMut(&Expr)) {
+    walk_statement(stmt, &mut only_exprs(visitor));
+}
+
+fn only_exprs<'v>(visitor: &'v mut impl FnMut(&Expr)) -> impl FnMut(Node<'_>) + 'v {
+    move |node| {
+        if let Node::Expr(expr) = node {
+            visitor(expr);
+        }
+    }
+}
+
+fn walk_expr(expr: &Expr, visitor: &mut impl FnMut(Node<'_>)) {
+    visitor(Node::Expr(expr));
     let Ok(()) = expr.try_for_each_part(&mut |part| {
         match part {
-            Part::Expr(part) => visit_expr(part, visitor),
-            Part::Subquery(subquery) => visit_select(subquery, visitor),
+            Part::Expr(part) => walk_expr(part, visitor),
+            Part::Subquery(subquery) => walk_select(subquery, visitor),
         }
         Ok::<(), Infallible>(())
     });
 }
 
-/// `visit_expr` for every expression of a statement.
-pub(super) fn visit_statement(stmt: &Statement, visitor: &mut impl FnMut(&Expr)) {
+fn walk_statement(stmt: &Statement, visitor: &mut impl FnMut(Node<'_>)) {
     match stmt {
-        Statement::Select(query) => visit_query(query, visitor),
-        Statement::Insert(insert) => visit_insert(insert, visitor),
-        Statement::Update(update) => visit_update(update, visitor),
-        Statement::Delete(delete) => visit_delete(delete, visitor),
-        Statement::Explain { inner, .. } => visit_statement(inner, visitor),
+        Statement::Select(query) => walk_query(query, visitor),
+        Statement::Insert(insert) => walk_insert(insert, visitor),
+        Statement::Update(update) => walk_update(update, visitor),
+        Statement::Delete(delete) => walk_delete(delete, visitor),
+        Statement::Explain { inner, .. } => walk_statement(inner, visitor),
         _ => {}
     }
 }
 
-fn visit_insert(insert: &InsertStmt, visitor: &mut impl FnMut(&Expr)) {
-    visit_returning(&insert.returning, visitor);
+fn walk_insert(insert: &InsertStmt, visitor: &mut impl FnMut(Node<'_>)) {
+    walk_returning(&insert.returning, visitor);
     match &insert.source {
         InsertSource::Values(rows) => {
             for expr in rows.iter().flatten() {
-                visit_expr(expr, visitor);
+                walk_expr(expr, visitor);
             }
         }
-        InsertSource::Select(query) => visit_query(query, visitor),
+        InsertSource::Select(query) => walk_query(query, visitor),
     }
     if let Some(OnConflictClause {
         action:
@@ -280,68 +315,69 @@ fn visit_insert(insert: &InsertStmt, visitor: &mut impl FnMut(&Expr)) {
     {
         let assigned = assignments.iter().map(|(_, expr)| expr);
         for expr in assigned.chain(where_clause) {
-            visit_expr(expr, visitor);
+            walk_expr(expr, visitor);
         }
     }
 }
 
-fn visit_update(update: &UpdateStmt, visitor: &mut impl FnMut(&Expr)) {
-    visit_returning(&update.returning, visitor);
+fn walk_update(update: &UpdateStmt, visitor: &mut impl FnMut(Node<'_>)) {
+    walk_returning(&update.returning, visitor);
     let assigned = update.assignments.iter().map(|(_, expr)| expr);
     for expr in assigned.chain(&update.where_clause) {
-        visit_expr(expr, visitor);
+        walk_expr(expr, visitor);
     }
 }
 
-fn visit_delete(delete: &DeleteStmt, visitor: &mut impl FnMut(&Expr)) {
-    visit_returning(&delete.returning, visitor);
+fn walk_delete(delete: &DeleteStmt, visitor: &mut impl FnMut(Node<'_>)) {
+    walk_returning(&delete.returning, visitor);
     if let Some(predicate) = &delete.where_clause {
-        visit_expr(predicate, visitor);
+        walk_expr(predicate, visitor);
     }
 }
 
-fn visit_returning(columns: &Option<Vec<SelectColumn>>, visitor: &mut impl FnMut(&Expr)) {
+fn walk_returning(columns: &Option<Vec<SelectColumn>>, visitor: &mut impl FnMut(Node<'_>)) {
     for column in columns.iter().flatten() {
         if let SelectColumn::Expr { expr, .. } = column {
-            visit_expr(expr, visitor);
+            walk_expr(expr, visitor);
         }
     }
 }
 
-fn visit_query(query: &SelectQuery, visitor: &mut impl FnMut(&Expr)) {
+fn walk_query(query: &SelectQuery, visitor: &mut impl FnMut(Node<'_>)) {
     for cte in &query.ctes {
-        visit_body(&cte.body, visitor);
+        walk_body(&cte.body, visitor);
     }
-    visit_body(&query.body, visitor);
+    walk_body(&query.body, visitor);
 }
 
-fn visit_body(body: &QueryBody, visitor: &mut impl FnMut(&Expr)) {
+pub(crate) fn walk_body(body: &QueryBody, visitor: &mut impl FnMut(Node<'_>)) {
     match body {
-        QueryBody::Select(select) => visit_select(select, visitor),
+        QueryBody::Select(select) => walk_select(select, visitor),
         QueryBody::Compound(compound) => {
-            visit_body(&compound.left, visitor);
-            visit_body(&compound.right, visitor);
+            walk_body(&compound.left, visitor);
+            walk_body(&compound.right, visitor);
             for expr in compound.exprs() {
-                visit_expr(expr, visitor);
+                walk_expr(expr, visitor);
             }
         }
-        QueryBody::Insert(insert) => visit_insert(insert, visitor),
-        QueryBody::Update(update) => visit_update(update, visitor),
-        QueryBody::Delete(delete) => visit_delete(delete, visitor),
+        QueryBody::Insert(insert) => walk_insert(insert, visitor),
+        QueryBody::Update(update) => walk_update(update, visitor),
+        QueryBody::Delete(delete) => walk_delete(delete, visitor),
     }
 }
 
-fn visit_select(select: &SelectStmt, visitor: &mut impl FnMut(&Expr)) {
+fn walk_select(select: &SelectStmt, visitor: &mut impl FnMut(Node<'_>)) {
+    visitor(Node::Select(select));
     let joins = select.joins.iter();
     let joined = joins.clone().filter_map(|join| join.subquery.as_ref());
     for derived in select.from_subquery.iter().chain(joined) {
-        visit_query(&derived.query, visitor);
+        walk_query(&derived.query, visitor);
     }
     let joined = joins.filter_map(|join| join.table.args.as_ref());
     let args = select.from_args.iter().chain(joined).flatten();
     let json_table = select.from_json_table.iter().map(|table| &table.source);
     for expr in args.chain(json_table).chain(select.exprs()) {
-        visit_expr(expr, visitor);
+        walk_expr(expr, visitor);
     }
 }
 

@@ -8,6 +8,7 @@ use citadel::{Database, SqlCacheHandle};
 use parking_lot::Mutex;
 
 use crate::error::{Result, SqlError};
+use crate::executor::normalize_query;
 use crate::parser::{
     parse_sql, parse_sql_expr, parse_unresolved_multi, Expr, SelectQuery, Statement,
 };
@@ -17,9 +18,8 @@ use crate::types::{ForeignKeySchemaEntry, MatviewDef, TableSchema, TriggerDef, V
 /// Reverse FK index (parent -> [(child table, fk idx)]), tagged with its generation.
 type FkChildrenCache = std::cell::RefCell<Option<(u64, FxHashMap<String, Vec<(String, usize)>>)>>;
 
-/// What stored SQL parses to, by its text. Parsing reads the text alone, so an entry never
-/// goes stale; a new schema generation still drops them all, which keeps none for SQL the
-/// schema no longer holds.
+/// What stored SQL stands for in a schema generation, by its text. A new generation drops all
+/// entries: the query of a view depends on the definitions of what it reads.
 struct ParseMemo<T> {
     generation: u64,
     parsed: FxHashMap<String, Arc<T>>,
@@ -41,16 +41,25 @@ impl<T> ParseMemo<T> {
         sql: &str,
         parse: impl FnOnce(&str) -> Result<T>,
     ) -> Result<Arc<T>> {
+        match self.known(generation, sql) {
+            Some(parsed) => Ok(parsed),
+            None => Ok(self.keep(sql, parse(sql)?)),
+        }
+    }
+
+    fn known(&mut self, generation: u64, sql: &str) -> Option<Arc<T>> {
         if self.generation != generation {
             self.parsed.clear();
             self.generation = generation;
         }
-        if let Some(parsed) = self.parsed.get(sql) {
-            return Ok(Arc::clone(parsed));
-        }
-        let parsed = Arc::new(parse(sql)?);
+        self.parsed.get(sql).map(Arc::clone)
+    }
+
+    /// Keeps what `sql` parses to in the generation that was asked for last.
+    fn keep(&mut self, sql: &str, parsed: T) -> Arc<T> {
+        let parsed = Arc::new(parsed);
         self.parsed.insert(sql.to_owned(), Arc::clone(&parsed));
-        Ok(parsed)
+        parsed
     }
 }
 
@@ -878,14 +887,20 @@ impl SchemaManager {
         self.catalogs.views.get(lower_cow(name).as_ref())
     }
 
-    /// The query that defines a view, parsed from its stored SQL once in a schema generation.
+    /// The query that defines a view, made ready from its stored SQL once in a schema generation.
     pub(crate) fn view_query(&self, view: &ViewDef) -> Result<Arc<SelectQuery>> {
-        let parse = |sql: &str| match parse_sql(sql)? {
-            Statement::Select(query) => Ok(*query),
-            _ => Err(SqlError::InvalidValue("view body is not a SELECT".into())),
+        let queries = &self.view_queries;
+        let known = queries.borrow_mut().known(self.generation, &view.sql);
+        if let Some(query) = known {
+            return Ok(query);
+        }
+        let Statement::Select(mut query) = parse_sql(&view.sql)? else {
+            return Err(SqlError::InvalidValue("view body is not a SELECT".into()));
         };
-        let mut queries = self.view_queries.borrow_mut();
-        queries.get(self.generation, &view.sql, parse)
+        // Views that read each other in a circle ask for this query again and find it as written.
+        queries.borrow_mut().keep(&view.sql, (*query).clone());
+        normalize_query(self, &mut query);
+        Ok(queries.borrow_mut().keep(&view.sql, *query))
     }
 
     pub fn register_view(&mut self, view: ViewDef) {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::parser::{
     CompoundSelect, CteDefinition, Expr, InsertSource, InsertStmt, JoinClause, JoinType, QueryBody,
-    SelectColumn, SelectQuery, SelectStmt, SetOp, TableRef,
+    SelectColumn, SelectStmt, SetOp, TableRef,
 };
 use crate::types::{QueryResult, Value};
 
@@ -21,22 +21,6 @@ fn empty_select(from: &str) -> SelectStmt {
         offset: None,
         group_by: vec![],
         having: None,
-    }
-}
-
-fn select_query(ctes: Vec<CteDefinition>, body: QueryBody, recursive: bool) -> SelectQuery {
-    SelectQuery {
-        ctes,
-        body,
-        recursive,
-    }
-}
-
-fn cte_def(name: &str, body: QueryBody) -> CteDefinition {
-    CteDefinition {
-        name: name.into(),
-        column_aliases: vec![],
-        body,
     }
 }
 
@@ -139,101 +123,6 @@ fn cte_body_references_self_dml_never_references() {
         returning: None,
     }));
     assert!(!cte_body_references_self(&body, "c"));
-}
-
-#[test]
-fn try_fuse_cte_requires_single_non_recursive_cte() {
-    let sq = select_query(
-        vec![cte_def("c", QueryBody::Select(Box::new(empty_select("t"))))],
-        QueryBody::Select(Box::new(empty_select("c"))),
-        true,
-    );
-    assert!(try_fuse_cte(&sq).is_none());
-}
-
-#[test]
-fn try_fuse_cte_with_two_ctes_returns_none() {
-    let sq = select_query(
-        vec![
-            cte_def("c1", QueryBody::Select(Box::new(empty_select("t")))),
-            cte_def("c2", QueryBody::Select(Box::new(empty_select("t")))),
-        ],
-        QueryBody::Select(Box::new(empty_select("c1"))),
-        false,
-    );
-    assert!(try_fuse_cte(&sq).is_none());
-}
-
-#[test]
-fn try_fuse_cte_with_column_aliases_returns_none() {
-    let mut def = cte_def("c", QueryBody::Select(Box::new(empty_select("t"))));
-    def.column_aliases = vec!["x".into()];
-    let sq = select_query(
-        vec![def],
-        QueryBody::Select(Box::new(empty_select("c"))),
-        false,
-    );
-    assert!(try_fuse_cte(&sq).is_none());
-}
-
-#[test]
-fn try_fuse_cte_simple_passthrough_fuses() {
-    let sq = select_query(
-        vec![cte_def("c", QueryBody::Select(Box::new(empty_select("t"))))],
-        QueryBody::Select(Box::new(empty_select("c"))),
-        false,
-    );
-    let fused = try_fuse_cte(&sq);
-    assert!(fused.is_some());
-    if let Some(QueryBody::Select(s)) = fused {
-        assert_eq!(s.from, "t");
-    } else {
-        panic!("expected fused Select body");
-    }
-}
-
-fn parsed_query(sql: &str) -> SelectQuery {
-    let Statement::Select(sq) = crate::parser::parse_sql(sql).unwrap() else {
-        panic!("expected a SELECT: {sql}");
-    };
-    *sq
-}
-
-#[test]
-fn try_fuse_cte_reads_the_table_by_the_cte_name_and_its_columns() {
-    let sq =
-        parsed_query("WITH c AS (SELECT id, a FROM t WHERE a > 0) SELECT * FROM c WHERE id = 1");
-    let Some(QueryBody::Select(fused)) = try_fuse_cte(&sq) else {
-        panic!("expected a fused select");
-    };
-    assert_eq!(fused.from, "t");
-    assert_eq!(fused.from_alias.as_deref(), Some("c"));
-    let names: Vec<String> = fused
-        .columns
-        .iter()
-        .map(|column| match column {
-            SelectColumn::Expr {
-                expr: Expr::Column(name),
-                alias: None,
-            } => name.clone(),
-            other => panic!("expected a column of the CTE, got {other:?}"),
-        })
-        .collect();
-    assert_eq!(names, ["id", "a"]);
-}
-
-#[test]
-fn try_fuse_cte_materializes_what_the_table_would_resolve_differently() {
-    for sql in [
-        "WITH c AS (SELECT id FROM t) SELECT a FROM c",
-        "WITH c AS (SELECT id FROM t) SELECT x.id FROM c",
-        "WITH c AS (SELECT id, a FROM t) SELECT c.id FROM c \
-         WHERE EXISTS (SELECT 1 FROM t AS i WHERE i.a < c.a)",
-        "WITH c AS (SELECT id FROM t AS x WHERE x.a > 0) SELECT id FROM c",
-        "WITH c AS (SELECT id, id FROM t) SELECT id FROM c",
-    ] {
-        assert!(try_fuse_cte(&parsed_query(sql)).is_none(), "{sql}");
-    }
 }
 
 #[test]

@@ -394,8 +394,7 @@ impl Binder<'_> {
                 Some(derived) => self.derived(derived, visit)?,
                 None => self.relation_columns(&join.table.name)?,
             };
-            let name = join.table.alias.as_deref().unwrap_or(&join.table.name);
-            self.add_source(name, columns, joined, &mut source_columns);
+            self.add_source(join.source_name(), columns, joined, &mut source_columns);
             // ON sees this join and its preceding sources, never later joins.
             if visit {
                 if let Some(expr) = &mut join.on_clause {

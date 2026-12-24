@@ -2,7 +2,6 @@
 //! next look compares that snapshot with the latest one, in the tables that the query reads, and
 //! runs the query again only if a row that differs between them can matter.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use citadel::Database;
@@ -10,9 +9,9 @@ use citadel_txn::read_txn::ReadTxn;
 
 use crate::error::{Result, SqlError};
 use crate::eval::with_scoped_params;
-use crate::executor::execute_with_admitted_read;
 use crate::executor::watch::WatchedTable;
-use crate::parser::Statement;
+use crate::executor::{execute_with_admitted_read, parse_normalized};
+use crate::parser::{count_params, Statement};
 use crate::schema::SchemaManager;
 use crate::types::{ExecutionResult, QueryResult, Value};
 
@@ -24,11 +23,12 @@ use crate::types::{ExecutionResult, QueryResult, Value};
 pub struct LiveQuery<'a> {
     db: &'a Database,
     schema: SchemaManager,
-    statement: Arc<Statement>,
+    sql: String,
+    statement: Statement,
     params: Vec<Value>,
     tables: Vec<WatchedTable>,
-    /// The generation of the schema that `tables` were found in.
-    tables_of: u64,
+    /// The generation of the schema that `statement` and `tables` belong to.
+    prepared_for: u64,
     seen: ReadTxn<'a>,
     answer: QueryResult,
 }
@@ -38,18 +38,27 @@ impl<'a> LiveQuery<'a> {
     pub(crate) fn open(
         db: &'a Database,
         session: &SchemaManager,
-        statement: Arc<Statement>,
+        sql: &str,
         params: &[Value],
     ) -> Result<Self> {
         let mut seen = latest(db);
         let mut schema = SchemaManager::load_with_read(db, &mut seen)?;
         schema.adopt_temp_aliases(session);
+        let statement = parse_normalized(&schema, sql)?;
+        let expected = count_params(&statement);
+        if expected != params.len() {
+            return Err(SqlError::ParameterCountMismatch {
+                expected,
+                got: params.len(),
+            });
+        }
         let answer = answer(&mut seen, &schema, &statement, params)?;
         Ok(Self {
             db,
             tables: tables(&schema, &statement)?,
-            tables_of: schema.generation(),
+            prepared_for: schema.generation(),
             schema,
+            sql: sql.to_owned(),
             statement,
             params: params.to_vec(),
             seen,
@@ -90,15 +99,17 @@ impl<'a> LiveQuery<'a> {
             return Ok(false);
         }
         self.schema.admit_read(self.db, &mut now)?;
-        let redefined = self.schema.generation() != self.tables_of;
-        if !redefined && !self.can_differ(&mut now)? {
+        let redefined = self.schema.generation() != self.prepared_for;
+        if redefined {
+            self.statement = parse_normalized(&self.schema, &self.sql)?;
+        } else if !self.can_differ(&mut now)? {
             self.seen = now;
             return Ok(false);
         }
         let answer = answer(&mut now, &self.schema, &self.statement, &self.params)?;
         if redefined {
             self.tables = tables(&self.schema, &self.statement)?;
-            self.tables_of = self.schema.generation();
+            self.prepared_for = self.schema.generation();
         }
         let changed = !same(&answer, &self.answer);
         self.seen = now;

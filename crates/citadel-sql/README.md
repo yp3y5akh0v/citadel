@@ -65,6 +65,9 @@ WHERE region = 7 AND id > 100 ORDER BY id LIMIT 20;
 - `EXPLAIN` identifies the selected index. `COVERING` means the index can
   supply the required values without loading the base rows. The plan of a
   view or of a query in `FROM` is indented below the line that reads it.
+- A view, a CTE that is read once or a query in `FROM` that selects columns of
+  one table, with or without a `WHERE`, is not run by itself. A query on it
+  reads the table directly, through its keys and indexes.
 - A matching ordered scan can stop after the requested number of qualifying
   rows. Use `ORDER BY` for deterministic pages.
 - The planner can seek individual keys for eligible `IN` lists, including

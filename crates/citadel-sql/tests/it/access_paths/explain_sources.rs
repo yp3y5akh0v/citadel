@@ -39,23 +39,26 @@ fn check(cases: &[(&str, &[&str])]) {
 fn a_query_in_from_shows_its_plan() {
     check(&[
         (
-            "SELECT a FROM (SELECT a FROM t WHERE id = 1) AS d WHERE a > 5 ORDER BY a LIMIT 3",
+            "SELECT a FROM (SELECT a FROM t WHERE id = 1 LIMIT 9) AS d \
+             WHERE a > 5 ORDER BY a LIMIT 3",
             &[
                 "SCAN SUBQUERY d",
                 "  SEARCH TABLE t USING PRIMARY KEY (id = 1) of 2 rows",
+                "  LIMIT 9",
                 "FILTER",
                 "SORT",
                 "LIMIT 3",
             ],
         ),
         (
-            "SELECT DISTINCT a FROM (SELECT * FROM (SELECT * FROM t) AS i) AS o OFFSET 1",
+            "SELECT DISTINCT a FROM (SELECT * FROM (SELECT * FROM t LIMIT 2) AS i OFFSET 0) AS o",
             &[
                 "SCAN SUBQUERY o",
                 "  SCAN SUBQUERY i",
                 "    SCAN TABLE t rows=2",
+                "    LIMIT 2",
+                "  OFFSET 0",
                 "DISTINCT",
-                "OFFSET 1",
             ],
         ),
         (
@@ -94,12 +97,29 @@ fn a_query_in_from_shows_its_plan() {
 }
 
 #[test]
-fn a_view_shows_its_plan_unless_the_query_reads_its_table() {
+fn a_source_is_not_in_the_plan_if_the_query_reads_its_table() {
     check(&[
         (
             "SELECT a FROM big WHERE id = 2",
             &["SEARCH TABLE t AS big USING PRIMARY KEY (id = 2) of 2 rows"],
         ),
+        (
+            "SELECT DISTINCT k FROM (SELECT * FROM (SELECT id AS k FROM t) AS i) AS o WHERE k = 1",
+            &[
+                "SEARCH TABLE t AS o USING PRIMARY KEY (id = 1) of 2 rows",
+                "DISTINCT",
+            ],
+        ),
+        (
+            "WITH c AS (SELECT * FROM t) SELECT a FROM c WHERE id = 1",
+            &["SEARCH TABLE t AS c USING PRIMARY KEY (id = 1) of 2 rows"],
+        ),
+    ]);
+}
+
+#[test]
+fn a_view_shows_its_plan() {
+    check(&[
         (
             "SELECT a FROM one AS o WHERE a > 5 GROUP BY a",
             &[
@@ -157,31 +177,40 @@ fn rows_that_no_table_holds_are_named_by_what_gives_them() {
 #[test]
 fn a_name_stands_for_a_cte_only_where_the_query_sees_it() {
     check(&[
-        // The query reads the table itself.
         (
-            "WITH c AS (SELECT * FROM t) SELECT a FROM c WHERE id = 1",
-            &["SEARCH TABLE t AS c USING PRIMARY KEY (id = 1) of 2 rows"],
-        ),
-        (
-            "WITH t AS (SELECT * FROM t WHERE id = 2) SELECT u.b FROM t JOIN u ON u.id = t.id",
+            "WITH t AS (SELECT * FROM t WHERE id = 2) SELECT x.a FROM t AS x CROSS JOIN t AS y",
             &[
                 "WITH t AS",
                 "  SEARCH TABLE t USING PRIMARY KEY (id = 2) of 2 rows",
-                "SCAN CTE t",
+                "SCAN CTE t AS x",
+                "SCAN CTE t AS y",
+                "CROSS JOIN",
+            ],
+        ),
+        // A CTE that is read once is a query in FROM.
+        (
+            "WITH t AS (SELECT * FROM t WHERE id = 2) SELECT u.b FROM t JOIN u ON u.id = t.id",
+            &[
+                "SCAN SUBQUERY t",
+                "  SEARCH TABLE t USING PRIMARY KEY (id = 2) of 2 rows",
                 "SCAN TABLE u rows=1",
                 "NESTED LOOP",
             ],
         ),
         (
-            "WITH a AS (SELECT 1 AS x), b AS (SELECT x FROM a) \
-             SELECT d.x FROM (SELECT x FROM b) AS d",
+            "WITH a AS (SELECT 1 AS x), b AS (SELECT l.x FROM a AS l CROSS JOIN a AS r) \
+             SELECT d.x FROM (SELECT x FROM b UNION ALL SELECT x FROM b) AS d",
             &[
                 "WITH a AS",
                 "  CONSTANT ROW",
                 "WITH b AS",
-                "  SCAN CTE a",
+                "  SCAN CTE a AS l",
+                "  SCAN CTE a AS r",
+                "  CROSS JOIN",
                 "SCAN SUBQUERY d",
-                "  SCAN CTE b",
+                "  UNION ALL",
+                "    SCAN CTE b",
+                "    SCAN CTE b",
             ],
         ),
         // A view reads the tables it was made for.
@@ -260,11 +289,12 @@ fn a_change_shows_how_it_finds_its_rows() {
             &["INSERT INTO one (2 rows)", "SUBQUERY"],
         ),
         (
-            "INSERT INTO u SELECT d.id, d.a FROM (SELECT * FROM t) AS d",
+            "INSERT INTO u SELECT d.id, d.a FROM (SELECT * FROM t LIMIT 2) AS d",
             &[
                 "INSERT INTO u ... SELECT",
                 "SCAN SUBQUERY d",
                 "  SCAN TABLE t rows=2",
+                "  LIMIT 2",
             ],
         ),
         (

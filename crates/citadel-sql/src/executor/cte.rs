@@ -3,7 +3,6 @@ use citadel_txn::read_txn::ReadView;
 use crate::error::{Result, SqlError};
 use crate::eval::{eval_expr, is_truthy, ColumnMap, EvalCtx};
 use crate::parser::*;
-use crate::planner::conjunction;
 use crate::schema::SchemaManager;
 use crate::types::*;
 
@@ -34,9 +33,6 @@ pub(super) fn exec_nested_query_with_read(
 ) -> Result<ExecutionResult> {
     if sq.ctes.is_empty() {
         return super::exec_query_body_with_read(rtx, schema, &sq.body, outer);
-    }
-    if let Some(fused) = try_fuse_cte(sq) {
-        return super::exec_query_body_with_read(rtx, schema, &fused, outer);
     }
     let cancel = rtx.cancel_token().cloned();
     let ctes = materialize_all_ctes_with_outer(
@@ -81,9 +77,6 @@ pub(super) fn exec_nested_query_in_txn(
     if sq.ctes.is_empty() {
         return super::exec_query_body_in_txn(wtx, schema, &sq.body, outer);
     }
-    if let Some(fused) = try_fuse_cte(sq) {
-        return super::exec_query_body_in_txn(wtx, schema, &fused, outer);
-    }
     let cancel = wtx.cancel_token().cloned();
     let ctes = materialize_all_ctes_with_outer(
         &sq.ctes,
@@ -97,128 +90,6 @@ pub(super) fn exec_nested_query_in_txn(
         },
     )?;
     super::exec_query_body_in_txn(wtx, schema, &sq.body, &ctes)
-}
-
-/// Inline a single simple CTE into a query against its table. The table takes
-/// the name the outer query reads the CTE by, and the outer query may read only
-/// the columns the CTE selects, so every name resolves as it would against the
-/// materialized CTE. Any other shape is materialized.
-pub(super) fn try_fuse_cte(sq: &SelectQuery) -> Option<QueryBody> {
-    if sq.ctes.len() != 1 || sq.recursive {
-        return None;
-    }
-    let cte = &sq.ctes[0];
-    if !cte.column_aliases.is_empty() {
-        return None;
-    }
-
-    let inner = match &cte.body {
-        QueryBody::Select(s) => s.as_ref(),
-        _ => return None,
-    };
-
-    if !inner.joins.is_empty()
-        || !inner.group_by.is_empty()
-        || inner.distinct
-        || inner.having.is_some()
-        || inner.limit.is_some()
-        || inner.offset.is_some()
-        || !inner.order_by.is_empty()
-        || inner.from_subquery.is_some()
-        || inner.from_args.is_some()
-        || inner.from_json_table.is_some()
-        || super::stmt_has_subquery(inner)
-        || inner
-            .where_clause
-            .as_ref()
-            .is_some_and(reads_qualified_column)
-    {
-        return None;
-    }
-
-    // None when the CTE selects every column of its table.
-    let selected = match inner.columns.as_slice() {
-        [SelectColumn::AllColumns] => None,
-        columns => {
-            let mut names: Vec<&str> = Vec::with_capacity(columns.len());
-            for column in columns {
-                match column {
-                    SelectColumn::Expr {
-                        expr: Expr::Column(name),
-                        alias: None,
-                    } if !names.contains(&name.as_str()) => names.push(name),
-                    _ => return None,
-                }
-            }
-            Some(names)
-        }
-    };
-
-    let outer = match &sq.body {
-        QueryBody::Select(s) => s.as_ref(),
-        _ => return None,
-    };
-    // A subquery reads the CTE through scopes the fused table would not keep.
-    if !outer.from.eq_ignore_ascii_case(&cte.name)
-        || !outer.joins.is_empty()
-        || outer.from_args.is_some()
-        || super::stmt_has_subquery(outer)
-    {
-        return None;
-    }
-    let visible = outer.from_alias.as_deref().unwrap_or(&cte.name);
-    let exposes = |name: &str| selected.as_ref().is_none_or(|names| names.contains(&name));
-    let mut readable = true;
-    let mut check = |expr: &Expr| match expr {
-        Expr::Column(name) => readable &= exposes(name),
-        Expr::QualifiedColumn { table, column } => {
-            readable &= table.eq_ignore_ascii_case(visible) && exposes(column)
-        }
-        _ => {}
-    };
-    for expr in outer.exprs() {
-        expr.for_each(&mut check);
-    }
-    if !readable {
-        return None;
-    }
-    let columns = outer
-        .columns
-        .iter()
-        .flat_map(|column| match (column, &selected) {
-            (SelectColumn::AllColumns, Some(_)) => inner.columns.clone(),
-            _ => vec![column.clone()],
-        })
-        .collect();
-
-    let conditions = inner.where_clause.iter().chain(&outer.where_clause);
-
-    let fused = SelectStmt {
-        columns,
-        from: inner.from.clone(),
-        from_alias: Some(visible.to_string()),
-        from_subquery: None,
-        from_args: None,
-        from_json_table: None,
-        joins: vec![],
-        distinct: outer.distinct,
-        where_clause: conjunction(conditions.cloned()),
-        order_by: outer.order_by.clone(),
-        limit: outer.limit.clone(),
-        offset: outer.offset.clone(),
-        group_by: outer.group_by.clone(),
-        having: outer.having.clone(),
-    };
-
-    Some(QueryBody::Select(Box::new(fused)))
-}
-
-pub(super) fn reads_qualified_column(expr: &Expr) -> bool {
-    let mut found = false;
-    crate::parser::visit_expr(expr, &mut |node| {
-        found |= matches!(node, Expr::QualifiedColumn { .. })
-    });
-    found
 }
 
 pub(super) fn materialize_all_ctes_with_outer(

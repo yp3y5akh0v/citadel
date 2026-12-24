@@ -5,7 +5,6 @@ use crate::schema::SchemaManager;
 use crate::types::*;
 
 use super::aggregate::is_grouped;
-use super::cte::try_fuse_cte;
 use super::dml::stmt_has_subquery;
 use super::helpers::*;
 use super::join::{
@@ -15,7 +14,7 @@ use super::join::{
 use super::scan::{page_is_covered, predicate_scan, IndexEntries};
 use super::select::{choose_strategy, select_would_cover, table_function_args, Strategy};
 use super::triggers::FireEvent;
-use super::view::{rows_to_change, try_fuse_view, ViewScope};
+use super::view::{rows_to_change, ViewScope};
 use super::virtual_table;
 use super::window::has_any_window_function;
 
@@ -226,7 +225,10 @@ fn explain_change(
             explain_subqueries(where_clause, &mut lines);
             lines
         }
-        Relation::View(view) => explain_select(ctx, &rows_to_change(view, where_clause), &[])?,
+        Relation::View(view) => {
+            let query = rows_to_change(ctx.schema, view, where_clause);
+            explain_select(ctx, &query, &[])?
+        }
     };
     lines[0] = format!("{verb} {}", lines[0]);
     Ok(lines)
@@ -238,9 +240,6 @@ fn explain_query(
     query: &SelectQuery,
     ctes: &[&str],
 ) -> Result<Vec<String>> {
-    if let Some(merged) = try_fuse_cte(query) {
-        return explain_body(ctx, &merged, ctes);
-    }
     let own: Vec<&str> = query.ctes.iter().map(|cte| cte.name.as_str()).collect();
     let mut lines = Vec::new();
     for (position, cte) in query.ctes.iter().enumerate() {
@@ -359,15 +358,8 @@ fn explain_from(ctx: &mut ExplainCtx<'_>, stmt: &SelectStmt, ctes: &[&str]) -> R
         vec!["CONSTANT ROW".into()]
     } else {
         let item = FromItem::first(ctx.schema, stmt, ctes)?;
-        match item.source {
-            Source::Table(table) => return explain_table(ctx, stmt, table),
-            Source::View(view) => {
-                let names = ctes.iter().copied();
-                if let Some(merged) = try_fuse_view(stmt, ctx.schema, view, names)? {
-                    return explain_select(ctx, &merged, ctes).map(Start::Whole);
-                }
-            }
-            Source::Derived(_) | Source::Rows(_) => {}
+        if let Source::Table(table) = item.source {
+            return explain_table(ctx, stmt, table);
         }
         explain_item(ctx, &item, ctes)?
     };
