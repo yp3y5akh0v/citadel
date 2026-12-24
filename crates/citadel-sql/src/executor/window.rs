@@ -1331,7 +1331,7 @@ pub(super) fn eval_window_select(
         super::SelectCtx::new(columns, &windowed, ctx.cancel)
             .row_width(slot_counter)
             .with_resolver(resolver)
-            .predicate_applied(true),
+            .predicate_applied(),
     )
 }
 

@@ -29,4 +29,5 @@ mod temporal_key_predicates;
 mod topk_filtered;
 mod topk_limits;
 mod topk_scan;
+mod transaction_reads;
 mod virtual_query_paths;

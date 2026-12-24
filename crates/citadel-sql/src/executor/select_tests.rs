@@ -958,86 +958,18 @@ mod post_scan_cancellation {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 mod materialized_row_clone_cancellation {
     use super::*;
-    use crate::error::{Result, SqlError};
-    use crate::types::{QueryResult, TableSchema};
+    use crate::connection::Connection;
+    use crate::error::SqlError;
     use citadel::CancelToken;
 
-    fn assert_interrupted<T>(outcome: Result<T>) {
-        let err = match outcome {
-            Err(err) => err,
-            Ok(_) => panic!("materialized rows ignored cancellation"),
-        };
-        assert!(matches!(
-            err,
-            SqlError::Storage(citadel_core::Error::Interrupted)
-        ));
-    }
-
-    struct NoIo;
-
-    impl LateralIo for NoIo {
-        fn exec_select(
-            &mut self,
-            _: &crate::schema::SchemaManager,
-            _: &crate::parser::SelectQuery,
-            _: &CteContext,
-        ) -> Result<QueryResult> {
-            panic!("the outer CTE clone must finish before a lateral query runs")
-        }
-
-        fn exec_subquery(
-            &mut self,
-            _: &crate::schema::SchemaManager,
-            _: &crate::parser::SelectStmt,
-            _: &CteContext,
-        ) -> Result<CteRows> {
-            panic!("the outer CTE clone must finish before a subquery runs")
-        }
-
-        fn scan_table(
-            &mut self,
-            _: &crate::schema::SchemaManager,
-            _: &str,
-        ) -> Result<(TableSchema, Vec<Vec<Value>>)> {
-            panic!("the outer source is a materialized CTE")
-        }
-    }
-
-    #[test]
-    fn lateral_outer_cte_clone_stops_when_cancelled_during_copy() {
-        let token = CancelToken::new();
-        let _cancel = crate::executor::cancel_on_nth_cte_row(token.clone(), 2);
-        let mut ctes = CteContext::default();
-        ctes.insert(
-            "c".into(),
-            CteRows::binary(QueryResult {
-                columns: vec!["x".into()],
-                rows: (0..1_024).map(|n| vec![Value::Integer(n)]).collect(),
-            })
-            .shared(),
-        );
-
-        let outcome = exec_select_lateral_with_io(
-            &crate::schema::SchemaManager::empty(),
-            &empty_select("c"),
-            &ctes,
-            &mut NoIo,
-            Some(&token),
-        );
-
-        assert_interrupted(outcome);
-        assert!(token.is_cancelled());
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn correlated_view_clone_stops_when_cancelled_during_copy() {
-        use crate::connection::Connection;
-
+    /// Runs `sql` over the 1,024 rows of `t` or its view `v (x)`, and cancels it while it
+    /// copies the second row of a source that is already in memory.
+    fn assert_the_copy_stops(sql: &str) {
         let dir = tempfile::tempdir().unwrap();
-        let db = citadel::DatabaseBuilder::new(dir.path().join("view-clone.db"))
+        let db = citadel::DatabaseBuilder::new(dir.path().join("clone.db"))
             .passphrase(b"x")
             .argon2_profile(citadel::Argon2Profile::Iot)
             .create()
@@ -1057,13 +989,29 @@ mod materialized_row_clone_cancellation {
         let token = CancelToken::new();
         db.set_cancel(Some(token.clone()));
         let _cancel = crate::executor::cancel_on_nth_cte_row(token.clone(), 2);
+        let error = conn.query(sql).expect_err("the copy ignored cancellation");
+        assert!(
+            matches!(error, SqlError::Storage(citadel_core::Error::Interrupted)),
+            "{error}"
+        );
+        assert!(token.is_cancelled());
+    }
 
-        let outcome = conn.query(
+    #[test]
+    fn lateral_outer_cte_clone_stops_when_cancelled_during_copy() {
+        // Two places read the CTE, so it stays one.
+        assert_the_copy_stops(
+            "WITH c AS (SELECT id FROM t) \
+             SELECT d.y FROM c JOIN LATERAL (SELECT c.id + 1 AS y) AS d ON TRUE \
+             WHERE d.y IN (SELECT id FROM c)",
+        );
+    }
+
+    #[test]
+    fn correlated_view_clone_stops_when_cancelled_during_copy() {
+        assert_the_copy_stops(
             "SELECT x FROM v WHERE EXISTS (SELECT 1 FROM t AS inner_t WHERE inner_t.id = v.x)",
         );
-
-        assert_interrupted(outcome);
-        assert!(token.is_cancelled());
     }
 }
 
@@ -1328,6 +1276,17 @@ fn agg_select_stmt(sql: &str) -> SelectStmt {
     }
 }
 
+#[test]
+fn a_derived_table_is_seen_in_from_and_in_joins() {
+    let reads = |sql: &str| reads_derived_table(&agg_select_stmt(sql));
+    assert!(reads("SELECT id FROM (SELECT id FROM t) AS d"));
+    assert!(reads("SELECT id FROM LATERAL (SELECT id FROM t) AS d"));
+    assert!(reads(
+        "SELECT t.id FROM t JOIN (SELECT id FROM u) AS d ON d.id = t.id"
+    ));
+    assert!(!reads("SELECT t.id FROM t JOIN u ON u.id = t.id"));
+}
+
 fn agg_rows(plan: StreamAggPlan, states: Vec<AggState>, stmt: &SelectStmt) -> Vec<Vec<Value>> {
     match plan.finish(states, stmt).unwrap() {
         ExecutionResult::Query(q) => q.rows,
@@ -1483,39 +1442,27 @@ mod parallel {
             "SELECT COUNT(*), COUNT(v), SUM(v), MIN(v), MAX(v), MIN(s), MAX(s) FROM t",
         );
 
-        let serial_rows = {
-            let plan = StreamAggPlan::try_new(&stmt, table_schema)
-                .unwrap()
-                .unwrap();
-            assert!(plan.parallel_ok);
-            let mut rtx = db.begin_read();
-            let leaves = rtx.collect_table_leaves(b"t").unwrap();
-            assert!(
-                leaves.len() >= 8,
-                "want multiple leaves, got {}",
-                leaves.len()
-            );
-            let mut states: Vec<AggState> =
-                plan.ops.iter().map(|(op, _)| AggState::new(op)).collect();
-            let mut err = None;
-            rtx.scan_leaves(&leaves, |k, v| {
-                plan.feed_row_raw(k, v, &mut states, &mut err)
-            })
-            .unwrap();
-            assert!(err.is_none());
-            agg_rows(plan, states, &stmt)
+        let plan = || {
+            let plan = StreamAggPlan::try_new(&stmt, table_schema, None);
+            plan.unwrap().unwrap()
         };
-
+        assert!(plan().parallel_ok);
+        let mut rtx = db.begin_read();
+        let leaves = rtx.collect_table_leaves(b"t").unwrap();
+        assert!(
+            leaves.len() >= 8,
+            "want multiple leaves, got {}",
+            leaves.len()
+        );
+        let states = plan().fold_rows(&mut rtx.view(), b"t").unwrap();
+        let serial_rows = agg_rows(plan(), states, &stmt);
+        let states = plan().fold_leaves(&mut rtx.view(), b"t").unwrap();
+        assert_eq!(agg_rows(plan(), states, &stmt), serial_rows);
         for shard_leaves in [1usize, 2, 3, 7] {
-            let plan = StreamAggPlan::try_new(&stmt, table_schema)
-                .unwrap()
-                .unwrap();
-            let mut rtx = db.begin_read();
-            let leaves = rtx.collect_table_leaves(b"t").unwrap();
             let states =
-                parallel_stream_agg_sharded(&rtx.view(), &plan, &leaves, shard_leaves).unwrap();
+                parallel_stream_agg_sharded(&rtx.view(), &plan(), &leaves, shard_leaves).unwrap();
             assert_eq!(
-                agg_rows(plan, states, &stmt),
+                agg_rows(plan(), states, &stmt),
                 serial_rows,
                 "shard size {shard_leaves}"
             );
@@ -1537,7 +1484,7 @@ mod parallel {
         let table_schema = schema.get("t").unwrap();
 
         let ok = |sql: &str| {
-            StreamAggPlan::try_new(&agg_select_stmt(sql), table_schema)
+            StreamAggPlan::try_new(&agg_select_stmt(sql), table_schema, None)
                 .unwrap()
                 .unwrap()
                 .parallel_ok
@@ -1913,11 +1860,11 @@ mod plain_projection_scan {
         for interrupted in [false, true] {
             let result = try_plain_projection_scan(&stmt, &table, None, |visit| {
                 assert!(visit(&key, &value));
-                Err(if interrupted {
+                Err(SqlError::Storage(if interrupted {
                     citadel_core::Error::Interrupted
                 } else {
                     citadel_core::Error::DatabaseCorrupted
-                })
+                }))
             })
             .unwrap();
             assert!(
@@ -2096,17 +2043,16 @@ fn raw_aggregate_defaults_require_statement_constant_admission() {
         "SELECT AVG(n) FROM t",
     ] {
         assert!(
-            StreamAggPlan::try_new(&agg_select_stmt(sql), &table)
+            StreamAggPlan::try_new(&agg_select_stmt(sql), &table, None)
                 .unwrap()
                 .is_none(),
             "{sql}"
         );
     }
-    assert!(
-        StreamAggPlan::try_new(&agg_select_stmt("SELECT COUNT(*) FROM t"), &table)
-            .unwrap()
-            .is_some()
-    );
+    let count = agg_select_stmt("SELECT COUNT(*) FROM t");
+    assert!(StreamAggPlan::try_new(&count, &table, None)
+        .unwrap()
+        .is_some());
 }
 
 #[test]

@@ -1,15 +1,14 @@
 use std::cell::Cell;
 
-use citadel_txn::read_txn::ReadView;
-use citadel_txn::write_txn::WriteTxn;
-
 use crate::error::{Result, SqlError};
 use crate::parser::*;
 use crate::schema::SchemaManager;
 use crate::types::*;
 
+use super::cte::nested_query_rows;
 use super::normalize::normalize_select;
 use super::output_columns::query_output_collations;
+use super::query_read::QueryRead;
 use super::{CteContext, CteRows};
 
 thread_local! {
@@ -39,43 +38,18 @@ impl Drop for ViewScope {
     }
 }
 
-pub(super) fn exec_view_with_read(
-    rtx: &mut ReadView<'_, '_>,
+/// The rows of a view. They keep the collations of the columns its query selected, so reading
+/// a NOCASE column through a view compares the way reading it directly does.
+pub(super) fn view_rows(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     view: &ViewDef,
-) -> Result<CteRows> {
-    view_rows(schema, view, |query| {
-        super::exec_select_query_with_read(rtx, schema, query)
-    })
-}
-
-pub(super) fn exec_view_write(
-    wtx: &mut WriteTxn<'_>,
-    schema: &SchemaManager,
-    view: &ViewDef,
-) -> Result<CteRows> {
-    view_rows(schema, view, |query| {
-        super::exec_select_query_in_txn(wtx, schema, query)
-    })
-}
-
-/// The rows of a view, whose query `run` answers. They keep the collations of the columns the
-/// query selected, so reading a NOCASE column through a view compares the way reading it
-/// directly does.
-fn view_rows(
-    schema: &SchemaManager,
-    view: &ViewDef,
-    run: impl FnOnce(&SelectQuery) -> Result<ExecutionResult>,
 ) -> Result<CteRows> {
     let _scope = ViewScope::enter(view)?;
     let query = schema.view_query(view)?;
-    let ExecutionResult::Query(mut result) = run(&query)? else {
-        return Err(SqlError::InvalidValue(
-            "view query did not return results".into(),
-        ));
-    };
-    apply_view_aliases(&mut result, &view.column_aliases);
     let ctes = CteContext::default();
+    let mut result = nested_query_rows(txn, schema, &query, &ctes)?;
+    apply_view_aliases(&mut result, &view.column_aliases);
     let collations = query_output_collations(schema, &ctes, &query, result.columns.len());
     Ok(CteRows::new(result, collations))
 }
@@ -102,10 +76,6 @@ pub(super) fn apply_view_aliases(qr: &mut QueryResult, aliases: &[String]) {
             qr.columns[i] = alias.clone();
         }
     }
-}
-
-pub(super) fn build_view_schema(name: &str, view: &CteRows) -> Result<TableSchema> {
-    super::build_cte_schema(name, view)
 }
 
 #[cfg(test)]

@@ -40,7 +40,7 @@ pub(super) fn exec_create_matview_in_txn(
     }
 
     let query = defining_query(schema, stmt.select_parsed.clone())?;
-    let qr = super::cte::exec_select_query_in_txn(wtx, schema, &query)?;
+    let qr = super::cte::exec_select_query(wtx, schema, &query)?;
     let (column_names, rows) = match qr {
         ExecutionResult::Query(q) => (q.columns, q.rows),
         _ => {
@@ -148,7 +148,7 @@ pub(super) fn exec_refresh_matview(
         .try_serialize()?;
     let query = stored_query(schema, &mv_snapshot)?;
     let rows = {
-        let qr = super::cte::exec_select_query_with_read(&mut rtx.view(), schema, &query)?;
+        let qr = super::cte::exec_select_query(&mut rtx.view(), schema, &query)?;
         match qr {
             ExecutionResult::Query(q) => {
                 TableSchema::validate_column_count(q.columns.len())?;
@@ -241,7 +241,7 @@ pub(super) fn exec_refresh_matview_in_txn(
     }
 
     let query = stored_query(schema, &mv)?;
-    let qr = super::cte::exec_select_query_in_txn(wtx, schema, &query)?;
+    let qr = super::cte::exec_select_query(wtx, schema, &query)?;
     let rows = match qr {
         ExecutionResult::Query(q) => {
             TableSchema::validate_column_count(q.columns.len())?;

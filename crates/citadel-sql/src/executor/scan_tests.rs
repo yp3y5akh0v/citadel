@@ -1481,30 +1481,14 @@ fn nonscalar_arithmetic_defaults_keep_cancellable_generic_evaluation() {
             crate::json::text_to_jsonb("{}").unwrap(),
             false,
         );
-        let simple = try_simple_predicate(&expr, &table);
-        assert!(simple.is_none());
-        let col_map = ColumnMap::new(&table.columns);
-        let compiled = CompiledExpr::compile(&expr, &col_map);
+        assert!(FastPredicate::try_new(&expr, &table).is_none());
         let token = citadel::CancelToken::new();
-        let partial = PartialDecodeCtx::new_with_cancel(&table, &[1], Some(&token)).unwrap();
+        let reader = ScanReader::new(&table, Some(&expr), None, Some(&token)).unwrap();
         let key = encode_composite_key(&[i(1)]);
         let encoded = crate::encoding::encode_row(&[]);
         let _cancel = crate::json::cancel_json_after(token.clone(), 1);
         token.check().unwrap();
-        let error = scan_step(
-            &table,
-            &key,
-            &encoded,
-            Some(&compiled),
-            simple.as_ref(),
-            None,
-            None,
-            Some(&col_map),
-            Some(&partial),
-            None,
-            Some(&token),
-        )
-        .unwrap_err();
+        let error = reader.read(&key, &encoded).unwrap_err();
         assert!(matches!(
             error,
             SqlError::Storage(citadel_core::Error::Interrupted)
@@ -1552,27 +1536,15 @@ fn scan_predicate_passes_cancellation_into_scalar_evaluation() {
         distinct: false,
         filter: None,
     }));
-    let col_map = ColumnMap::new(&table.columns);
-    let compiled = CompiledExpr::compile(&predicate, &col_map);
     let key = encode_composite_key(&[i(1)]);
     let value = encode_row(&[Value::Text("several words to tokenize".into())]);
     let token = citadel::CancelToken::new();
+    let reader = ScanReader::new(&table, Some(&predicate), None, Some(&token)).unwrap();
     let _cancel = crate::fts::cancel_tokenize_after(token.clone(), 1);
 
-    let err = scan_step(
-        &table,
-        &key,
-        &value,
-        Some(&compiled),
-        None,
-        None,
-        None,
-        Some(&col_map),
-        None,
-        None,
-        Some(&token),
-    )
-    .expect_err("the scan predicate discarded its cancellation token");
+    let err = reader
+        .read(&key, &value)
+        .expect_err("the scan predicate discarded its cancellation token");
 
     assert!(matches!(
         err,
@@ -1670,7 +1642,7 @@ fn point_lookup_does_not_turn_scalar_cancellation_into_no_match() {
     db.set_cancel(Some(token.clone()));
     let mut rtx = db.begin_read();
     let _cancel = crate::fts::cancel_tokenize_after(token, 1);
-    let err = collect_rows_with_read_planned(
+    let err = collect_rows_decoded(
         &mut rtx.view(),
         table,
         &where_clause,
@@ -1679,6 +1651,7 @@ fn point_lookup_does_not_turn_scalar_cancellation_into_no_match() {
             pk_values: vec![i(1)],
             full_cover: false,
         },
+        None,
     )
     .expect_err("the point lookup treated Interrupted as a false predicate");
 
@@ -1755,7 +1728,7 @@ fn select_scan_preserves_defaults_between_filter_and_projection() {
     let decode_plan = SelectScanDecodePlan::new(&table, &stmt, Some(&token))
         .unwrap()
         .unwrap();
-    let decoder = decode_plan.bind(&table, stmt.where_clause.as_ref());
+    let decoder = decode_plan.bind(&table);
     let _cancel = crate::fts::cancel_tokenize_after(token.clone(), 3);
 
     let row = decoder

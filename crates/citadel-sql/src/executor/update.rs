@@ -10,7 +10,7 @@ use super::correlated::{
     filter_mutation_correlated_rows, materialize_closed_subqueries, mutation_has_correlated_where,
     CorrelationCtx, SetRowBinder,
 };
-use super::dml::{exec_subquery_write, materialize_expr, resolve_assignments, update_has_subquery};
+use super::dml::{exec_subquery, materialize_expr, resolve_assignments, update_has_subquery};
 use super::helpers::{expr_context_free, filter_keyed_rows, relation_to_change, Relation};
 use super::key_source::KeySource;
 use super::returning::{ChangedRows, Returning};
@@ -365,9 +365,7 @@ pub(super) fn exec_update_in_txn(
             materialize_closed_subqueries(wtx, schema, expr, &ctx)?;
         }
         if let Some(predicate) = &mut materialized.where_clause {
-            materialize_expr(predicate, &mut |sub| {
-                exec_subquery_write(wtx, schema, sub, &ctes)
-            })?;
+            materialize_expr(predicate, &mut |sub| exec_subquery(wtx, schema, sub, &ctes))?;
         }
         &materialized
     } else {

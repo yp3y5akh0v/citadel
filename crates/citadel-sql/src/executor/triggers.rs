@@ -522,7 +522,7 @@ fn execute_trigger_body(
                 super::exec_delete_in_txn(wtx, schema, del)?;
             }
             Statement::Select(sq) => {
-                super::cte::exec_select_query_in_txn(wtx, schema, sq)?;
+                super::cte::exec_select_query(wtx, schema, sq)?;
             }
             other => {
                 return Err(SqlError::Unsupported(format!(

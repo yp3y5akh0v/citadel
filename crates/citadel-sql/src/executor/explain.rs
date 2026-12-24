@@ -484,7 +484,7 @@ fn explain_table(
             order: Some(scan), ..
         } => scan.as_ref(),
         Strategy::Scan { limit, .. } => {
-            planned = predicate_scan(table, stmt, limit.as_ref(), false);
+            planned = predicate_scan(table, stmt, limit.as_ref());
             &planned
         }
         _ => {
@@ -506,7 +506,7 @@ fn explain_table(
     }
     lines.push(line);
     if stmt.where_clause.is_some() {
-        let plan = planner::plan_select(table, &stmt.where_clause);
+        let plan = planner::plan_select_inverted(table, &stmt.where_clause);
         lines.extend(matches!(plan, ScanPlan::SeqScan).then(|| "FILTER".into()));
     }
     Ok(Start::Read(lines))

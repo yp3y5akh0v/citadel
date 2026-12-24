@@ -1,6 +1,8 @@
 use citadel::{Argon2Profile, DatabaseBuilder};
 use citadel_sql::{Connection, Value};
 
+use crate::answers::{database, shown};
+
 fn create_db(dir: &std::path::Path) -> citadel::Database {
     DatabaseBuilder::new(dir.join("test.db"))
         .passphrase(b"x")
@@ -352,4 +354,20 @@ fn fts_integer_index_only_results_apply_offset_before_limit() {
 #[test]
 fn fts_text_index_only_results_apply_offset_before_limit() {
     check_index_only_pagination("TEXT");
+}
+
+#[test]
+fn a_search_with_having_and_no_groups_is_one_group() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE INDEX docs_body ON docs USING fts (body)",
+        "INSERT INTO docs VALUES (1, 'fox jumps'), (2, 'fox sleeps'), (3, 'fish swims')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let search = "SELECT id FROM docs WHERE body @@ to_tsquery('fox') HAVING COUNT(*)";
+    assert_eq!(shown(&conn, &format!("{search} = 2")).len(), 1);
+    assert!(shown(&conn, &format!("{search} > 2")).is_empty());
 }

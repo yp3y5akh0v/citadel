@@ -9,6 +9,7 @@ use crate::error::Result;
 use crate::executor::helpers::{decode_full_row_with_cancel, PartialDecodeCtx};
 use crate::executor::key_source::KeySource;
 use crate::executor::result_cache::is_table_materialization_cacheable;
+use crate::executor::scan::{collect_table, TableRead};
 use crate::executor::select::process_select;
 use crate::executor::SelectCtx;
 use crate::parser::SelectStmt;
@@ -16,9 +17,9 @@ use crate::schema::SchemaManager;
 use crate::types::{ExecutionResult, TableSchema, Value};
 
 use super::{
-    build_combine_projection, build_joined_columns, build_probe_index, collect_rows_partial,
-    exec_join_step_borrowed, fetches_by_key, from_column, from_table_rows, join_steps,
-    none_keeps_right_rows, JoinPlan, JoinRead, ProbeIndex,
+    build_combine_projection, build_joined_columns, build_probe_index, exec_join_step_borrowed,
+    fetches_by_key, from_column, from_table_rows, join_steps, none_keeps_right_rows, JoinPlan,
+    ProbeIndex,
 };
 
 /// The join of a statement, planned for the schema that the statement was compiled with. Its
@@ -91,7 +92,7 @@ impl PreparedJoin {
     /// Runs the join on the tables as `txn` sees them.
     pub(in crate::executor) fn run(
         &self,
-        txn: &mut impl JoinRead,
+        txn: &mut impl TableRead,
         sel: &SelectStmt,
     ) -> Result<ExecutionResult> {
         let tables = named(sel, &self.tables);
@@ -102,7 +103,7 @@ impl PreparedJoin {
     /// The FROM table's rows, and whether they come in primary-key order.
     fn first_rows(
         &self,
-        txn: &mut impl JoinRead,
+        txn: &mut impl TableRead,
         sel: &SelectStmt,
         tables: &[(String, &TableSchema)],
     ) -> Result<(Vec<Vec<Value>>, bool)> {
@@ -134,7 +135,7 @@ impl PreparedJoin {
 
     fn join(
         &self,
-        txn: &mut impl JoinRead,
+        txn: &mut impl TableRead,
         sel: &SelectStmt,
         tables: &[(String, &TableSchema)],
         from_rows: Vec<Vec<Value>>,
@@ -223,7 +224,7 @@ impl PreparedJoin {
         let cancel = rtx.cancel_token().cloned();
         let joined = self.tables.iter().zip(&self.plan.needed).skip(1);
         let tables = joined.zip(&self.plan.steps).map(|((table, needed), step)| {
-            let rows = collect_rows_partial(rtx, table, needed)?;
+            let rows = collect_table(rtx, table, Some(needed))?;
             let probe = build_probe_index(&rows, step, cancel.as_ref())?;
             Ok((rows, probe))
         });

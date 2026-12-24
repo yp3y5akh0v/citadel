@@ -22,6 +22,7 @@ pub(crate) mod matviews;
 mod normalize;
 mod output_columns;
 mod projection;
+mod query_read;
 mod reindex;
 mod result_cache;
 mod returning;
@@ -30,7 +31,6 @@ mod row_mutation;
 mod row_update;
 mod scan;
 mod select;
-mod select_in_txn;
 mod table_writes;
 mod topk;
 pub(crate) mod triggers;
@@ -51,16 +51,15 @@ use dml::*;
 use explain::*;
 use join::*;
 pub(crate) use normalize::{normalize, normalize_query, parse_normalized};
+use query_read::QueryRead;
 use scan::*;
 use select::*;
-use select_in_txn::exec_select_in_txn;
 use update::exec_update_in_txn;
 use view::*;
 use window::*;
 
 use citadel::Database;
 use citadel_txn::manager::ScanMeasurement;
-use citadel_txn::read_txn::ReadView;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
@@ -387,8 +386,8 @@ impl<'a> SelectCtx<'a> {
     }
 
     /// Only the few paths whose scan already applied the WHERE clause set this.
-    pub fn predicate_applied(mut self, applied: bool) -> Self {
-        self.predicate_applied = applied;
+    pub fn predicate_applied(mut self) -> Self {
+        self.predicate_applied = true;
         self
     }
 
@@ -605,7 +604,7 @@ pub(crate) fn execute_with_admitted_read(
     guard_legacy_volatile_schema(schema, stmt)?;
     check_cancelled(rtx.cancel_token())?;
     match stmt {
-        Statement::Select(sq) => cte::exec_select_query_with_read(&mut rtx.view(), schema, sq),
+        Statement::Select(sq) => exec_select_query(&mut rtx.view(), schema, sq),
         Statement::Explain { inner, analyze } => {
             if *analyze && stmt_mutates(inner) {
                 return Err(SqlError::Unsupported(
@@ -783,7 +782,7 @@ fn execute_in_txn_inner(
         Statement::DropView(dv) => exec_drop_view_in_txn(wtx, schema, dv),
         Statement::AlterTable(at) => exec_alter_table_in_txn(wtx, schema, at),
         Statement::Insert(ins) => exec_insert_in_admitted_txn(wtx, schema, ins, params),
-        Statement::Select(sq) => exec_select_query_in_txn(wtx, schema, sq),
+        Statement::Select(sq) => exec_select_query(wtx, schema, sq),
         Statement::Update(upd) => exec_update_in_txn(wtx, schema, upd),
         Statement::Delete(del) => exec_delete_in_txn(wtx, schema, del),
         Statement::Truncate(t) => exec_truncate_in_txn(wtx, schema, t),
@@ -872,50 +871,25 @@ fn materialized_source(
         .transpose()
 }
 
-pub(super) fn scan_table_with_read_or_view(
-    rtx: &mut ReadView<'_, '_>,
+/// Every row of a table, a view or a system table, and its columns.
+fn scan_relation(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     name: &str,
 ) -> Result<(TableSchema, Vec<Vec<Value>>)> {
-    if let Some(ts) = schema.get(name) {
-        let (rows, _) = collect_rows_with_read(rtx, ts, &None, None)?;
-        return Ok((ts.clone(), rows));
+    if let Some(table) = schema.get(name) {
+        return Ok((table.clone(), collect_table(txn, table, None)?));
     }
-    if let Some(vd) = schema.get_view(name) {
-        let qr = exec_view_with_read(rtx, schema, vd)?;
-        let vs = build_view_schema(name, &qr)?;
-        return Ok((vs, qr.result.rows));
-    }
-    if let Some(result) = try_virtual_table(name, schema, rtx.cancel_token()) {
+    let rows = if let Some(view) = schema.get_view(name) {
+        view_rows(txn, schema, view)?
+    } else if let Some(rows) = try_virtual_table(name, schema, txn.operation_token().as_ref()) {
         // A virtual table invents its columns rather than reading them from a relation, so
         // none of them carries a collation.
-        let rows = CteRows::binary(result?);
-        let vs = build_view_schema(name, &rows)?;
-        return Ok((vs, rows.result.rows));
-    }
-    Err(SqlError::TableNotFound(name.to_string()))
-}
-
-pub(super) fn scan_table_write_or_view(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    schema: &SchemaManager,
-    name: &str,
-) -> Result<(TableSchema, Vec<Vec<Value>>)> {
-    if let Some(ts) = schema.get(name) {
-        let (rows, _) = collect_rows_write(wtx, ts, &None, None)?;
-        return Ok((ts.clone(), rows));
-    }
-    if let Some(vd) = schema.get_view(name) {
-        let qr = exec_view_write(wtx, schema, vd)?;
-        let vs = build_view_schema(name, &qr)?;
-        return Ok((vs, qr.result.rows));
-    }
-    if let Some(result) = try_virtual_table(name, schema, wtx.cancel_token()) {
-        let rows = CteRows::binary(result?);
-        let vs = build_view_schema(name, &rows)?;
-        return Ok((vs, rows.result.rows));
-    }
-    Err(SqlError::TableNotFound(name.to_string()))
+        CteRows::binary(rows?)
+    } else {
+        return Err(SqlError::TableNotFound(name.to_string()));
+    };
+    Ok((build_cte_schema(name, &rows)?, rows.result.rows))
 }
 
 pub(super) fn resolve_table_or_cte(

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use citadel::CancelToken;
 use citadel_txn::read_txn::{ReadTxn, ReadView};
+use citadel_txn::write_txn::WriteTxn;
 use rustc_hash::FxHashMap;
 
 use crate::encoding::{
@@ -30,6 +31,7 @@ use super::join::{KeyedRows, PreparedJoin};
 use super::key_source::KeySource;
 use super::output_columns::{body_output_collations, query_output_collations};
 use super::projection::*;
+use super::query_read::QueryRead;
 use super::scan::*;
 pub(super) use super::topk::TopKScanPlan;
 use super::view::*;
@@ -104,7 +106,7 @@ fn choose_strategy_with_cancel(
     if count_star_output_name(stmt).is_some() {
         return Ok(Strategy::CountStar);
     }
-    if let Some(p) = StreamAggPlan::try_new_with_cancel(stmt, table_schema, cancel)? {
+    if let Some(p) = StreamAggPlan::try_new(stmt, table_schema, cancel)? {
         return Ok(Strategy::StreamAgg(Box::new(p)));
     }
     if let Some(p) = StreamGroupByPlan::try_new(stmt, table_schema)? {
@@ -130,16 +132,15 @@ fn choose_strategy_with_cancel(
     })
 }
 
-pub(super) fn exec_select_with_read(
-    rtx: &mut ReadView<'_, '_>,
+/// Runs a SELECT on what `txn` sees. `ctes` are those of the statement it is a part of.
+pub(super) fn exec_select(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     stmt: &SelectStmt,
     ctes: &CteContext,
 ) -> Result<ExecutionResult> {
     super::join::validate_join_sources(stmt)?;
-    // Cloned once so the post-scan phases can hold it without borrowing `rtx`,
-    // which stays mutably borrowed for the scan itself.
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     if stmt.from.is_empty() && stmt.from_subquery.is_none() {
         if stmt_has_subquery(stmt) {
@@ -153,20 +154,21 @@ pub(super) fn exec_select_with_read(
                 Vec::new(),
                 0,
                 cancel,
-                &mut |sub| exec_subquery_with_read(rtx, schema, sub, ctes),
+                &mut |sub| exec_subquery(txn, schema, sub, ctes),
             );
         }
         return exec_select_no_from(stmt, cancel);
     }
 
     if let Some((stmt, ctes)) = materialize_table_function(schema, stmt, ctes, cancel)? {
-        return exec_select_with_read(rtx, schema, &stmt, &ctes);
+        return exec_select(txn, schema, &stmt, &ctes);
     }
-    if has_lateral(stmt) {
-        return exec_select_lateral_with_read(rtx, schema, stmt, ctes);
+    if joins_lateral(stmt) {
+        return exec_select_lateral(txn, schema, stmt, ctes);
     }
-    if has_non_lateral_derived(stmt) {
-        return exec_select_with_derived_with_read(rtx, schema, stmt, ctes);
+    if reads_derived_table(stmt) {
+        let (stmt, ctes) = materialize_derived_tables(txn, schema, stmt, ctes)?;
+        return exec_select(txn, schema, &stmt, &ctes);
     }
 
     let lower_name = stmt.from.to_ascii_lowercase();
@@ -178,13 +180,13 @@ pub(super) fn exec_select_with_read(
                 ctes,
                 &cte_result,
                 stmt,
-                &mut |sub| exec_subquery_with_read(rtx, schema, sub, ctes),
+                &mut |sub| exec_subquery(txn, schema, sub, ctes),
                 cancel,
             );
         }
         let mut sources = ctes.clone();
         sources.insert(lower_name.clone(), cte_result);
-        return exec_join_sources_with_read(rtx, schema, stmt, &sources, ctes);
+        return exec_join_sources(txn, schema, stmt, &sources, ctes);
     }
 
     if !ctes.is_empty()
@@ -193,17 +195,17 @@ pub(super) fn exec_select_with_read(
             .iter()
             .any(|j| ctes.contains_key(&j.table.name.to_ascii_lowercase()))
     {
-        return exec_join_sources_with_read(rtx, schema, stmt, ctes, ctes);
+        return exec_join_sources(txn, schema, stmt, ctes, ctes);
     }
 
     if let Some(view_def) = schema.get_view(&lower_name) {
-        let view_qr = exec_view_with_read(rtx, schema, view_def)?;
+        let view_qr = view_rows(txn, schema, view_def)?;
         if stmt.joins.is_empty() {
-            return exec_select_from_view_with_read(rtx, schema, stmt, ctes, &lower_name, &view_qr);
+            return exec_select_from_view(txn, schema, stmt, ctes, &lower_name, &view_qr);
         }
         let mut view_ctes = ctes.clone();
         view_ctes.insert(lower_name.clone(), view_qr.shared());
-        return exec_join_sources_with_read(rtx, schema, stmt, &view_ctes, ctes);
+        return exec_join_sources(txn, schema, stmt, &view_ctes, ctes);
     }
 
     let has_view_or_virtual_join = stmt.joins.iter().any(|j| {
@@ -216,19 +218,17 @@ pub(super) fn exec_select_with_read(
             let jname = j.table.name.to_ascii_lowercase();
             if let Some(vd) = schema.get_view(&jname) {
                 if let std::collections::hash_map::Entry::Vacant(e) = view_ctes.entry(jname) {
-                    let vqr = exec_view_with_read(rtx, schema, vd)?;
+                    let vqr = view_rows(txn, schema, vd)?;
                     e.insert(vqr.shared());
                 }
             }
         }
-        return exec_join_sources_with_read(rtx, schema, stmt, &view_ctes, ctes);
+        return exec_join_sources(txn, schema, stmt, &view_ctes, ctes);
     }
 
     let table_schema = schema
         .get(&lower_name)
         .ok_or_else(|| SqlError::TableNotFound(stmt.from.clone()))?;
-    // Storage operations below must use the resolved name (post-TEMP-alias).
-    let lower_name = table_schema.name.clone();
 
     // A subquery that reads the row must see each row, so it cannot be
     // materialized once with the closed subqueries below.
@@ -236,141 +236,119 @@ pub(super) fn exec_select_with_read(
         if stmt.joins.is_empty() {
             let outer = OuterScope::single(stmt.source_name(), &table_schema.columns);
             if requires_subquery_runtime(schema, ctes, stmt, &outer, cancel)? {
-                return exec_correlated_scan_with_read(
-                    rtx,
-                    schema,
-                    stmt,
-                    ctes,
-                    table_schema,
-                    &outer,
-                );
+                return exec_correlated_scan(txn, schema, stmt, ctes, table_schema, &outer);
             }
-        } else if let Some(result) = exec_correlated_join_with_read(rtx, schema, stmt, ctes)? {
+        } else if let Some(result) = exec_correlated_join(txn, schema, stmt, ctes)? {
             return Ok(result);
         }
     }
 
     let materialized;
     let stmt = if stmt_has_subquery(stmt) {
-        materialized = materialize_stmt(stmt, &mut |sub| {
-            exec_subquery_with_read(rtx, schema, sub, ctes)
-        })?;
+        materialized = materialize_stmt(stmt, &mut |sub| exec_subquery(txn, schema, sub, ctes))?;
         &materialized
     } else {
         stmt
     };
 
     if !stmt.joins.is_empty() {
-        return super::exec_select_join(rtx, schema, stmt);
+        return super::exec_select_join(txn, schema, stmt);
     }
 
-    if let Some(result) = try_plain_projection_scan(stmt, table_schema, cancel, |cb| {
-        rtx.table_scan_raw(lower_name.as_bytes(), cb)
+    // The table's own name: `stmt` may call a temporary table by its alias.
+    let table = table_schema.name.as_bytes();
+    if let Some(result) = try_plain_projection_scan(stmt, table_schema, cancel, |visit| {
+        txn.scan(table, |key, value| Ok(visit(key, value)))
     }) {
         return result;
     }
 
     // One decision, shared with EXPLAIN. The arms below consume what it picked
     // rather than re-deciding, so the two cannot drift apart.
-    let strategy = choose_strategy_with_cancel(stmt, table_schema, cancel, || {
-        rtx.table_entry_count(lower_name.as_bytes())
-            .map_err(SqlError::Storage)
-    })?;
+    let strategy =
+        choose_strategy_with_cancel(stmt, table_schema, cancel, || txn.row_count(table))?;
 
     let (scan_limit, order) = match strategy {
         Strategy::CountStar => {
-            return try_count_star_shortcut(stmt, || {
-                rtx.table_entry_count(lower_name.as_bytes())
-                    .map_err(SqlError::Storage)
-            })?
-            .ok_or_else(|| {
+            return try_count_star_shortcut(stmt, || txn.row_count(table))?.ok_or_else(|| {
                 SqlError::Unsupported(
                     "count-star strategy was chosen but the shortcut declined".into(),
                 )
             });
         }
-        Strategy::StreamAgg(plan) => {
-            return exec_stream_agg(rtx, stmt, table_schema, &lower_name, *plan)
-        }
+        Strategy::StreamAgg(plan) => return exec_stream_agg(txn, stmt, table_schema, *plan),
         Strategy::StreamGroupBy(plan) => {
-            return plan.execute(rtx, table_schema, &stmt.where_clause, cancel)
+            return plan.execute(txn, table_schema, &stmt.where_clause, cancel)
         }
-        Strategy::AnnTopK(plan) if rtx.cache_generation().is_some() => {
-            return plan.execute_with_read(rtx, schema, stmt, table_schema);
+        Strategy::AnnTopK(plan) if txn.cache_generation().is_some() => {
+            return plan.execute(txn, schema, stmt, table_schema);
         }
         Strategy::AnnTopK(_) => {
-            // A pending snapshot's local root stamp is not a committed ANN
-            // identity. Match writer execution: scan exact distances without
-            // consulting either the shared index or its persisted segment.
+            // Uncommitted rows are in no index: compute their exact distances, without
+            // the shared index or its persisted segment.
             if let Some(plan) = super::ann_topk::VectorTopKPlan::try_new(stmt, table_schema)? {
-                return plan.execute(rtx, table_schema, stmt);
+                return plan.execute(txn, table_schema, stmt);
             }
             (None, None)
         }
-        Strategy::VectorTopK(plan) => return plan.execute(rtx, table_schema, stmt),
-        Strategy::TopKScan(plan) => return plan.execute(rtx, table_schema, stmt, cancel),
+        Strategy::VectorTopK(plan) => return plan.execute(txn, table_schema, stmt),
+        Strategy::TopKScan(plan) => return plan.execute(txn, table_schema, stmt, cancel),
         Strategy::Scan { limit, order } => (limit, order),
     };
 
-    if let Some(result) = try_streaming_distinct_with_read(rtx, stmt, table_schema, cancel)? {
-        return Ok(result);
-    }
-
-    if let Some(result) = try_inverted_ts_rank_topk_with_read(rtx, table_schema, stmt)? {
-        return Ok(result);
-    }
-
-    if let Some(result) = try_inverted_index_only_with_read(rtx, table_schema, stmt)? {
+    if let Some(result) = try_streaming_distinct(txn, stmt, table_schema, cancel)? {
         return Ok(result);
     }
 
     let plan = match order {
         Some(scan) => *scan,
-        None => predicate_scan(table_schema, stmt, scan_limit.as_ref(), true),
+        None => predicate_scan(table_schema, stmt, scan_limit.as_ref()),
     };
-    let (rows, predicate_applied) =
-        collect_select_rows_with_read(rtx, table_schema, stmt, scan_limit.as_ref(), plan)?;
+    if let Some(result) = try_text_index_alone(txn, table_schema, stmt, &plan)? {
+        return Ok(result);
+    }
+    let rows = collect_select_rows(txn, table_schema, stmt, scan_limit.as_ref(), plan)?;
     process_select(
         rows,
-        SelectCtx::new(&table_schema.columns, stmt, cancel).predicate_applied(predicate_applied),
+        SelectCtx::new(&table_schema.columns, stmt, cancel).predicate_applied(),
     )
 }
 
 /// A join over CTEs, views and tables. `sources` resolves the joined names;
 /// subqueries run with the statement's own `ctes`.
-fn exec_join_sources_with_read(
-    rtx: &mut ReadView<'_, '_>,
+fn exec_join_sources(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     stmt: &SelectStmt,
     sources: &CteContext,
     ctes: &CteContext,
 ) -> Result<ExecutionResult> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     let scanned = super::scan_join_sources(
         stmt,
         sources,
-        &mut |name| super::scan_table_with_read_or_view(rtx, schema, name),
+        &mut |name| super::scan_relation(txn, schema, name),
         cancel,
     )?;
     super::exec_select_join_with_ctes(schema, ctes, stmt, scanned, cancel, &mut |sub| {
-        exec_subquery_with_read(rtx, schema, sub, ctes)
+        exec_subquery(txn, schema, sub, ctes)
     })
 }
 
 /// A SELECT over one view's rows. Hash decorrelation takes the WHERE shapes
 /// it reproduces exactly; every other subquery that reads the row runs per row.
-fn exec_select_from_view_with_read(
-    rtx: &mut ReadView<'_, '_>,
+fn exec_select_from_view(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     stmt: &SelectStmt,
     ctes: &CteContext,
     name: &str,
     view_qr: &CteRows,
 ) -> Result<ExecutionResult> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
-    let view_schema = build_view_schema(name, view_qr)?;
+    let view_schema = build_cte_schema(name, view_qr)?;
     let outer = OuterScope::single(stmt.source_name(), &view_schema.columns);
     if !stmt_has_subquery(stmt) || !requires_subquery_runtime(schema, ctes, stmt, &outer, cancel)? {
         return exec_select_from_cte(
@@ -378,7 +356,7 @@ fn exec_select_from_view_with_read(
             ctes,
             view_qr,
             stmt,
-            &mut |sub| exec_subquery_with_read(rtx, schema, sub, ctes),
+            &mut |sub| exec_subquery(txn, schema, sub, ctes),
             cancel,
         );
     }
@@ -388,7 +366,7 @@ fn exec_select_from_view_with_read(
         ctes,
     };
     let mut rows = super::clone_cte_rows_with_cancel(&view_qr.result.rows, cancel)?;
-    let where_clause = handle_correlated_where_with_read(rtx, schema, stmt, &view_ctx, &mut rows)?;
+    let where_clause = handle_correlated_where(txn, schema, stmt, &view_ctx, &mut rows)?;
     let partial = SelectStmt {
         where_clause,
         ..stmt.clone()
@@ -402,7 +380,7 @@ fn exec_select_from_view_with_read(
         view_schema.columns.clone(),
         view_schema.columns.len(),
         cancel,
-        &mut |sub| exec_subquery_with_read(rtx, schema, sub, ctes),
+        &mut |sub| exec_subquery(txn, schema, sub, ctes),
     )
 }
 
@@ -425,15 +403,15 @@ fn split_outer_predicate(where_clause: Option<&Expr>) -> (Option<Expr>, Option<E
 /// A single-table SELECT whose subqueries read its row. Hash decorrelation
 /// takes the shapes it reproduces exactly; every other subquery that reads
 /// the row runs per row.
-fn exec_correlated_scan_with_read(
-    rtx: &mut ReadView<'_, '_>,
+fn exec_correlated_scan(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     stmt: &SelectStmt,
     ctes: &CteContext,
     table_schema: &TableSchema,
     outer: &OuterScope,
 ) -> Result<ExecutionResult> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     let corr_ctx = CorrelationCtx {
         outer_schema: table_schema,
@@ -441,19 +419,12 @@ fn exec_correlated_scan_with_read(
         ctes,
     };
     let (mut rows, where_clause) = if has_correlated_where(&stmt.where_clause, &corr_ctx, schema) {
-        build_and_scan_correlated_with_read(rtx, schema, stmt, table_schema, &corr_ctx)?
+        build_and_scan_correlated(txn, schema, stmt, table_schema, &corr_ctx)?
     } else {
         // Keep index bounds on the outer table. A whole conditional containing
         // a subquery stays deferred; the scan never evaluates one of its arms.
         let (independent, deferred) = split_outer_predicate(stmt.where_clause.as_ref());
-        let (rows, applied) = collect_rows_with_read(rtx, table_schema, &independent, None)?;
-        // This also keeps volatile scan predicates from being evaluated twice.
-        let remaining = if applied {
-            deferred
-        } else {
-            stmt.where_clause.clone()
-        };
-        (rows, remaining)
+        (collect_rows(txn, table_schema, &independent)?, deferred)
     };
     // Hash WHERE decorrelation can leave ordinary conjuncts behind. Apply them
     // before computing projected scalars, just as the storage scan does above.
@@ -479,14 +450,7 @@ fn exec_correlated_scan_with_read(
         ..stmt.clone()
     };
     let partial = if partial.where_clause.is_none() {
-        handle_correlated_select_with_read(
-            rtx,
-            schema,
-            &partial,
-            &corr_ctx,
-            &mut rows,
-            &mut row_width,
-        )?
+        handle_correlated_select(txn, schema, &partial, &corr_ctx, &mut rows, &mut row_width)?
     } else {
         // An unresolved predicate can still exclude a row. Its projected
         // scalar must not raise a cardinality error before that decision.
@@ -501,20 +465,20 @@ fn exec_correlated_scan_with_read(
         columns,
         row_width,
         cancel,
-        &mut |sub| exec_subquery_with_read(rtx, schema, sub, ctes),
+        &mut |sub| exec_subquery(txn, schema, sub, ctes),
     )
 }
 
 /// A join of base tables whose subqueries read the joined row. Every joined
 /// row keeps every column, since such a subquery may read any of them.
 /// Returns None when no subquery reads the joined row.
-fn exec_correlated_join_with_read(
-    rtx: &mut ReadView<'_, '_>,
+fn exec_correlated_join(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     stmt: &SelectStmt,
     ctes: &CteContext,
 ) -> Result<Option<ExecutionResult>> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     let tables = super::join_tables(schema, stmt)?;
     let outer = joined_scope(&tables);
@@ -523,7 +487,7 @@ fn exec_correlated_join_with_read(
     }
     let mut stmt = stmt.clone();
     materialize_join_conditions(schema, ctes, &mut stmt, &outer, cancel, &mut |sub| {
-        exec_subquery_with_read(rtx, schema, sub, ctes)
+        exec_subquery(txn, schema, sub, ctes)
     })?;
     if stmt.joins.iter().any(|join| {
         join.on_clause
@@ -531,9 +495,9 @@ fn exec_correlated_join_with_read(
             .is_some_and(super::dml::has_conditional_subquery)
     }) {
         // Load source rows before a lazy ON query borrows the same reader.
-        return exec_join_sources_with_read(rtx, schema, &stmt, ctes, ctes).map(Some);
+        return exec_join_sources(txn, schema, &stmt, ctes, ctes).map(Some);
     }
-    let (rows, columns) = super::join_rows(rtx, &stmt, &tables, None)?;
+    let (rows, columns) = super::join_rows(txn, &stmt, &tables, None)?;
     let row_width = columns.len();
     finish_captured_select(
         schema,
@@ -544,7 +508,7 @@ fn exec_correlated_join_with_read(
         columns,
         row_width,
         cancel,
-        &mut |sub| exec_subquery_with_read(rtx, schema, sub, ctes),
+        &mut |sub| exec_subquery(txn, schema, sub, ctes),
     )
     .map(Some)
 }
@@ -561,40 +525,19 @@ pub(super) fn joined_scope(tables: &[(String, &TableSchema)]) -> OuterScope {
 /// The streaming-aggregate lane, lifted out of the strategy match so that arm
 /// stays one line like the others.
 fn exec_stream_agg(
-    rtx: &mut ReadView<'_, '_>,
+    txn: &mut impl QueryRead,
     stmt: &SelectStmt,
     table_schema: &TableSchema,
-    lower_name: &str,
     plan: StreamAggPlan,
 ) -> Result<ExecutionResult> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
-    if let Some(states) = plan.fold_key_ends(rtx, table_schema, &stmt.where_clause, cancel)? {
-        return plan.finish(states, stmt);
-    }
-    let mut states: Vec<AggState> = plan.ops.iter().map(|(op, _)| AggState::new(op)).collect();
-    let mut scan_err: Option<SqlError> = None;
-
-    if stmt.where_clause.is_none() {
-        let leaves = rtx
-            .collect_table_leaves(lower_name.as_bytes())
-            .map_err(SqlError::Storage)?;
-        match try_parallel_stream_agg(rtx, &plan, &leaves)? {
-            Some(merged) => states = merged,
-            None => {
-                rtx.scan_leaves(&leaves, |key, value| {
-                    plan.feed_row_raw(key, value, &mut states, &mut scan_err)
-                })
-                .map_err(SqlError::Storage)?;
-            }
-        }
-    } else {
-        states = plan.fold_filtered(rtx, table_schema, &stmt.where_clause, cancel)?;
-    }
-
-    if let Some(e) = scan_err {
-        return Err(e);
-    }
+    let condition = &stmt.where_clause;
+    let states = match plan.fold_key_ends(txn, table_schema, condition, cancel)? {
+        Some(states) => states,
+        None if condition.is_none() => txn.fold_table(&plan, table_schema.name.as_bytes())?,
+        None => plan.fold_filtered(txn, table_schema, condition, cancel)?,
+    };
     plan.finish(states, stmt)
 }
 
@@ -789,59 +732,103 @@ fn ts_rank_probe_indices(
     Ok(Some(indices))
 }
 
-/// GIN always needs the document. Leave its metadata check to the row scan
-/// instead of reading the same key in both full-text shortcuts as well.
-fn full_text_plan(
-    rtx: &mut ReadView<'_, '_>,
-    schema: &TableSchema,
-    condition: &Option<Expr>,
-) -> Result<Option<ScanPlan>> {
-    let plan = plan_select_inverted(schema, condition);
-    if matches!(
-        plan,
-        ScanPlan::InvertedScan {
-            kind: InvertedKind::Fts { .. },
-            ..
-        }
-    ) && !matches!(usable_inverted_plan(rtx, &plan)?, ScanPlan::SeqScan)
-    {
-        return Ok(Some(plan));
-    }
-    Ok(None)
+/// The documents that hold one word: their integer keys in order, and the positions of the
+/// word in each of them.
+struct WordDocuments {
+    keys: Vec<i64>,
+    /// Where the positions of each document start, then where the last ones end.
+    bounds: Vec<u32>,
+    positions: Vec<u16>,
 }
 
-fn try_inverted_ts_rank_topk_with_read(
-    rtx: &mut ReadView<'_, '_>,
+impl WordDocuments {
+    fn read(
+        txn: &mut impl TableRead,
+        index: &[u8],
+        word: &[u8],
+        cancel: Option<&CancelToken>,
+    ) -> Result<Self> {
+        let mut prefix = word.to_vec();
+        prefix.push(0x1F);
+        let mut documents = Self {
+            keys: Vec::with_capacity(1024),
+            bounds: Vec::with_capacity(1025),
+            positions: Vec::with_capacity(2048),
+        };
+        documents.bounds.push(0);
+        txn.scan_index_from(index, &prefix, |key, value| {
+            let Some(document) = key.strip_prefix(prefix.as_slice()) else {
+                return Ok(false);
+            };
+            documents.keys.push(decode_pk_integer(document)?);
+            for (at, position) in value.as_chunks().0.iter().enumerate() {
+                if at != 0 {
+                    check_cancel_at(cancel, at)?;
+                }
+                documents.positions.push(u16::from_le_bytes(*position));
+            }
+            documents.bounds.push(documents.positions.len() as u32);
+            Ok(true)
+        })?;
+        Ok(documents)
+    }
+
+    /// The positions of the word in the document whose key stands at `at`.
+    fn positions(&self, at: usize) -> &[u16] {
+        &self.positions[self.bounds[at] as usize..self.bounds[at + 1] as usize]
+    }
+}
+
+/// The rows of a full-text search that its index answers alone: the best ranks, or keys.
+/// `plan` is the plan for the condition of `stmt`.
+fn try_text_index_alone(
+    txn: &mut impl TableRead,
     table_schema: &TableSchema,
     stmt: &SelectStmt,
+    plan: &ScanPlan,
 ) -> Result<Option<ExecutionResult>> {
-    let cancel = rtx.cancel_token().cloned();
-    let cancel = cancel.as_ref();
-    check_cancel(cancel)?;
-    if !stmt.joins.is_empty()
-        || !stmt.group_by.is_empty()
+    // A GIN index always needs the document.
+    let ScanPlan::InvertedScan {
+        kind: InvertedKind::Fts { .. },
+        ..
+    } = plan
+    else {
+        return Ok(None);
+    };
+    if !stmt.group_by.is_empty()
         || stmt.distinct
         || stmt.having.is_some()
-        || stmt.from_subquery.is_some()
-        || stmt.from_json_table.is_some()
         || has_any_window_function(stmt)
+        || matches!(usable_inverted_plan(txn, plan)?, ScanPlan::SeqScan)
     {
         return Ok(None);
     }
-    if stmt.where_clause.is_none() {
-        return Ok(None);
+    if let Some(ranked) = try_inverted_ts_rank_topk(txn, table_schema, stmt, plan)? {
+        return Ok(Some(ranked));
     }
-    let Some(ScanPlan::InvertedScan {
+    try_inverted_index_only(txn, table_schema, stmt, plan)
+}
+
+fn try_inverted_ts_rank_topk(
+    txn: &mut impl TableRead,
+    table_schema: &TableSchema,
+    stmt: &SelectStmt,
+    plan: &ScanPlan,
+) -> Result<Option<ExecutionResult>> {
+    let cancel = txn.operation_token();
+    let cancel = cancel.as_ref();
+    check_cancel(cancel)?;
+    let ScanPlan::InvertedScan {
         idx_table,
         probe_entries,
         recheck_needed: false,
         column_idx,
         ..
-    }) = full_text_plan(rtx, table_schema, &stmt.where_clause)?
+    } = plan
     else {
         return Ok(None);
     };
-    let fts_col_idx = column_idx as usize;
+    let fts_col_idx = *column_idx as usize;
     // TEXT FTS indexes tokenize their source, but scalar TS_RANK requires a
     // TSVECTOR. Do not turn its type error into an index-only numeric result.
     if table_schema.columns[fts_col_idx].data_type != DataType::TsVector {
@@ -907,7 +894,7 @@ fn try_inverted_ts_rank_topk_with_read(
                     // results rather than reject a query before scanning.
                     Err(_) => return Ok(None),
                 };
-                rank_probe_indices = match ts_rank_probe_indices(&ast, &probe_entries, cancel)? {
+                rank_probe_indices = match ts_rank_probe_indices(&ast, probe_entries, cancel)? {
                     Some(indices) => indices,
                     None => return Ok(None),
                 };
@@ -947,59 +934,17 @@ fn try_inverted_ts_rank_topk_with_read(
         return Ok(None);
     }
 
-    struct Probe {
-        pks: Vec<i64>,
-        offs: Vec<u32>,
-        data: Vec<u16>,
-    }
-    let mut probes: Vec<Probe> = Vec::with_capacity(probe_entries.len());
+    let mut probes = Vec::with_capacity(probe_entries.len());
     for (entry_idx, entry) in probe_entries.iter().enumerate() {
         check_cancel_at(cancel, entry_idx)?;
-        let mut prefix = entry.clone();
-        prefix.push(0x1F);
-        let mut p = Probe {
-            pks: Vec::with_capacity(1024),
-            offs: Vec::with_capacity(1025),
-            data: Vec::with_capacity(2048),
-        };
-        p.offs.push(0);
-        let mut scan_err: Option<SqlError> = None;
-        rtx.table_scan_from_fast(&idx_table, &prefix, |key, value| {
-            if !key.starts_with(&prefix) {
-                return Ok(false);
-            }
-            match crate::encoding::decode_pk_integer(&key[prefix.len()..]) {
-                Ok(id) => p.pks.push(id),
-                Err(e) => {
-                    scan_err = Some(e);
-                    return Ok(false);
-                }
-            }
-            let mut i = 0;
-            while i + 2 <= value.len() {
-                if i != 0 {
-                    if let Err(e) = check_cancel_at(cancel, i / 2) {
-                        scan_err = Some(e);
-                        return Ok(false);
-                    }
-                }
-                p.data.push(u16::from_le_bytes([value[i], value[i + 1]]));
-                i += 2;
-            }
-            p.offs.push(p.data.len() as u32);
-            Ok(true)
-        })
-        .map_err(SqlError::Storage)?;
-        if let Some(e) = scan_err {
-            return Err(e);
-        }
-        if p.pks.is_empty() {
+        let documents = WordDocuments::read(txn, idx_table, entry, cancel)?;
+        if documents.keys.is_empty() {
             return Ok(Some(ExecutionResult::Query(QueryResult {
                 columns: out_col_names,
                 rows: Vec::new(),
             })));
         }
-        probes.push(p);
+        probes.push(documents);
     }
 
     use std::cmp::Reverse;
@@ -1007,36 +952,32 @@ fn try_inverted_ts_rank_topk_with_read(
     let driver_idx = probes
         .iter()
         .enumerate()
-        .min_by_key(|(_, p)| p.pks.len())
+        .min_by_key(|(_, p)| p.keys.len())
         .map(|(i, _)| i)
         .unwrap();
     let driver = &probes[driver_idx];
-    let limit = limit.min(driver.pks.len());
+    let limit = limit.min(driver.keys.len());
     let mut heap: BinaryHeap<Reverse<(u64, Reverse<i64>)>> = BinaryHeap::with_capacity(limit);
     let mut indices = vec![0usize; probes.len()];
     let mut positions_per_lex: Vec<&[u16]> = vec![&[]; probe_entries.len()];
     let mut rank_work = 0usize;
 
-    'outer: for di in 0..driver.pks.len() {
+    'outer: for (di, &pk) in driver.keys.iter().enumerate() {
         check_cancel_at(cancel, di)?;
-        let pk = driver.pks[di];
         indices[driver_idx] = di;
         for (pi, probe) in probes.iter().enumerate() {
             if pi == driver_idx {
                 continue;
             }
-            while indices[pi] < probe.pks.len() && probe.pks[indices[pi]] < pk {
+            while indices[pi] < probe.keys.len() && probe.keys[indices[pi]] < pk {
                 indices[pi] += 1;
             }
-            if indices[pi] >= probe.pks.len() || probe.pks[indices[pi]] != pk {
+            if indices[pi] >= probe.keys.len() || probe.keys[indices[pi]] != pk {
                 continue 'outer;
             }
         }
         for (pi, probe) in probes.iter().enumerate() {
-            let idx = indices[pi];
-            let s = probe.offs[idx] as usize;
-            let e = probe.offs[idx + 1] as usize;
-            positions_per_lex[pi] = &probe.data[s..e];
+            positions_per_lex[pi] = probe.positions(indices[pi]);
         }
         let score = ts_rank_from_index_positions(
             &positions_per_lex,
@@ -1089,36 +1030,27 @@ fn try_inverted_ts_rank_topk_with_read(
     })))
 }
 
-fn try_inverted_index_only_with_read(
-    rtx: &mut ReadView<'_, '_>,
+fn try_inverted_index_only(
+    txn: &mut impl TableRead,
     table_schema: &TableSchema,
     stmt: &SelectStmt,
+    plan: &ScanPlan,
 ) -> Result<Option<ExecutionResult>> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     check_cancel(cancel)?;
-    if !stmt.joins.is_empty()
-        || !stmt.group_by.is_empty()
-        || stmt.distinct
-        || stmt.having.is_some()
-        || stmt.from_subquery.is_some()
-        || stmt.from_json_table.is_some()
-        || has_any_window_function(stmt)
-    {
-        return Ok(None);
-    }
-    let Some(ScanPlan::InvertedScan {
+    let ScanPlan::InvertedScan {
         idx_table,
         probe_entries,
         recheck_needed,
         recheck_expr,
         ..
-    }) = full_text_plan(rtx, table_schema, &stmt.where_clause)?
+    } = plan
     else {
         return Ok(None);
     };
-    let phrase_ast = if recheck_needed {
-        let Some(ast) = fts_phrase_ast_from_predicate(&recheck_expr).filter(fts_ast_is_pure_phrase)
+    let phrase_ast = if *recheck_needed {
+        let Some(ast) = fts_phrase_ast_from_predicate(recheck_expr).filter(fts_ast_is_pure_phrase)
         else {
             return Ok(None);
         };
@@ -1179,64 +1111,22 @@ fn try_inverted_index_only_with_read(
         let compiled = compile_phrase_eval(ast, &phrase_lexemes);
 
         if single_int_pk {
-            struct Probe {
-                pks: Vec<i64>,
-                offs: Vec<u32>,
-                data: Vec<u16>,
-            }
-            let mut probes2: Vec<(Vec<u8>, Probe)> = Vec::with_capacity(phrase_lexemes.len());
+            let mut probes2 = Vec::with_capacity(phrase_lexemes.len());
             for (entry_idx, entry) in phrase_lexemes.iter().enumerate() {
                 check_cancel_at(cancel, entry_idx)?;
-                let mut prefix = entry.clone();
-                prefix.push(0x1F);
-                let mut p = Probe {
-                    pks: Vec::with_capacity(1024),
-                    offs: Vec::with_capacity(1025),
-                    data: Vec::with_capacity(2048),
-                };
-                p.offs.push(0);
-                let mut scan_err: Option<SqlError> = None;
-                rtx.table_scan_from_fast(&idx_table, &prefix, |key, value| {
-                    if !key.starts_with(&prefix) {
-                        return Ok(false);
-                    }
-                    match crate::encoding::decode_pk_integer(&key[prefix.len()..]) {
-                        Ok(id) => p.pks.push(id),
-                        Err(e) => {
-                            scan_err = Some(e);
-                            return Ok(false);
-                        }
-                    }
-                    let mut i = 0;
-                    while i + 2 <= value.len() {
-                        if i != 0 {
-                            if let Err(e) = check_cancel_at(cancel, i / 2) {
-                                scan_err = Some(e);
-                                return Ok(false);
-                            }
-                        }
-                        p.data.push(u16::from_le_bytes([value[i], value[i + 1]]));
-                        i += 2;
-                    }
-                    p.offs.push(p.data.len() as u32);
-                    Ok(true)
-                })
-                .map_err(SqlError::Storage)?;
-                if let Some(e) = scan_err {
-                    return Err(e);
-                }
-                if p.pks.is_empty() {
+                let documents = WordDocuments::read(txn, idx_table, entry, cancel)?;
+                if documents.keys.is_empty() {
                     return Ok(Some(ExecutionResult::Query(QueryResult {
                         columns: out_col_names,
                         rows: Vec::new(),
                     })));
                 }
-                probes2.push((entry.clone(), p));
+                probes2.push((entry.clone(), documents));
             }
             let driver_idx = probes2
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, (_, p))| p.pks.len())
+                .min_by_key(|(_, (_, p))| p.keys.len())
                 .map(|(i, _)| i)
                 .unwrap();
             let (driver_lex, driver) = probes2.swap_remove(driver_idx);
@@ -1249,7 +1139,7 @@ fn try_inverted_index_only_with_read(
                 .map(|(lex, _)| phrase_lexemes.iter().position(|l| l == lex).unwrap())
                 .collect();
 
-            let mut matched: Vec<i64> = Vec::with_capacity(driver.pks.len() / 4);
+            let mut matched: Vec<i64> = Vec::with_capacity(driver.keys.len() / 4);
             let mut indices = vec![0usize; probes2.len()];
 
             let two_lex: Option<(usize, usize, u16)> = match &compiled {
@@ -1279,38 +1169,25 @@ fn try_inverted_index_only_with_read(
                 };
 
                 let mut position_work = 0usize;
-                'outer: for di in 0..driver.pks.len() {
+                'outer: for (di, &pk) in driver.keys.iter().enumerate() {
                     check_cancel_at(cancel, di)?;
-                    let pk = driver.pks[di];
                     for (pi, (_, probe)) in probes2.iter().enumerate() {
-                        while indices[pi] < probe.pks.len() && probe.pks[indices[pi]] < pk {
+                        while indices[pi] < probe.keys.len() && probe.keys[indices[pi]] < pk {
                             indices[pi] += 1;
                         }
-                        if indices[pi] >= probe.pks.len() || probe.pks[indices[pi]] != pk {
+                        if indices[pi] >= probe.keys.len() || probe.keys[indices[pi]] != pk {
                             continue 'outer;
                         }
                     }
-                    let l_slice: &[u16] = if l_is_driver {
-                        let s = driver.offs[di] as usize;
-                        let e = driver.offs[di + 1] as usize;
-                        &driver.data[s..e]
+                    let l_slice = if l_is_driver {
+                        driver.positions(di)
                     } else {
-                        let probe = &probes2[l_pi].1;
-                        let idx = indices[l_pi];
-                        let s = probe.offs[idx] as usize;
-                        let e = probe.offs[idx + 1] as usize;
-                        &probe.data[s..e]
+                        probes2[l_pi].1.positions(indices[l_pi])
                     };
-                    let r_slice: &[u16] = if r_is_driver {
-                        let s = driver.offs[di] as usize;
-                        let e = driver.offs[di + 1] as usize;
-                        &driver.data[s..e]
+                    let r_slice = if r_is_driver {
+                        driver.positions(di)
                     } else {
-                        let probe = &probes2[r_pi].1;
-                        let idx = indices[r_pi];
-                        let s = probe.offs[idx] as usize;
-                        let e = probe.offs[idx + 1] as usize;
-                        &probe.data[s..e]
+                        probes2[r_pi].1.positions(indices[r_pi])
                     };
                     let (mut i, mut j) = (0usize, 0usize);
                     while i < l_slice.len() && j < r_slice.len() {
@@ -1333,29 +1210,22 @@ fn try_inverted_index_only_with_read(
                 let mut probe_positions: Vec<Vec<u16>> = vec![Vec::new(); phrase_lexemes.len()];
                 let mut out_pos: Vec<u16> = Vec::new();
                 let mut phrase_work = 0usize;
-                'outer2: for di in 0..driver.pks.len() {
+                'outer2: for (di, &pk) in driver.keys.iter().enumerate() {
                     check_cancel_at(cancel, di)?;
-                    let pk = driver.pks[di];
                     for (pi, (_, probe)) in probes2.iter().enumerate() {
-                        while indices[pi] < probe.pks.len() && probe.pks[indices[pi]] < pk {
+                        while indices[pi] < probe.keys.len() && probe.keys[indices[pi]] < pk {
                             indices[pi] += 1;
                         }
-                        if indices[pi] >= probe.pks.len() || probe.pks[indices[pi]] != pk {
+                        if indices[pi] >= probe.keys.len() || probe.keys[indices[pi]] != pk {
                             continue 'outer2;
                         }
                     }
-                    let dr_start = driver.offs[di] as usize;
-                    let dr_end = driver.offs[di + 1] as usize;
                     probe_positions[driver_phrase_idx].clear();
-                    probe_positions[driver_phrase_idx]
-                        .extend_from_slice(&driver.data[dr_start..dr_end]);
+                    probe_positions[driver_phrase_idx].extend_from_slice(driver.positions(di));
                     for (pi, (_, probe)) in probes2.iter().enumerate() {
-                        let idx = indices[pi];
-                        let s = probe.offs[idx] as usize;
-                        let e = probe.offs[idx + 1] as usize;
                         let lex_idx = other_phrase_idx[pi];
                         probe_positions[lex_idx].clear();
-                        probe_positions[lex_idx].extend_from_slice(&probe.data[s..e]);
+                        probe_positions[lex_idx].extend_from_slice(probe.positions(indices[pi]));
                     }
                     eval_compiled(
                         &compiled,
@@ -1379,8 +1249,7 @@ fn try_inverted_index_only_with_read(
                 let mut prefix = entry.clone();
                 prefix.push(0x1F);
                 let mut list: Vec<(Vec<u8>, Vec<u16>)> = Vec::new();
-                let mut scan_err: Option<SqlError> = None;
-                rtx.table_scan_from_fast(&idx_table, &prefix, |key, value| {
+                txn.scan_index_from(idx_table, &prefix, |key, value| {
                     if !key.starts_with(&prefix) {
                         return Ok(false);
                     }
@@ -1389,21 +1258,14 @@ fn try_inverted_index_only_with_read(
                     let mut i = 0;
                     while i + 2 <= value.len() {
                         if i != 0 {
-                            if let Err(e) = check_cancel_at(cancel, i / 2) {
-                                scan_err = Some(e);
-                                return Ok(false);
-                            }
+                            check_cancel_at(cancel, i / 2)?;
                         }
                         positions.push(u16::from_le_bytes([value[i], value[i + 1]]));
                         i += 2;
                     }
                     list.push((pk, positions));
                     Ok(true)
-                })
-                .map_err(SqlError::Storage)?;
-                if let Some(e) = scan_err {
-                    return Err(e);
-                }
+                })?;
                 if list.is_empty() {
                     return Ok(Some(ExecutionResult::Query(QueryResult {
                         columns: out_col_names,
@@ -1469,24 +1331,13 @@ fn try_inverted_index_only_with_read(
             let mut prefix = entry.clone();
             prefix.push(0x1F);
             let mut list: Vec<i64> = Vec::with_capacity(1024);
-            let mut scan_err: Option<SqlError> = None;
-            rtx.table_scan_from_fast(&idx_table, &prefix, |key, _v| {
+            txn.scan_index_from(idx_table, &prefix, |key, _v| {
                 if !key.starts_with(&prefix) {
                     return Ok(false);
                 }
-                match crate::encoding::decode_pk_integer(&key[prefix.len()..]) {
-                    Ok(id) => list.push(id),
-                    Err(e) => {
-                        scan_err = Some(e);
-                        return Ok(false);
-                    }
-                }
+                list.push(decode_pk_integer(&key[prefix.len()..])?);
                 Ok(true)
-            })
-            .map_err(SqlError::Storage)?;
-            if let Some(e) = scan_err {
-                return Err(e);
-            }
+            })?;
             if list.is_empty() {
                 return Ok(Some(ExecutionResult::Query(QueryResult {
                     columns: out_col_names,
@@ -1529,14 +1380,13 @@ fn try_inverted_index_only_with_read(
             let mut prefix = entry.clone();
             prefix.push(0x1F);
             let mut list: Vec<Vec<u8>> = Vec::new();
-            rtx.table_scan_from_fast(&idx_table, &prefix, |key, _v| {
+            txn.scan_index_from(idx_table, &prefix, |key, _v| {
                 if !key.starts_with(&prefix) {
                     return Ok(false);
                 }
                 list.push(key[prefix.len()..].to_vec());
                 Ok(true)
-            })
-            .map_err(SqlError::Storage)?;
+            })?;
             if list.is_empty() {
                 return Ok(Some(ExecutionResult::Query(QueryResult {
                     columns: out_col_names,
@@ -2517,11 +2367,7 @@ pub(super) fn parallel_stream_agg_sharded(
 }
 
 impl StreamAggPlan {
-    pub(super) fn try_new(stmt: &SelectStmt, table_schema: &TableSchema) -> Result<Option<Self>> {
-        Self::try_new_with_cancel(stmt, table_schema, None)
-    }
-
-    fn try_new_with_cancel(
+    fn try_new(
         stmt: &SelectStmt,
         table_schema: &TableSchema,
         cancel: Option<&CancelToken>,
@@ -2716,7 +2562,7 @@ impl StreamAggPlan {
         let test = self.condition.on(table_schema, condition, cancel);
         let test = test.left_by(&scan_plan);
         let feed = self.raw_feed();
-        let mut states: Vec<AggState> = self.ops.iter().map(|(op, _)| AggState::new(op)).collect();
+        let mut states = self.empty_states();
         for &order in &ends.orders {
             let mut found = false;
             visit_planned_rows(
@@ -2762,7 +2608,7 @@ impl StreamAggPlan {
                 .collect());
         }
 
-        let mut states: Vec<AggState> = self.ops.iter().map(|(op, _)| AggState::new(op)).collect();
+        let mut states = self.empty_states();
         let feed = self.raw_feed();
         let test = self.condition.on(table_schema, condition, cancel);
         visit_candidate_rows(txn, table_schema, &scan_plan, test, |key, value, passes| {
@@ -2821,6 +2667,46 @@ impl StreamAggPlan {
         scan_err: &mut Option<SqlError>,
     ) -> bool {
         self.raw_feed().feed(key, value, states, scan_err)
+    }
+
+    /// The states of the aggregates before any row.
+    fn empty_states(&self) -> Vec<AggState> {
+        self.ops.iter().map(|(op, _)| AggState::new(op)).collect()
+    }
+
+    /// The states of the aggregates over every row of `table`.
+    pub(super) fn fold_rows(
+        &self,
+        txn: &mut impl TableRead,
+        table: &[u8],
+    ) -> Result<Vec<AggState>> {
+        let feed = self.raw_feed();
+        let mut states = self.empty_states();
+        txn.scan(table, |key, value| {
+            feed.try_feed(key, value, &mut states)?;
+            Ok(true)
+        })?;
+        Ok(states)
+    }
+
+    /// What `fold_rows` answers, from the leaves of a snapshot, which several threads can
+    /// read.
+    pub(super) fn fold_leaves(
+        &self,
+        rtx: &mut ReadView<'_, '_>,
+        table: &[u8],
+    ) -> Result<Vec<AggState>> {
+        let leaves = rtx.collect_table_leaves(table).map_err(SqlError::Storage)?;
+        if let Some(states) = try_parallel_stream_agg(rtx, self, &leaves)? {
+            return Ok(states);
+        }
+        let mut states = self.empty_states();
+        let mut scan_err = None;
+        rtx.scan_leaves(&leaves, |key, value| {
+            self.feed_row_raw(key, value, &mut states, &mut scan_err)
+        })
+        .map_err(SqlError::Storage)?;
+        scan_err.map_or(Ok(states), Err)
     }
 
     /// The aggregate row, cut by the statement's OFFSET and LIMIT.
@@ -3186,8 +3072,8 @@ enum DistinctSource {
 /// `SELECT DISTINCT col, ...` over one table without WHERE, grouping or ordering: one
 /// scan decoding only the selected columns, deduplicated by the same keys as the general
 /// DISTINCT.
-fn try_streaming_distinct_with_read(
-    rtx: &mut ReadView<'_, '_>,
+fn try_streaming_distinct(
+    txn: &mut impl TableRead,
     stmt: &SelectStmt,
     table_schema: &TableSchema,
     cancel: Option<&CancelToken>,
@@ -3250,8 +3136,7 @@ fn try_streaming_distinct_with_read(
     check_cancel(cancel)?;
     let mut seen = RowKeys::new(output_collations(&stmt.columns, col_map));
     let mut rows: Vec<Vec<Value>> = Vec::new();
-    let mut scan_err: Option<SqlError> = None;
-    rtx.table_scan_raw(table_schema.name.as_bytes(), |key, value| {
+    txn.scan(table_schema.name.as_bytes(), |key, value| {
         let row = sources
             .iter()
             .map(|source| match source {
@@ -3265,25 +3150,12 @@ fn try_streaming_distinct_with_read(
                     }
                 }
             })
-            .collect::<Result<Vec<Value>>>();
-        match row {
-            Ok(row) => {
-                if seen.insert(&row) {
-                    rows.push(row);
-                }
-                true
-            }
-            Err(e) => {
-                scan_err = Some(e);
-                false
-            }
+            .collect::<Result<Vec<Value>>>()?;
+        if seen.insert(&row) {
+            rows.push(row);
         }
-    })
-    .map_err(SqlError::Storage)?;
-
-    if let Some(e) = scan_err {
-        return Err(e);
-    }
+        Ok(true)
+    })?;
     check_cancel(cancel)?;
 
     if let Some(ref offset_expr) = stmt.offset {
@@ -3305,135 +3177,42 @@ fn try_streaming_distinct_with_read(
     })))
 }
 
-pub(super) trait LateralIo {
-    /// Runs a derived table's query; `ctes` are those of its statement.
-    fn exec_select(
-        &mut self,
-        schema: &SchemaManager,
-        sq: &SelectQuery,
-        ctes: &CteContext,
-    ) -> Result<QueryResult>;
-    /// Runs a subquery of the statement; `ctes` are those of the statement.
-    fn exec_subquery(
-        &mut self,
-        schema: &SchemaManager,
-        stmt: &SelectStmt,
-        ctes: &CteContext,
-    ) -> Result<CteRows>;
-    fn scan_table(
-        &mut self,
-        schema: &SchemaManager,
-        name: &str,
-    ) -> Result<(TableSchema, Vec<Vec<Value>>)>;
+/// Whether a source of `stmt` reads the rows of the sources before it.
+fn joins_lateral(stmt: &SelectStmt) -> bool {
+    let mut derived = stmt.joins.iter().filter_map(|join| join.subquery.as_ref());
+    derived.any(|derived| derived.lateral)
 }
 
-pub(super) struct ReadHeldIo<'a, 'view, 'db> {
-    pub rtx: &'a mut ReadView<'view, 'db>,
-}
-
-impl LateralIo for ReadHeldIo<'_, '_, '_> {
-    fn exec_select(
-        &mut self,
-        schema: &SchemaManager,
-        sq: &SelectQuery,
-        ctes: &CteContext,
-    ) -> Result<QueryResult> {
-        match super::cte::exec_nested_query_with_read(self.rtx, schema, sq, ctes)? {
-            ExecutionResult::Query(qr) => Ok(qr),
-            _ => Err(SqlError::Plan("expected Query result".into())),
-        }
-    }
-    fn exec_subquery(
-        &mut self,
-        schema: &SchemaManager,
-        stmt: &SelectStmt,
-        ctes: &CteContext,
-    ) -> Result<CteRows> {
-        exec_subquery_with_read(self.rtx, schema, stmt, ctes)
-    }
-    fn scan_table(
-        &mut self,
-        schema: &SchemaManager,
-        name: &str,
-    ) -> Result<(TableSchema, Vec<Vec<Value>>)> {
-        super::scan_table_with_read_or_view(self.rtx, schema, name)
-    }
-}
-
-pub(super) struct WriteIo<'a, 'b> {
-    pub wtx: &'a mut citadel_txn::write_txn::WriteTxn<'b>,
-}
-
-impl LateralIo for WriteIo<'_, '_> {
-    fn exec_select(
-        &mut self,
-        schema: &SchemaManager,
-        sq: &SelectQuery,
-        ctes: &CteContext,
-    ) -> Result<QueryResult> {
-        match super::cte::exec_nested_query_in_txn(self.wtx, schema, sq, ctes)? {
-            ExecutionResult::Query(qr) => Ok(qr),
-            _ => Err(SqlError::Plan("expected Query result".into())),
-        }
-    }
-    fn exec_subquery(
-        &mut self,
-        schema: &SchemaManager,
-        stmt: &SelectStmt,
-        ctes: &CteContext,
-    ) -> Result<CteRows> {
-        exec_subquery_write(self.wtx, schema, stmt, ctes)
-    }
-    fn scan_table(
-        &mut self,
-        schema: &SchemaManager,
-        name: &str,
-    ) -> Result<(TableSchema, Vec<Vec<Value>>)> {
-        super::scan_table_write_or_view(self.wtx, schema, name)
-    }
-}
-
-fn has_lateral(stmt: &SelectStmt) -> bool {
-    stmt.joins
-        .iter()
-        .any(|j| j.subquery.as_ref().is_some_and(|s| s.lateral))
-}
-
-fn has_non_lateral_derived(stmt: &SelectStmt) -> bool {
-    let from_has = stmt.from_subquery.as_ref().is_some_and(|s| !s.lateral);
-    let join_has = stmt
-        .joins
-        .iter()
-        .any(|j| j.subquery.as_ref().is_some_and(|s| !s.lateral));
-    from_has || join_has
+fn reads_derived_table(stmt: &SelectStmt) -> bool {
+    stmt.from_subquery.is_some() || stmt.joins.iter().any(|join| join.subquery.is_some())
 }
 
 /// A derived table's rows keep the collations of the columns its query selected, so reading
 /// a NOCASE column through `(SELECT ...) AS x` compares the way reading it directly does.
 /// `ctes` are those of the statement, not its sibling derived tables.
 fn materialize_derived(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     ctes: &CteContext,
     derived: &DerivedTable,
-    io: &mut dyn LateralIo,
 ) -> Result<CteRows> {
-    let result = io.exec_select(schema, &derived.query, ctes)?;
+    let result = nested_query_rows(txn, schema, &derived.query, ctes)?;
     let collations = query_output_collations(schema, ctes, &derived.query, result.columns.len());
     Ok(CteRows::new(result, collations))
 }
 
 /// `stmt` reading each derived table in its FROM by its alias, and `ctes` with
 /// the relations holding their rows.
-pub(super) fn materialize_derived_tables(
+fn materialize_derived_tables(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     stmt: &SelectStmt,
     ctes: &CteContext,
-    io: &mut dyn LateralIo,
 ) -> Result<(SelectStmt, CteContext)> {
     let mut new_ctes = ctes.clone();
     let mut new_stmt = stmt.clone();
     if let Some(d) = new_stmt.from_subquery.take() {
-        let rows = materialize_derived(schema, ctes, &d, io)?;
+        let rows = materialize_derived(txn, schema, ctes, &d)?;
         let relation = from_relation_name(0);
         new_ctes.insert(relation.clone(), rows.shared());
         new_stmt.from = relation;
@@ -3441,7 +3220,7 @@ pub(super) fn materialize_derived_tables(
     }
     for (position, j) in (1..).zip(new_stmt.joins.iter_mut()) {
         if let Some(d) = j.subquery.take() {
-            let rows = materialize_derived(schema, ctes, &d, io)?;
+            let rows = materialize_derived(txn, schema, ctes, &d)?;
             let relation = from_relation_name(position);
             new_ctes.insert(relation.clone(), rows.shared());
             j.table = TableRef {
@@ -3649,46 +3428,14 @@ fn populate_record_dispatch(
     Ok((columns, rows))
 }
 
-fn exec_select_with_derived_with_read(
-    rtx: &mut ReadView<'_, '_>,
+fn exec_select_lateral(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     stmt: &SelectStmt,
     ctes: &CteContext,
 ) -> Result<ExecutionResult> {
-    let (stmt, ctes) =
-        materialize_derived_tables(schema, stmt, ctes, &mut ReadHeldIo { rtx: &mut *rtx })?;
-    exec_select_with_read(rtx, schema, &stmt, &ctes)
-}
-
-fn exec_select_lateral_with_read(
-    rtx: &mut ReadView<'_, '_>,
-    schema: &SchemaManager,
-    stmt: &SelectStmt,
-    ctes: &CteContext,
-) -> Result<ExecutionResult> {
-    let cancel = rtx.cancel_token().cloned();
-    let mut io = ReadHeldIo { rtx };
-    exec_select_lateral_with_io(schema, stmt, ctes, &mut io, cancel.as_ref())
-}
-
-pub(super) fn exec_select_lateral_in_txn(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    schema: &SchemaManager,
-    stmt: &SelectStmt,
-    ctes: &CteContext,
-) -> Result<ExecutionResult> {
-    let cancel = wtx.cancel_token().cloned();
-    let mut io = WriteIo { wtx };
-    exec_select_lateral_with_io(schema, stmt, ctes, &mut io, cancel.as_ref())
-}
-
-fn exec_select_lateral_with_io(
-    schema: &SchemaManager,
-    stmt: &SelectStmt,
-    ctes: &CteContext,
-    io: &mut dyn LateralIo,
-    cancel: Option<&CancelToken>,
-) -> Result<ExecutionResult> {
+    let cancel = txn.operation_token();
+    let cancel = cancel.as_ref();
     check_cancel(cancel)?;
     if stmt.from_subquery.as_ref().is_some_and(|d| d.lateral) {
         return Err(SqlError::Unsupported(
@@ -3696,12 +3443,12 @@ fn exec_select_lateral_with_io(
         ));
     }
     let (first, mut outer_rows) = lateral_relation(
+        txn,
         schema,
         ctes,
         stmt.from_subquery.as_deref(),
         &stmt.from,
         stmt.from_alias.as_deref(),
-        io,
         cancel,
     )?;
     let mut sources = vec![first];
@@ -3712,12 +3459,12 @@ fn exec_select_lateral_with_io(
             // A derived table or a relation, joined to the rows so far as a
             // join of plain tables joins it.
             let (joined, mut inner_rows) = lateral_relation(
+                txn,
                 schema,
                 ctes,
                 join.subquery.as_deref(),
                 &join.table.name,
                 join.table.alias.as_deref(),
-                io,
                 cancel,
             )?;
             let outer_col_count = sources.iter().map(|s| s.schema.columns.len()).sum();
@@ -3726,11 +3473,11 @@ fn exec_select_lateral_with_io(
             let combined_cols = lateral_row_columns(&sources);
             let on_clause = match &join.on_clause {
                 Some(condition) => Some(lateral_join_condition(
+                    txn,
                     schema,
                     ctes,
                     condition,
                     &lateral_outer_scope(&sources),
-                    io,
                     cancel,
                 )?),
                 None => None,
@@ -3778,7 +3525,7 @@ fn exec_select_lateral_with_io(
                     schema,
                     ctes,
                     cancel,
-                    &mut |sub| io.exec_subquery(schema, sub, ctes),
+                    &mut |sub| exec_subquery(txn, schema, sub, ctes),
                     |resolver| run(Some(resolver)),
                 )?,
                 None => run(None)?,
@@ -3788,6 +3535,7 @@ fn exec_select_lateral_with_io(
 
         let outer = lateral_outer_scope(&sources);
         let (rows, columns) = match try_lateral_decorrelated(
+            txn,
             schema,
             ctes,
             derived,
@@ -3795,11 +3543,11 @@ fn exec_select_lateral_with_io(
             &outer_rows,
             join.join_type,
             join.on_clause.as_ref(),
-            io,
             cancel,
         )? {
             Some(grouped) => grouped,
             None => lateral_rows_per_outer_row(
+                txn,
                 schema,
                 ctes,
                 derived,
@@ -3807,7 +3555,6 @@ fn exec_select_lateral_with_io(
                 &outer,
                 std::mem::take(&mut outer_rows),
                 join,
-                io,
                 cancel,
             )?,
         };
@@ -3846,7 +3593,7 @@ fn exec_select_lateral_with_io(
         columns,
         row_width,
         cancel,
-        &mut |sub| io.exec_subquery(schema, sub, ctes),
+        &mut |sub| exec_subquery(txn, schema, sub, ctes),
     )
 }
 
@@ -3854,11 +3601,11 @@ fn exec_select_lateral_with_io(
 /// a join of plain tables, a subquery that reads a row of the items the
 /// condition sees, `scope`, is refused.
 fn lateral_join_condition(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     ctes: &CteContext,
     condition: &Expr,
     scope: &OuterScope,
-    io: &mut dyn LateralIo,
     cancel: Option<&CancelToken>,
 ) -> Result<Expr> {
     let mut condition = condition.clone();
@@ -3872,7 +3619,7 @@ fn lateral_join_condition(
     }
     if !super::dml::has_conditional_subquery(&condition) {
         materialize_expr(&mut condition, &mut |sub| {
-            io.exec_subquery(schema, sub, ctes)
+            exec_subquery(txn, schema, sub, ctes)
         })?;
     }
     Ok(condition)
@@ -3881,16 +3628,16 @@ fn lateral_join_condition(
 /// A derived table or a relation in the FROM of a query with LATERAL, and its
 /// rows. A relation is a CTE of the statement, a table or a view.
 fn lateral_relation(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     ctes: &CteContext,
     derived: Option<&DerivedTable>,
     name: &str,
     alias: Option<&str>,
-    io: &mut dyn LateralIo,
     cancel: Option<&CancelToken>,
 ) -> Result<(LateralSource, Vec<Vec<Value>>)> {
     if let Some(derived) = derived {
-        let qr = materialize_derived(schema, ctes, derived, io)?;
+        let qr = materialize_derived(txn, schema, ctes, derived)?;
         let table = super::cte::build_cte_schema(&derived.alias, &qr)?;
         return Ok((LateralSource::new(&derived.alias, table), qr.result.rows));
     }
@@ -3899,7 +3646,7 @@ fn lateral_relation(
             super::cte::build_cte_schema(name, cte)?,
             super::clone_cte_rows_with_cancel(&cte.result.rows, cancel)?,
         ),
-        None => io.scan_table(schema, name)?,
+        None => super::scan_relation(txn, schema, name)?,
     };
     Ok((LateralSource::new(alias.unwrap_or(name), table), rows))
 }
@@ -3975,6 +3722,7 @@ type LateralRows = (Vec<Vec<Value>>, Vec<String>);
 /// outer column runs once.
 #[allow(clippy::too_many_arguments)]
 fn lateral_rows_per_outer_row(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     ctes: &CteContext,
     derived: &DerivedTable,
@@ -3982,7 +3730,6 @@ fn lateral_rows_per_outer_row(
     outer: &OuterScope,
     outer_rows: Vec<Vec<Value>>,
     join: &JoinClause,
-    io: &mut dyn LateralIo,
     cancel: Option<&CancelToken>,
 ) -> Result<LateralRows> {
     let reads_outer = bind_outer_query(
@@ -3997,7 +3744,7 @@ fn lateral_rows_per_outer_row(
     let closed = if reads_outer {
         None
     } else {
-        Some(io.exec_select(schema, &derived.query, ctes)?)
+        Some(nested_query_rows(txn, schema, &derived.query, ctes)?)
     };
     let mut columns = closed.as_ref().map(|inner| inner.columns.clone());
     struct OnPredicate {
@@ -4018,7 +3765,7 @@ fn lateral_rows_per_outer_row(
             None => {
                 let mut query = derived.query.clone();
                 bind_outer_query(schema, ctes, &mut query, outer, Some(&outer_row), cancel)?;
-                bound = io.exec_select(schema, &query, ctes)?;
+                bound = nested_query_rows(txn, schema, &query, ctes)?;
                 check_cancel(cancel)?;
                 &bound
             }
@@ -4028,11 +3775,11 @@ fn lateral_rows_per_outer_row(
             let lateral = lateral_output_source(schema, ctes, derived, names.clone())?;
             let visible = || sources.iter().chain([&lateral]);
             let condition = lateral_join_condition(
+                txn,
                 schema,
                 ctes,
                 condition,
                 &lateral_outer_scope(visible()),
-                io,
                 cancel,
             )?;
             let columns = lateral_row_columns(visible());
@@ -4064,7 +3811,7 @@ fn lateral_rows_per_outer_row(
                 let ctx = EvalCtx::new(&condition.columns, &combined).with_cancel(cancel);
                 let value = match &condition.subqueries {
                     Some(expressions) => expressions.eval(0, schema, ctes, &ctx, &mut |sub| {
-                        io.exec_subquery(schema, sub, ctes)
+                        exec_subquery(txn, schema, sub, ctes)
                     })?,
                     None => eval_expr(&condition.expression, &ctx)?,
                 };
@@ -4226,6 +3973,7 @@ fn own_table_rows(
 /// Any other shape runs for each outer row.
 #[allow(clippy::too_many_arguments)]
 fn try_lateral_decorrelated(
+    txn: &mut impl QueryRead,
     schema: &SchemaManager,
     ctes: &CteContext,
     derived: &DerivedTable,
@@ -4233,7 +3981,6 @@ fn try_lateral_decorrelated(
     outer_rows: &[Vec<Value>],
     join_type: JoinType,
     on_clause: Option<&Expr>,
-    io: &mut dyn LateralIo,
     cancel: Option<&CancelToken>,
 ) -> Result<Option<LateralRows>> {
     check_cancel(cancel)?;
@@ -4313,7 +4060,8 @@ fn try_lateral_decorrelated(
         return Ok(None);
     }
 
-    let inner_qr = io.exec_select(
+    let inner_qr = nested_query_rows(
+        txn,
         schema,
         &SelectQuery {
             ctes: vec![],
@@ -4374,11 +4122,7 @@ pub(super) fn exec_select_no_from(
     stmt: &SelectStmt,
     cancel: Option<&CancelToken>,
 ) -> Result<ExecutionResult> {
-    let empty_cols: Vec<ColumnDef> = vec![];
-    process_select(
-        vec![Vec::new()],
-        SelectCtx::new(&empty_cols, stmt, cancel).predicate_applied(false),
-    )
+    process_select(vec![Vec::new()], SelectCtx::new(&[], stmt, cancel))
 }
 
 fn extract_pre_projection_sort_keys(
@@ -4512,7 +4256,7 @@ pub(super) fn process_select(
             SelectCtx::new(columns, &grouped.stmt, ctx.cancel)
                 .row_width(grouped.row_width)
                 .with_resolver(ctx.resolver)
-                .predicate_applied(true),
+                .predicate_applied(),
         );
     }
     if has_windows {
@@ -4776,7 +4520,6 @@ enum CompiledSelectLane {
 
 /// Full-pk-equality SELECT compiled to a table_get; key values re-resolve per execute.
 struct PkPointPlan {
-    table_lower: String,
     table_schema: TableSchema,
     proj: StreamProj,
     columns: Vec<String>,
@@ -4850,7 +4593,6 @@ fn build_select_lane(schema: &SchemaManager, sel: &SelectStmt) -> Option<Compile
     };
     if let Some(key) = KeySource::find_alone(table_schema, where_expr, column_of) {
         return Some(CompiledSelectLane::Point(PkPointPlan {
-            table_lower: table_schema.name.clone(),
             table_schema: table_schema.clone(),
             proj,
             columns,
@@ -4879,11 +4621,15 @@ fn build_select_lane(schema: &SchemaManager, sel: &SelectStmt) -> Option<Compile
 }
 
 impl CompiledSelectLane {
-    fn run(&self, rtx: &mut ReadView<'_, '_>) -> Result<QueryResult> {
-        match self {
-            CompiledSelectLane::Point(p) => p.run(rtx),
-            CompiledSelectLane::Scan(s) => s.run(rtx),
-        }
+    fn run(&self, txn: &mut impl TableRead) -> Result<QueryResult> {
+        let (columns, rows) = match self {
+            CompiledSelectLane::Point(point) => (&point.columns, point.rows(txn)?),
+            CompiledSelectLane::Scan(scan) => (&scan.columns, scan.rows(txn)?),
+        };
+        Ok(QueryResult {
+            columns: columns.clone(),
+            rows,
+        })
     }
 }
 
@@ -4899,93 +4645,58 @@ pub(super) fn select_would_cover(schema: &SchemaManager, sel: &SelectStmt) -> bo
 }
 
 impl SimpleScanPlan {
-    fn run(&self, rtx: &mut ReadView<'_, '_>) -> Result<QueryResult> {
-        let cancel = rtx.cancel_token().cloned();
+    fn rows(&self, txn: &mut impl TableRead) -> Result<Vec<Vec<Value>>> {
+        let cancel = txn.operation_token();
         let cancel = cancel.as_ref();
-        let plan = plan_select_inverted(&self.table_schema, &self.where_expr);
-        let col_map = self.table_schema.column_map();
+        let schema = &self.table_schema;
+        let plan = plan_select_inverted(schema, &self.where_expr);
         // A fully consumed WHERE needs no per-row re-eval.
         let where_for_scan = match &self.where_expr {
-            Some(w) if holds_condition(&self.table_schema, &plan, w) => &None,
+            Some(w) if holds_condition(schema, &plan, w) => &None,
             other => other,
         };
         let emit_direct = match &self.proj {
             StreamProj::Columns { idxs, .. } => Some(idxs.as_slice()),
             _ => None,
         };
-        if let Some(rows) = super::scan::covered_index_rows(
-            rtx,
-            &self.table_schema,
+        let covered = covered_index_rows(
+            txn,
+            schema,
             &plan,
             where_for_scan,
             &self.needed,
             None,
             emit_direct,
-        )? {
+        )?;
+        if let Some(rows) = covered {
             // Direct emission is already projected; residual paths are not.
             if emit_direct.is_some() && where_for_scan.is_none() {
-                return Ok(QueryResult {
-                    columns: self.columns.clone(),
-                    rows,
-                });
+                return Ok(rows);
             }
-            let mut out = Vec::with_capacity(rows.len());
-            for mut row in rows {
-                out.push(self.proj.project_decoded(&mut row, cancel)?);
-            }
-            return Ok(QueryResult {
-                columns: self.columns.clone(),
-                rows: out,
-            });
+            return self.proj.project_rows(rows, cancel);
         }
         if where_for_scan.is_none() {
-            return self.project_plan_rows(rtx, &plan, cancel);
+            return self.project_plan_rows(txn, &plan, cancel);
         }
-        let decoder = self
-            .decode_plan
-            .as_ref()
-            .map(|plan| plan.bind(&self.table_schema, self.where_expr.as_ref()));
-        let (rows, filtered) = super::scan::collect_rows_with_read_decoded(
-            rtx,
-            &self.table_schema,
-            &self.where_expr,
-            None,
-            plan,
-            decoder.as_ref(),
-        )?;
-        let mut out = Vec::with_capacity(rows.len());
-        for mut row in rows {
-            if !filtered {
-                if let Some(w) = &self.where_expr {
-                    if !is_truthy(&eval_expr(
-                        w,
-                        &EvalCtx::new(col_map, &row).with_cancel(cancel),
-                    )?) {
-                        continue;
-                    }
-                }
-            }
-            out.push(self.proj.project_decoded(&mut row, cancel)?);
-        }
-        Ok(QueryResult {
-            columns: self.columns.clone(),
-            rows: out,
-        })
+        let condition = &self.where_expr;
+        let decoder = self.decode_plan.as_ref().map(|decode| decode.bind(schema));
+        let rows = collect_rows_decoded(txn, schema, condition, None, plan, decoder.as_ref())?;
+        self.proj.project_rows(rows, cancel)
     }
 
     /// Decode the rows of a plan that holds the whole condition straight into
     /// their output rows.
     fn project_plan_rows(
         &self,
-        rtx: &mut ReadView<'_, '_>,
+        txn: &mut impl TableRead,
         plan: &ScanPlan,
         cancel: Option<&CancelToken>,
-    ) -> Result<QueryResult> {
+    ) -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
         let mut scratch = Vec::new();
         let schema = &self.table_schema;
         visit_planned_rows(
-            rtx,
+            txn,
             schema,
             plan,
             None,
@@ -5003,59 +4714,30 @@ impl SimpleScanPlan {
                 Ok(true)
             },
         )?;
-        Ok(QueryResult {
-            columns: self.columns.clone(),
-            rows,
-        })
+        Ok(rows)
     }
 }
 
 impl PkPointPlan {
-    fn run(&self, rtx: &mut ReadView<'_, '_>) -> Result<QueryResult> {
-        let cancel = rtx.cancel_token().cloned();
+    fn rows(&self, txn: &mut impl TableRead) -> Result<Vec<Vec<Value>>> {
+        let cancel = txn.operation_token();
         let cancel = cancel.as_ref();
+        let schema = &self.table_schema;
         let mut key = Vec::new();
-        if !self.key.encode_into(&self.table_schema, &mut key)? {
-            let decoder = self
-                .decode_plan
-                .as_ref()
-                .map(|plan| plan.bind(&self.table_schema, Some(&self.where_expr)));
-            let (candidates, _) = super::scan::collect_rows_with_read_decoded(
-                rtx,
-                &self.table_schema,
-                &Some(self.where_expr.clone()),
-                None,
-                ScanPlan::SeqScan,
-                decoder.as_ref(),
-            )?;
-            let rows = candidates
-                .into_iter()
-                .map(|mut row| self.proj.project_decoded(&mut row, cancel))
-                .collect::<Result<_>>()?;
-            return Ok(QueryResult {
-                columns: self.columns.clone(),
-                rows,
-            });
+        if !self.key.encode_into(schema, &mut key)? {
+            let condition = &Some(self.where_expr.clone());
+            let decoder = self.decode_plan.as_ref().map(|decode| decode.bind(schema));
+            let plan = ScanPlan::SeqScan;
+            let rows = collect_rows_decoded(txn, schema, condition, None, plan, decoder.as_ref())?;
+            return self.proj.project_rows(rows, cancel);
         }
-        let rows = match rtx
-            .table_get(self.table_lower.as_bytes(), &key)
-            .map_err(SqlError::Storage)?
-        {
-            // The key is the whole condition: the row it names passes it.
-            Some(value) => vec![decode_and_project(
-                &self.proj,
-                &self.table_schema,
-                &key,
-                &value,
-                &mut Vec::new(),
-                cancel,
-            )?],
-            None => Vec::new(),
+        let Some(value) = txn.stored_value(schema.name.as_bytes(), &key)? else {
+            return Ok(Vec::new());
         };
-        Ok(QueryResult {
-            columns: self.columns.clone(),
-            rows,
-        })
+        // The key is the whole condition: the row it names passes it.
+        let mut scratch = Vec::new();
+        let row = decode_and_project(&self.proj, schema, &key, &value, &mut scratch, cancel)?;
+        Ok(vec![row])
     }
 }
 
@@ -5179,23 +4861,45 @@ impl CompiledSelect {
         if let Some(qr) = slot.lookup(gen, params) {
             return Ok(ExecutionResult::Query(qr));
         }
-        if let Some(lane) = &self.lane {
-            let qr = lane.run(&mut rtx.view())?;
-            slot.store(gen, params, &qr);
-            return Ok(ExecutionResult::Query(qr));
-        }
-        let result = if let (Some(plan), Some(cache)) = (&self.compound_plan, &self.compound_cache)
-        {
-            execute_cached_compound_with_read(rtx, plan, cache)?
-        } else if let Some((join, sel)) = self.join_of(sq) {
-            join.run_on_snapshot(rtx, sel)?
-        } else {
-            exec_select_query_with_read(&mut rtx.view(), schema, sq)?
-        };
+        let result = self.run_on_snapshot(schema, sq, rtx)?;
         if let ExecutionResult::Query(ref qr) = result {
             slot.store(gen, params, qr);
         }
         Ok(result)
+    }
+
+    fn run_on_snapshot(
+        &self,
+        schema: &SchemaManager,
+        sq: &SelectQuery,
+        rtx: &mut ReadTxn<'_>,
+    ) -> Result<ExecutionResult> {
+        if let Some(lane) = &self.lane {
+            return lane.run(&mut rtx.view()).map(ExecutionResult::Query);
+        }
+        if let (Some(plan), Some(cache)) = (&self.compound_plan, &self.compound_cache) {
+            return execute_cached_compound(rtx, plan, cache);
+        }
+        match self.join_of(sq) {
+            Some((join, sel)) => join.run_on_snapshot(rtx, sel),
+            None => exec_select_query(&mut rtx.view(), schema, sq),
+        }
+    }
+
+    /// A writer must observe its own pending changes, never a read cache.
+    fn run_in_transaction(
+        &self,
+        schema: &SchemaManager,
+        sq: &SelectQuery,
+        wtx: &mut WriteTxn<'_>,
+    ) -> Result<ExecutionResult> {
+        if let Some(lane) = &self.lane {
+            return lane.run(wtx).map(ExecutionResult::Query);
+        }
+        match self.join_of(sq) {
+            Some((join, sel)) => join.run(wtx, sel),
+            None => exec_select_query(wtx, schema, sq),
+        }
     }
 }
 
@@ -5219,26 +4923,11 @@ impl CompiledPlan for CompiledSelect {
         use super::compile::ActiveTxnRef;
 
         match txn {
-            ActiveTxnRef::Read(rtx) => {
-                if let Some(slot) = &self.result_cache {
-                    return self.execute_cached_read(schema, sq, params, slot, rtx);
-                }
-                if let Some(lane) = &self.lane {
-                    return Ok(ExecutionResult::Query(lane.run(&mut rtx.view())?));
-                }
-                if let (Some(plan), Some(cache)) = (&self.compound_plan, &self.compound_cache) {
-                    return execute_cached_compound_with_read(rtx, plan, cache);
-                }
-                if let Some((join, sel)) = self.join_of(sq) {
-                    return join.run_on_snapshot(rtx, sel);
-                }
-                exec_select_query_with_read(&mut rtx.view(), schema, sq)
-            }
-            // A writer must observe its own pending changes, never a read cache.
-            ActiveTxnRef::Write(outer) => match self.join_of(sq) {
-                Some((join, sel)) => join.run(outer, sel),
-                None => exec_select_query_in_txn(outer, schema, sq),
+            ActiveTxnRef::Read(rtx) => match &self.result_cache {
+                Some(slot) => self.execute_cached_read(schema, sq, params, slot, rtx),
+                None => self.run_on_snapshot(schema, sq, rtx),
             },
+            ActiveTxnRef::Write(wtx) => self.run_in_transaction(schema, sq, wtx),
         }
     }
 
@@ -5384,11 +5073,11 @@ fn plain_scan_projection(sel: &SelectStmt, schema: &TableSchema) -> Option<Strea
     build_stream_proj(&sel.columns, schema)
 }
 
-pub(super) fn try_plain_projection_scan(
+fn try_plain_projection_scan(
     stmt: &SelectStmt,
     schema: &TableSchema,
     cancel: Option<&CancelToken>,
-    scan: impl FnOnce(&mut dyn FnMut(&[u8], &[u8]) -> bool) -> citadel_core::Result<()>,
+    scan: impl FnOnce(&mut dyn FnMut(&[u8], &[u8]) -> bool) -> Result<()>,
 ) -> Option<Result<ExecutionResult>> {
     let proj = plain_scan_projection(stmt, schema)?;
     let columns = projection_column_names(&stmt.columns, &schema.columns);
@@ -5429,8 +5118,8 @@ fn collect_scan(
         }
     };
 
-    collect_projected_scan(proj, table_schema, columns, row_count, cancel, |cb| {
-        rtx.scan_leaves(&leaves, cb)
+    collect_projected_scan(proj, table_schema, columns, row_count, cancel, |visit| {
+        rtx.scan_leaves(&leaves, visit).map_err(SqlError::Storage)
     })
 }
 
@@ -5440,7 +5129,7 @@ fn collect_projected_scan(
     columns: Vec<String>,
     row_count: usize,
     cancel: Option<&CancelToken>,
-    scan: impl FnOnce(&mut dyn FnMut(&[u8], &[u8]) -> bool) -> citadel_core::Result<()>,
+    scan: impl FnOnce(&mut dyn FnMut(&[u8], &[u8]) -> bool) -> Result<()>,
 ) -> Result<QueryResult> {
     check_cancel(cancel)?;
     let mut rows = Vec::with_capacity(row_count);
@@ -5462,8 +5151,7 @@ fn collect_projected_scan(
             err = Some(e);
             false
         }
-    })
-    .map_err(SqlError::Storage)?;
+    })?;
     if let Some(e) = err {
         return Err(e);
     }
@@ -5598,7 +5286,7 @@ fn compound_branch_columns(schema: &SchemaManager, body: &QueryBody) -> Option<V
     Some(out)
 }
 
-fn execute_cached_compound_with_read(
+fn execute_cached_compound(
     rtx: &mut ReadTxn<'_>,
     plan: &Arc<CompoundPlanStatic>,
     cache: &parking_lot::RwLock<Option<Arc<CachedCompound>>>,
@@ -5749,7 +5437,7 @@ fn execute_cached_compound_with_read(
 }
 
 fn build_compound_branches(
-    rtx: &mut citadel_txn::read_txn::ReadView<'_, '_>,
+    rtx: &mut ReadView<'_, '_>,
     plan: &Arc<CompoundPlanStatic>,
     cancel: Option<&CancelToken>,
 ) -> Result<Vec<Vec<Vec<Value>>>> {
@@ -5762,7 +5450,7 @@ fn build_compound_branches(
         let mut scan_cols = branch.needed_cols.clone();
         scan_cols.sort_unstable();
         scan_cols.dedup();
-        let raw = super::join::collect_rows_partial(rtx, &branch.table_schema, &scan_cols)?;
+        let raw = collect_table(rtx, &branch.table_schema, Some(&scan_cols))?;
         let mut projected = Vec::with_capacity(raw.len());
         for (row_idx, row) in raw.into_iter().enumerate() {
             check_cancel_at(cancel, row_idx)?;

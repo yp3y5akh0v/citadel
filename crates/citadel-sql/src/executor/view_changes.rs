@@ -7,7 +7,7 @@ use citadel_txn::write_txn::WriteTxn;
 
 use super::correlated::{CorrelationCtx, SetRowBinder};
 use super::cte::build_cte_schema;
-use super::dml::{check_value_count, exec_subquery_write, insert_source_rows};
+use super::dml::{check_value_count, exec_subquery, insert_source_rows};
 use super::helpers::{project_returning, ReturningRow};
 use super::triggers::{fire_row_triggers, fire_statement_triggers, FireEvent, FiredTriggers};
 use super::view::rows_to_change;
@@ -120,7 +120,7 @@ fn shown_rows(
     view: &ViewDef,
     query: &SelectStmt,
 ) -> Result<(TableSchema, Vec<Vec<Value>>)> {
-    let rows = exec_subquery_write(wtx, schema, query, &CteContext::default())?;
+    let rows = exec_subquery(wtx, schema, query, &CteContext::default())?;
     let view = build_cte_schema(&view.name, &rows)?;
     Ok((view, rows.result.rows))
 }

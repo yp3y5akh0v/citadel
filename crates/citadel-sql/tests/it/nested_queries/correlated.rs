@@ -1,6 +1,8 @@
 use citadel::{Argon2Profile, DatabaseBuilder};
 use citadel_sql::{Connection, ExecutionResult, Value};
 
+use crate::answers::{database, shown};
+
 fn create_db(dir: &std::path::Path) -> citadel::Database {
     let db_path = dir.join("test.db");
     DatabaseBuilder::new(db_path)
@@ -1276,6 +1278,33 @@ fn volatile_correlated_subqueries_run_for_each_outer_row() {
             };
             assert!(0 < deleted && deleted < 64, "deleted {deleted} of 64");
             assert_ok(conn.execute("ROLLBACK").unwrap());
+        }
+    }
+}
+
+/// Half of the rows pass a coin toss. Where a row had to pass two, a quarter would.
+#[test]
+fn a_volatile_condition_beside_a_subquery_is_tested_once_per_row() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    for table in ["outer_rows", "inner_rows"] {
+        conn.execute(&format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY)"))
+            .unwrap();
+        let rows = Vec::from_iter((0..2048).map(|id| format!("({id})")));
+        conn.execute(&format!("INSERT INTO {table} VALUES {}", rows.join(", ")))
+            .unwrap();
+    }
+    let inner = "SELECT 1 FROM inner_rows i WHERE i.id = o.id";
+    for condition in [
+        format!("EXISTS ({inner})"),
+        format!("CASE WHEN o.id >= 0 THEN EXISTS ({inner}) ELSE FALSE END"),
+    ] {
+        let sql = format!("SELECT o.id FROM outer_rows o WHERE RANDOM() % 2 = 0 AND {condition}");
+        for begin in ["BEGIN READ ONLY", "BEGIN"] {
+            conn.execute(begin).unwrap();
+            let kept = shown(&conn, &sql).len();
+            conn.execute("ROLLBACK").unwrap();
+            assert!((768..1280).contains(&kept), "{begin}: {sql}: {kept}");
         }
     }
 }
