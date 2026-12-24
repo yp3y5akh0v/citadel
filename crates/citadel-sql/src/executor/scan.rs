@@ -8,7 +8,10 @@ use crate::encoding::{
     RawColumn,
 };
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_binary_op_public, eval_expr, is_truthy, ColumnMap, CompiledExpr, EvalCtx};
+use crate::eval::{
+    eval_binary_op_public, eval_expr, is_truthy, ordering_satisfies, ColumnMap, CompiledExpr,
+    EvalCtx,
+};
 use crate::parser::*;
 use crate::planner::{self, ScanPlan};
 use crate::types::*;
@@ -1494,21 +1497,9 @@ pub(super) fn try_between_predicate(expr: &Expr, schema: &TableSchema) -> Option
         return None;
     }
 
-    // Coerce TEXT/INTEGER bounds to the column's temporal type for same-typed compare.
     let col_type = schema.columns[col_idx].data_type;
-    let coerce_bound = |v: Value| -> Option<Value> {
-        if matches!(
-            col_type,
-            DataType::Date | DataType::Time | DataType::Timestamp | DataType::Interval
-        ) && matches!(v, Value::Text(_) | Value::Integer(_))
-        {
-            v.coerce_into(col_type)
-        } else {
-            Some(v)
-        }
-    };
-    let low = coerce_bound(low)?;
-    let high = coerce_bound(high)?;
+    let low = low.beside(col_type)?.into_owned();
+    let high = high.beside(col_type)?.into_owned();
     if !raw_comparison_supported(col_type, &low) || !raw_comparison_supported(col_type, &high) {
         return None;
     }
@@ -1616,15 +1607,7 @@ pub(super) fn try_simple_predicate(expr: &Expr, schema: &TableSchema) -> Option<
         if reversed {
             op = flip_cmp_op(op)?;
         }
-        let literal = if matches!(
-            col_type,
-            DataType::Date | DataType::Time | DataType::Timestamp | DataType::Interval
-        ) && matches!(literal, Value::Text(_) | Value::Integer(_))
-        {
-            literal.coerce_into(col_type)?
-        } else {
-            literal
-        };
+        let literal = literal.beside(col_type)?.into_owned();
         if !raw_comparison_supported(col_type, &literal) {
             return None;
         }
@@ -1737,9 +1720,9 @@ pub(super) fn try_jsonb_contains_predicate<'a>(
     if !crate::eval::is_statement_constant(lit_expr) {
         return None;
     }
-    let literal = match eval_const_expr(lit_expr).ok()? {
-        Value::Jsonb(b) => b,
-        _ => return None,
+    let literal = eval_const_expr(lit_expr).ok()?;
+    let Value::Jsonb(literal) = literal.beside(DataType::Jsonb)?.into_owned() else {
+        return None;
     };
     Some(JsonbContainsPredicate {
         nonpk_idx,
@@ -1803,20 +1786,12 @@ pub(super) fn raw_matches_op_value(val: &Value, op: BinOp, literal: &Value) -> b
     if val.is_null() || literal.is_null() {
         return false;
     }
-    // Decoded keys and missing-column defaults must compare arrays just as
-    // stored RawColumn arrays and the expression evaluator do: recursively in
-    // SQL order, including intervals by length rather than physical fields.
-    if let (Value::Array(_), Value::Array(_)) = (val, literal) {
-        let order = val.sql_cmp(literal);
-        return match op {
-            BinOp::Eq => order.is_eq(),
-            BinOp::NotEq => order.is_ne(),
-            BinOp::Lt => order.is_lt(),
-            BinOp::Gt => order.is_gt(),
-            BinOp::LtEq => order.is_le(),
-            BinOp::GtEq => order.is_ge(),
-            _ => false,
-        };
+    // Decoded keys and missing-column defaults must compare arrays and JSON just
+    // as their stored RawColumn and the expression evaluator do: arrays recursively
+    // in SQL order, with intervals by length rather than physical fields, and JSON
+    // by its content.
+    if val.is_json() || matches!((val, literal), (Value::Array(_), Value::Array(_))) {
+        return ordering_satisfies(op, val.sql_cmp(literal)).unwrap_or(false);
     }
     match op {
         BinOp::Eq => val == literal,

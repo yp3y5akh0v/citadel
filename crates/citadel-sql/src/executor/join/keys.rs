@@ -203,41 +203,11 @@ impl ProbeTable {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct KeyCoercion {
-    outer: Option<DataType>,
-    inner: Option<DataType>,
-}
-
-impl KeyCoercion {
-    fn for_types(outer: DataType, inner: DataType) -> Self {
-        let temporal = |kind| {
-            matches!(
-                kind,
-                DataType::Date | DataType::Time | DataType::Timestamp | DataType::Interval
-            )
-        };
-        match (outer, inner) {
-            (DataType::Date, DataType::Timestamp) | (DataType::Timestamp, DataType::Date) => Self {
-                outer: Some(DataType::Timestamp),
-                inner: Some(DataType::Timestamp),
-            },
-            (target, DataType::Text | DataType::Integer) if temporal(target) => Self {
-                outer: None,
-                inner: Some(target),
-            },
-            (DataType::Text | DataType::Integer, target) if temporal(target) => Self {
-                outer: Some(target),
-                inner: None,
-            },
-            _ => Self::default(),
-        }
-    }
-}
-
+/// The inner rows by their keys, each value as `=` reads it beside an outer one, where the keys
+/// of all inner rows have the same types and so have those of the outer rows it serves.
 struct CoercedTupleIndex {
     outer_types: Vec<DataType>,
-    coercions: Vec<KeyCoercion>,
+    inner_types: Vec<DataType>,
     tuples: Buckets,
 }
 
@@ -282,14 +252,9 @@ impl CoercedTupleIndex {
             .iter()
             .map(|pair| outer[pair.outer].data_type())
             .collect();
-        let coercions = outer_types
-            .iter()
-            .zip(inner_types)
-            .map(|(&outer, inner)| KeyCoercion::for_types(outer, inner))
-            .collect();
         let mut index = Self {
             outer_types,
-            coercions,
+            inner_types,
             tuples: Buckets::with_capacity_and_hasher(inner_rows.len(), Default::default()),
         };
         for (row, inner) in inner_rows.iter() {
@@ -318,24 +283,17 @@ impl CoercedTupleIndex {
     fn hash_row(&self, row: &[Value], equi: &EquiJoin, outer: bool) -> Option<u64> {
         let mut hash = FxHasher::default();
         equi.len().hash(&mut hash);
-        for ((pair, coercion), &collation) in
-            equi.pairs.iter().zip(&self.coercions).zip(&equi.key_colls)
-        {
-            let (column, target) = if outer {
-                (pair.outer, coercion.outer)
-            } else {
-                (pair.inner, coercion.inner)
-            };
-            let value = &row[column];
+        let others = if outer {
+            &self.inner_types
+        } else {
+            &self.outer_types
+        };
+        for ((pair, &other), &collation) in equi.pairs.iter().zip(others).zip(&equi.key_colls) {
+            let value = &row[if outer { pair.outer } else { pair.inner }];
             if value.is_null() {
                 return None;
             }
-            if let Some(target) = target {
-                let converted = value.clone().coerce_into(target)?;
-                hash_join_value(&converted, Collation::Binary, &mut hash);
-            } else {
-                hash_join_value(value, collation, &mut hash);
-            }
+            hash_join_value(&*value.beside(other)?, collation, &mut hash);
         }
         Some(hash.finish())
     }
@@ -386,10 +344,12 @@ struct DomainIndex {
 struct ColumnIndex {
     native: Buckets,
     domains: [DomainIndex; 4],
+    holds_json: bool,
 }
 
 impl ColumnIndex {
     fn insert(&mut self, value: &Value, collation: Collation, row: usize) {
+        self.holds_json |= value.is_json();
         insert_candidate(&mut self.native, scalar_hash(value, collation), row);
         if let Some(domain) = Domain::of(value) {
             insert_candidate(
@@ -453,6 +413,9 @@ impl ColumnIndex {
 struct ComparisonIndex {
     columns: Vec<ColumnIndex>,
     pair_columns: Vec<usize>,
+    /// Every row without a NULL key. Among values of several types it depends on each document
+    /// what JSON is read as, so a JSON key does not narrow the candidates.
+    rows: RowBucket,
 }
 
 impl ComparisonIndex {
@@ -475,6 +438,7 @@ impl ComparisonIndex {
             pair_columns.push(column);
         }
         let mut columns: Vec<_> = definitions.iter().map(|_| ColumnIndex::default()).collect();
+        let mut rows = Vec::with_capacity(inner_rows.len());
         for (row, inner) in inner_rows.iter() {
             cancel.work()?;
             if equi.pairs.iter().any(|pair| inner[pair.inner].is_null()) {
@@ -484,11 +448,13 @@ impl ComparisonIndex {
                 cancel.work()?;
                 index.insert(&inner[column], collation, row);
             }
+            rows.push(row);
         }
         cancel.check()?;
         Ok(Self {
             columns,
             pair_columns,
+            rows: RowBucket::Multiple(rows),
         })
     }
 
@@ -507,7 +473,12 @@ impl ComparisonIndex {
             .zip(&equi.key_colls)
         {
             cancel.work()?;
-            let lists = self.columns[column].lists(&outer[pair.outer], collation);
+            let (index, value) = (&self.columns[column], &outer[pair.outer]);
+            let lists = if index.holds_json || value.is_json() {
+                CandidateLists::from(&self.rows)
+            } else {
+                index.lists(value, collation)
+            };
             let count = lists.total_len();
             if count < shortest {
                 smallest = lists;
@@ -525,6 +496,14 @@ impl ComparisonIndex {
 struct CandidateLists<'a> {
     lists: [&'a [usize]; 5],
     count: usize,
+}
+
+impl<'a> From<&'a RowBucket> for CandidateLists<'a> {
+    fn from(rows: &'a RowBucket) -> Self {
+        let mut lists = Self::default();
+        lists.push(Some(rows));
+        lists
+    }
 }
 
 impl<'a> CandidateLists<'a> {

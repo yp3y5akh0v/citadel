@@ -100,6 +100,16 @@ Full-text functions include `plainto_tsquery`, `phraseto_tsquery`,
 JSON and JSONB support path operators, `JSON_TABLE`, `JSON_EXISTS`,
 `JSON_VALUE`, `JSON_QUERY` and the SQL/JSON item methods.
 
+JSON values compare and sort by their content: null, strings, numbers by value,
+false, true, arrays, objects. Text beside a JSON value is read as JSON. A number,
+a boolean or a date compares with the one that the JSON value holds.
+
+```sql
+SELECT id FROM events
+WHERE data @> '{"kind": "call"}' AND data -> 'seconds' < 60
+ORDER BY data -> 'seconds';
+```
+
 ## Statements
 
 | Area | Forms |

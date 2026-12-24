@@ -203,19 +203,15 @@ fn containment_preserves_container_structure_on_all_paths() {
             (&left_jsonb, &right_json),
         ] {
             for cancel in [None, Some(&token)] {
-                for (operator, actual) in [
-                    ("@>", op_contains_with_cancel(lhs, rhs, cancel).unwrap()),
-                    ("<@", op_contained_by_with_cancel(rhs, lhs, cancel).unwrap()),
-                ] {
-                    if actual != Value::Boolean(expected) {
-                        failures.push(format!(
-                            "{left} @> {right}: expected {expected}, got {actual:?} \
-                             ({operator}, lhs_jsonb={}, rhs_jsonb={}, cancel={})",
-                            matches!(lhs, Value::Jsonb(_)),
-                            matches!(rhs, Value::Jsonb(_)),
-                            cancel.is_some(),
-                        ));
-                    }
+                let actual = op_contains_with_cancel(lhs, rhs, cancel).unwrap();
+                if actual != Value::Boolean(expected) {
+                    failures.push(format!(
+                        "{left} @> {right}: expected {expected}, got {actual:?} \
+                         (lhs_jsonb={}, rhs_jsonb={}, cancel={})",
+                        matches!(lhs, Value::Jsonb(_)),
+                        matches!(rhs, Value::Jsonb(_)),
+                        cancel.is_some(),
+                    ));
                 }
             }
         }
@@ -244,6 +240,37 @@ fn containment_array_scan_remains_cancellable() {
         };
         assert_interrupted(result);
         assert!(token.is_cancelled());
+    }
+}
+
+#[test]
+fn bytes_that_hold_no_document_have_a_place_in_the_order_too() {
+    let document = |text: &str| {
+        let mut bytes = Vec::new();
+        encode_canonical(&serde_json::from_str(text).unwrap(), &mut bytes).unwrap();
+        bytes
+    };
+    let mut one_cut = document("1");
+    one_cut.pop();
+    let in_order = [
+        document("null"),
+        document(r#""a""#),
+        document("1"),
+        document("1.0"),
+        document("true"),
+        document("[1]"),
+        // An array of one element that has no type.
+        vec![0x61, 0xF0],
+        document(r#"{"a":1}"#),
+        vec![],
+        one_cut,
+        vec![0xF0],
+    ];
+    for (i, left) in in_order.iter().enumerate() {
+        for (j, right) in in_order.iter().enumerate() {
+            let order = compare_documents(left, right);
+            assert_eq!(order, i.cmp(&j), "{left:?} and {right:?}");
+        }
     }
 }
 
@@ -501,7 +528,7 @@ fn untripped_token_preserves_json_binary_operator_results() {
     );
     assert_eq!(
         op_contained_by(&probe, &jsonb).unwrap(),
-        op_contained_by_with_cancel(&probe, &jsonb, Some(&token)).unwrap()
+        op_contains(&jsonb, &probe).unwrap()
     );
     assert_eq!(
         op_has_key(&json, &key).unwrap(),

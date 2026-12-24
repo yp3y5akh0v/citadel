@@ -24,10 +24,6 @@ pub(crate) fn key_predicate(
         return None;
     }
     match (data_type, value) {
-        // Keys hold an interval's fields, alone or in an array, but SQL compares its
-        // length with 30-day months ('1 month' = '30 days' < '31 days'), so no key
-        // range holds exactly the rows a comparison selects.
-        _ if value.holds_interval() => None,
         (DataType::Integer, Value::Real(v)) if v.is_finite() => {
             if op == BinOp::Eq {
                 let i = *v as i64;
@@ -78,19 +74,16 @@ pub(crate) fn key_predicate(
                 Some((op, value.clone()))
             }
         }
-        // A comparison converts a text or an integer to the date or time it meets, and a
-        // date to a timestamp; one it cannot convert it compares by type instead.
-        (
-            DataType::Date | DataType::Time | DataType::Timestamp,
-            Value::Text(_) | Value::Integer(_),
-        )
-        | (DataType::Timestamp, Value::Date(_)) => value
-            .clone()
-            .coerce_into(data_type)
-            .map(|bound| (op, bound)),
         (_, Value::Null | Value::Real(_)) => None,
-        _ if data_type == value.data_type() => Some((op, value.clone())),
-        _ => None,
+        // A value that a comparison does not read as one of the column's type is compared by
+        // type instead. Keys hold the fields of a value, but SQL compares an interval by its
+        // length with 30-day months ('1 month' = '30 days' < '31 days') and a JSON text by the
+        // document it spells, so no key range holds exactly the rows such a comparison selects.
+        _ => {
+            let read = value.beside(data_type)?;
+            let has_key = read.data_type() == data_type && !read.has_other_forms();
+            has_key.then(|| (op, read.into_owned()))
+        }
     }
 }
 
@@ -479,7 +472,8 @@ fn try_inverted_scan(schema: &TableSchema, where_expr: &Expr) -> Option<ScanPlan
         BinOp::JsonPathMatch => fts_document(schema, left)?,
         _ => return None,
     };
-    let rhs_val = resolve_literal(right)?;
+    let literal = resolve_literal(right)?;
+    let rhs_val = literal.beside(schema.columns[usize::from(col_idx)].data_type)?;
     let (idx, kind) = schema.indices.iter().find_map(|idx| {
         let IndexKind::Inverted(kind) = idx.kind else {
             return None;

@@ -394,6 +394,37 @@ impl Value {
         }
     }
 
+    pub(crate) fn is_json(&self) -> bool {
+        matches!(self, Value::Json(_) | Value::Jsonb(_))
+    }
+
+    /// What a comparison reads this value as beside one of the type `other`, or `None` if it
+    /// converts to nothing there. Text or an integer beside a date, time or interval is read as
+    /// one, a date beside a timestamp too, and text beside JSON is a document. JSON beside a
+    /// number, a boolean or one of the former is read as what it holds.
+    pub(crate) fn beside(&self, other: DataType) -> Option<Cow<'_, Value>> {
+        use DataType::{
+            Boolean, Date, Integer, Interval, Json, Jsonb, Real, Text, Time, Timestamp,
+        };
+        let read = match (self.data_type(), other) {
+            (Text | Integer, Date | Time | Timestamp | Interval) | (Date, Timestamp) => {
+                self.clone().coerce_into(other)?
+            }
+            (Json, Jsonb | Text) | (Text, Json | Jsonb) => self.clone().coerce_into(Jsonb)?,
+            (Json | Jsonb, Json | Jsonb | Text) => return Some(Cow::Borrowed(self)),
+            (Json | Jsonb, _) => {
+                let held = crate::json::scalar(self)?;
+                match (held.data_type(), other) {
+                    (Integer | Real, Integer | Real) | (Boolean, Boolean) => held,
+                    (Text, Date | Time | Timestamp | Interval) => held.coerce_into(other)?,
+                    _ => return None,
+                }
+            }
+            _ => return Some(Cow::Borrowed(self)),
+        };
+        Some(Cow::Owned(read))
+    }
+
     /// Numeric ordering for Integer and Real values (promotes to f64 for mixed).
     fn numeric_cmp(&self, other: &Value) -> Option<Ordering> {
         match (self, other) {
@@ -406,8 +437,8 @@ impl Value {
     }
 
     /// The SQL order of two values without a collation: intervals by length with 30-day
-    /// months (so '1 month' and '30 days' tie), arrays element by element in this order and
-    /// then by length, everything else in the total order.
+    /// months (so '1 month' and '30 days' tie), JSON by the content of its documents, arrays
+    /// element by element in this order and then by length, everything else in the total order.
     #[inline]
     pub(crate) fn sql_cmp(&self, other: &Value) -> Ordering {
         match (self, other) {
@@ -424,6 +455,8 @@ impl Value {
                     micros: bu,
                 },
             ) => crate::datetime::pg_normalized_interval_cmp((*am, *ad, *au), (*bm, *bd, *bu)),
+            (Value::Json(a), Value::Json(b)) => crate::json::compare_texts(a, b),
+            (Value::Jsonb(a), Value::Jsonb(b)) => crate::json::compare_documents(a, b),
             (Value::Array(a), Value::Array(b)) => a
                 .iter()
                 .zip(b.iter())
@@ -434,20 +467,20 @@ impl Value {
         }
     }
 
-    /// Whether this value is an interval or holds one, so that its SQL equality can differ
-    /// from its fields'.
-    pub(crate) fn holds_interval(&self) -> bool {
+    /// Whether SQL calls this value equal to values of other fields: an interval equals those
+    /// of its length, a JSON text those that spell its document, and an array holds either.
+    pub(crate) fn has_other_forms(&self) -> bool {
         match self {
-            Value::Interval { .. } => true,
-            Value::Array(elements) => elements.iter().any(Value::holds_interval),
+            Value::Interval { .. } | Value::Json(_) => true,
+            Value::Array(elements) => elements.iter().any(Value::has_other_forms),
             _ => false,
         }
     }
 }
 
 impl PartialEq for Value {
-    // Field-wise for Eq/Hash/Ord transitivity. SQL-level `=` on INTERVAL
-    // normalizes separately (see eval.rs).
+    // Field-wise for Eq/Hash/Ord transitivity. SQL-level `=` on INTERVAL and JSON
+    // goes by `Value::sql_cmp`.
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Value::Null, Value::Null) => true,
@@ -580,8 +613,8 @@ impl PartialOrd for Value {
 
 impl Ord for Value {
     // Order: NULL < BOOLEAN < numeric < TIME < DATE < TIMESTAMP < INTERVAL < TEXT < BLOB.
-    // INTERVAL compares field-wise for trait-invariant safety; SQL ordering normalizes
-    // (`Value::sql_cmp`).
+    // INTERVAL and JSON compare field-wise for trait-invariant safety; SQL orders them by
+    // length and by content (`Value::sql_cmp`).
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Value::Null, Value::Null) => Ordering::Equal,
@@ -868,14 +901,15 @@ impl Collation {
     }
 
     /// The value grouping and deduplication compare in place of `value`: text folded as
-    /// [`fold`](Self::fold) folds it, and an interval, alone or in an array, as the fields
-    /// every interval of its length shares, so plain `Eq` and `Hash` group what this
-    /// collation and interval length call equal.
+    /// [`fold`](Self::fold) folds it, an interval as the fields every interval of its length
+    /// shares, a JSON text as the document it spells, and an array of these as an array of
+    /// their keys, so plain `Eq` and `Hash` group what SQL calls equal under this collation.
     pub(crate) fn group_key(self, value: Value) -> Value {
         match value {
             Value::Interval { .. } => Self::IntervalLength.fold(value),
+            Value::Json(text) => crate::json::text_to_jsonb(&text).unwrap_or(Value::Json(text)),
             // Array elements compare as BINARY, whatever the column's collation.
-            Value::Array(elements) if elements.iter().any(Value::holds_interval) => Value::Array(
+            Value::Array(elements) if elements.iter().any(Value::has_other_forms) => Value::Array(
                 elements
                     .iter()
                     .map(|element| Collation::Binary.group_key(element.clone()))
