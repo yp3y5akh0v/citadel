@@ -11,11 +11,13 @@ use crate::types::{Collation, DataType, Value};
 
 mod dml_aliases;
 mod expr_name;
+mod plain_names;
 mod qualifiers;
 mod walk;
 pub(crate) use expr_name::expr_display_name;
 #[cfg(test)]
 pub(crate) use expr_name::op_symbol;
+pub(crate) use plain_names::drop_qualifiers;
 use qualifiers::{resolve_qualifiers, resolve_trigger_body, RowValues, Unresolved};
 use walk::visit_statement;
 pub(crate) use walk::{visit_expr, Part, PartMut};

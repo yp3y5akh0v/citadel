@@ -727,9 +727,10 @@ impl<'a> Connection<'a> {
             }
         };
         let mut completed = Vec::with_capacity(stmts.len());
-        for stmt in stmts {
+        for mut stmt in stmts {
             let result = {
                 let mut inner = self.inner.borrow_mut();
+                inner.drop_qualifiers(&mut stmt);
                 if let Some(budget) = budget.filter(|_| {
                     matches!(&stmt, Statement::Select(_)) && !executor::stmt_mutates(&stmt)
                 }) {
@@ -1114,7 +1115,7 @@ impl<'a> ConnectionInner<'a> {
         if let Some(token) = db.cancel_token() {
             token.check().map_err(SqlError::Storage)?;
         }
-        let stmts = parser::parse_submitted_multi(sql)?;
+        let mut stmts = parser::parse_submitted_multi(sql)?;
         if stmts.iter().any(is_txn_control) {
             return Err(SqlError::Unsupported(
                 "transaction-control statements are not allowed in execute_batch".into(),
@@ -1130,7 +1131,8 @@ impl<'a> ConnectionInner<'a> {
 
         let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut results = Vec::with_capacity(stmts.len());
-            for stmt in &stmts {
+            for stmt in &mut stmts {
+                self.drop_qualifiers(stmt);
                 match self.dispatch(db, stmt, &[]) {
                     Ok(r) => results.push(r),
                     Err(e) => {
@@ -1225,8 +1227,8 @@ impl<'a> ConnectionInner<'a> {
         sql: &str,
         params: &[Value],
     ) -> Result<ExecutionResult> {
-        // Parsing is schema-independent. Retain the cached syntax and plan in
-        // one lookup, then validate the plan against the admitted snapshot.
+        // Retain the cached syntax and plan in one lookup, then validate both
+        // against the schema of the admitted snapshot.
         let (stmt, param_count, cached_gen, cached_plan) =
             if let Some(entry) = self.stmt_cache.get(sql) {
                 (
@@ -1246,23 +1248,23 @@ impl<'a> ConnectionInner<'a> {
             });
         }
         self.with_statement_txn(db, &stmt, |conn| {
-            let gen = conn.schema.generation();
-            if cached_gen == gen {
-                if let Some(plan) = cached_plan {
-                    return conn.run_compiled_in_txn(db, &plan, &stmt, params, false);
-                }
+            let fresh;
+            let (stmt, cached_plan) = if cached_gen == conn.schema.generation() {
+                (&stmt, cached_plan)
+            } else {
+                (fresh, _) = conn.get_or_parse(sql)?;
+                (&fresh, None)
+            };
+            if let Some(plan) = cached_plan {
+                return conn.run_compiled_in_txn(db, &plan, stmt, params, false);
             }
-            if let Some(plan) = executor::compile(&conn.schema, &stmt) {
+            if let Some(plan) = executor::compile(&conn.schema, stmt) {
                 if let Some(entry) = conn.stmt_cache.get_mut(sql) {
-                    if entry.schema_gen != gen {
-                        entry.literal_bindings_safe = None;
-                    }
-                    entry.schema_gen = gen;
                     entry.compiled = Some(Arc::clone(&plan));
                 }
-                conn.run_compiled_in_txn(db, &plan, &stmt, params, false)
+                conn.run_compiled_in_txn(db, &plan, stmt, params, false)
             } else {
-                conn.dispatch(db, &stmt, params)
+                conn.dispatch(db, stmt, params)
             }
         })
     }
@@ -1464,12 +1466,26 @@ impl<'a> ConnectionInner<'a> {
         }
     }
 
+    fn parse(&self, sql: &str) -> Result<Statement> {
+        let mut stmt = parser::parse_submitted(sql)?;
+        self.drop_qualifiers(&mut stmt);
+        Ok(stmt)
+    }
+
+    /// Drops the qualifiers that a statement on the tables of the current schema does not need.
+    fn drop_qualifiers(&self, stmt: &mut Statement) {
+        parser::drop_qualifiers(stmt, &|table, column| {
+            let table = self.schema.get(table);
+            table.is_some_and(|table| table.column_index(column).is_some())
+        });
+    }
+
     pub(crate) fn parse_and_cache(
         &mut self,
         normalized_key: String,
         gen: u64,
     ) -> Result<Option<Arc<Statement>>> {
-        let stmt = Arc::new(parser::parse_submitted(&normalized_key)?);
+        let stmt = Arc::new(self.parse(&normalized_key)?);
         let param_count = parser::count_params(&stmt);
         let literal_bindings_safe = !self.schema.may_read_scoped_parameters();
         self.stmt_cache.put(
@@ -1494,7 +1510,7 @@ impl<'a> ConnectionInner<'a> {
             }
         }
 
-        let stmt = Arc::new(parser::parse_submitted(sql)?);
+        let stmt = Arc::new(self.parse(sql)?);
         let param_count = parser::count_params(&stmt);
 
         let cacheable = !matches!(
