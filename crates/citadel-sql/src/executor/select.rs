@@ -1274,7 +1274,7 @@ fn try_inverted_index_only(
                 }
                 per_probe.push(list);
             }
-            per_probe = sort_lists_by_len(per_probe, cancel)?;
+            // The phrase names each word by its place among the lists, which keep their order.
             let first = per_probe.remove(0);
             let mut candidates: Vec<(Vec<u8>, Vec<Vec<u16>>)> = first
                 .into_iter()
@@ -1424,23 +1424,12 @@ fn try_inverted_index_only(
     };
 
     let num_pk_cols = pk_col_indices.len();
-    let single_int_fast = num_pk_cols == 1
-        && out_col_to_pk_pos.len() == 1
-        && out_col_to_pk_pos[0] == 0
-        && table_schema.columns[pk_col_indices[0]].data_type == DataType::Integer;
     let mut result_rows: Vec<Vec<Value>> = if let Some(ints) = int_acc.take() {
         let mut rows = Vec::with_capacity(ints.len());
         for (row_idx, id) in ints.into_iter().enumerate() {
             check_cancel_at(cancel, row_idx)?;
-            rows.push(vec![Value::Integer(id)]);
-        }
-        rows
-    } else if single_int_fast {
-        let mut rows = Vec::with_capacity(acc.len());
-        for (row_idx, pk_bytes) in acc.iter().enumerate() {
-            check_cancel_at(cancel, row_idx)?;
-            let id = decode_pk_integer(pk_bytes)?;
-            rows.push(vec![Value::Integer(id)]);
+            // Every selected column is the key.
+            rows.push(vec![Value::Integer(id); out_col_to_pk_pos.len()]);
         }
         rows
     } else {

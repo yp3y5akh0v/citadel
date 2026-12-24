@@ -10,4 +10,5 @@ mod fts_inverted;
 mod fts_query;
 mod fts_ranking;
 mod fts_torture;
+mod index_only_searches;
 mod vector_type;
