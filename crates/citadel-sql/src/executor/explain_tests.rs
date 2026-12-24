@@ -1,24 +1,4 @@
 use super::*;
-use crate::parser::{SelectColumn, SelectStmt};
-
-fn empty_select(from: &str) -> SelectStmt {
-    SelectStmt {
-        columns: vec![SelectColumn::AllColumns],
-        from: from.into(),
-        from_alias: None,
-        from_subquery: None,
-        from_args: None,
-        from_json_table: None,
-        joins: vec![],
-        distinct: false,
-        where_clause: None,
-        order_by: vec![],
-        limit: None,
-        offset: None,
-        group_by: vec![],
-        having: None,
-    }
-}
 
 #[test]
 fn explain_subqueries_appends_one_line_per_subquery() {
@@ -39,10 +19,9 @@ fn explain_subqueries_appends_one_line_per_subquery() {
             4,
         ),
     ] {
-        let mut select = empty_select("t");
-        select.where_clause = Some(crate::parser::parse_sql_expr(condition).unwrap());
+        let expr = parse_sql_expr(condition).unwrap();
         let mut lines = Vec::new();
-        explain_subqueries(&select, &mut lines);
+        explain_subqueries([&expr], &mut lines);
         assert_eq!(lines, vec!["SUBQUERY"; count], "{condition}");
     }
 }

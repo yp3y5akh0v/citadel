@@ -3480,42 +3480,43 @@ fn from_relation_name(position: usize) -> String {
     format!("__citadel_from_{position}")
 }
 
-/// A table function or JSON_TABLE in the FROM of `stmt`, run: `stmt` reading
-/// its rows by its alias, and `ctes` with the relation holding them. `None`
-/// when the FROM names a relation. A call without arguments names one, as
+/// The arguments of the table function that the FROM of `stmt` calls. `None`
+/// when it names a relation. A call without arguments names one, as
 /// `timezone_names()` does; arguments to anything but a table function are
 /// refused rather than dropped.
+pub(super) fn table_function_args(stmt: &SelectStmt) -> Result<Option<&[Expr]>> {
+    match &stmt.from_args {
+        Some(args) if crate::json::is_srf_name(&stmt.from) => Ok(Some(args)),
+        Some(args) if !args.is_empty() => Err(SqlError::Unsupported(format!(
+            "table function: {}",
+            stmt.from
+        ))),
+        _ => Ok(None),
+    }
+}
+
+/// A table function or JSON_TABLE in the FROM of `stmt`, run: `stmt` reading
+/// its rows by its alias, and `ctes` with the relation holding them. `None`
+/// when the FROM names a relation.
 pub(super) fn materialize_table_function(
     schema: &SchemaManager,
     stmt: &SelectStmt,
     ctes: &CteContext,
     cancel: Option<&CancelToken>,
 ) -> Result<Option<(SelectStmt, CteContext)>> {
-    let (alias, columns, rows) = match (&stmt.from_args, &stmt.from_json_table) {
-        (Some(args), _) if crate::json::is_srf_name(&stmt.from) => {
-            let (columns, rows) = table_function_rows(schema, &stmt.from, args, cancel)?;
-            let alias = stmt.from_alias.clone();
-            (
-                alias.unwrap_or_else(|| stmt.from.to_ascii_lowercase()),
-                columns,
-                rows,
-            )
-        }
-        (Some(args), _) if !args.is_empty() => {
-            return Err(SqlError::Unsupported(format!(
-                "table function: {}",
-                stmt.from
-            )));
-        }
-        (_, Some(spec)) => {
-            let empty = ColumnMap::new(&[]);
-            let source = eval_expr(&spec.source, &EvalCtx::new(&empty, &[]).with_cancel(cancel))?;
-            let (columns, rows) =
-                crate::json::materialize_json_table_with_cancel(&source, spec, cancel)?;
-            let alias = stmt.from_alias.clone();
-            (alias.unwrap_or_else(|| stmt.from.clone()), columns, rows)
-        }
-        _ => return Ok(None),
+    let alias = stmt.from_alias.clone();
+    let (alias, columns, rows) = if let Some(args) = table_function_args(stmt)? {
+        let (columns, rows) = table_function_rows(schema, &stmt.from, args, cancel)?;
+        let alias = alias.unwrap_or_else(|| stmt.from.to_ascii_lowercase());
+        (alias, columns, rows)
+    } else if let Some(spec) = &stmt.from_json_table {
+        let empty = ColumnMap::new(&[]);
+        let source = eval_expr(&spec.source, &EvalCtx::new(&empty, &[]).with_cancel(cancel))?;
+        let (columns, rows) =
+            crate::json::materialize_json_table_with_cancel(&source, spec, cancel)?;
+        (alias.unwrap_or_else(|| stmt.from.clone()), columns, rows)
+    } else {
+        return Ok(None);
     };
     let relation = from_relation_name(0);
     let mut ctes = ctes.clone();

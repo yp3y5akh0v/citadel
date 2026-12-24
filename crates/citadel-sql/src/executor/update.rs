@@ -11,7 +11,7 @@ use super::correlated::{
     CorrelationCtx, SetRowBinder,
 };
 use super::dml::{exec_subquery_write, materialize_expr, resolve_assignments, update_has_subquery};
-use super::helpers::{expr_context_free, filter_keyed_rows, writable_table};
+use super::helpers::{expr_context_free, filter_keyed_rows, relation_to_change, Relation};
 use super::key_source::KeySource;
 use super::returning::{ChangedRows, Returning};
 use super::row_editor::RowEditor;
@@ -27,7 +27,7 @@ use crate::eval::{eval_expr, ColumnMap, EvalCtx};
 use crate::parser::{BinOp, Expr, Statement, TriggerTiming, UpdateStmt};
 use crate::planner::{plan_select, ScanPlan};
 use crate::schema::SchemaManager;
-use crate::types::{ExecutionResult, TableSchema, Value};
+use crate::types::{ExecutionResult, TableSchema, Value, ViewDef};
 
 pub struct CompiledUpdate {
     /// The name that the table is stored under.
@@ -322,17 +322,13 @@ pub(super) fn exec_update_in_txn(
 ) -> Result<ExecutionResult> {
     let cancel = wtx.cancel_token().cloned();
     let cancel = cancel.as_ref();
-    let name = stmt.table.to_ascii_lowercase();
-    if let Some(view) = schema.get_view(&name) {
-        let event = FireEvent::Update {
-            changed_columns: &[],
-        };
-        if !triggers::has_instead_of(schema, &name, event) {
-            return Err(SqlError::CannotModifyView(stmt.table.clone()));
-        }
-        return update_view(wtx, schema, &name, &view.column_aliases, stmt);
-    }
-    let table = writable_table(schema, &stmt.table)?;
+    let event = FireEvent::Update {
+        changed_columns: &[],
+    };
+    let table = match relation_to_change(schema, &stmt.table, event)? {
+        Relation::Table(table) => table,
+        Relation::View(view) => return update_view(wtx, schema, view, stmt),
+    };
     let ctes = CteContext::default();
     let ctx = CorrelationCtx {
         outer_schema: table,
@@ -413,11 +409,10 @@ pub(super) fn exec_update_in_txn(
 fn update_view(
     wtx: &mut WriteTxn<'_>,
     schema: &SchemaManager,
-    view: &str,
-    aliases: &[String],
+    view: &ViewDef,
     stmt: &UpdateStmt,
 ) -> Result<ExecutionResult> {
-    let (names, rows) = rows_of_view(wtx, schema, view, aliases, &stmt.where_clause)?;
+    let (names, rows) = rows_of_view(wtx, schema, view, &stmt.where_clause)?;
     let columns = triggers::view_columns_from_aliases(&names);
     let col_map = ColumnMap::new(&columns);
     let cancel = wtx.cancel_token().cloned();
@@ -444,7 +439,7 @@ fn update_view(
         triggers::fire_row_triggers(
             wtx,
             schema,
-            view,
+            &view.name,
             TriggerTiming::InsteadOf,
             FireEvent::Update {
                 changed_columns: &changed_columns,

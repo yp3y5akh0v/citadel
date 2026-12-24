@@ -3,6 +3,7 @@
 mod constant_bounds;
 mod covering_index;
 mod explain;
+mod explain_sources;
 mod explain_torture;
 mod expression_numeric_indexes;
 mod index_collation_presence;

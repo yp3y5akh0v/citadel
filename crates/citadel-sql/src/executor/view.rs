@@ -1,6 +1,7 @@
 use std::cell::Cell;
 
 use citadel_txn::read_txn::ReadView;
+use citadel_txn::write_txn::WriteTxn;
 
 use crate::error::{Result, SqlError};
 use crate::parser::*;
@@ -8,7 +9,7 @@ use crate::planner::conjunction;
 use crate::schema::SchemaManager;
 use crate::types::*;
 
-use super::CteRows;
+use super::{CteContext, CteRows};
 
 thread_local! {
     static VIEW_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -16,117 +17,112 @@ thread_local! {
 
 const MAX_VIEW_DEPTH: u32 = 32;
 
+/// Held while a view is read, which may read others. Views that read each other in a circle
+/// end in an error.
+pub(super) struct ViewScope(());
+
+impl ViewScope {
+    pub(super) fn enter(view: &ViewDef) -> Result<Self> {
+        let depth = VIEW_DEPTH.get();
+        if depth == MAX_VIEW_DEPTH {
+            return Err(SqlError::CircularViewReference(view.name.clone()));
+        }
+        VIEW_DEPTH.set(depth + 1);
+        Ok(Self(()))
+    }
+}
+
+impl Drop for ViewScope {
+    fn drop(&mut self) {
+        VIEW_DEPTH.set(VIEW_DEPTH.get() - 1);
+    }
+}
+
+/// The query that defines a view.
+pub(super) fn view_query(view: &ViewDef) -> Result<SelectQuery> {
+    match parse_sql(&view.sql)? {
+        Statement::Select(query) => Ok(*query),
+        _ => Err(SqlError::InvalidValue("view body is not a SELECT".into())),
+    }
+}
+
 pub(super) fn exec_view_with_read(
     rtx: &mut ReadView<'_, '_>,
     schema: &SchemaManager,
-    view_def: &ViewDef,
+    view: &ViewDef,
 ) -> Result<CteRows> {
-    let depth = VIEW_DEPTH.with(|d| {
-        let v = d.get() + 1;
-        d.set(v);
-        v
-    });
-    if depth > MAX_VIEW_DEPTH {
-        VIEW_DEPTH.with(|d| d.set(d.get() - 1));
-        return Err(SqlError::CircularViewReference(view_def.name.clone()));
-    }
-
-    let result = (|| {
-        let stmt = crate::parser::parse_sql(&view_def.sql)?;
-        let sq = match stmt {
-            Statement::Select(sq) => sq,
-            _ => return Err(SqlError::InvalidValue("view body is not a SELECT".into())),
-        };
-        match super::exec_select_query_with_read(rtx, schema, &sq)? {
-            ExecutionResult::Query(mut qr) => {
-                apply_view_aliases(&mut qr, &view_def.column_aliases);
-                Ok(view_rows(schema, &sq, qr))
-            }
-            _ => Err(SqlError::InvalidValue(
-                "view query did not return results".into(),
-            )),
-        }
-    })();
-
-    VIEW_DEPTH.with(|d| d.set(d.get() - 1));
-    result
+    view_rows(schema, view, |query| {
+        super::exec_select_query_with_read(rtx, schema, query)
+    })
 }
 
 pub(super) fn exec_view_write(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
+    wtx: &mut WriteTxn<'_>,
     schema: &SchemaManager,
-    view_def: &ViewDef,
+    view: &ViewDef,
 ) -> Result<CteRows> {
-    let depth = VIEW_DEPTH.with(|d| {
-        let v = d.get() + 1;
-        d.set(v);
-        v
-    });
-    if depth > MAX_VIEW_DEPTH {
-        VIEW_DEPTH.with(|d| d.set(d.get() - 1));
-        return Err(SqlError::CircularViewReference(view_def.name.clone()));
+    view_rows(schema, view, |query| {
+        super::exec_select_query_in_txn(wtx, schema, query)
+    })
+}
+
+/// The rows of a view, whose query `run` answers. They keep the collations of the columns the
+/// query selected, so reading a NOCASE column through a view compares the way reading it
+/// directly does.
+fn view_rows(
+    schema: &SchemaManager,
+    view: &ViewDef,
+    run: impl FnOnce(&SelectQuery) -> Result<ExecutionResult>,
+) -> Result<CteRows> {
+    let _scope = ViewScope::enter(view)?;
+    let query = view_query(view)?;
+    let mut result = query_result(run(&query)?)?;
+    apply_view_aliases(&mut result, &view.column_aliases);
+    let collations = super::dml::query_output_collations(
+        schema,
+        &CteContext::default(),
+        &query,
+        result.columns.len(),
+    );
+    Ok(CteRows::new(result, collations))
+}
+
+fn query_result(result: ExecutionResult) -> Result<QueryResult> {
+    match result {
+        ExecutionResult::Query(result) => Ok(result),
+        _ => Err(SqlError::InvalidValue(
+            "view query did not return results".into(),
+        )),
     }
+}
 
-    let result = (|| {
-        let stmt = crate::parser::parse_sql(&view_def.sql)?;
-        let sq = match stmt {
-            Statement::Select(sq) => sq,
-            _ => return Err(SqlError::InvalidValue("view body is not a SELECT".into())),
-        };
-        match super::exec_select_query_in_txn(wtx, schema, &sq)? {
-            ExecutionResult::Query(mut qr) => {
-                apply_view_aliases(&mut qr, &view_def.column_aliases);
-                Ok(view_rows(schema, &sq, qr))
-            }
-            _ => Err(SqlError::InvalidValue(
-                "view query did not return results".into(),
-            )),
-        }
-    })();
-
-    VIEW_DEPTH.with(|d| d.set(d.get() - 1));
-    result
+/// The query for the rows of a view that a statement changes.
+pub(super) fn rows_to_change(view: &ViewDef, where_clause: &Option<Expr>) -> SelectStmt {
+    SelectStmt {
+        columns: vec![SelectColumn::AllColumns],
+        from: view.name.clone(),
+        where_clause: where_clause.clone(),
+        ..SelectStmt::default()
+    }
 }
 
 /// The columns of a view and those of its rows that a statement names to change them.
 pub(super) fn rows_of_view(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
+    wtx: &mut WriteTxn<'_>,
     schema: &SchemaManager,
-    view: &str,
-    aliases: &[String],
+    view: &ViewDef,
     where_clause: &Option<Expr>,
 ) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
-    let select = SelectStmt {
-        columns: vec![SelectColumn::AllColumns],
-        from: view.to_string(),
-        from_alias: None,
-        from_subquery: None,
-        from_args: None,
-        from_json_table: None,
-        joins: vec![],
-        distinct: false,
-        where_clause: where_clause.clone(),
-        order_by: vec![],
-        limit: None,
-        offset: None,
-        group_by: vec![],
-        having: None,
-    };
     let query = SelectQuery {
         ctes: vec![],
         recursive: false,
-        body: QueryBody::Select(Box::new(select)),
+        body: QueryBody::Select(Box::new(rows_to_change(view, where_clause))),
     };
-    let ExecutionResult::Query(found) = super::exec_select_query_in_txn(wtx, schema, &query)?
-    else {
-        return Err(SqlError::InvalidValue(
-            "view query did not return results".into(),
-        ));
-    };
-    let columns = if aliases.is_empty() {
+    let found = query_result(super::exec_select_query_in_txn(wtx, schema, &query)?)?;
+    let columns = if view.column_aliases.is_empty() {
         found.columns
     } else {
-        aliases.to_vec()
+        view.column_aliases.clone()
     };
     if found.rows.iter().any(|row| row.len() != columns.len()) {
         return Err(SqlError::Unsupported(
@@ -134,18 +130,6 @@ pub(super) fn rows_of_view(
         ));
     }
     Ok((columns, found.rows))
-}
-
-/// A view's rows keep the collations of the columns its query selected, so reading a NOCASE
-/// column through a view compares the way reading it directly does.
-fn view_rows(schema: &SchemaManager, sq: &SelectQuery, qr: QueryResult) -> CteRows {
-    let collations = super::dml::query_output_collations(
-        schema,
-        &super::CteContext::default(),
-        sq,
-        qr.columns.len(),
-    );
-    CteRows::new(qr, collations)
 }
 
 pub(super) fn apply_view_aliases(qr: &mut QueryResult, aliases: &[String]) {
@@ -163,11 +147,7 @@ pub(super) fn try_fuse_view<'a>(
     view_def: &ViewDef,
     cte_names: impl IntoIterator<Item = &'a str>,
 ) -> Result<Option<SelectStmt>> {
-    let stmt = crate::parser::parse_sql(&view_def.sql)?;
-    let sq = match stmt {
-        Statement::Select(sq) => sq,
-        _ => return Ok(None),
-    };
+    let sq = view_query(view_def)?;
 
     // Column aliases require materialization
     if !view_def.column_aliases.is_empty() {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::parser::Statement;
 use crate::schema::SchemaManager;
 use crate::types::{Collation, ColumnDef, DataType, QueryResult, TableSchema};
 
