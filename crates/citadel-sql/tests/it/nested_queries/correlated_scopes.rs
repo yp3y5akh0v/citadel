@@ -650,6 +650,35 @@ fn a_subquery_reads_a_cte_before_the_table_of_its_name() {
 }
 
 #[test]
+fn a_subquery_reads_a_qualified_column_that_the_source_around_it_shows() {
+    with_setup(|connection| {
+        connection
+            .execute("CREATE VIEW shown AS SELECT t1.id, t1.a FROM t1")
+            .unwrap();
+        for (ctes, source) in [
+            ("", "shown AS v"),
+            ("", "(SELECT t1.id, t1.a FROM t1) AS v"),
+            ("WITH v AS (SELECT t1.id, t1.a FROM t1 LIMIT 9) ", "v"),
+        ] {
+            for column in ["v.a", "a"] {
+                let sql = format!(
+                    "{ctes}SELECT id FROM {source} \
+                     WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.e = {column}) ORDER BY id"
+                );
+                check_ids(connection, &sql, &[1, 3]);
+            }
+        }
+        let error = connection
+            .query(
+                "SELECT 1 FROM (SELECT t1.id, t2.id FROM t1 JOIN t2 ON t2.id = t1.id) AS v \
+                 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.e = v.id)",
+            )
+            .unwrap_err();
+        assert!(matches!(error, SqlError::AmbiguousColumn(_)), "{error}");
+    });
+}
+
+#[test]
 fn a_subquery_reads_a_system_table_by_its_name_and_by_a_call() {
     with_setup(|connection| {
         for zones in ["pg_timezone_names", "timezone_names()"] {

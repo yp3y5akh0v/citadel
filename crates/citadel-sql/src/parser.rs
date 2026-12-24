@@ -494,6 +494,13 @@ pub struct UpdateStmt {
     pub returning: Option<Vec<SelectColumn>>,
 }
 
+impl UpdateStmt {
+    pub(crate) fn assigned_columns(&self) -> Vec<String> {
+        let columns = self.assignments.iter().map(|(column, _)| column.clone());
+        columns.collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DeleteStmt {
     pub table: String,

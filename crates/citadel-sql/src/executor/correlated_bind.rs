@@ -40,8 +40,22 @@ pub(in crate::executor) struct OuterScope {
 struct OuterRelation {
     /// What the statement calls the source: its alias, if it has one.
     name: String,
-    columns: Vec<(String, Collation)>,
+    columns: ColumnMap,
     offset: usize,
+}
+
+impl OuterRelation {
+    /// The row position and collation of the column `name`, if the source has it.
+    fn column(&self, name: &str) -> Result<Option<(usize, Collation)>> {
+        match self.columns.resolve(&name.to_ascii_lowercase()) {
+            Ok(index) => Ok(Some((
+                self.offset + index,
+                self.columns.collation_at(index),
+            ))),
+            Err(SqlError::ColumnNotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl OuterScope {
@@ -59,10 +73,7 @@ impl OuterScope {
             .map(|(name, columns)| {
                 let relation = OuterRelation {
                     name: name.to_owned(),
-                    columns: columns
-                        .iter()
-                        .map(|column| (column.name.to_ascii_lowercase(), column.collation))
-                        .collect(),
+                    columns: ColumnMap::new(columns),
                     offset,
                 };
                 offset += columns.len();
@@ -72,26 +83,18 @@ impl OuterScope {
         Self { relations }
     }
 
-    fn column(&self, relation: &OuterRelation, name: &str) -> Option<(usize, Collation)> {
-        relation
-            .columns
-            .iter()
-            .position(|(column, _)| column.eq_ignore_ascii_case(name))
-            .map(|index| (relation.offset + index, relation.columns[index].1))
-    }
-
     /// The row position and collation of an unqualified column, if one source
     /// has it.
     pub(in crate::executor) fn bare(&self, name: &str) -> Result<Option<(usize, Collation)>> {
-        let mut found = self
-            .relations
-            .iter()
-            .filter_map(|relation| self.column(relation, name));
-        let first = found.next();
-        if first.is_some() && found.next().is_some() {
-            return Err(SqlError::AmbiguousColumn(name.to_owned()));
+        let mut found = None;
+        for relation in &self.relations {
+            let column = relation.column(name)?;
+            if found.is_some() && column.is_some() {
+                return Err(SqlError::AmbiguousColumn(name.to_owned()));
+            }
+            found = found.or(column);
         }
-        Ok(first)
+        Ok(found)
     }
 
     /// The row position and collation of `table.column`, if a source is called
@@ -108,9 +111,10 @@ impl OuterScope {
         else {
             return Ok(None);
         };
-        self.column(relation, column)
-            .map(Some)
-            .ok_or_else(|| SqlError::ColumnNotFound(format!("{table}.{column}")))
+        match relation.column(column)? {
+            None => Err(SqlError::ColumnNotFound(format!("{table}.{column}"))),
+            found => Ok(found),
+        }
     }
 }
 

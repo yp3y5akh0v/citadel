@@ -21,14 +21,14 @@ use super::row_mutation;
 use super::scan::{collect_keyed_rows_write, visit_passing_rows};
 use super::table_writes::TableWrites;
 use super::triggers::{self, FireEvent};
-use super::view::rows_of_view;
+use super::view_changes::delete_from_view;
 use super::CteContext;
 use crate::encoding::encode_composite_key;
 use crate::error::{Result, SqlError};
-use crate::parser::{DeleteStmt, Expr, Statement, TriggerTiming};
+use crate::parser::{DeleteStmt, Expr, Statement};
 use crate::planner::{plan_select, ScanPlan};
 use crate::schema::SchemaManager;
-use crate::types::{ExecutionResult, TableSchema, Value, ViewDef};
+use crate::types::{ExecutionResult, TableSchema, Value};
 
 pub struct CompiledDelete {
     /// The name that the table is stored under.
@@ -339,31 +339,6 @@ pub(super) fn exec_delete_in_txn(
         }
     };
     row_mutation::delete_rows(wtx, schema, table, stmt.returning.clone(), rows)
-}
-
-/// Fires the INSTEAD OF triggers of a view for each row that the DELETE names.
-fn delete_from_view(
-    wtx: &mut WriteTxn<'_>,
-    schema: &SchemaManager,
-    view: &ViewDef,
-    stmt: &DeleteStmt,
-) -> Result<ExecutionResult> {
-    let (names, rows) = rows_of_view(wtx, schema, view, &stmt.where_clause)?;
-    let columns = triggers::view_columns_from_aliases(&names);
-    let count = rows.len() as u64;
-    for old in rows {
-        triggers::fire_row_triggers(
-            wtx,
-            schema,
-            &view.name,
-            TriggerTiming::InsteadOf,
-            FireEvent::Delete,
-            Some(&old),
-            None,
-            &columns,
-        )?;
-    }
-    Ok(ExecutionResult::RowsAffected(count))
 }
 
 #[cfg(test)]

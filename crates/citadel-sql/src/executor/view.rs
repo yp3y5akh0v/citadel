@@ -69,20 +69,15 @@ fn view_rows(
 ) -> Result<CteRows> {
     let _scope = ViewScope::enter(view)?;
     let query = schema.view_query(view)?;
-    let mut result = query_result(run(&query)?)?;
+    let ExecutionResult::Query(mut result) = run(&query)? else {
+        return Err(SqlError::InvalidValue(
+            "view query did not return results".into(),
+        ));
+    };
     apply_view_aliases(&mut result, &view.column_aliases);
     let ctes = CteContext::default();
     let collations = query_output_collations(schema, &ctes, &query, result.columns.len());
     Ok(CteRows::new(result, collations))
-}
-
-fn query_result(result: ExecutionResult) -> Result<QueryResult> {
-    match result {
-        ExecutionResult::Query(result) => Ok(result),
-        _ => Err(SqlError::InvalidValue(
-            "view query did not return results".into(),
-        )),
-    }
 }
 
 /// The query for the rows of a view that a statement changes.
@@ -93,32 +88,6 @@ pub(super) fn rows_to_change(view: &ViewDef, where_clause: &Option<Expr>) -> Sel
         where_clause: where_clause.clone(),
         ..SelectStmt::default()
     }
-}
-
-/// The columns of a view and those of its rows that a statement names to change them.
-pub(super) fn rows_of_view(
-    wtx: &mut WriteTxn<'_>,
-    schema: &SchemaManager,
-    view: &ViewDef,
-    where_clause: &Option<Expr>,
-) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
-    let query = SelectQuery {
-        ctes: vec![],
-        recursive: false,
-        body: QueryBody::Select(Box::new(rows_to_change(view, where_clause))),
-    };
-    let found = query_result(super::exec_select_query_in_txn(wtx, schema, &query)?)?;
-    let columns = if view.column_aliases.is_empty() {
-        found.columns
-    } else {
-        view.column_aliases.clone()
-    };
-    if found.rows.iter().any(|row| row.len() != columns.len()) {
-        return Err(SqlError::Unsupported(
-            "view source row width does not match column aliases".into(),
-        ));
-    }
-    Ok((columns, found.rows))
 }
 
 pub(super) fn apply_view_aliases(qr: &mut QueryResult, aliases: &[String]) {

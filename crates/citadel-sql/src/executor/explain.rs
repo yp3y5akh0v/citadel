@@ -192,7 +192,7 @@ fn explain_insert(
 
 fn explain_update(ctx: &mut ExplainCtx<'_>, update: &UpdateStmt) -> Result<Vec<String>> {
     let event = FireEvent::Update {
-        changed_columns: &[],
+        changed_columns: &update.assigned_columns(),
     };
     let mut lines = explain_change(ctx, "UPDATE", &update.table, event, &update.where_clause)?;
     let values = update.assignments.iter().map(|(_, value)| value);
