@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 pub use compact_str::CompactString;
 
-use crate::eval::referenced_columns;
+use crate::eval::ColumnMap;
 use crate::parser::{Expr, GeneratedKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1072,8 +1072,8 @@ impl IndexDef {
     }
 
     /// The columns that its keys and its predicate read.
-    pub(crate) fn read_columns(&self, columns: &[ColumnDef]) -> Vec<usize> {
-        let read = |expr| referenced_columns(expr, columns);
+    pub(crate) fn read_columns(&self, columns: &ColumnMap) -> Vec<usize> {
+        let read = |expr| columns.read_by(expr);
         let of_keys = self.columns_vec().into_iter().map(usize::from);
         of_keys.chain(self.expressions().flat_map(read)).collect()
     }
@@ -1564,7 +1564,7 @@ pub struct TableSchema {
     /// Logical non-PK order -> physical encoding position.
     encoding_positions_cache: Vec<u16>,
     has_virtual_columns_cache: bool,
-    column_map_cache: std::sync::OnceLock<crate::eval::ColumnMap>,
+    column_map_cache: std::sync::OnceLock<ColumnMap>,
 }
 
 impl Clone for TableSchema {
@@ -1861,9 +1861,9 @@ impl TableSchema {
     }
 
     #[inline]
-    pub fn column_map(&self) -> &crate::eval::ColumnMap {
+    pub fn column_map(&self) -> &ColumnMap {
         self.column_map_cache
-            .get_or_init(|| crate::eval::ColumnMap::new(&self.columns))
+            .get_or_init(|| ColumnMap::new(&self.columns))
     }
 
     pub fn is_strict(&self) -> bool {

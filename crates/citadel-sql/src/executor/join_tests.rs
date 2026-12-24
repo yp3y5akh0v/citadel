@@ -1,6 +1,5 @@
 use super::*;
 use crate::eval::eval_expr;
-use crate::parser::{BinOp, Expr};
 use crate::types::{Collation, ColumnDef, DataType, TableSchema, Value};
 
 fn col(name: &str, dt: DataType) -> ColumnDef {
@@ -36,6 +35,19 @@ fn cols(specs: &[(&str, DataType)]) -> Vec<ColumnDef> {
 
 fn schema(name: &str, cs: Vec<ColumnDef>) -> TableSchema {
     TableSchema::new(name.into(), cs, vec![], vec![], vec![], vec![])
+}
+
+fn join_on(join_type: JoinType, condition: &str) -> JoinClause {
+    JoinClause {
+        join_type,
+        table: TableRef {
+            name: "b".into(),
+            alias: None,
+            args: None,
+        },
+        subquery: None,
+        on_clause: Some(parse_sql_expr(condition).unwrap()),
+    }
 }
 
 fn i(n: i64) -> Value {
@@ -117,39 +129,6 @@ fn extend_joined_columns_continues_position_count() {
 }
 
 #[test]
-fn resolve_col_idx_unqualified_unique() {
-    let cs = cols(&[("a.x", DataType::Integer), ("a.y", DataType::Integer)]);
-    let r = resolve_col_idx(&Expr::Column("x".into()), &cs);
-    assert_eq!(r, Some(0));
-}
-
-#[test]
-fn resolve_col_idx_ambiguous_returns_none() {
-    let cs = cols(&[("a.x", DataType::Integer), ("b.x", DataType::Integer)]);
-    let r = resolve_col_idx(&Expr::Column("x".into()), &cs);
-    assert_eq!(r, None);
-}
-
-#[test]
-fn resolve_col_idx_qualified_finds_exact_match() {
-    let cs = cols(&[("a.x", DataType::Integer), ("b.x", DataType::Integer)]);
-    let r = resolve_col_idx(
-        &Expr::QualifiedColumn {
-            table: "b".into(),
-            column: "x".into(),
-        },
-        &cs,
-    );
-    assert_eq!(r, Some(1));
-}
-
-#[test]
-fn resolve_col_idx_unknown_returns_none() {
-    let cs = cols(&[("a.x", DataType::Integer)]);
-    assert_eq!(resolve_col_idx(&Expr::Column("missing".into()), &cs), None);
-}
-
-#[test]
 fn join_key_hash_preserves_selected_column_order() {
     let row = vec![i(1), i(2), i(3), i(4)];
     assert_eq!(
@@ -200,132 +179,58 @@ fn join_key_hash_collision_does_not_imply_numeric_equality() {
     );
 }
 
-/// The syntactic left operand supplies the collation even when it is BINARY. Join build/probe
-/// order must not change the comparison that the ON expression denotes.
+/// The first column of `a` was selected as `t.id`. A pair compares under the collation of its
+/// left operand, also if that is BINARY.
 #[test]
-fn equi_key_collations_follow_syntactic_left_precedence() {
-    let mut cols = cols(&[("l", DataType::Text), ("r", DataType::Text)]);
-    cols[1].collation = Collation::NoCase;
-    assert_eq!(
-        equi_key_collations(
-            &[KeyPair {
-                outer: 0,
-                inner: 0,
-                left_is_outer: true,
-            }],
-            &cols,
-            1,
-        ),
-        vec![Collation::Binary],
-        "a BINARY left operand still wins over a NOCASE right operand"
-    );
-    assert_eq!(
-        equi_key_collations(
-            &[KeyPair {
-                outer: 0,
-                inner: 0,
-                left_is_outer: false,
-            }],
-            &cols,
-            1,
-        ),
-        vec![Collation::NoCase],
-        "the inner column wins when it was written on the left"
-    );
-
-    cols[0].collation = Collation::Rtrim;
-    assert_eq!(
-        equi_key_collations(
-            &[KeyPair {
-                outer: 0,
-                inner: 0,
-                left_is_outer: true,
-            }],
-            &cols,
-            1,
-        ),
-        vec![Collation::Rtrim],
-        "a collated left wins"
-    );
-}
-
-#[test]
-fn equi_key_collations_offsets_inner_columns_past_the_outer_row() {
-    let mut cols = cols(&[
-        ("outer_id", DataType::Integer),
-        ("outer_text", DataType::Text),
-        ("inner_id", DataType::Integer),
-        ("inner_text", DataType::Text),
+fn equi_join_meta_pairs_the_equal_columns_of_both_sides() {
+    let mut combined = cols(&[
+        ("a.t.id", DataType::Integer),
+        ("a.Code", DataType::Text),
+        ("b.id", DataType::Integer),
+        ("b.name", DataType::Text),
     ]);
-    cols[3].collation = Collation::NoCase;
-
-    assert_eq!(
-        equi_key_collations(
-            &[KeyPair {
-                outer: 1,
-                inner: 1,
-                left_is_outer: false,
-            }],
-            &cols,
-            2,
+    combined[1].collation = Collation::Rtrim;
+    let ids = |collation| (KeyPair { outer: 0, inner: 0 }, collation);
+    let texts = |collation| (KeyPair { outer: 1, inner: 1 }, collation);
+    let (binary, rtrim) = (Collation::Binary, Collation::Rtrim);
+    for (condition, keys, pure) in [
+        ("a.id = b.id", vec![ids(binary)], true),
+        ("code = name", vec![texts(rtrim)], true),
+        ("name = code", vec![texts(binary)], true),
+        (
+            "a.code = b.name AND b.id = a.id",
+            vec![texts(rtrim), ids(binary)],
+            true,
         ),
-        vec![Collation::NoCase]
-    );
-}
-
-#[test]
-fn count_conjuncts_single() {
-    assert_eq!(count_conjuncts(&Expr::Literal(i(1))), 1);
-}
-
-#[test]
-fn count_conjuncts_nested_and() {
-    let e = Expr::BinaryOp {
-        left: Box::new(Expr::BinaryOp {
-            left: Box::new(Expr::Column("a".into())),
-            op: BinOp::And,
-            right: Box::new(Expr::Column("b".into())),
-        }),
-        op: BinOp::And,
-        right: Box::new(Expr::Column("c".into())),
+        ("a.id = b.id AND a.id > 1", vec![ids(binary)], false),
+        ("a.id = b.id OR code = name", vec![], false),
+        ("code COLLATE NOCASE = name", vec![], false),
+        ("a.id < b.id", vec![], false),
+        ("a.id = 1", vec![], false),
+        ("a.id = a.code", vec![], false),
+        ("b.id = b.name", vec![], false),
+        // Both sources have an `id`.
+        ("id = b.name", vec![], false),
+        ("TRUE", vec![], false),
+    ] {
+        let equi = compute_equi_join_meta(&join_on(JoinType::Inner, condition), &combined, 2);
+        let collations = equi.key_colls.iter().copied();
+        let found: Vec<_> = equi.pairs.iter().copied().zip(collations).collect();
+        assert_eq!((found, equi.is_pure()), (keys, pure), "{condition}");
+    }
+    let every_row = JoinClause {
+        on_clause: None,
+        ..join_on(JoinType::Cross, "TRUE")
     };
-    assert_eq!(count_conjuncts(&e), 3);
+    let equi = compute_equi_join_meta(&every_row, &combined, 2);
+    assert!(equi.is_empty() && equi.is_pure());
 }
 
-#[test]
-fn count_conjuncts_or_does_not_split() {
-    let e = Expr::BinaryOp {
-        left: Box::new(Expr::Column("a".into())),
-        op: BinOp::Or,
-        right: Box::new(Expr::Column("b".into())),
-    };
-    assert_eq!(count_conjuncts(&e), 1);
-}
-
-fn cancellable_integer_join() -> (JoinClause, Vec<ColumnDef>, EquiJoin) {
+fn cancellable_integer_join() -> (JoinClause, EquiJoin) {
     let combined = cols(&[("a.id", DataType::Integer), ("b.id", DataType::Integer)]);
-    let join = JoinClause {
-        join_type: JoinType::Inner,
-        table: TableRef {
-            name: "b".into(),
-            alias: None,
-            args: None,
-        },
-        subquery: None,
-        on_clause: Some(Expr::BinaryOp {
-            left: Box::new(Expr::QualifiedColumn {
-                table: "a".into(),
-                column: "id".into(),
-            }),
-            op: BinOp::Eq,
-            right: Box::new(Expr::QualifiedColumn {
-                table: "b".into(),
-                column: "id".into(),
-            }),
-        }),
-    };
+    let join = join_on(JoinType::Inner, "a.id = b.id");
     let equi = compute_equi_join_meta(&join, &combined, 1);
-    (join, combined, equi)
+    (join, equi)
 }
 
 fn assert_interrupted(err: SqlError) {
@@ -337,7 +242,7 @@ fn assert_interrupted(err: SqlError) {
 
 #[test]
 fn materialized_integer_join_observes_an_async_cancel() {
-    let (join, combined, equi) = cancellable_integer_join();
+    let (join, equi) = cancellable_integer_join();
     // One key with many matches forces the integer lane to stay in its output
     // loop long after both inputs have been materialized.
     let outer = vec![vec![i(7)]; 1024];
@@ -353,7 +258,6 @@ fn materialized_integer_join_observes_an_async_cancel() {
         outer,
         &mut inner,
         &join,
-        &combined,
         1,
         1,
         None,
@@ -369,7 +273,7 @@ fn materialized_integer_join_observes_an_async_cancel() {
 
 #[test]
 fn cached_borrowed_integer_join_observes_an_async_cancel() {
-    let (join, combined, equi) = cancellable_integer_join();
+    let (join, equi) = cancellable_integer_join();
     let outer = vec![vec![i(7)]; 1024];
     let inner = vec![vec![i(7)]; 1024];
     let probe = build_probe_index(&inner, &equi, None).unwrap();
@@ -386,7 +290,6 @@ fn cached_borrowed_integer_join_observes_an_async_cancel() {
         outer,
         &inner,
         &join,
-        &combined,
         1,
         1,
         None,
@@ -407,74 +310,9 @@ fn combine_row_concatenates() {
 }
 
 #[test]
-fn extract_equi_join_keys_simple_equi() {
-    let combined = cols(&[("a.id", DataType::Integer), ("b.a_id", DataType::Integer)]);
-    let on = Expr::BinaryOp {
-        left: Box::new(Expr::QualifiedColumn {
-            table: "a".into(),
-            column: "id".into(),
-        }),
-        op: BinOp::Eq,
-        right: Box::new(Expr::QualifiedColumn {
-            table: "b".into(),
-            column: "a_id".into(),
-        }),
-    };
-    let pairs = extract_equi_join_keys(&on, &combined, 1);
-    assert_eq!(
-        pairs,
-        vec![KeyPair {
-            outer: 0,
-            inner: 0,
-            left_is_outer: true,
-        }]
-    );
-}
-
-#[test]
-fn extract_equi_join_keys_non_equi_returns_empty() {
-    let combined = cols(&[("a.id", DataType::Integer), ("b.a_id", DataType::Integer)]);
-    let on = Expr::BinaryOp {
-        left: Box::new(Expr::QualifiedColumn {
-            table: "a".into(),
-            column: "id".into(),
-        }),
-        op: BinOp::Lt,
-        right: Box::new(Expr::QualifiedColumn {
-            table: "b".into(),
-            column: "a_id".into(),
-        }),
-    };
-    let pairs = extract_equi_join_keys(&on, &combined, 1);
-    assert!(pairs.is_empty());
-}
-
-#[test]
 fn residual_join_predicate_propagates_scalar_cancellation() {
     let combined = cols(&[("a.body", DataType::Text), ("b.body", DataType::Text)]);
-    let vector = |table: &str| Expr::Function {
-        name: "TO_TSVECTOR".into(),
-        args: vec![Expr::QualifiedColumn {
-            table: table.into(),
-            column: "body".into(),
-        }],
-        distinct: false,
-        filter: None,
-    };
-    let join = JoinClause {
-        join_type: JoinType::Inner,
-        table: TableRef {
-            name: "b".into(),
-            alias: None,
-            args: None,
-        },
-        subquery: None,
-        on_clause: Some(Expr::BinaryOp {
-            left: Box::new(vector("a")),
-            op: BinOp::Eq,
-            right: Box::new(vector("b")),
-        }),
-    };
+    let join = join_on(JoinType::Inner, "TO_TSVECTOR(a.body) = TO_TSVECTOR(b.body)");
     let equi = compute_equi_join_meta(&join, &combined, 1);
     assert!(equi.is_empty());
     let mut inner = vec![vec![Value::Text("inner words".into())]];
@@ -485,7 +323,6 @@ fn residual_join_predicate_propagates_scalar_cancellation() {
         vec![vec![Value::Text("outer words".into())]],
         &mut inner,
         &join,
-        &combined,
         1,
         1,
         None,
@@ -579,16 +416,7 @@ fn check_numeric_join_paths(
             if residual {
                 predicate.push_str(" AND a.id < b.id");
             }
-            let join = JoinClause {
-                join_type,
-                table: TableRef {
-                    name: "b".into(),
-                    alias: None,
-                    args: None,
-                },
-                subquery: None,
-                on_clause: Some(crate::parser::parse_sql_expr(&predicate).unwrap()),
-            };
+            let join = join_on(join_type, &predicate);
             let equi = compute_equi_join_meta(&join, &columns, 3);
             assert_eq!(equi.len(), if two_keys { 2 } else { 1 });
             assert_eq!(equi.is_pure(), !residual);
@@ -622,7 +450,6 @@ fn check_numeric_join_paths(
                         outer.clone(),
                         &mut owned_inner,
                         &join,
-                        &columns,
                         3,
                         3,
                         outer_pk,
@@ -646,7 +473,6 @@ fn check_numeric_join_paths(
                             outer.clone(),
                             &inner,
                             &join,
-                            &columns,
                             3,
                             3,
                             outer_pk,
@@ -932,23 +758,14 @@ fn borrowed_join_fanout_reuses_last_outer_without_mutating_inner() {
             JoinType::Right,
             JoinType::FullOuter,
         ] {
-            let join = JoinClause {
+            let join = join_on(
                 join_type,
-                table: TableRef {
-                    name: "b".into(),
-                    alias: None,
-                    args: None,
+                if mode == "composite" {
+                    "a.key = b.key AND a.guard = b.guard"
+                } else {
+                    "a.key = b.key"
                 },
-                subquery: None,
-                on_clause: Some(
-                    crate::parser::parse_sql_expr(if mode == "composite" {
-                        "a.key = b.key AND a.guard = b.guard"
-                    } else {
-                        "a.key = b.key"
-                    })
-                    .unwrap(),
-                ),
-            };
+            );
             let equi = compute_equi_join_meta(&join, &columns, 3);
             let probe = build_probe_index(&inner, &equi, None).unwrap();
             for cached in [None, Some(&probe), Some(&probe)] {
@@ -967,7 +784,6 @@ fn borrowed_join_fanout_reuses_last_outer_without_mutating_inner() {
                     outer,
                     &inner,
                     &join,
-                    &columns,
                     3,
                     3,
                     None,
@@ -998,18 +814,7 @@ fn generic_projected_join_reuses_last_accepted_not_last_candidate() {
         ("b.guard", DataType::Integer),
         ("b.value", DataType::Text),
     ]);
-    let join = JoinClause {
-        join_type: JoinType::Inner,
-        table: TableRef {
-            name: "b".into(),
-            alias: None,
-            args: None,
-        },
-        subquery: None,
-        on_clause: Some(
-            crate::parser::parse_sql_expr("a.key = b.key AND a.guard = b.guard").unwrap(),
-        ),
-    };
+    let join = join_on(JoinType::Inner, "a.key = b.key AND a.guard = b.guard");
     let equi = compute_equi_join_meta(&join, &columns, 3);
     let outer = vec![vec![i(first), i(0), projected_text("outer")]];
     let allocation = outer[0].as_ptr();
@@ -1022,7 +827,6 @@ fn generic_projected_join_reuses_last_accepted_not_last_candidate() {
         outer,
         &inner,
         &join,
-        &columns,
         3,
         3,
         None,
@@ -1094,18 +898,7 @@ fn empty_generic_joins_do_not_reserve_result_rows() {
         ("b.key", DataType::Integer),
         ("b.guard", DataType::Integer),
     ]);
-    let join = JoinClause {
-        join_type: JoinType::Inner,
-        table: TableRef {
-            name: "b".into(),
-            alias: None,
-            args: None,
-        },
-        subquery: None,
-        on_clause: Some(
-            crate::parser::parse_sql_expr("a.key = b.key AND a.guard = b.guard").unwrap(),
-        ),
-    };
+    let join = join_on(JoinType::Inner, "a.key = b.key AND a.guard = b.guard");
     let equi = compute_equi_join_meta(&join, &columns, 2);
     let inner = vec![vec![i(first), i(0)]];
     let probe = build_probe_index(&inner, &equi, None).unwrap();
@@ -1117,7 +910,6 @@ fn empty_generic_joins_do_not_reserve_result_rows() {
                     vec![vec![key.clone(), i(0)]],
                     &inner,
                     &join,
-                    &columns,
                     2,
                     2,
                     None,

@@ -480,6 +480,45 @@ fn test_columns() -> Vec<ColumnDef> {
     ]
 }
 
+/// The columns of a join of `u`, of `v`, which selected two columns with the name of their table,
+/// and of `w`, which has two columns `id` and two that end in `z`.
+#[test]
+fn a_joined_row_finds_columns_by_their_names_in_the_sources() {
+    let names = [
+        "u.id", "v.t.id", "v.t.a", "w.x.id", "w.y.id", "w.z", "w.x.z",
+    ];
+    let columns: Vec<_> = (0..)
+        .zip(names)
+        .map(|(place, name)| col(name, DataType::Integer, true, place))
+        .collect();
+    let map = ColumnMap::new(&columns);
+    for (sql, places) in [
+        ("u.id", &[0][..]),
+        ("v.id", &[1]),
+        ("v.\"t.id\"", &[1]),
+        ("v.a", &[2]),
+        ("a", &[2]),
+        ("w.z", &[5]),
+        ("w.\"x.z\"", &[6]),
+        // Names of several columns, and of none.
+        ("w.id", &[3, 4]),
+        ("id", &[0, 1, 3, 4]),
+        ("nope", &[]),
+        ("w.nope", &[]),
+    ] {
+        let expr = crate::parser::parse_sql_expr(sql).unwrap();
+        let only = <&[usize; 1]>::try_from(places).map(|&[place]| place);
+        assert_eq!(map.column(&expr), only.ok(), "{sql}");
+        assert_eq!(map.read_by(&expr), places, "{sql}");
+    }
+    let sum = crate::parser::parse_sql_expr("w.z + u.id * v.id + z").unwrap();
+    assert_eq!(map.column(&sum), None);
+    assert_eq!(map.read_by(&sum), [0, 1, 5, 6]);
+    assert!(
+        matches!(map.resolve_qualified("w", "id"), Err(SqlError::AmbiguousColumn(name)) if name == "w.id")
+    );
+}
+
 #[test]
 fn qualified_lookup_preserves_literal_output_names_and_ambiguity() {
     let map = ColumnMap::new(&[

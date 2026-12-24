@@ -18,7 +18,7 @@ use super::row_editor::{RowEditor, RowEditorScratch};
 use super::table_writes::{EntryWrites, IndexWrites};
 use super::triggers::{FireEvent, FiredTriggers};
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, is_truthy, referenced_columns, EvalCtx, ExcludedRow};
+use crate::eval::{eval_expr, is_truthy, EvalCtx, ExcludedRow};
 use crate::parser::{has_subquery, visit_expr, Expr};
 use crate::schema::SchemaManager;
 use crate::types::{ColumnDef, DataType, IndexDef, TableSchema, Value};
@@ -113,8 +113,9 @@ impl RowUpdate {
             .filter(|&position| changed.reach_index(&table.indices[position]))
             .collect();
 
-        let read_by = |expr: &Expr| referenced_columns(expr, &table.columns);
-        let of_index = |&position: &usize| table.indices[position].read_columns(&table.columns);
+        let columns = table.column_map();
+        let read_by = |expr: &Expr| columns.read_by(expr);
+        let of_index = |&position: &usize| table.indices[position].read_columns(columns);
         let required = checks.iter().flat_map(|check| read_by(&check.expr));
         let mut after: BTreeSet<usize> =
             required.chain(indexes.iter().flat_map(of_index)).collect();

@@ -1318,31 +1318,6 @@ fn try_count_star_shortcut_uses_alias() {
     }
 }
 
-#[test]
-fn resolve_simple_col_unqualified_resolves() {
-    let cs = cols(&[("a", DataType::Integer), ("b", DataType::Text)]);
-    let cm = ColumnMap::new(&cs);
-    assert_eq!(resolve_simple_col(&Expr::Column("a".into()), &cm), Some(0));
-    assert_eq!(resolve_simple_col(&Expr::Column("b".into()), &cm), Some(1));
-}
-
-#[test]
-fn resolve_simple_col_unknown_returns_none() {
-    let cs = cols(&[("a", DataType::Integer)]);
-    let cm = ColumnMap::new(&cs);
-    assert_eq!(
-        resolve_simple_col(&Expr::Column("missing".into()), &cm),
-        None
-    );
-}
-
-#[test]
-fn resolve_simple_col_non_column_returns_none() {
-    let cs = cols(&[("a", DataType::Integer)]);
-    let cm = ColumnMap::new(&cs);
-    assert_eq!(resolve_simple_col(&Expr::Literal(i(1)), &cm), None);
-}
-
 fn agg_select_stmt(sql: &str) -> SelectStmt {
     match crate::parser::parse_sql(sql).unwrap() {
         crate::parser::Statement::Select(q) => match q.body {

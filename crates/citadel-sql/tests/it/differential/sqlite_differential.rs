@@ -105,9 +105,9 @@ const T2: Table = Table {
 const TABLES: [&Table; 2] = [&T1, &T2];
 
 const VIEWS: [&str; 2] = [
-    "CREATE VIEW v1 AS SELECT id, t1.b AS a, a AS b, c, d FROM t1 \
+    "CREATE VIEW v1 AS SELECT t1.id, t1.b AS a, a AS b, c, t1.d FROM t1 \
      WHERE t1.a IS NOT NULL OR id > 9",
-    "CREATE VIEW v2 AS SELECT id, e AS a, a AS e, f FROM t2",
+    "CREATE VIEW v2 AS SELECT t2.id, e AS a, a AS e, t2.f FROM t2",
 ];
 
 const TEXTS: &[&str] = &["", "a", "b", "ab", "ba", "abc", "B", "A b", "b_a", "a%"];

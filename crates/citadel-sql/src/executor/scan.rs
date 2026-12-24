@@ -8,10 +8,7 @@ use crate::encoding::{
     RawColumn,
 };
 use crate::error::{Result, SqlError};
-use crate::eval::{
-    eval_binary_op_public, eval_expr, is_truthy, referenced_columns, ColumnMap, CompiledExpr,
-    EvalCtx,
-};
+use crate::eval::{eval_binary_op_public, eval_expr, is_truthy, ColumnMap, CompiledExpr, EvalCtx};
 use crate::parser::*;
 use crate::planner::{self, ScanPlan};
 use crate::types::*;
@@ -347,11 +344,8 @@ impl SelectScanDecodePlan {
             .where_clause
             .as_ref()
             .map(|expr| {
-                let input = PartialDecodeCtx::new_with_cancel(
-                    schema,
-                    &referenced_columns(expr, &schema.columns),
-                    cancel,
-                )?;
+                let read = schema.column_map().read_by(expr);
+                let input = PartialDecodeCtx::new_with_cancel(schema, &read, cancel)?;
                 let remaining = output.remaining_after(&input);
                 Ok::<_, SqlError>(PredicateDecode { input, remaining })
             })
@@ -371,7 +365,7 @@ impl SelectScanDecodePlan {
     ) -> Result<Self> {
         let output = PartialDecodeCtx::new_with_cancel(schema, needed, cancel)?;
         let predicate = filter.map(|filter| {
-            let input = PartialDecodeCtx::new(schema, &referenced_columns(filter, &schema.columns));
+            let input = PartialDecodeCtx::new(schema, &schema.column_map().read_by(filter));
             let remaining = PartialDecodeCtx::new(schema, needed).remaining_after(&input);
             PredicateDecode { input, remaining }
         });
@@ -1067,7 +1061,7 @@ pub(super) fn collect_rows_with_read_decoded(
             let col_map = needs_generic_eval.then(|| table_schema.column_map());
             let partial_ctx = if needs_generic_eval {
                 if let Some(expr) = where_clause.as_ref() {
-                    let needed = referenced_columns(expr, columns);
+                    let needed = table_schema.column_map().read_by(expr);
                     if needed.len() < columns.len() {
                         Some(PartialDecodeCtx::new_with_cancel(
                             table_schema,
@@ -1342,7 +1336,7 @@ pub(super) fn collect_rows_write_decoded(
 
             let col_map = table_schema.column_map();
             let partial_ctx = if let Some(expr) = where_clause.as_ref() {
-                let needed = referenced_columns(expr, columns);
+                let needed = col_map.read_by(expr);
                 if needed.len() < columns.len() {
                     Some(PartialDecodeCtx::new_with_cancel(
                         table_schema,
@@ -1427,7 +1421,7 @@ impl StoredCondition {
         let bytes = condition.and_then(|condition| FastPredicate::try_new(condition, schema));
         let columns = match condition {
             Some(condition) if bytes.is_none() => {
-                let needed = referenced_columns(condition, &schema.columns);
+                let needed = schema.column_map().read_by(condition);
                 (needed.len() < schema.columns.len())
                     .then(|| PartialDecodeCtx::new_with_cancel(schema, &needed, cancel))
                     .transpose()?

@@ -736,12 +736,11 @@ pub(super) fn eval_fast_gen_with_cancel(
 /// The columns of `schema` a select reads from a row: those of its output, of its
 /// conditions and of its order.
 pub(super) fn select_columns(schema: &TableSchema, stmt: &SelectStmt) -> Vec<usize> {
+    let columns = schema.column_map();
     let mut needed = Vec::new();
     for column in &stmt.columns {
         match column {
-            SelectColumn::Expr { expr, .. } => {
-                needed.extend(crate::eval::referenced_columns(expr, &schema.columns));
-            }
+            SelectColumn::Expr { expr, .. } => needed.extend(columns.read_by(expr)),
             SelectColumn::AllColumns | SelectColumn::AllFromOld | SelectColumn::AllFromNew => {
                 needed.extend(0..schema.columns.len());
             }
@@ -753,11 +752,11 @@ pub(super) fn select_columns(schema: &TableSchema, stmt: &SelectStmt) -> Vec<usi
         .chain(&stmt.group_by)
         .chain(&stmt.having)
     {
-        needed.extend(crate::eval::referenced_columns(expr, &schema.columns));
+        needed.extend(columns.read_by(expr));
     }
     for item in &stmt.order_by {
         if !order_by_uses_projected_output(item) {
-            needed.extend(crate::eval::referenced_columns(&item.expr, &schema.columns));
+            needed.extend(columns.read_by(&item.expr));
         }
     }
     needed.sort_unstable();
@@ -881,10 +880,8 @@ impl PartialDecodeCtx {
                     c.generated_kind,
                     Some(crate::parser::GeneratedKind::Virtual)
                 ) {
-                    for dependency in crate::eval::referenced_columns(
-                        c.generated_expr.as_ref().unwrap(),
-                        &schema.columns,
-                    ) {
+                    let made_from = c.generated_expr.as_ref().unwrap();
+                    for dependency in schema.column_map().read_by(made_from) {
                         if !seen[dependency] {
                             seen[dependency] = true;
                             expanded_needed.push(dependency);
@@ -1737,17 +1734,8 @@ pub(super) fn try_resolve_flat_sort_col(
         let idx = col_map.resolve(&name.to_ascii_lowercase()).ok()?;
         return (!col_map.collation_at(idx).folds_text()).then_some(idx);
     }
-    let idx = sort_column(&order_by[0].expr, col_map)?;
+    let idx = col_map.column(&order_by[0].expr)?;
     (!col_map.collation_at(idx).folds_text()).then_some(idx)
-}
-
-/// The row position of a sort key that is one column, named bare or through its table.
-fn sort_column(expr: &Expr, col_map: &ColumnMap) -> Option<usize> {
-    match expr {
-        Expr::Column(name) => col_map.resolve(&name.to_ascii_lowercase()).ok(),
-        Expr::QualifiedColumn { table, column } => col_map.resolve_qualified(table, column).ok(),
-        _ => None,
-    }
 }
 
 pub(super) fn try_resolve_collated_flat_sort(
@@ -1767,11 +1755,9 @@ pub(super) fn try_resolve_collated_flat_sort(
         return coll.folds_text().then_some((idx, coll));
     }
     match &order_by[0].expr {
-        Expr::Collate { expr: e, collation } => {
-            sort_column(e, col_map).map(|idx| (idx, *collation))
-        }
+        Expr::Collate { expr: e, collation } => col_map.column(e).map(|idx| (idx, *collation)),
         expr => {
-            let idx = sort_column(expr, col_map)?;
+            let idx = col_map.column(expr)?;
             let coll = col_map.collation_at(idx);
             coll.folds_text().then_some((idx, coll))
         }
@@ -2275,11 +2261,7 @@ pub(super) fn try_build_index_map(
             SelectColumn::Expr { expr, alias } => {
                 let idx = match expr {
                     Expr::InputRef { index, .. } => *index,
-                    Expr::Column(name) => col_map.resolve(name).ok()?,
-                    Expr::QualifiedColumn { table, column } => {
-                        col_map.resolve_qualified(table, column).ok()?
-                    }
-                    _ => return None,
+                    _ => col_map.column(expr)?,
                 };
                 if !seen.insert(idx) {
                     return None;
@@ -3099,11 +3081,11 @@ pub(super) fn index_columns_changed(
         crate::types::IndexKey::Column { idx: col_idx, .. } => {
             !old_row[*col_idx as usize].bit_eq(&new_row[*col_idx as usize])
         }
-        crate::types::IndexKey::Expr { expr, .. } => {
-            crate::eval::referenced_columns(expr, &schema.columns)
-                .into_iter()
-                .any(|col_idx| !old_row[col_idx].bit_eq(&new_row[col_idx]))
-        }
+        crate::types::IndexKey::Expr { expr, .. } => schema
+            .column_map()
+            .read_by(expr)
+            .into_iter()
+            .any(|col_idx| !old_row[col_idx].bit_eq(&new_row[col_idx])),
     })
 }
 

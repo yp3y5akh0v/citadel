@@ -1,11 +1,10 @@
 use citadel_txn::read_txn::ReadView;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 
 use crate::error::{Result, SqlError};
-use crate::eval::{
-    eval_expr_with_resolver, is_truthy, referenced_columns, ColumnMap, EvalCtx, InputResolver,
-};
+use crate::eval::{eval_expr_with_resolver, is_truthy, ColumnMap, EvalCtx, InputResolver};
 use crate::parser::*;
 use crate::planner::{
     conjunction, flatten_and, lookup_keys, plan_preserves_pk_order, plan_select, resolve_literal,
@@ -18,7 +17,9 @@ use super::helpers::*;
 use super::scan::*;
 
 mod keys;
+mod prepared;
 use keys::{IndexedRows, ProbeTable};
+pub(super) use prepared::PreparedJoin;
 
 /// JOIN sources currently support relations and derived tables. Function
 /// arguments must not be discarded by resolving only a same-named relation.
@@ -126,77 +127,28 @@ pub(super) fn extend_qualified_columns(
     }
 }
 
-pub(super) fn extract_equi_join_keys(
-    on_expr: &Expr,
-    combined_cols: &[ColumnDef],
+/// The columns that a join condition compares by `=`, one of the first `outer_col_count` and one
+/// after them, with the collation they compare under: that of the left operand, also if it is
+/// BINARY.
+fn equal_columns(
+    condition: &Expr,
+    columns: &ColumnMap,
     outer_col_count: usize,
-) -> Vec<KeyPair> {
-    let mut pairs = Vec::new();
-
-    for expr in flatten_and(on_expr) {
-        if let Expr::BinaryOp {
-            left,
-            op: BinOp::Eq,
-            right,
-        } = expr
-        {
-            if let (Some(l_idx), Some(r_idx)) = (
-                resolve_col_idx(left, combined_cols),
-                resolve_col_idx(right, combined_cols),
-            ) {
-                if l_idx < outer_col_count && r_idx >= outer_col_count {
-                    pairs.push(KeyPair {
-                        outer: l_idx,
-                        inner: r_idx - outer_col_count,
-                        left_is_outer: true,
-                    });
-                } else if r_idx < outer_col_count && l_idx >= outer_col_count {
-                    pairs.push(KeyPair {
-                        outer: r_idx,
-                        inner: l_idx - outer_col_count,
-                        left_is_outer: false,
-                    });
-                }
-            }
-        }
-    }
-
-    pairs
-}
-
-pub(super) fn resolve_col_idx(expr: &Expr, columns: &[ColumnDef]) -> Option<usize> {
-    match expr {
-        Expr::Column(name) => {
-            let mut found: Option<usize> = None;
-            for (i, c) in columns.iter().enumerate() {
-                let matches = c.name == *name
-                    || (c.name.len() > name.len()
-                        && c.name.as_bytes()[c.name.len() - name.len() - 1] == b'.'
-                        && c.name.ends_with(name.as_str()));
-                if matches {
-                    if found.is_some() {
-                        return None;
-                    }
-                    found = Some(i);
-                }
-            }
-            found
-        }
-        Expr::QualifiedColumn { table, column } => {
-            let total_len = table.len() + 1 + column.len();
-            for (i, c) in columns.iter().enumerate() {
-                if c.name.len() == total_len
-                    && c.name.as_bytes()[table.len()] == b'.'
-                    && c.name.starts_with(table.as_str())
-                    && c.name.ends_with(column.as_str())
-                {
-                    return Some(i);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
+) -> Option<(KeyPair, Collation)> {
+    let Expr::BinaryOp {
+        left,
+        op: BinOp::Eq,
+        right,
+    } = condition
+    else {
+        return None;
+    };
+    let (left, right) = (columns.column(left)?, columns.column(right)?);
+    let pair = KeyPair {
+        outer: left.min(right),
+        inner: left.max(right).checked_sub(outer_col_count)?,
+    };
+    (pair.outer < outer_col_count).then(|| (pair, columns.collation_at(left)))
 }
 
 /// Candidate hash only; bucket members still require equality verification.
@@ -231,70 +183,25 @@ fn hash_join_value(value: &Value, collation: Collation, state: &mut FxHasher) {
     }
 }
 
-/// The collation an equi-join key compares under: the syntactic left operand's, including
-/// BINARY. An explicit COLLATE is not a bare column pair and never reaches this lane.
-pub(super) fn equi_key_collations(
-    pairs: &[KeyPair],
-    combined_cols: &[ColumnDef],
-    outer_col_count: usize,
-) -> Vec<Collation> {
-    pairs
-        .iter()
-        .map(|pair| {
-            if pair.left_is_outer {
-                combined_cols[pair.outer].collation
-            } else {
-                combined_cols[outer_col_count + pair.inner].collation
-            }
-        })
-        .collect()
-}
-
-pub(super) fn count_conjuncts(expr: &Expr) -> usize {
-    match expr {
-        Expr::BinaryOp {
-            op: BinOp::And,
-            left,
-            right,
-        } => count_conjuncts(left) + count_conjuncts(right),
-        _ => 1,
-    }
-}
-
-/// The equality keys of one join step: which columns pair up, whether the ON clause is
-/// nothing but those equalities, and the collation each pair compares under.
+/// The equality keys of one join step: which columns pair up and the collation each pair
+/// compares under.
+#[derive(Default)]
 pub(super) struct EquiJoin {
     pairs: Vec<KeyPair>,
-    /// Every ON conjunct is one of `pairs`; otherwise evaluate the full ON expression.
-    pure: bool,
     key_colls: Vec<Collation>,
+    /// The columns of the joined rows if the ON clause is more than `pairs`: all of it has to
+    /// be evaluated then.
+    columns: Option<ColumnMap>,
 }
 
-/// One `outer.x = inner.y` of a join condition, as positions in the combined row.
+/// One `outer.x = inner.y` of a join condition, as positions in the two rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct KeyPair {
     pub(super) outer: usize,
     pub(super) inner: usize,
-    /// Hashing always stores outer/inner positions, so retain which one was written on the
-    /// left of `=`: SQL collation precedence is syntactic, not join-order precedence.
-    pub(super) left_is_outer: bool,
 }
 
 impl EquiJoin {
-    fn new(
-        pairs: Vec<KeyPair>,
-        pure: bool,
-        combined_cols: &[ColumnDef],
-        outer_col_count: usize,
-    ) -> Self {
-        let key_colls = equi_key_collations(&pairs, combined_cols, outer_col_count);
-        Self {
-            pairs,
-            pure,
-            key_colls,
-        }
-    }
-
     pub(super) fn is_empty(&self) -> bool {
         self.pairs.is_empty()
     }
@@ -304,7 +211,7 @@ impl EquiJoin {
     }
 
     pub(super) fn is_pure(&self) -> bool {
-        self.pure
+        self.columns.is_none()
     }
 
     /// The single pair of a one-key join, which the integer lanes specialize on.
@@ -405,11 +312,10 @@ impl KeyedRowIndex {
                 .map(|(position, &(column, _))| KeyPair {
                     outer: position,
                     inner: column,
-                    left_is_outer: true,
                 })
                 .collect(),
-            pure: true,
             key_colls: keys.iter().map(|&(_, collation)| collation).collect(),
+            columns: None,
         };
         let selection = selection.map(Vec::into_boxed_slice);
         let probe = ProbeTable::build_indexed(
@@ -492,16 +398,20 @@ pub(super) fn compute_equi_join_meta(
     combined_cols: &[ColumnDef],
     outer_col_count: usize,
 ) -> EquiJoin {
-    let pairs = join
-        .on_clause
-        .as_ref()
-        .map(|on| extract_equi_join_keys(on, combined_cols, outer_col_count))
-        .unwrap_or_default();
-    let pure = join
-        .on_clause
-        .as_ref()
-        .is_none_or(|on| !pairs.is_empty() && count_conjuncts(on) == pairs.len());
-    EquiJoin::new(pairs, pure, combined_cols, outer_col_count)
+    let Some(on) = &join.on_clause else {
+        return EquiJoin::default();
+    };
+    let columns = ColumnMap::new(combined_cols);
+    let conditions = flatten_and(on);
+    let (pairs, key_colls): (Vec<_>, Vec<_>) = conditions
+        .iter()
+        .filter_map(|condition| equal_columns(condition, &columns, outer_col_count))
+        .unzip();
+    EquiJoin {
+        columns: (pairs.len() < conditions.len()).then_some(columns),
+        pairs,
+        key_colls,
+    }
 }
 
 pub(super) fn combine_row(outer: &[Value], inner: &[Value], cap: usize) -> Vec<Value> {
@@ -965,7 +875,6 @@ pub(super) fn exec_join_step(
     mut outer_rows: Vec<Vec<Value>>,
     inner_rows: &mut [Vec<Value>],
     join: &JoinClause,
-    combined_cols: &[ColumnDef],
     outer_col_count: usize,
     inner_col_count: usize,
     outer_pk_col: Option<usize>,
@@ -1008,7 +917,6 @@ pub(super) fn exec_join_step(
         outer_rows,
         inner_rows,
         join,
-        combined_cols,
         outer_col_count,
         inner_col_count,
         effective_proj,
@@ -1024,7 +932,6 @@ fn exec_hash_join(
     outer_rows: Vec<Vec<Value>>,
     inner_rows: &[Vec<Value>],
     join: &JoinClause,
-    combined_cols: &[ColumnDef],
     outer_col_count: usize,
     inner_col_count: usize,
     projection: Option<&CombineProjection>,
@@ -1041,7 +948,7 @@ fn exec_hash_join(
         Vec::new()
     };
     let cap = outer_col_count + inner_col_count;
-    let combined_map = ColumnMap::new(combined_cols);
+    let condition = join.on_clause.as_ref().zip(equi.columns.as_ref());
     let capacity_hint = outer_rows.len();
     let mut result = Vec::new();
     let mut emit = |row| {
@@ -1066,7 +973,14 @@ fn exec_hash_join(
         for &index in indices {
             cancel.work()?;
             let inner = &inner_rows[index];
-            if equi.is_pure() {
+            if let Some((on, columns)) = condition {
+                let combined = combine_row(&outer, inner, cap);
+                let context = EvalCtx::new(columns, &combined).with_cancel(cancel.token);
+                if !is_truthy(&eval_expr_with_resolver(on, &context, resolver)?) {
+                    continue;
+                }
+                emit(combined);
+            } else {
                 if !equi.keys_match(&outer, inner)? {
                     continue;
                 }
@@ -1078,18 +992,6 @@ fn exec_hash_join(
                         combine_row(&outer, inner, cap)
                     });
                 }
-            } else {
-                let combined = combine_row(&outer, inner, cap);
-                if let Some(on) = &join.on_clause {
-                    if !is_truthy(&eval_expr_with_resolver(
-                        on,
-                        &EvalCtx::new(&combined_map, &combined).with_cancel(cancel.token),
-                        resolver,
-                    )?) {
-                        continue;
-                    }
-                }
-                emit(combined);
             }
             matched = true;
             if preserve_inner {
@@ -1173,75 +1075,72 @@ pub(super) fn collect_all_rows_write(
     collect_rows_write(wtx, table_schema, &None, None).map(|(rows, _)| rows)
 }
 
-pub(super) struct JoinColumnPlan {
-    pub(super) per_table: Vec<Vec<usize>>,
-    pub(super) output_combined: Vec<usize>,
+/// What a join of stored tables does on every run of its statement.
+pub(super) struct JoinPlan {
+    /// The columns that the statement reads of each table.
+    pub(super) needed: Vec<Vec<usize>>,
+    /// The columns of a joined row that it reads after the last join.
+    pub(super) output: Vec<usize>,
+    pub(super) steps: Vec<EquiJoin>,
 }
 
-pub(super) fn compute_join_needed_columns(
-    stmt: &SelectStmt,
-    tables: &[(String, &TableSchema)],
-) -> Option<JoinColumnPlan> {
-    for sel in &stmt.columns {
-        if matches!(sel, SelectColumn::AllColumns) {
-            return None;
+impl JoinPlan {
+    /// None for a statement that reads every column.
+    pub(super) fn new(stmt: &SelectStmt, tables: &[(String, &TableSchema)]) -> Option<Self> {
+        let selected = stmt.columns.iter().map(|column| match column {
+            SelectColumn::Expr { expr, .. } => Some(expr),
+            SelectColumn::AllColumns | SelectColumn::AllFromOld | SelectColumn::AllFromNew => None,
+        });
+        let selected = selected.collect::<Option<Vec<_>>>()?;
+        let joined_row = build_joined_columns(tables);
+        let columns = ColumnMap::new(&joined_row);
+        let read_by = |expr| columns.read_by(expr);
+
+        let after_joins = selected
+            .into_iter()
+            .chain(&stmt.where_clause)
+            .chain(&stmt.group_by)
+            .chain(&stmt.having)
+            .chain(stmt.order_by.iter().map(|item| &item.expr));
+        let output = BTreeSet::from_iter(after_joins.flat_map(read_by));
+        let conditions = stmt.joins.iter().filter_map(|join| join.on_clause.as_ref());
+        let mut read = BTreeSet::from_iter(conditions.flat_map(read_by));
+        read.extend(&output);
+
+        // Where the columns of each table end in a joined row.
+        let mut width = 0;
+        let ends: Vec<usize> = tables
+            .iter()
+            .map(|(_, table)| {
+                width += table.columns.len();
+                width
+            })
+            .collect();
+        let starts = std::iter::once(0).chain(ends.iter().copied());
+        let needed = starts.zip(&ends).map(|(start, &end)| {
+            let of_table = read.range(start..end);
+            of_table.map(|place| place - start).collect()
+        });
+        let steps = stmt.joins.iter().zip(ends.windows(2)).map(|(join, ends)| {
+            let (outer, both) = (ends[0], ends[1]);
+            compute_equi_join_meta(join, &joined_row[..both], outer)
+        });
+        Some(Self {
+            needed: needed.collect(),
+            output: output.into_iter().collect(),
+            steps: steps.collect(),
+        })
+    }
+
+    /// The columns of `rows`, the joined ones. They keep the `output` of `joined_row` alone,
+    /// unless the last condition had to see a row whole.
+    fn columns_of(&self, rows: &[Vec<Value>], joined_row: Vec<ColumnDef>) -> Vec<ColumnDef> {
+        let width = rows.first().map_or(0, Vec::len);
+        if width != self.output.len() {
+            return joined_row;
         }
+        build_projected_columns(&joined_row, &self.output)
     }
-
-    let combined_cols = build_joined_columns(tables);
-
-    let mut output_combined: Vec<usize> = Vec::new();
-    for sel in &stmt.columns {
-        if let SelectColumn::Expr { expr, .. } = sel {
-            output_combined.extend(referenced_columns(expr, &combined_cols));
-        }
-    }
-    if let Some(w) = &stmt.where_clause {
-        output_combined.extend(referenced_columns(w, &combined_cols));
-    }
-    for ob in &stmt.order_by {
-        output_combined.extend(referenced_columns(&ob.expr, &combined_cols));
-    }
-    for gb in &stmt.group_by {
-        output_combined.extend(referenced_columns(gb, &combined_cols));
-    }
-    if let Some(h) = &stmt.having {
-        output_combined.extend(referenced_columns(h, &combined_cols));
-    }
-    output_combined.sort_unstable();
-    output_combined.dedup();
-
-    let mut needed_combined = output_combined.clone();
-    for join in &stmt.joins {
-        if let Some(on_expr) = &join.on_clause {
-            needed_combined.extend(referenced_columns(on_expr, &combined_cols));
-        }
-    }
-    needed_combined.sort_unstable();
-    needed_combined.dedup();
-
-    let mut offsets = Vec::with_capacity(tables.len() + 1);
-    offsets.push(0usize);
-    for (_, s) in tables {
-        offsets.push(offsets.last().unwrap() + s.columns.len());
-    }
-
-    let mut per_table: Vec<Vec<usize>> = tables.iter().map(|_| Vec::new()).collect();
-    for &ci in &needed_combined {
-        for (t, _) in tables.iter().enumerate() {
-            let start = offsets[t];
-            let end = offsets[t + 1];
-            if ci >= start && ci < end {
-                per_table[t].push(ci - start);
-                break;
-            }
-        }
-    }
-
-    Some(JoinColumnPlan {
-        per_table,
-        output_combined,
-    })
 }
 
 pub(super) fn collect_rows_partial(
@@ -1358,15 +1257,16 @@ pub(super) fn join_tables<'a>(
     Ok(all_tables)
 }
 
-pub(super) fn exec_select_join_with_read(
-    rtx: &mut ReadView<'_, '_>,
+/// A join of stored tables whose subqueries, if any, ran before it.
+pub(super) fn exec_select_join(
+    txn: &mut impl JoinRead,
     schema: &SchemaManager,
     stmt: &SelectStmt,
 ) -> Result<ExecutionResult> {
-    let cancel = rtx.cancel_token().cloned();
+    let cancel = txn.operation_token();
     let all_tables = join_tables(schema, stmt)?;
-    let plan = compute_join_needed_columns(stmt, &all_tables);
-    let (rows, columns) = join_rows(rtx, stmt, &all_tables, plan)?;
+    let plan = JoinPlan::new(stmt, &all_tables);
+    let (rows, columns) = join_rows(txn, stmt, &all_tables, plan.as_ref())?;
     super::process_select(rows, super::SelectCtx::new(&columns, stmt, cancel.as_ref()))
 }
 
@@ -1528,6 +1428,7 @@ fn applies_to_from_alone(
     from: &(String, &TableSchema),
     joined: &[(String, &TableSchema)],
 ) -> bool {
+    let is_column = |expr| from_column(expr, from, joined).is_some();
     match expr {
         Expr::BinaryOp {
             left,
@@ -1540,44 +1441,38 @@ fn applies_to_from_alone(
             op: UnaryOp::Not,
             expr,
         } => applies_to_from_alone(expr, from, joined),
-        Expr::IsNull(inner) | Expr::IsNotNull(inner) => is_from_column(inner, from, joined),
+        Expr::IsNull(inner) | Expr::IsNotNull(inner) => is_column(inner),
         Expr::BinaryOp {
             left,
             op: BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq,
             right,
-        } => {
-            (is_from_column(left, from, joined) && is_constant(right))
-                || (is_constant(left) && is_from_column(right, from, joined))
-        }
-        Expr::InList { expr, list, .. } => {
-            is_from_column(expr, from, joined) && list.iter().all(is_constant)
-        }
+        } => (is_column(left) && is_constant(right)) || (is_constant(left) && is_column(right)),
+        Expr::InList { expr, list, .. } => is_column(expr) && list.iter().all(is_constant),
         Expr::Between {
             expr, low, high, ..
-        } => is_from_column(expr, from, joined) && is_constant(low) && is_constant(high),
+        } => is_column(expr) && is_constant(low) && is_constant(high),
         _ => false,
     }
 }
 
-/// Whether `expr` names a column of the FROM table: by the table's own alias, or bare when
-/// no joined table has a column of that name.
-fn is_from_column(
+/// The column of the FROM table that `expr` names: by the table's own alias, or bare when no
+/// joined table has a column of that name.
+pub(super) fn from_column(
     expr: &Expr,
     from: &(String, &TableSchema),
     joined: &[(String, &TableSchema)],
-) -> bool {
+) -> Option<usize> {
     let (alias, schema) = from;
+    let is_joined = |name: &str| {
+        let mut tables = joined.iter();
+        tables.any(|(_, table)| table.column_index(name).is_some())
+    };
     match expr {
-        Expr::Column(name) => {
-            schema.column_index(name).is_some()
-                && joined
-                    .iter()
-                    .all(|(_, other)| other.column_index(name).is_none())
+        Expr::Column(name) if !is_joined(name) => schema.column_index(name),
+        Expr::QualifiedColumn { table, column } if table.eq_ignore_ascii_case(alias) => {
+            schema.column_index(column)
         }
-        Expr::QualifiedColumn { table, column } => {
-            table.eq_ignore_ascii_case(alias) && schema.column_index(column).is_some()
-        }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -1665,28 +1560,11 @@ pub(super) fn join_rows(
     txn: &mut impl JoinRead,
     stmt: &SelectStmt,
     all_tables: &[(String, &TableSchema)],
-    plan: Option<JoinColumnPlan>,
+    plan: Option<&JoinPlan>,
 ) -> Result<(Vec<Vec<Value>>, Vec<ColumnDef>)> {
-    let (needed_per_table, output_combined) = match &plan {
-        Some(plan) => (
-            Some(plan.per_table.as_slice()),
-            Some(plan.output_combined.as_slice()),
-        ),
-        None => (None, None),
-    };
-    let from_needed = needed_per_table
-        .and_then(|per_table| per_table.first())
-        .map(Vec::as_slice);
-    let (outer_rows, in_key_order) = from_table_rows(txn, stmt, all_tables, from_needed)?;
-    join_steps(
-        txn,
-        stmt,
-        all_tables,
-        outer_rows,
-        in_key_order,
-        needed_per_table,
-        output_combined,
-    )
+    let needed = plan.map(|plan| plan.needed[0].as_slice());
+    let (outer_rows, in_key_order) = from_table_rows(txn, stmt, all_tables, needed)?;
+    join_steps(txn, stmt, all_tables, outer_rows, in_key_order, plan)
 }
 
 /// Joins the statement's other tables, in order, to the FROM table's rows.
@@ -1696,16 +1574,10 @@ pub(super) fn join_steps(
     all_tables: &[(String, &TableSchema)],
     mut outer_rows: Vec<Vec<Value>>,
     in_key_order: bool,
-    needed_per_table: Option<&[Vec<usize>]>,
-    output_combined: Option<&[usize]>,
+    plan: Option<&JoinPlan>,
 ) -> Result<(Vec<Vec<Value>>, Vec<ColumnDef>)> {
     let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
-    let needed = |table: usize| {
-        needed_per_table
-            .and_then(|per_table| per_table.get(table))
-            .map(Vec::as_slice)
-    };
     let mut cur_outer_pk_col = sorted_key_column(all_tables[0].1, in_key_order);
 
     let num_joins = stmt.joins.len();
@@ -1731,52 +1603,43 @@ pub(super) fn join_steps(
         let inner_col_count = inner_schema.columns.len();
 
         let is_last = ji == num_joins - 1;
-        let proj = if is_last {
-            output_combined.map(|oc| build_combine_projection(oc, outer_col_count))
-        } else {
-            None
-        };
+        let proj = plan
+            .filter(|_| is_last)
+            .map(|plan| build_combine_projection(&plan.output, outer_col_count));
 
-        let equi = compute_equi_join_meta(join, &combined_cols, outer_col_count);
-        let mut inner_rows = match inner_key_plan(txn, join, &equi, inner_schema, &outer_rows)? {
-            Some(plan) => txn.join_planned_rows(inner_schema, needed(ji + 1), &None, plan)?,
-            None => txn.join_table_rows(inner_schema, needed(ji + 1))?,
+        let unplanned;
+        let equi = match plan {
+            Some(plan) => &plan.steps[ji],
+            None => {
+                unplanned = compute_equi_join_meta(join, &combined_cols, outer_col_count);
+                &unplanned
+            }
+        };
+        let needed = plan.map(|plan| plan.needed[ji + 1].as_slice());
+        let mut inner_rows = match inner_key_plan(txn, join, equi, inner_schema, &outer_rows)? {
+            Some(scan) => txn.join_planned_rows(inner_schema, needed, &None, scan)?,
+            None => txn.join_table_rows(inner_schema, needed)?,
         };
         outer_rows = exec_join_step(
             outer_rows,
             &mut inner_rows,
             join,
-            &combined_cols,
             outer_col_count,
             inner_col_count,
             cur_outer_pk_col,
             proj.as_ref(),
-            &equi,
+            equi,
             cancel,
             None,
         )?;
         cur_outer_pk_col = None;
     }
 
-    if let Some(oc) = output_combined {
-        let actual_width = outer_rows.first().map_or(0, |r| r.len());
-        if actual_width == oc.len() {
-            return Ok((outer_rows, build_projected_columns(&combined_cols, oc)));
-        }
-    }
-    Ok((outer_rows, combined_cols))
-}
-
-pub(super) fn exec_select_join_in_txn(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    schema: &SchemaManager,
-    stmt: &SelectStmt,
-) -> Result<ExecutionResult> {
-    let cancel = wtx.cancel_token().cloned();
-    let all_tables = join_tables(schema, stmt)?;
-    let plan = compute_join_needed_columns(stmt, &all_tables);
-    let (rows, columns) = join_rows(wtx, stmt, &all_tables, plan)?;
-    super::process_select(rows, super::SelectCtx::new(&columns, stmt, cancel.as_ref()))
+    let columns = match plan {
+        Some(plan) => plan.columns_of(&outer_rows, combined_cols),
+        None => combined_cols,
+    };
+    Ok((outer_rows, columns))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2078,7 +1941,6 @@ pub(super) fn exec_join_step_borrowed(
     mut outer_rows: Vec<Vec<Value>>,
     inner_rows: &[Vec<Value>],
     join: &JoinClause,
-    combined_cols: &[ColumnDef],
     outer_col_count: usize,
     inner_col_count: usize,
     outer_pk_col: Option<usize>,
@@ -2143,7 +2005,6 @@ pub(super) fn exec_join_step_borrowed(
         outer_rows,
         inner_rows,
         join,
-        combined_cols,
         outer_col_count,
         inner_col_count,
         effective_proj,

@@ -1,16 +1,22 @@
 use citadel::DatabaseBuilder;
 use citadel_sql::{Connection, Value};
 
+use crate::answers::shown;
+
 const ORDERS: i64 = 512;
 const CUSTOMERS: i64 = 64;
 
-/// How a statement reaches the join: the compiled plan, a read transaction, the interpreter
-/// (a WITH clause keeps the statement from compiling) and a write transaction.
-const MODES: [(Option<&str>, &str); 4] = [
+/// Keeps a statement from compiling, so that the interpreter runs it.
+const INTERPRETED: &str = "WITH unused AS (SELECT 1) ";
+
+/// How a statement reaches the join: the compiled plan or the interpreter, each on a snapshot
+/// and in a write transaction, and the plan in a read transaction.
+const MODES: [(Option<&str>, &str); 5] = [
     (None, ""),
     (Some("BEGIN READ ONLY"), ""),
-    (None, "WITH unused AS (SELECT 1) "),
+    (None, INTERPRETED),
     (Some("BEGIN"), ""),
+    (Some("BEGIN"), INTERPRETED),
 ];
 
 fn database() -> citadel::Database {
@@ -587,14 +593,60 @@ fn a_prepared_join_takes_its_first_table_conditions_anew_on_every_run() {
     }
 }
 
+/// Prepared once, the joins answer in every state of the tables as the interpreter does.
+#[test]
+fn a_prepared_join_reads_the_tables_as_its_transaction_left_them() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    let joins = [
+        "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id \
+         WHERE o.id = 5",
+        "SELECT o.id, c.name FROM orders o LEFT JOIN customers c ON c.id = o.customer_id \
+         WHERE o.id < 7 ORDER BY o.id",
+        "SELECT o.id, c.id FROM orders o JOIN customers c ON c.tier = o.total AND c.id > o.id \
+         ORDER BY o.id, c.id",
+        "SELECT c.id, COUNT(o.id) FROM customers c LEFT JOIN orders o ON o.customer_id = c.id \
+         GROUP BY c.id ORDER BY c.id",
+        "SELECT c.name, o.id FROM orders o RIGHT JOIN customers c ON c.id = o.customer_id \
+         WHERE c.id > 45 ORDER BY c.id, o.id",
+        "SELECT o.id, d.name FROM orders o JOIN customers c ON c.id = o.customer_id \
+         JOIN customers d ON d.id = c.tier ORDER BY o.id",
+    ];
+    let prepared = joins.map(|sql| conn.prepare(sql).unwrap());
+    let check = |state: &str| {
+        for (sql, statement) in joins.iter().zip(&prepared) {
+            let rows = statement.query_collect(&[]).unwrap().rows;
+            let interpreted = outcome(&conn, &format!("{INTERPRETED}{sql}"));
+            assert_eq!(Ok(rows), interpreted, "{state}: {sql}");
+        }
+    };
+    check("before");
+    for end in ["ROLLBACK", "COMMIT"] {
+        for sql in [
+            "BEGIN",
+            "UPDATE customers SET name = 'changed', tier = 2 WHERE id = 6",
+            "DELETE FROM customers WHERE id = 7",
+            "INSERT INTO orders VALUES (0, 6, 1, NULL)",
+            "UPDATE orders SET customer_id = 50 WHERE id = 5",
+            end,
+        ] {
+            conn.execute(sql).unwrap();
+            check(sql);
+        }
+    }
+}
+
 #[test]
 fn first_table_conditions_read_generated_and_defaulted_columns() {
     let db = database();
     let conn = Connection::open(&db).unwrap();
     setup(&conn);
+    // `share` has no value where `qty` is 2, and no join below reads it.
     conn.execute(
         "CREATE TABLE lines (id INTEGER PRIMARY KEY, order_id INTEGER, qty INTEGER, \
-         double_qty INTEGER GENERATED ALWAYS AS (qty * 2) VIRTUAL)",
+         double_qty INTEGER GENERATED ALWAYS AS (qty * 2) VIRTUAL, \
+         share INTEGER GENERATED ALWAYS AS (12 / (qty - 2)) VIRTUAL)",
     )
     .unwrap();
     conn.execute("INSERT INTO lines (id, order_id, qty) VALUES (1, 5, 1), (2, 6, 2), (3, 7, 2)")
@@ -607,35 +659,29 @@ fn first_table_conditions_read_generated_and_defaulted_columns() {
         if let Some(begin) = begin {
             conn.execute(begin).unwrap();
         }
-        let rows = conn
-            .query(&format!(
-                "{prefix}SELECT l.id, l.unit, l.double_qty, o.total FROM lines l \
-                 JOIN orders o ON o.id = l.order_id \
-                 WHERE l.double_qty = 4 AND l.unit = 'box' ORDER BY l.id"
-            ))
-            .unwrap()
-            .rows;
+        let select = "SELECT l.id, l.unit, l.double_qty, o.total FROM lines l";
+        for (rest, expected) in [
+            (
+                "JOIN orders o ON o.id = l.order_id \
+                 WHERE l.double_qty = 4 AND l.unit = 'box' ORDER BY l.id",
+                &["2|box|4|2", "3|box|4|3"][..],
+            ),
+            (
+                "JOIN orders o ON o.id = l.order_id WHERE l.id = 2 AND l.double_qty > 3",
+                &["2|box|4|2"],
+            ),
+            // The other orders have no line and so no `l.id`.
+            (
+                "RIGHT JOIN orders o ON o.id = l.order_id WHERE l.id = 2",
+                &["2|box|4|2"],
+            ),
+        ] {
+            let rows = shown(&conn, &format!("{prefix}{select} {rest}"));
+            assert_eq!(rows, expected, "{begin:?} {prefix}: {rest}");
+        }
         if begin.is_some() {
             conn.execute("ROLLBACK").unwrap();
         }
-        assert_eq!(
-            rows,
-            vec![
-                vec![
-                    Value::Integer(2),
-                    Value::Text("box".into()),
-                    Value::Integer(4),
-                    Value::Integer(2),
-                ],
-                vec![
-                    Value::Integer(3),
-                    Value::Text("box".into()),
-                    Value::Integer(4),
-                    Value::Integer(3),
-                ],
-            ],
-            "{begin:?} {prefix}"
-        );
     }
 }
 

@@ -3,7 +3,7 @@
 use citadel::CancelToken;
 
 use crate::error::Result;
-use crate::eval::{applies_json_path, eval_expr, referenced_columns, ColumnMap, EvalCtx};
+use crate::eval::{applies_json_path, eval_expr, ColumnMap, EvalCtx};
 use crate::parser::{expr_display_name, Expr, Part, SelectColumn};
 use crate::types::{ColumnDef, TableSchema, Value};
 
@@ -97,31 +97,14 @@ pub(super) fn decode_and_project(
     }
 }
 
-fn build_projection(select_cols: &[SelectColumn], columns: &[ColumnDef]) -> Option<Vec<usize>> {
+/// The columns of the table that make up the output, if it is made of nothing else.
+fn build_projection(select_cols: &[SelectColumn], schema: &TableSchema) -> Option<Vec<usize>> {
     let mut out = Vec::new();
     for col in select_cols {
         match col {
-            SelectColumn::AllColumns => {
-                for (i, _) in columns.iter().enumerate() {
-                    out.push(i);
-                }
-            }
+            SelectColumn::AllColumns => out.extend(0..schema.columns.len()),
             SelectColumn::AllFromOld | SelectColumn::AllFromNew => return None,
-            SelectColumn::Expr { expr, .. } => match expr {
-                Expr::Column(name) => {
-                    let idx = columns
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(name))?;
-                    out.push(idx);
-                }
-                Expr::QualifiedColumn { column, .. } => {
-                    let idx = columns
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(column))?;
-                    out.push(idx);
-                }
-                _ => return None,
-            },
+            SelectColumn::Expr { expr, .. } => out.push(schema.column_map().column(expr)?),
         }
     }
     Some(out)
@@ -131,7 +114,7 @@ pub(super) fn build_stream_proj(
     select_cols: &[SelectColumn],
     schema: &TableSchema,
 ) -> Option<StreamProj> {
-    if let Some(idxs) = build_projection(select_cols, &schema.columns) {
+    if let Some(idxs) = build_projection(select_cols, schema) {
         let identity =
             idxs.len() == schema.columns.len() && idxs.iter().enumerate().all(|(i, &p)| i == p);
         if identity {
@@ -164,16 +147,14 @@ pub(super) fn build_stream_proj(
         });
     }
     let exprs = build_expr_projection(select_cols)?;
-    let mut needed: Vec<usize> = Vec::new();
-    for e in &exprs {
-        needed.extend(referenced_columns(e, &schema.columns));
-    }
+    let columns = schema.column_map();
+    let mut needed: Vec<usize> = exprs.iter().flat_map(|e| columns.read_by(e)).collect();
     needed.sort_unstable();
     needed.dedup();
     let ctx = (needed.len() < schema.columns.len() || schema.has_virtual_columns())
         .then(|| PartialDecodeCtx::new(schema, &needed));
     Some(StreamProj::Exprs {
-        col_map: ColumnMap::new(&schema.columns),
+        col_map: columns.clone(),
         exprs,
         ctx,
     })

@@ -10,8 +10,7 @@ use crate::encoding::{
 };
 use crate::error::{Result, SqlError};
 use crate::eval::{
-    eval_expr, eval_expr_with_resolver, is_truthy, referenced_columns, ColumnMap, EvalCtx,
-    InputResolver,
+    eval_expr, eval_expr_with_resolver, is_truthy, ColumnMap, EvalCtx, InputResolver,
 };
 use crate::parser::*;
 use crate::planner::{
@@ -27,7 +26,7 @@ use super::correlated::*;
 use super::cte::*;
 use super::dml::*;
 use super::helpers::*;
-use super::join::KeyedRows;
+use super::join::{KeyedRows, PreparedJoin};
 use super::key_source::KeySource;
 use super::output_columns::{body_output_collations, query_output_collations};
 use super::projection::*;
@@ -262,7 +261,7 @@ pub(super) fn exec_select_with_read(
     };
 
     if !stmt.joins.is_empty() {
-        return super::exec_select_join_with_read(rtx, schema, stmt);
+        return super::exec_select_join(rtx, schema, stmt);
     }
 
     if let Some(result) = try_plain_projection_scan(stmt, table_schema, cancel, |cb| {
@@ -2554,9 +2553,8 @@ impl StreamAggPlan {
                         return Ok(None);
                     }
                     let func = func_name.to_ascii_uppercase();
-                    let col_idx = match resolve_simple_col(&args[0], col_map) {
-                        Some(idx) => idx,
-                        None => return Ok(None),
+                    let Some(col_idx) = col_map.column(&args[0]) else {
+                        return Ok(None);
                     };
                     // Virtual generated columns are stored as NULL placeholders;
                     // the raw-bytes scan cannot compute them.
@@ -2844,14 +2842,6 @@ impl StreamAggPlan {
     }
 }
 
-pub(super) fn resolve_simple_col(expr: &Expr, col_map: &ColumnMap) -> Option<usize> {
-    match expr {
-        Expr::Column(name) => col_map.resolve(name).ok(),
-        Expr::QualifiedColumn { table, column } => col_map.resolve_qualified(table, column).ok(),
-        _ => None,
-    }
-}
-
 pub(super) enum GroupByOutputCol {
     GroupKey,
     Agg(usize),
@@ -2948,11 +2938,9 @@ impl StreamGroupByPlan {
                 .unwrap_or(&expr_display_name(expr))
                 .to_string();
 
-            if let Some(idx) = resolve_simple_col(expr, col_map) {
-                if idx == group_col_idx {
-                    output.push((GroupByOutputCol::GroupKey, name));
-                    continue;
-                }
+            if col_map.column(expr) == Some(group_col_idx) {
+                output.push((GroupByOutputCol::GroupKey, name));
+                continue;
             }
 
             match expr {
@@ -2973,9 +2961,8 @@ impl StreamGroupByPlan {
                         return Ok(None);
                     }
                     let func = func_name.to_ascii_uppercase();
-                    let col_idx = match resolve_simple_col(&args[0], col_map) {
-                        Some(idx) => idx,
-                        None => return Ok(None),
+                    let Some(col_idx) = col_map.column(&args[0]) else {
+                        return Ok(None);
                     };
                     if matches!(
                         schema.columns[col_idx].generated_kind,
@@ -3040,9 +3027,7 @@ impl StreamGroupByPlan {
                 // over input names. Otherwise only a projected group key is available.
                 let position = match order_by_output_position(item, &output_map)? {
                     Some(position) => Some(position),
-                    None if resolve_simple_col(&item.expr, col_map) == Some(group_col_idx) => {
-                        group_output
-                    }
+                    None if col_map.column(&item.expr) == Some(group_col_idx) => group_output,
                     None => None,
                 };
                 let Some(position) = position else {
@@ -3228,7 +3213,7 @@ fn try_streaming_distinct_with_read(
         let SelectColumn::Expr { expr, alias } = sel_col else {
             return Ok(None);
         };
-        let Some(col_idx) = resolve_simple_col(expr, col_map) else {
+        let Some(col_idx) = col_map.column(expr) else {
             return Ok(None);
         };
         let column = &table_schema.columns[col_idx];
@@ -3779,7 +3764,6 @@ fn exec_select_lateral_with_io(
                     outer_rows,
                     &mut inner_rows,
                     &step,
-                    &combined_cols,
                     outer_col_count,
                     inner_col_count,
                     None,
@@ -4774,8 +4758,7 @@ pub(super) fn process_select(
 type LeafScanCache = parking_lot::RwLock<Option<(u64, citadel_txn::read_txn::LeafPagesWeak)>>;
 
 pub struct CompiledSelect {
-    join_plan: Option<Arc<JoinPlanStatic>>,
-    join_cache: Option<parking_lot::RwLock<Option<Arc<CachedJoin>>>>,
+    join: Option<PreparedJoin>,
     compound_plan: Option<Arc<CompoundPlanStatic>>,
     compound_cache: Option<parking_lot::RwLock<Option<Arc<CachedCompound>>>>,
     leaf_cache: LeafScanCache,
@@ -4876,15 +4859,13 @@ fn build_select_lane(schema: &SchemaManager, sel: &SelectStmt) -> Option<Compile
             decode_plan,
         }));
     }
+    let read_by = |expr| table_schema.column_map().read_by(expr);
     let mut needed: Vec<usize> = match &proj {
         StreamProj::Identity { .. } => (0..table_schema.columns.len()).collect(),
         StreamProj::Columns { idxs, .. } => idxs.clone(),
-        StreamProj::Exprs { exprs, .. } => exprs
-            .iter()
-            .flat_map(|e| referenced_columns(e, &table_schema.columns))
-            .collect(),
+        StreamProj::Exprs { exprs, .. } => exprs.iter().flat_map(read_by).collect(),
     };
-    needed.extend(referenced_columns(where_expr, &table_schema.columns));
+    needed.extend(read_by(where_expr));
     needed.sort_unstable();
     needed.dedup();
     Some(CompiledSelectLane::Scan(SimpleScanPlan {
@@ -5078,36 +5059,6 @@ impl PkPointPlan {
     }
 }
 
-struct JoinPlanStatic {
-    table_lowers: Vec<String>,
-    table_schemas: Vec<Arc<TableSchema>>,
-    needed_per_table: Vec<Vec<usize>>,
-    output_combined: Option<Vec<usize>>,
-    /// Per join step: (equi_pairs, is_pure_equi), fixed by the statement.
-    step_equi: Vec<super::join::EquiJoin>,
-    /// The key of the outer table's only row, if the WHERE clause says it: fetch that row
-    /// instead of a scan. What else the clause says is checked after the join.
-    outer_key: Option<KeySource>,
-}
-
-struct CachedJoin {
-    cached_gen: u64,
-    inner_per_table: Vec<Vec<Vec<Value>>>,
-    probes: Vec<super::join::ProbeIndex>,
-}
-
-/// Retention cap for the per-generation join cache (values, not bytes).
-const JOIN_CACHE_MAX_CELLS: usize = 262_144;
-
-impl CachedJoin {
-    fn cell_count(&self) -> usize {
-        self.inner_per_table
-            .iter()
-            .map(|rows| rows.len() * rows.first().map_or(0, Vec::len))
-            .sum()
-    }
-}
-
 struct CompoundPlanStatic {
     op: SetOp,
     all: bool,
@@ -5135,8 +5086,7 @@ fn cache_carrier(
     result_cache: Option<super::result_cache::ResultCacheSlot>,
 ) -> Option<CompiledSelect> {
     result_cache.map(|rc| CompiledSelect {
-        join_plan: None,
-        join_cache: None,
+        join: None,
         compound_plan: None,
         compound_cache: None,
         leaf_cache: parking_lot::RwLock::new(None),
@@ -5171,8 +5121,7 @@ impl CompiledSelect {
 
         if compound_plan.is_some() {
             return Some(Self {
-                join_plan: None,
-                join_cache: None,
+                join: None,
                 compound_plan,
                 compound_cache,
                 leaf_cache: parking_lot::RwLock::new(None),
@@ -5191,28 +5140,28 @@ impl CompiledSelect {
             return cache_carrier(result_cache);
         }
 
-        let (join_plan, join_cache) = if sel.joins.is_empty() {
-            (None, None)
-        } else if let Some(plan) = build_join_plan_static(schema, sel) {
-            (Some(Arc::new(plan)), Some(parking_lot::RwLock::new(None)))
+        let (join, lane) = if sel.joins.is_empty() {
+            (None, build_select_lane(schema, sel))
         } else {
-            (None, None)
-        };
-        let lane = if sel.joins.is_empty() {
-            build_select_lane(schema, sel)
-        } else {
-            None
+            (PreparedJoin::new(schema, sel), None)
         };
 
         Some(Self {
-            join_plan,
-            join_cache,
+            join,
             compound_plan: None,
             compound_cache: None,
             leaf_cache: parking_lot::RwLock::new(None),
             result_cache,
             lane,
         })
+    }
+
+    /// The prepared join, if the statement is one, and the select that it is for.
+    fn join_of<'a>(&'a self, sq: &'a SelectQuery) -> Option<(&'a PreparedJoin, &'a SelectStmt)> {
+        match (&self.join, &sq.body) {
+            (Some(join), QueryBody::Select(sel)) => Some((join, sel)),
+            _ => None,
+        }
     }
 
     /// Serve or fill the result memo against one read snapshot: the lookup
@@ -5238,12 +5187,8 @@ impl CompiledSelect {
         let result = if let (Some(plan), Some(cache)) = (&self.compound_plan, &self.compound_cache)
         {
             execute_cached_compound_with_read(rtx, plan, cache)?
-        } else if let (Some(plan), Some(cache)) = (&self.join_plan, &self.join_cache) {
-            let sel = match &sq.body {
-                QueryBody::Select(s) => s,
-                _ => unreachable!("cached join plan implies a plain select body"),
-            };
-            execute_cached_join_with_read(rtx, plan, cache, sel)?
+        } else if let Some((join, sel)) = self.join_of(sq) {
+            join.run_on_snapshot(rtx, sel)?
         } else {
             exec_select_query_with_read(&mut rtx.view(), schema, sq)?
         };
@@ -5284,17 +5229,16 @@ impl CompiledPlan for CompiledSelect {
                 if let (Some(plan), Some(cache)) = (&self.compound_plan, &self.compound_cache) {
                     return execute_cached_compound_with_read(rtx, plan, cache);
                 }
-                if let (Some(plan), Some(cache)) = (&self.join_plan, &self.join_cache) {
-                    let sel = match &sq.body {
-                        QueryBody::Select(s) => s,
-                        _ => unreachable!("cached plan implies SelectBody::Select"),
-                    };
-                    return execute_cached_join_with_read(rtx, plan, cache, sel);
+                if let Some((join, sel)) = self.join_of(sq) {
+                    return join.run_on_snapshot(rtx, sel);
                 }
                 exec_select_query_with_read(&mut rtx.view(), schema, sq)
             }
             // A writer must observe its own pending changes, never a read cache.
-            ActiveTxnRef::Write(outer) => exec_select_query_in_txn(outer, schema, sq),
+            ActiveTxnRef::Write(outer) => match self.join_of(sq) {
+                Some((join, sel)) => join.run(outer, sel),
+                None => exec_select_query_in_txn(outer, schema, sq),
+            },
         }
     }
 
@@ -5525,272 +5469,6 @@ fn collect_projected_scan(
     }
     check_cancel(cancel)?;
     Ok(QueryResult { columns, rows })
-}
-
-fn build_join_plan_static(schema: &SchemaManager, sel: &SelectStmt) -> Option<JoinPlanStatic> {
-    // The interpreter owns the explicit unsupported-source error. Do not
-    // compile a function source as a same-named ordinary relation.
-    super::join::validate_join_sources(sel).ok()?;
-    for join in &sel.joins {
-        if join.subquery.is_some() {
-            return None;
-        }
-    }
-    if sel.from_subquery.is_some() || sel.from_json_table.is_some() || sel.from_args.is_some() {
-        return None;
-    }
-    let from_lower = sel.from.to_ascii_lowercase();
-    let from_schema = schema.get(&from_lower)?.clone();
-    if !super::result_cache::is_table_materialization_cacheable(schema, &from_schema) {
-        return None;
-    }
-
-    let mut table_lowers = vec![from_lower];
-    let mut table_schemas = vec![Arc::new(from_schema.clone())];
-    let mut all_refs: Vec<(String, &TableSchema)> = vec![(
-        super::join::table_alias_or_name(&sel.from, &sel.from_alias),
-        &from_schema,
-    )];
-    let mut inner_schemas: Vec<TableSchema> = Vec::with_capacity(sel.joins.len());
-    for join in &sel.joins {
-        let lname = join.table.name.to_ascii_lowercase();
-        let inner_schema = schema.get(&lname)?.clone();
-        if !super::result_cache::is_table_materialization_cacheable(schema, &inner_schema) {
-            return None;
-        }
-        table_lowers.push(lname);
-        inner_schemas.push(inner_schema);
-    }
-    for (idx, join) in sel.joins.iter().enumerate() {
-        let alias = super::join::table_alias_or_name(&join.table.name, &join.table.alias);
-        all_refs.push((alias, &inner_schemas[idx]));
-        table_schemas.push(Arc::new(inner_schemas[idx].clone()));
-    }
-
-    let needed_plan = super::join::compute_join_needed_columns(sel, &all_refs)?;
-    let mut combined_cols = super::join::build_joined_columns(&all_refs[..1]);
-    let mut step_equi = Vec::with_capacity(sel.joins.len());
-    for (ji, join) in sel.joins.iter().enumerate() {
-        super::join::extend_joined_columns(&mut combined_cols, &all_refs[ji + 1]);
-        let outer_col_count: usize = all_refs[..ji + 1]
-            .iter()
-            .map(|(_, s)| s.columns.len())
-            .sum();
-        step_equi.push(super::join::compute_equi_join_meta(
-            join,
-            &combined_cols,
-            outer_col_count,
-        ));
-    }
-    // Outer prefilter commutes with preserved-outer joins only.
-    let outer_key = if sel.joins.iter().all(|j| {
-        matches!(
-            j.join_type,
-            JoinType::Inner | JoinType::Cross | JoinType::Left
-        )
-    }) && !from_schema.has_virtual_columns()
-    {
-        let ambiguous = |name: &str| inner_schemas.iter().any(|s| s.column_index(name).is_some());
-        let outer_ref = &all_refs[0].0;
-        let column_of = |expr: &Expr| match expr {
-            Expr::Column(name) if !ambiguous(name) => from_schema.column_index(name),
-            Expr::QualifiedColumn { table, column } if table.eq_ignore_ascii_case(outer_ref) => {
-                from_schema.column_index(column)
-            }
-            _ => None,
-        };
-        sel.where_clause
-            .as_ref()
-            .and_then(|condition| KeySource::find(&from_schema, condition, column_of))
-    } else {
-        None
-    };
-    Some(JoinPlanStatic {
-        table_lowers,
-        table_schemas,
-        needed_per_table: needed_plan.per_table,
-        output_combined: Some(needed_plan.output_combined),
-        step_equi,
-        outer_key,
-    })
-}
-
-fn execute_cached_join_with_read(
-    rtx: &mut ReadTxn<'_>,
-    plan: &Arc<JoinPlanStatic>,
-    cache: &parking_lot::RwLock<Option<Arc<CachedJoin>>>,
-    sel: &SelectStmt,
-) -> Result<ExecutionResult> {
-    let cancel = rtx.cancel_token().cloned();
-    let cancel = cancel.as_ref();
-    let snapshot_gen = rtx.commit_generation();
-    let rtx = &mut rtx.view();
-
-    let from_alias = super::join::table_alias_or_name(&sel.from, &sel.from_alias);
-    let mut all_refs: Vec<(String, &TableSchema)> =
-        vec![(from_alias, plan.table_schemas[0].as_ref())];
-    for (idx, join) in sel.joins.iter().enumerate() {
-        let alias = super::join::table_alias_or_name(&join.table.name, &join.table.alias);
-        all_refs.push((alias, plan.table_schemas[idx + 1].as_ref()));
-    }
-
-    let outer_schema = &plan.table_schemas[0];
-    let mut key = Vec::new();
-    let has_key = match &plan.outer_key {
-        Some(source) => source.encode_into(outer_schema, &mut key)?,
-        None => false,
-    };
-    let (mut outer_rows, in_key_order) = if has_key {
-        let found = match rtx
-            .table_get(outer_schema.name.as_bytes(), &key)
-            .map_err(SqlError::Storage)?
-        {
-            Some(value) => {
-                let row = if outer_schema.has_virtual_columns()
-                    || outer_schema
-                        .columns
-                        .iter()
-                        .any(|column| column.default_expr.is_some())
-                {
-                    PartialDecodeCtx::new_with_cancel(
-                        outer_schema,
-                        &plan.needed_per_table[0],
-                        cancel,
-                    )?
-                    .decode_with_cancel(&key, &value, cancel)?
-                } else {
-                    decode_full_row_with_cancel(outer_schema, &key, &value, cancel)?
-                };
-                vec![row]
-            }
-            None => Vec::new(),
-        };
-        (found, true)
-    } else {
-        super::join::from_table_rows(rtx, sel, &all_refs, Some(&plan.needed_per_table[0]))?
-    };
-    // Before the cache below reads every inner table for nothing.
-    if outer_rows.is_empty() && super::join::none_keeps_right_rows(&sel.joins) {
-        let columns = super::join::build_joined_columns(&all_refs);
-        return process_select(outer_rows, SelectCtx::new(&columns, sel, cancel));
-    }
-
-    let warm = cache
-        .read()
-        .as_ref()
-        .filter(|cached| cached.cached_gen == snapshot_gen)
-        .map(Arc::clone);
-    let cached: Arc<CachedJoin> = match warm {
-        Some(cached) => cached,
-        None => {
-            // A few key lookups cost less than the scans that would fill the cache.
-            let by_key = super::join::fetches_by_key(
-                rtx,
-                &sel.joins[0],
-                &plan.step_equi[0],
-                all_refs[1].1,
-                outer_rows.len(),
-            )?
-            .is_some();
-            if by_key {
-                let (rows, columns) = super::join::join_steps(
-                    rtx,
-                    sel,
-                    &all_refs,
-                    outer_rows,
-                    in_key_order,
-                    Some(&plan.needed_per_table),
-                    plan.output_combined.as_deref(),
-                )?;
-                return process_select(rows, SelectCtx::new(&columns, sel, cancel));
-            }
-            let mut slot = cache.write();
-            match slot.as_ref() {
-                Some(c) if c.cached_gen == snapshot_gen => Arc::clone(c),
-                _ => {
-                    let inner = build_inner_data(rtx, plan)?;
-                    let probes = inner
-                        .iter()
-                        .zip(&plan.step_equi)
-                        .map(|(rows, equi)| super::join::build_probe_index(rows, equi, cancel))
-                        .collect::<Result<Vec<_>>>()?;
-                    let arc = Arc::new(CachedJoin {
-                        cached_gen: snapshot_gen,
-                        inner_per_table: inner,
-                        probes,
-                    });
-                    if arc.cell_count() <= JOIN_CACHE_MAX_CELLS {
-                        *slot = Some(Arc::clone(&arc));
-                    }
-                    arc
-                }
-            }
-        }
-    };
-
-    let mut cur_outer_pk_col = super::join::sorted_key_column(outer_schema, in_key_order);
-    let mut combined_cols = super::join::build_joined_columns(&all_refs[..1]);
-
-    let num_joins = sel.joins.len();
-    for (ji, join) in sel.joins.iter().enumerate() {
-        super::join::extend_joined_columns(&mut combined_cols, &all_refs[ji + 1]);
-
-        let outer_col_count = if outer_rows.is_empty() {
-            all_refs[..ji + 1]
-                .iter()
-                .map(|(_, s)| s.columns.len())
-                .sum()
-        } else {
-            outer_rows[0].len()
-        };
-        let inner_col_count = all_refs[ji + 1].1.columns.len();
-        let is_last = ji == num_joins - 1;
-        let proj = if is_last {
-            plan.output_combined
-                .as_ref()
-                .map(|oc| super::join::build_combine_projection(oc, outer_col_count))
-        } else {
-            None
-        };
-
-        outer_rows = super::join::exec_join_step_borrowed(
-            outer_rows,
-            &cached.inner_per_table[ji],
-            join,
-            &combined_cols,
-            outer_col_count,
-            inner_col_count,
-            cur_outer_pk_col,
-            proj.as_ref(),
-            &plan.step_equi[ji],
-            Some(&cached.probes[ji]),
-            cancel,
-        )?;
-        cur_outer_pk_col = None;
-    }
-
-    if let Some(ref oc) = plan.output_combined {
-        let actual_width = outer_rows.first().map_or(0, |r| r.len());
-        if actual_width == oc.len() {
-            let projected_cols = super::join::build_projected_columns(&combined_cols, oc);
-            return process_select(outer_rows, SelectCtx::new(&projected_cols, sel, cancel));
-        }
-    }
-    process_select(outer_rows, SelectCtx::new(&combined_cols, sel, cancel))
-}
-
-fn build_inner_data(
-    rtx: &mut citadel_txn::read_txn::ReadView<'_, '_>,
-    plan: &Arc<JoinPlanStatic>,
-) -> Result<Vec<Vec<Vec<Value>>>> {
-    let mut out = Vec::with_capacity(plan.table_lowers.len() - 1);
-    for ji in 1..plan.table_lowers.len() {
-        let schema = &plan.table_schemas[ji];
-        let needed = &plan.needed_per_table[ji];
-        let rows = super::join::collect_rows_partial(rtx, schema, needed)?;
-        out.push(rows);
-    }
-    Ok(out)
 }
 
 fn build_compound_plan_static(

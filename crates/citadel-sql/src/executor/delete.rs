@@ -110,7 +110,7 @@ impl DeletePlan {
         };
         let indexes = table.indices.iter();
         let indexed: BTreeSet<usize> = indexes
-            .flat_map(|index| index.read_columns(&table.columns))
+            .flat_map(|index| index.read_columns(table.column_map()))
             .collect();
         Some(Self {
             key: KeySource::of_statement(table, &stmt.where_clause),

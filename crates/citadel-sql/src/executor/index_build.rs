@@ -2,7 +2,7 @@ use citadel::CancelToken;
 use citadel_txn::write_txn::{BatchWrite, WriteTxn};
 
 use crate::error::{Result, SqlError};
-use crate::eval::{referenced_columns, ColumnMap};
+use crate::eval::ColumnMap;
 use crate::types::{DataType, IndexDef, IndexKey, IndexKind, InvertedKind, TableSchema, Value};
 
 use super::helpers::{
@@ -53,26 +53,22 @@ impl<'a> IndexBuildPlan<'a> {
     ) -> Result<Self> {
         check_cancel(cancel)?;
         let inverted = validate_inverted_key(schema, index)?;
+        let columns = schema.column_map();
         let mut needed = Vec::new();
         for key in &index.keys {
             match key {
                 IndexKey::Column { idx, .. } => needed.push(*idx as usize),
-                IndexKey::Expr { expr, .. } => {
-                    needed.extend(referenced_columns(expr, &schema.columns));
-                }
+                IndexKey::Expr { expr, .. } => needed.extend(columns.read_by(expr)),
             }
         }
         needed.sort_unstable();
         needed.dedup();
         let mut keys = PartialDecodeCtx::new_with_cancel(schema, &needed, cancel)?;
         let predicate = if let Some(expr) = &index.predicate_expr {
-            let input = PartialDecodeCtx::new_with_cancel(
-                schema,
-                &referenced_columns(expr, &schema.columns),
-                cancel,
-            )?;
+            let read = columns.read_by(expr);
+            let input = PartialDecodeCtx::new_with_cancel(schema, &read, cancel)?;
             keys = keys.remaining_after(&input);
-            Some((input, schema.column_map()))
+            Some((input, columns))
         } else {
             None
         };
