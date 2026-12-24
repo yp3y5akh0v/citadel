@@ -3426,11 +3426,6 @@ fn exec_select_lateral(
     let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     check_cancel(cancel)?;
-    if stmt.from_subquery.as_ref().is_some_and(|d| d.lateral) {
-        return Err(SqlError::Unsupported(
-            "LATERAL is not allowed as the first FROM item".into(),
-        ));
-    }
     let (first, mut outer_rows) = lateral_relation(
         txn,
         schema,

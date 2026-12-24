@@ -85,6 +85,10 @@ fn a_source_that_shows_columns_of_one_table_gives_way_to_it() {
             "SELECT a AS \"t.a\" FROM t AS t",
         ),
         (
+            "SELECT id FROM LATERAL (SELECT id FROM t) AS d",
+            "SELECT id FROM t AS d",
+        ),
+        (
             "WITH c AS (SELECT id AS key, a FROM t) SELECT a FROM c WHERE key = 5",
             "SELECT a FROM t AS c WHERE id = 5",
         ),
@@ -187,7 +191,6 @@ fn a_source_stays_where_the_table_would_read_something_else() {
         "SELECT id FROM (SELECT id FROM t UNION SELECT id FROM u) AS d",
         "SELECT big.id FROM big JOIN u ON u.id = big.id",
         "SELECT d.id FROM (SELECT id FROM t) AS d JOIN u ON u.id = d.id",
-        "SELECT id FROM LATERAL (SELECT id FROM t) AS d",
         "SELECT id FROM (WITH p AS (SELECT 1 AS x) SELECT id FROM t) AS d",
         // The source has an error.
         "SELECT id FROM (SELECT id, nope FROM t) AS d",

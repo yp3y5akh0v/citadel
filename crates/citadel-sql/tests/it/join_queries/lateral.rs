@@ -1,7 +1,7 @@
 use citadel::{Argon2Profile, DatabaseBuilder};
 use citadel_sql::{Connection, ExecutionResult, QueryResult, SqlError, Value};
 
-use crate::answers::database;
+use crate::answers::{database, shown};
 
 fn create_db(dir: &std::path::Path) -> citadel::Database {
     DatabaseBuilder::new(dir.join("test.db"))
@@ -740,5 +740,33 @@ fn an_item_names_its_columns_by_the_columns_they_show() {
     ] {
         let sql = format!("SELECT * FROM u JOIN LATERAL ({item}) l ON TRUE");
         assert_eq!(query(&conn, &sql).columns[1..], names, "{sql}");
+    }
+}
+
+#[test]
+fn lateral_changes_nothing_on_the_first_source() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for sql in [
+        "SELECT d.id FROM LATERAL (SELECT id, n FROM t WHERE n > 10) d ORDER BY d.id",
+        "SELECT d.total FROM LATERAL (SELECT SUM(n) AS total FROM t) d",
+        "SELECT d.id, u.n FROM LATERAL (SELECT id FROM t WHERE id > 1) d JOIN t u ON u.id = d.id \
+         ORDER BY d.id",
+        "SELECT d.id, x.twice FROM LATERAL (SELECT id, n FROM t) d, \
+         LATERAL (SELECT d.n * 2 AS twice) x ORDER BY d.id",
+        "SELECT t.id FROM t WHERE EXISTS \
+         (SELECT 1 FROM LATERAL (SELECT t.n AS n) d WHERE d.n > 15) ORDER BY t.id",
+    ] {
+        let without = sql.replacen("LATERAL ", "", 1);
+        for prefix in ["", "EXPLAIN "] {
+            let of = |sql| shown(&conn, &format!("{prefix}{sql}"));
+            assert_eq!(of(sql), of(&without), "{prefix}{sql}");
+        }
     }
 }

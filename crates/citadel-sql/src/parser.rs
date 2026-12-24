@@ -2872,8 +2872,12 @@ fn convert_select_body(select: &sp::Select) -> Result<SelectStmt> {
             (String::new(), None, None, None, None, vec![])
         } else {
             let first_twj = &select.from[0];
-            let (first_name, first_alias, first_sub, first_args, first_jt) =
+            let (first_name, first_alias, mut first_sub, first_args, first_jt) =
                 convert_from_relation(&first_twj.relation)?;
+            // No source stands before the first one, so LATERAL has nothing to show it.
+            if let Some(derived) = &mut first_sub {
+                derived.lateral = false;
+            }
             let mut joins: Vec<JoinClause> = first_twj
                 .joins
                 .iter()
