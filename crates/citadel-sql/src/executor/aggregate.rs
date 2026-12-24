@@ -134,13 +134,7 @@ pub(super) fn exec_aggregate(rows: &[Vec<Value>], ctx: SelectCtx<'_>) -> Result<
 pub(super) fn is_grouped(stmt: &SelectStmt) -> bool {
     !stmt.group_by.is_empty()
         || stmt.having.is_some()
-        || stmt.columns.iter().any(
-            |column| matches!(column, SelectColumn::Expr { expr, .. } if is_aggregate_expr(expr)),
-        )
-        || stmt
-            .order_by
-            .iter()
-            .any(|item| is_aggregate_expr(&item.expr))
+        || computed_exprs(stmt).any(is_aggregate_expr)
 }
 
 /// What a grouped query's window functions run over. They run after GROUP BY
@@ -173,7 +167,9 @@ pub(super) fn group_for_windows(
         });
     }
     for item in &mut select.order_by {
-        lift_aggregates(&mut item.expr, &mut calls, first_call, &collation);
+        if !order_by_uses_projected_output(item) {
+            lift_aggregates(&mut item.expr, &mut calls, first_call, &collation);
+        }
     }
     select.where_clause = None;
     select.group_by.clear();

@@ -26,6 +26,7 @@ use crate::planner::conjunction;
 use crate::schema::SchemaManager;
 use crate::types::*;
 
+use super::aggregate::is_grouped;
 use super::ann_persist;
 use super::helpers::{
     check_cancel, check_cancel_at, eval_const_expr, eval_row_count, project_rows_with_cancel,
@@ -232,15 +233,10 @@ fn topk_shape_ok(stmt: &SelectStmt) -> bool {
     stmt.order_by.len() == 1
         && !stmt.order_by[0].descending
         && stmt.limit.is_some()
-        && stmt.group_by.is_empty()
-        && stmt.having.is_none()
         && stmt.joins.is_empty()
         && !stmt.distinct
+        && !is_grouped(stmt)
         && !has_any_window_function(stmt)
-        && !stmt
-            .columns
-            .iter()
-            .any(|c| matches!(c, SelectColumn::Expr { expr, .. } if is_aggregate_expr(expr)))
 }
 
 /// A finished result, or a request to rebuild the cache (tail too long to merge).

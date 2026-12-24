@@ -116,6 +116,26 @@ fn ann_huge_limit_retains_only_actual_index_survivors() {
 }
 
 #[test]
+fn a_limit_leaves_aggregates_and_windows_every_row() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    seed_ann(&conn);
+    let nearest = "ORDER BY v <-> '[0,0,0]'::VECTOR(3)";
+    in_transactions(&conn, |_| {
+        for order in ["", "ORDER BY id", "ORDER BY category", nearest] {
+            for (value, expected) in [
+                ("SUM(id)", 6),
+                ("COUNT(DISTINCT id)", 3),
+                ("COUNT(*) OVER ()", 3),
+            ] {
+                let sql = format!("SELECT {value} FROM vectors {order} LIMIT 1");
+                assert_ids(&conn, &sql, &[expected]);
+            }
+        }
+    });
+}
+
+#[test]
 fn ann_huge_offset_and_zero_limit_do_not_reserve_requested_counts() {
     let db = database();
     let conn = Connection::open(&db).unwrap();

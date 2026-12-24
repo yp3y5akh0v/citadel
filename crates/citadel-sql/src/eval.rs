@@ -679,7 +679,7 @@ fn eval_expr_inner(expr: &Expr, ctx: &EvalFrame<'_, '_>) -> Result<Value> {
         Expr::Parameter(n) => resolve_parameter(*n, ctx.params),
 
         Expr::WindowFunction { .. } => Err(SqlError::Unsupported(
-            "window functions are only allowed in SELECT columns".into(),
+            "window functions are only allowed in the select list and in ORDER BY".into(),
         )),
 
         Expr::TypedNullRecord(_) => Ok(Value::Null),
