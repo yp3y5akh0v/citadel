@@ -427,7 +427,7 @@ fn cte_explain() {
     let conn = Connection::open(&db).unwrap();
 
     let qr = conn
-        .query("EXPLAIN WITH t AS (SELECT 1 AS x) SELECT x FROM t")
+        .query("EXPLAIN WITH t AS (SELECT 1 AS x) SELECT l.x FROM t AS l CROSS JOIN t AS r")
         .unwrap();
     assert_eq!(qr.columns, vec!["plan"]);
     assert!(!qr.rows.is_empty());

@@ -4,14 +4,15 @@ use citadel_txn::write_txn::WriteTxn;
 use crate::error::{Result, SqlError};
 use crate::eval::{applies_json_path, Volatility};
 use crate::parser::{
-    CreateMatviewStmt, DropMatviewStmt, Expr, QueryBody, RefreshMatviewStmt, SelectColumn,
-    SelectQuery, SelectStmt,
+    parse_sql, CreateMatviewStmt, DropMatviewStmt, Expr, QueryBody, RefreshMatviewStmt,
+    SelectColumn, SelectQuery, SelectStmt, Statement,
 };
 use crate::schema::SchemaManager;
 use crate::types::{
     Collation, ColumnDef, DataType, ExecutionResult, MatviewDef, TableSchema, Value,
 };
 
+use super::normalize::normalize_query;
 use super::output_columns::query_output_collations;
 use super::table_writes::TableWrites;
 
@@ -38,9 +39,8 @@ pub(super) fn exec_create_matview_in_txn(
         )));
     }
 
-    reject_non_deterministic(&stmt.select_parsed)?;
-
-    let qr = super::cte::exec_select_query_in_txn(wtx, schema, &stmt.select_parsed)?;
+    let query = defining_query(schema, stmt.select_parsed.clone())?;
+    let qr = super::cte::exec_select_query_in_txn(wtx, schema, &query)?;
     let (column_names, rows) = match qr {
         ExecutionResult::Query(q) => (q.columns, q.rows),
         _ => {
@@ -54,7 +54,7 @@ pub(super) fn exec_create_matview_in_txn(
     let collations = query_output_collations(
         schema,
         &super::CteContext::default(),
-        &stmt.select_parsed,
+        &query,
         column_names.len(),
     );
     TableSchema::validate_column_count(column_names.len())?;
@@ -146,18 +146,9 @@ pub(super) fn exec_refresh_matview(
         .get(&mv_snapshot.backing_table)
         .ok_or_else(|| SqlError::TableNotFound(mv_snapshot.backing_table.clone()))?
         .try_serialize()?;
-    let parsed = crate::parser::parse_sql(&mv_snapshot.select_sql)?;
-    let sq = match parsed {
-        crate::parser::Statement::Select(sq) => *sq,
-        _ => {
-            return Err(SqlError::Unsupported(
-                "stored matview body is not SELECT".into(),
-            ));
-        }
-    };
-    reject_non_deterministic(&sq)?;
+    let query = stored_query(schema, &mv_snapshot)?;
     let rows = {
-        let qr = super::cte::exec_select_query_with_read(&mut rtx.view(), schema, &sq)?;
+        let qr = super::cte::exec_select_query_with_read(&mut rtx.view(), schema, &query)?;
         match qr {
             ExecutionResult::Query(q) => {
                 TableSchema::validate_column_count(q.columns.len())?;
@@ -249,17 +240,8 @@ pub(super) fn exec_refresh_matview_in_txn(
         }
     }
 
-    let parsed = crate::parser::parse_sql(&mv.select_sql)?;
-    let sq = match parsed {
-        crate::parser::Statement::Select(sq) => *sq,
-        _ => {
-            return Err(SqlError::Unsupported(
-                "stored matview body is not SELECT".into(),
-            ));
-        }
-    };
-    reject_non_deterministic(&sq)?;
-    let qr = super::cte::exec_select_query_in_txn(wtx, schema, &sq)?;
+    let query = stored_query(schema, &mv)?;
+    let qr = super::cte::exec_select_query_in_txn(wtx, schema, &query)?;
     let rows = match qr {
         ExecutionResult::Query(q) => {
             TableSchema::validate_column_count(q.columns.len())?;
@@ -597,6 +579,22 @@ fn derive_columns(
             })
         })
         .collect()
+}
+
+fn stored_query(schema: &SchemaManager, view: &MatviewDef) -> Result<SelectQuery> {
+    match parse_sql(&view.select_sql)? {
+        Statement::Select(query) => defining_query(schema, *query),
+        _ => Err(SqlError::Unsupported(
+            "stored matview body is not SELECT".into(),
+        )),
+    }
+}
+
+/// The query that defines a materialized view, ready to run.
+fn defining_query(schema: &SchemaManager, mut query: SelectQuery) -> Result<SelectQuery> {
+    reject_non_deterministic(&query)?;
+    normalize_query(schema, &mut query);
+    Ok(query)
 }
 
 fn reject_non_deterministic(sq: &SelectQuery) -> Result<()> {

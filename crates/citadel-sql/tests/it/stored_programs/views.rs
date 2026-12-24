@@ -921,6 +921,39 @@ fn self_referencing_view() {
     assert!(matches!(err, SqlError::CircularViewReference(_)));
 }
 
+/// Each view names the other one twice, so there are 2^32 ways through 32 of them.
+#[test]
+fn views_that_read_each_other_twice_are_found_at_once() {
+    let db = crate::answers::database();
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE VIEW va AS SELECT 1 AS x",
+        "CREATE VIEW vb AS SELECT x FROM va UNION ALL SELECT x FROM va",
+        "CREATE OR REPLACE VIEW va AS SELECT x FROM vb UNION ALL SELECT x FROM vb",
+    ] {
+        assert_ok(conn.execute(sql).unwrap());
+    }
+    for view in ["va", "vb"] {
+        let err = conn.query(&format!("SELECT x FROM {view}")).unwrap_err();
+        assert!(matches!(err, SqlError::CircularViewReference(_)), "{view}");
+    }
+}
+
+#[test]
+fn a_very_long_chain_of_views_ends_in_an_error() {
+    let db = crate::answers::database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("CREATE VIEW v0 AS SELECT 1 AS x").unwrap();
+    for n in 1..1_000 {
+        let view = format!("CREATE VIEW v{n} AS SELECT x FROM v{} LIMIT 1", n - 1);
+        assert_ok(conn.execute(&view).unwrap());
+    }
+    conn.execute("COMMIT").unwrap();
+    let err = conn.query("SELECT x FROM v999").unwrap_err();
+    assert!(matches!(err, SqlError::CircularViewReference(_)), "{err}");
+}
+
 #[test]
 fn insert_into_view_error() {
     let dir = tempfile::tempdir().unwrap();

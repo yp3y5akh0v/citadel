@@ -1,3 +1,4 @@
+use super::normalize::normalize;
 use super::output_columns::relation_columns;
 use super::CteContext;
 use crate::error::{Result, SqlError};
@@ -508,7 +509,8 @@ fn execute_trigger_body(
         }
         None => crate::parser::resolve_stored(body)?,
     };
-    for stmt in stmts {
+    for mut stmt in stmts {
+        normalize(schema, &mut stmt);
         match &stmt {
             Statement::Insert(ins) => {
                 super::dml::exec_insert_in_admitted_txn(wtx, schema, ins, &[])?;

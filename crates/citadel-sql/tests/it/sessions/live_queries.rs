@@ -187,6 +187,25 @@ fn a_query_follows_its_tables_through_new_definitions() {
 }
 
 #[test]
+fn a_query_follows_its_view_through_new_definitions() {
+    let db = database(&ACCOUNTS);
+    let conn = Connection::open(&db).unwrap();
+    let show_as_x = |column: &str| {
+        let shown = format!("SELECT id, {column} AS x FROM accounts");
+        run(&conn, &format!("CREATE OR REPLACE VIEW v AS {shown}"));
+    };
+    show_as_x("balance");
+    let mut query = conn.watch("SELECT x FROM v WHERE id = 1", &[]).unwrap();
+    assert_eq!(show(&query.answer().rows), "10");
+    show_as_x("owner");
+    assert_eq!(changed(&mut query).as_deref(), Some("7"));
+    run(&conn, "UPDATE accounts SET balance = 11 WHERE id = 1");
+    assert_eq!(changed(&mut query), None);
+    run(&conn, "UPDATE accounts SET owner = 8 WHERE id = 1");
+    assert_eq!(changed(&mut query).as_deref(), Some("8"));
+}
+
+#[test]
 fn only_an_answer_that_rows_decide_can_be_followed() {
     let db = database(&ACCOUNTS);
     let conn = Connection::open(&db).unwrap();

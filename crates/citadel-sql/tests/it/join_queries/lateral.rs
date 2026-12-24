@@ -1,6 +1,8 @@
 use citadel::{Argon2Profile, DatabaseBuilder};
 use citadel_sql::{Connection, ExecutionResult, QueryResult, SqlError, Value};
 
+use crate::answers::database;
+
 fn create_db(dir: &std::path::Path) -> citadel::Database {
     DatabaseBuilder::new(dir.join("test.db"))
         .passphrase(b"test-passphrase")
@@ -701,5 +703,42 @@ fn join_conditions_beside_lateral_items_run_their_subqueries_once() {
             }
             other => panic!("{sql}: {other:?}"),
         }
+    }
+}
+
+#[test]
+fn an_item_names_its_columns_by_the_columns_they_show() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
+        "INSERT INTO t VALUES (1, 10)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO u VALUES (1)",
+        "CREATE VIEW named AS SELECT id AS key, a AS size FROM t",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (item, names) in [
+        (
+            "SELECT t.a, t.id + 1 AS next FROM t WHERE t.id = u.id",
+            ["l.a", "l.next"],
+        ),
+        (
+            "SELECT n.size, n.key FROM named n WHERE n.key = u.id",
+            ["l.size", "l.key"],
+        ),
+        (
+            "SELECT n.size, COUNT(*) AS n FROM named n WHERE n.key = u.id GROUP BY n.size",
+            ["l.size", "l.n"],
+        ),
+        (
+            "SELECT t.a, t.id FROM t WHERE t.id = u.id UNION ALL SELECT u.id, 2",
+            ["l.a", "l.id"],
+        ),
+        ("SELECT t.a, t.id FROM t", ["l.a", "l.id"]),
+    ] {
+        let sql = format!("SELECT * FROM u JOIN LATERAL ({item}) l ON TRUE");
+        assert_eq!(query(&conn, &sql).columns[1..], names, "{sql}");
     }
 }

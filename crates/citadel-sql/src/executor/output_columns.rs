@@ -134,8 +134,7 @@ fn source_columns(
     for join in &stmt.joins {
         let joined = relation_columns(schema, ctes, join.subquery.as_deref(), &join.table.name)?;
         TableSchema::validate_column_count(out.len().checked_add(joined.len())?).ok()?;
-        let alias = join.table.alias.as_deref().unwrap_or(&join.table.name);
-        extend_qualified_columns(&mut out, alias, &joined);
+        extend_qualified_columns(&mut out, join.source_name(), &joined);
     }
     Some(out)
 }

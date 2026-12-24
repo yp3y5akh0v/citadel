@@ -74,11 +74,14 @@ impl Col {
 
 struct Table {
     name: &'static str,
+    /// A view with the same columns, two of which have the names of each other.
+    view: &'static str,
     cols: &'static [(&'static str, Ty, bool)],
 }
 
 const T1: Table = Table {
     name: "t1",
+    view: "v1",
     cols: &[
         ("id", Ty::Int, false),
         ("a", Ty::Int, false),
@@ -90,6 +93,7 @@ const T1: Table = Table {
 
 const T2: Table = Table {
     name: "t2",
+    view: "v2",
     cols: &[
         ("id", Ty::Int, false),
         ("a", Ty::Int, false),
@@ -99,6 +103,12 @@ const T2: Table = Table {
 };
 
 const TABLES: [&Table; 2] = [&T1, &T2];
+
+const VIEWS: [&str; 2] = [
+    "CREATE VIEW v1 AS SELECT id, t1.b AS a, a AS b, c, d FROM t1 \
+     WHERE t1.a IS NOT NULL OR id > 9",
+    "CREATE VIEW v2 AS SELECT id, e AS a, a AS e, f FROM t2",
+];
 
 const TEXTS: &[&str] = &["", "a", "b", "ab", "ba", "abc", "B", "A b", "b_a", "a%"];
 const NOCASE_TEXTS: &[&str] = &["", "x", "X", "xy", "XY", "Xy", "y", "Y"];
@@ -484,7 +494,7 @@ impl Gen {
         let from = if alias == table.name {
             alias
         } else {
-            format!("{} AS {alias}", table.name)
+            format!("{} AS {alias}", self.relation(table))
         };
         let filter = if filters.is_empty() {
             String::new()
@@ -546,13 +556,23 @@ impl Gen {
         }
     }
 
+    /// The table or its view.
+    fn relation(&mut self, table: &Table) -> &'static str {
+        if self.rng.one_in(4) {
+            table.view
+        } else {
+            table.name
+        }
+    }
+
     /// FROM clause and the columns it exposes.
     fn source(&mut self) -> (String, Vec<Col>) {
         match self.rng.below(7) {
             0 | 1 => {
                 let table = self.rng.pick(&TABLES);
                 let alias = self.alias("q");
-                (format!("{} AS {alias}", table.name), scope(table, &alias))
+                let relation = self.relation(table);
+                (format!("{relation} AS {alias}"), scope(table, &alias))
             }
             2 | 3 => {
                 let left = self.alias("q");
@@ -572,7 +592,9 @@ impl Gen {
                     }
                     on
                 };
-                (format!("t1 AS {left} {join} t2 AS {right}{on}"), cols)
+                let [first, second] = [&T1, &T2].map(|table| self.relation(table));
+                let from = format!("{first} AS {left} {join} {second} AS {right}{on}");
+                (from, cols)
             }
             4 => {
                 let table = self.rng.pick(&TABLES);
@@ -585,7 +607,7 @@ impl Gen {
                 let from = format!(
                     "(SELECT {alias}.id AS k, {int_value} AS n, {text_value} AS t \
                      FROM {} AS {alias} WHERE {filter}) AS {derived}",
-                    table.name
+                    self.relation(table)
                 );
                 let cols = vec![
                     Col::new(format!("{derived}.k"), Ty::Int),
@@ -599,10 +621,10 @@ impl Gen {
                 let right = self.alias("q");
                 let mut cols = scope(&T1, &left);
                 cols.extend(scope(&T1, &right));
-                (
-                    format!("t1 AS {left} JOIN t1 AS {right} ON {left}.b = {right}.a"),
-                    cols,
-                )
+                let [first, second] = [&T1, &T1].map(|table| self.relation(table));
+                let on = format!("ON {left}.b = {right}.a");
+                let from = format!("{first} AS {left} JOIN {second} AS {right} {on}");
+                (from, cols)
             }
         }
     }
@@ -1009,6 +1031,7 @@ impl Engines {
             "CREATE TABLE t2 (id INTEGER NOT NULL PRIMARY KEY, a INTEGER, e INTEGER, f TEXT)"
                 .to_string(),
         ];
+        setup.extend(VIEWS.map(String::from));
         setup.extend(
             INDEXES
                 .iter()

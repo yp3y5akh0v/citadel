@@ -60,6 +60,14 @@ pub(super) fn expr_context_free(expr: &Expr) -> bool {
     independent
 }
 
+pub(super) fn reads_qualified_column(expr: &Expr) -> bool {
+    let mut found = false;
+    visit_expr(expr, &mut |node| {
+        found |= matches!(node, Expr::QualifiedColumn { .. })
+    });
+    found
+}
+
 pub(super) type ReturningRow = (Option<Vec<Value>>, Option<Vec<Value>>);
 
 pub(super) const CANCEL_CHECK_INTERVAL: usize = 256;

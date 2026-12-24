@@ -303,6 +303,11 @@ fn is_txn_control(stmt: &Statement) -> bool {
     matches!(stmt, Statement::Begin { .. }) || is_active_txn_control(stmt)
 }
 
+/// Whether a statement is a SELECT that changes no rows.
+fn is_read(stmt: &Statement) -> bool {
+    matches!(stmt, Statement::Select(_)) && !executor::stmt_mutates(stmt)
+}
+
 fn try_normalize_insert(sql: &str) -> Option<(String, Vec<Value>)> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -727,16 +732,18 @@ impl<'a> Connection<'a> {
             }
         };
         let mut completed = Vec::with_capacity(stmts.len());
-        for mut stmt in stmts {
+        for stmt in stmts {
             let result = {
                 let mut inner = self.inner.borrow_mut();
-                inner.drop_qualifiers(&mut stmt);
-                if let Some(budget) = budget.filter(|_| {
-                    matches!(&stmt, Statement::Select(_)) && !executor::stmt_mutates(&stmt)
-                }) {
-                    inner.execute_read_statement_bounded_impl(self.db, &stmt, &[], budget.clone())
-                } else {
-                    inner.dispatch(self.db, &stmt, &[])
+                match budget.filter(|_| is_read(&stmt)) {
+                    Some(budget) => {
+                        inner.execute_bounded_read(self.db, &[], budget.clone(), |conn| {
+                            Ok(Arc::new(conn.normalized(&stmt)))
+                        })
+                    }
+                    None => inner.with_statement_txn(self.db, &stmt, |conn| {
+                        conn.dispatch(self.db, &conn.normalized(&stmt), &[])
+                    }),
                 }
             };
             match result {
@@ -811,15 +818,7 @@ impl<'a> Connection<'a> {
     /// the answer alone: a query that also reads the clock, random numbers, session settings or a
     /// system table is refused.
     pub fn watch(&self, sql: &str, params: &[Value]) -> Result<LiveQuery<'a>> {
-        let mut inner = self.inner.borrow_mut();
-        let (statement, expected) = inner.get_or_parse(sql)?;
-        if expected != params.len() {
-            return Err(SqlError::ParameterCountMismatch {
-                expected,
-                got: params.len(),
-            });
-        }
-        LiveQuery::open(self.db, &inner.schema, statement, params)
+        LiveQuery::open(self.db, &self.inner.borrow().schema, sql, params)
     }
 
     pub fn tables(&self) -> Vec<String> {
@@ -975,21 +974,16 @@ impl<'a> ConnectionInner<'a> {
                 let (stmt, _) = self.get_or_parse(&normalized_key)?;
                 return self.with_statement_txn(db, &stmt, |conn| {
                     let gen = conn.schema.generation();
-                    let safe = if let Some(entry) = conn.stmt_cache.get_mut(&normalized_key) {
-                        if entry.schema_gen == gen {
-                            *entry
-                                .literal_bindings_safe
-                                .get_or_insert_with(|| !conn.schema.may_read_scoped_parameters())
-                        } else {
-                            conn.parse_and_cache(normalized_key, gen)?.is_some()
-                        }
-                    } else {
-                        conn.parse_and_cache(normalized_key, gen)?.is_some()
+                    let bindable = match conn.stmt_cache.get_mut(&normalized_key) {
+                        Some(entry) if entry.schema_gen == gen => entry
+                            .literal_bindings_safe
+                            .get_or_insert_with(|| !conn.schema.may_read_scoped_parameters())
+                            .then(|| Arc::clone(&stmt)),
+                        _ => conn.parse_and_cache(normalized_key, gen)?,
                     };
-                    if safe {
-                        conn.dispatch(db, &stmt, &extracted)
-                    } else {
-                        conn.execute_params_impl(db, sql, &[])
+                    match bindable {
+                        Some(stmt) => conn.dispatch(db, &stmt, &extracted),
+                        None => conn.execute_params_impl(db, sql, &[]),
                     }
                 });
             }
@@ -1132,7 +1126,7 @@ impl<'a> ConnectionInner<'a> {
         let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut results = Vec::with_capacity(stmts.len());
             for stmt in &mut stmts {
-                self.drop_qualifiers(stmt);
+                executor::normalize(&self.schema, stmt);
                 match self.dispatch(db, stmt, &[]) {
                     Ok(r) => results.push(r),
                     Err(e) => {
@@ -1276,40 +1270,37 @@ impl<'a> ConnectionInner<'a> {
         params: &[Value],
         budget: ReadBudget,
     ) -> Result<QueryResult> {
-        let (stmt, param_count) = self.get_or_parse(sql)?;
-        if param_count != params.len() {
-            return Err(SqlError::ParameterCountMismatch {
-                expected: param_count,
-                got: params.len(),
-            });
-        }
-        if !matches!(&*stmt, Statement::Select(_)) || executor::stmt_mutates(&stmt) {
-            return Err(SqlError::Unsupported(
-                "bounded queries accept read-only SELECT statements only".into(),
-            ));
-        }
-
-        let result = self.execute_read_statement_bounded_impl(db, &stmt, params, budget)?;
+        let result = self.execute_bounded_read(db, params, budget, |conn| {
+            let (stmt, param_count) = conn.get_or_parse(sql)?;
+            if param_count != params.len() {
+                return Err(SqlError::ParameterCountMismatch {
+                    expected: param_count,
+                    got: params.len(),
+                });
+            }
+            if !is_read(&stmt) {
+                return Err(SqlError::Unsupported(
+                    "bounded queries accept read-only SELECT statements only".into(),
+                ));
+            }
+            Ok(stmt)
+        })?;
         Self::bounded_query_result(result)
     }
 
-    fn execute_read_statement_bounded_impl(
+    /// Runs the SELECT that `prepare` gives for the schema of its snapshot.
+    fn execute_bounded_read(
         &mut self,
         db: &'a Database,
-        stmt: &Statement,
         params: &[Value],
         budget: ReadBudget,
+        prepare: impl FnOnce(&mut Self) -> Result<Arc<Statement>>,
     ) -> Result<ExecutionResult> {
-        if !matches!(stmt, Statement::Select(_)) || executor::stmt_mutates(stmt) {
-            return Err(SqlError::Unsupported(
-                "bounded queries accept read-only SELECT statements only".into(),
-            ));
-        }
-
         if self.active_txn.is_active() {
+            let stmt = prepare(self)?;
             let previous = self.active_txn.replace_read_budget(Some(budget));
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.dispatch(db, stmt, params)
+                self.dispatch(db, &stmt, params)
             }));
             self.active_txn.replace_read_budget(previous);
             return match outcome {
@@ -1323,10 +1314,11 @@ impl<'a> ConnectionInner<'a> {
         let jsonpath_context = self.jsonpath_session_context(statement_timestamp);
         let mut rtx = db.begin_read();
         self.schema.admit_read(db, &mut rtx)?;
+        let stmt = prepare(self)?;
         rtx.set_read_budget(Some(budget));
         let execute = || {
             crate::eval::with_scoped_params(params, || {
-                executor::execute_with_admitted_read(&mut rtx, &self.schema, stmt, params)
+                executor::execute_with_admitted_read(&mut rtx, &self.schema, &stmt, params)
             })
         };
         crate::datetime::with_session_timezone(timezone, || {
@@ -1412,7 +1404,7 @@ impl<'a> ConnectionInner<'a> {
         let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut values = Vec::with_capacity(parsed.len());
             for (stmt, params) in &parsed {
-                match self.dispatch_clocked(db, stmt, params) {
+                match self.dispatch_clocked(db, &self.normalized(stmt), params) {
                     Ok(value) => values.push(value),
                     Err(error) => {
                         if let ActiveTxn::Write(wtx) = self.active_txn.take() {
@@ -1466,18 +1458,11 @@ impl<'a> ConnectionInner<'a> {
         }
     }
 
-    fn parse(&self, sql: &str) -> Result<Statement> {
-        let mut stmt = parser::parse_submitted(sql)?;
-        self.drop_qualifiers(&mut stmt);
-        Ok(stmt)
-    }
-
-    /// Drops the qualifiers that a statement on the tables of the current schema does not need.
-    fn drop_qualifiers(&self, stmt: &mut Statement) {
-        parser::drop_qualifiers(stmt, &|table, column| {
-            let table = self.schema.get(table);
-            table.is_some_and(|table| table.column_index(column).is_some())
-        });
+    /// `stmt` in the form it has for the current schema.
+    fn normalized(&self, stmt: &Statement) -> Statement {
+        let mut stmt = stmt.clone();
+        executor::normalize(&self.schema, &mut stmt);
+        stmt
     }
 
     pub(crate) fn parse_and_cache(
@@ -1485,7 +1470,7 @@ impl<'a> ConnectionInner<'a> {
         normalized_key: String,
         gen: u64,
     ) -> Result<Option<Arc<Statement>>> {
-        let stmt = Arc::new(self.parse(&normalized_key)?);
+        let stmt = Arc::new(executor::parse_normalized(&self.schema, &normalized_key)?);
         let param_count = parser::count_params(&stmt);
         let literal_bindings_safe = !self.schema.may_read_scoped_parameters();
         self.stmt_cache.put(
@@ -1510,7 +1495,7 @@ impl<'a> ConnectionInner<'a> {
             }
         }
 
-        let stmt = Arc::new(self.parse(sql)?);
+        let stmt = Arc::new(executor::parse_normalized(&self.schema, sql)?);
         let param_count = parser::count_params(&stmt);
 
         let cacheable = !matches!(

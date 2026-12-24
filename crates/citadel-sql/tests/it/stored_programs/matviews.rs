@@ -1,6 +1,8 @@
 use citadel::{Argon2Profile, DatabaseBuilder};
 use citadel_sql::{Connection, SqlError, Value};
 
+use crate::answers::{database, shown};
+
 fn create_db(dir: &std::path::Path) -> citadel::Database {
     let db_path = dir.join("test.db");
     DatabaseBuilder::new(db_path)
@@ -1363,6 +1365,34 @@ fn refresh_concurrently_with_non_unique_index_errors() {
         msg.contains("unique"),
         "non-unique index must not satisfy CONCURRENTLY validation, got: {msg}"
     );
+}
+
+/// A materialized view cannot read the clock itself. Through a view it can, and that has to stay
+/// so when the view gives way to its table.
+#[test]
+fn a_materialized_view_of_a_view_that_reads_the_clock_is_refreshed() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE tasks (id INTEGER PRIMARY KEY, due TEXT)",
+        "INSERT INTO tasks VALUES (1, '2001-01-01 00:00:00'), (2, '9999-01-01 00:00:00')",
+        "CREATE VIEW late AS SELECT id FROM tasks WHERE due < DATETIME('now')",
+        "CREATE MATERIALIZED VIEW counted AS SELECT id FROM late",
+        "CREATE UNIQUE INDEX counted_id ON counted (id)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    assert_eq!(shown(&conn, "SELECT id FROM counted"), ["1"]);
+    for (id, refresh) in [
+        (3, "REFRESH MATERIALIZED VIEW counted"),
+        (4, "REFRESH MATERIALIZED VIEW CONCURRENTLY counted"),
+    ] {
+        conn.execute(&format!("INSERT INTO tasks VALUES ({id}, '2002-02-02')"))
+            .unwrap();
+        conn.execute(refresh).unwrap();
+        let newest = shown(&conn, "SELECT MAX(id) FROM counted");
+        assert_eq!(newest, [id.to_string()], "{refresh}");
+    }
 }
 
 #[test]

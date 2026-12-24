@@ -198,10 +198,6 @@ pub(super) fn exec_select_with_read(
     }
 
     if let Some(view_def) = schema.get_view(&lower_name) {
-        if let Some(fused) = try_fuse_view(stmt, schema, view_def, ctes.keys().map(String::as_str))?
-        {
-            return exec_select_with_read(rtx, schema, &fused, ctes);
-        }
         let view_qr = exec_view_with_read(rtx, schema, view_def)?;
         if stmt.joins.is_empty() {
             return exec_select_from_view_with_read(rtx, schema, stmt, ctes, &lower_name, &view_qr);
@@ -3957,47 +3953,6 @@ fn lateral_outer_scope<'a>(sources: impl IntoIterator<Item = &'a LateralSource>)
     )
 }
 
-/// The names of a LATERAL item's columns: those its query gave them, except
-/// that an unaliased column reference is named by its column, as `SELECT t.a`
-/// makes a column `a`. The grouped path names its columns the same way.
-fn lateral_column_names(body: &QueryBody, mut executed: Vec<String>) -> Vec<String> {
-    let projection = match body {
-        QueryBody::Select(select) => &select.columns,
-        // A compound's columns are its first branch's.
-        QueryBody::Compound(compound) => return lateral_column_names(&compound.left, executed),
-        QueryBody::Insert(_) | QueryBody::Update(_) | QueryBody::Delete(_) => return executed,
-    };
-    let expressions = projection
-        .iter()
-        .filter(|item| matches!(item, SelectColumn::Expr { .. }))
-        .count();
-    // Every `*` of one projection stands for the same columns.
-    let star_width = executed
-        .len()
-        .saturating_sub(expressions)
-        .checked_div(projection.len() - expressions)
-        .unwrap_or(0);
-    let mut position = 0;
-    for item in projection {
-        match item {
-            SelectColumn::Expr {
-                expr: Expr::QualifiedColumn { column, .. },
-                alias: None,
-            } => {
-                if let Some(name) = executed.get_mut(position) {
-                    name.clone_from(column);
-                }
-                position += 1;
-            }
-            SelectColumn::Expr { .. } => position += 1,
-            SelectColumn::AllColumns | SelectColumn::AllFromOld | SelectColumn::AllFromNew => {
-                position += star_width
-            }
-        }
-    }
-    executed
-}
-
 /// A LATERAL item's output as a source for the items and clauses after it. Its
 /// columns keep the collations of the columns its query projects.
 fn lateral_output_source(
@@ -4060,9 +4015,7 @@ fn lateral_rows_per_outer_row(
     } else {
         Some(io.exec_select(schema, &derived.query, ctes)?)
     };
-    let relation_columns =
-        |inner: &QueryResult| lateral_column_names(&derived.query.body, inner.columns.clone());
-    let mut columns = closed.as_ref().map(relation_columns);
+    let mut columns = closed.as_ref().map(|inner| inner.columns.clone());
     struct OnPredicate {
         expression: Expr,
         columns: ColumnMap,
@@ -4086,7 +4039,7 @@ fn lateral_rows_per_outer_row(
                 &bound
             }
         };
-        let names = columns.get_or_insert_with(|| relation_columns(inner));
+        let names = columns.get_or_insert_with(|| inner.columns.clone());
         if let (Some(condition), None) = (&join.on_clause, &on) {
             let lateral = lateral_output_source(schema, ctes, derived, names.clone())?;
             let visible = || sources.iter().chain([&lateral]);
@@ -4874,15 +4827,6 @@ fn where_has_inverted_op(predicate: &Expr) -> bool {
 }
 
 fn build_select_lane(schema: &SchemaManager, sel: &SelectStmt) -> Option<CompiledSelectLane> {
-    // A view that merges into the query is read as the query on its table.
-    let merged;
-    let sel = match schema.get_view(&sel.from.to_ascii_lowercase()) {
-        Some(view) => {
-            merged = try_fuse_view(sel, schema, view, []).ok()??;
-            &merged
-        }
-        None => sel,
-    };
     if !sel.joins.is_empty()
         || !sel.group_by.is_empty()
         || sel.having.is_some()

@@ -144,6 +144,29 @@ const SPREADS: &[usize] = &[2, 5, 12, 40, 150, 1000];
 
 const WORDS: &[&str] = &["ash", "Ash", "ASH", "birch", "Birch", "cedar", "elm", "Elm"];
 
+/// A view of `items` in which `g` and `h`, and `a` and `b`, have the names of each other.
+const EXCHANGED: &str = "CREATE VIEW exchanged AS \
+    SELECT id, code, r, items.h AS g, g AS h, t, b AS a, items.a AS b, c, d, n, z \
+    FROM items WHERE items.b IS NOT NULL OR g > 1";
+
+/// What a read of `items` can take its rows from instead: the text before its SELECT and the
+/// text after its FROM.
+const SOURCES: &[(&str, &str)] = &[
+    ("", "(SELECT * FROM items) AS items"),
+    ("", "(SELECT * FROM items WHERE b > 1) AS items"),
+    ("", "exchanged AS items"),
+    ("", "(SELECT * FROM exchanged WHERE a IS NOT NULL) AS items"),
+    (
+        "WITH some AS (SELECT * FROM items WHERE g < 9) ",
+        "some AS items",
+    ),
+    (
+        "WITH some AS (SELECT * FROM exchanged), \
+         fewer AS (SELECT * FROM some WHERE a < 40) ",
+        "fewer AS items",
+    ),
+];
+
 /// A table as drawn for one seed.
 struct Table {
     name: &'static str,
@@ -646,7 +669,7 @@ fn first_outputs(rng: &mut StdRng, outputs: &[String]) -> Vec<Order> {
 }
 
 fn rows_read(rng: &mut StdRng, items: &Table) -> Read {
-    let columns = operands(items, false);
+    let columns = operands(items, rng.one_in(3));
     let order = if rng.one_in(4) {
         Vec::new()
     } else {
@@ -660,7 +683,7 @@ fn rows_read(rng: &mut StdRng, items: &Table) -> Read {
 }
 
 fn distinct_read(rng: &mut StdRng, items: &Table) -> Read {
-    let columns: Vec<Operand<'_>> = operands(items, false)
+    let columns: Vec<Operand<'_>> = operands(items, rng.one_in(3))
         .into_iter()
         .filter(|operand| operand.column.ty != Ty::Nocase)
         .collect();
@@ -676,7 +699,8 @@ fn distinct_read(rng: &mut StdRng, items: &Table) -> Read {
     }
     let order = first_outputs(rng, &outputs);
     let mut sql = Sql::default();
-    let filter = filter(rng, &mut sql, &operands(items, false));
+    let filterable = operands(items, rng.one_in(3));
+    let filter = filter(rng, &mut sql, &filterable);
     sql.text = format!("SELECT DISTINCT {} FROM items{filter}", outputs.join(", "));
     paged(rng, sql, &order)
 }
@@ -697,7 +721,7 @@ fn aggregate(rng: &mut StdRng, columns: &[Operand<'_>]) -> String {
 }
 
 fn aggregate_read(rng: &mut StdRng, items: &Table) -> Read {
-    let columns = operands(items, false);
+    let columns = operands(items, rng.one_in(3));
     let outputs: Vec<String> = (0..1 + rng.below(3))
         .map(|_| aggregate(rng, &columns))
         .collect();
@@ -714,7 +738,7 @@ fn aggregate_read(rng: &mut StdRng, items: &Table) -> Read {
 }
 
 fn grouped_read(rng: &mut StdRng, items: &Table) -> Read {
-    let columns = operands(items, false);
+    let columns = operands(items, rng.one_in(3));
     let mut keys: Vec<String> = Vec::new();
     for _ in 0..1 + rng.below(2) {
         let operand = leading(rng, &columns);
@@ -796,13 +820,25 @@ fn joined_read(rng: &mut StdRng, items: &Table, parts: &Table) -> Read {
 }
 
 fn read(rng: &mut StdRng, items: &Table, parts: &Table) -> Read {
-    match rng.below(20) {
+    let mut read = match rng.below(20) {
         0..=10 => rows_read(rng, items),
         11..=12 => distinct_read(rng, items),
         13..=14 => aggregate_read(rng, items),
         15..=16 => grouped_read(rng, items),
         _ => joined_read(rng, items, parts),
+    };
+    if rng.one_in(2) {
+        let (with, source) = rng.pick(SOURCES);
+        for sql in [&mut read.page, &mut read.whole] {
+            // The table stands after one of the two words.
+            for word in ["FROM", "JOIN"] {
+                let table = format!(" {word} items");
+                sql.text = sql.text.replacen(&table, &format!(" {word} {source}"), 1);
+            }
+            sql.text.insert_str(0, with);
+        }
     }
+    read
 }
 
 /// A change to `items`.
@@ -874,7 +910,7 @@ fn change(rng: &mut StdRng, items: &mut Table) -> Change {
     let mut sql = Sql::default();
     match rng.below(8) {
         0..=3 => {
-            let columns = operands(items, false);
+            let columns = operands(items, rng.one_in(3));
             let names = ["id", "r", "g", "h", "t", "a", "b", "c", "d", "n", "z"];
             let mut assignments: Vec<(&str, String)> = Vec::new();
             for _ in 0..1 + rng.below(3) {
@@ -888,7 +924,7 @@ fn change(rng: &mut StdRng, items: &mut Table) -> Change {
             return Change::update(items, &assignments, &filter, sql);
         }
         4 | 5 => {
-            let columns = operands(items, false);
+            let columns = operands(items, rng.one_in(3));
             let conditions = [
                 condition(rng, &mut sql, &columns),
                 condition(rng, &mut sql, &columns),
@@ -974,7 +1010,11 @@ impl Engines {
     fn new(rng: &mut StdRng, items: &mut Table, parts: &mut Table) -> Self {
         let item_count = rng.pick(ITEM_COUNTS);
         let part_count = rng.pick(PART_COUNTS);
-        let mut setup = vec![items.definition(), parts.definition()];
+        let mut setup = vec![
+            items.definition(),
+            parts.definition(),
+            EXCHANGED.to_string(),
+        ];
         let mut indexes = Vec::new();
         for number in 0..rng.below(5) {
             indexes.push(items.index(rng, number));

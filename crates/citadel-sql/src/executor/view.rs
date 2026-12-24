@@ -5,10 +5,10 @@ use citadel_txn::write_txn::WriteTxn;
 
 use crate::error::{Result, SqlError};
 use crate::parser::*;
-use crate::planner::conjunction;
 use crate::schema::SchemaManager;
 use crate::types::*;
 
+use super::normalize::normalize_select;
 use super::output_columns::query_output_collations;
 use super::{CteContext, CteRows};
 
@@ -80,14 +80,20 @@ fn view_rows(
     Ok(CteRows::new(result, collations))
 }
 
-/// The query for the rows of a view that a statement changes.
-pub(super) fn rows_to_change(view: &ViewDef, where_clause: &Option<Expr>) -> SelectStmt {
-    SelectStmt {
+/// The query for the rows of a view that a statement changes, ready to run.
+pub(super) fn rows_to_change(
+    schema: &SchemaManager,
+    view: &ViewDef,
+    where_clause: &Option<Expr>,
+) -> SelectStmt {
+    let mut query = SelectStmt {
         columns: vec![SelectColumn::AllColumns],
         from: view.name.clone(),
         where_clause: where_clause.clone(),
         ..SelectStmt::default()
-    }
+    };
+    normalize_select(schema, &mut query);
+    query
 }
 
 pub(super) fn apply_view_aliases(qr: &mut QueryResult, aliases: &[String]) {
@@ -95,197 +101,6 @@ pub(super) fn apply_view_aliases(qr: &mut QueryResult, aliases: &[String]) {
         if i < qr.columns.len() {
             qr.columns[i] = alias.clone();
         }
-    }
-}
-
-/// Merge a simple view into the outer query, replacing FROM with the real table.
-pub(super) fn try_fuse_view<'a>(
-    outer: &SelectStmt,
-    schema: &SchemaManager,
-    view_def: &ViewDef,
-    cte_names: impl IntoIterator<Item = &'a str>,
-) -> Result<Option<SelectStmt>> {
-    let sq = schema.view_query(view_def)?;
-
-    // Column aliases require materialization
-    if !view_def.column_aliases.is_empty() {
-        return Ok(None);
-    }
-
-    // Must be a simple SELECT body (no CTEs, no compound)
-    if !sq.ctes.is_empty() || sq.recursive {
-        return Ok(None);
-    }
-    let inner = match &sq.body {
-        QueryBody::Select(s) => s.as_ref(),
-        _ => return Ok(None),
-    };
-
-    if !inner.joins.is_empty()
-        || !inner.group_by.is_empty()
-        || inner.distinct
-        || inner.having.is_some()
-        || inner.limit.is_some()
-        || inner.offset.is_some()
-        || !inner.order_by.is_empty()
-        || super::stmt_has_subquery(inner)
-        || super::has_any_window_function(inner)
-    {
-        return Ok(None);
-    }
-
-    // Outer query must not have JOINs on this view
-    if !outer.joins.is_empty() {
-        return Ok(None);
-    }
-
-    let real_table = inner.from.to_ascii_lowercase();
-    let Some(table) = schema.get(&real_table) else {
-        return Ok(None);
-    };
-
-    // View definitions resolve outside the caller's CTE namespace. A fused
-    // scan keeps that namespace for the outer expressions, so materialize
-    // when it would redirect the view's physical base table to a caller CTE.
-    if cte_names
-        .into_iter()
-        .any(|name| name.eq_ignore_ascii_case(&real_table))
-    {
-        return Ok(None);
-    }
-
-    // Preserve the view name as alias so qualified refs (e.g., view_name.col) still resolve
-    let alias = outer
-        .from_alias
-        .clone()
-        .unwrap_or_else(|| outer.from.to_ascii_lowercase());
-
-    // The columns of `SELECT *` are the table's own, so the query reads them as written.
-    let mut query = outer.clone();
-    if !matches!(inner.columns.as_slice(), [SelectColumn::AllColumns]) {
-        let Some(shown) = ShownColumns::of(&inner.columns, &table.columns) else {
-            return Ok(None);
-        };
-        if shown.rewrite(&mut query, &alias).is_err() {
-            return Ok(None);
-        }
-    }
-
-    let conditions = inner.where_clause.iter().cloned().chain(query.where_clause);
-
-    Ok(Some(SelectStmt {
-        columns: query.columns,
-        from: inner.from.clone(),
-        from_alias: Some(alias),
-        from_subquery: inner.from_subquery.clone(),
-        from_args: inner.from_args.clone(),
-        from_json_table: inner.from_json_table.clone(),
-        joins: vec![],
-        distinct: query.distinct,
-        where_clause: conjunction(conditions),
-        order_by: query.order_by,
-        limit: query.limit,
-        offset: query.offset,
-        group_by: query.group_by,
-        having: query.having,
-    }))
-}
-
-/// The columns a view shows of its table, in the view's order: the name it shows each
-/// under, then the column.
-struct ShownColumns<'a>(Vec<(&'a str, &'a str)>);
-
-/// A query on a view names something the view's table cannot stand in for.
-struct Unmergeable;
-
-impl<'a> ShownColumns<'a> {
-    /// `None` unless every item of the view's select list is `*` or a column of the table.
-    fn of(items: &'a [SelectColumn], table: &'a [ColumnDef]) -> Option<Self> {
-        let mut shown = Vec::new();
-        for item in items {
-            match item {
-                SelectColumn::AllColumns => shown.extend(
-                    table
-                        .iter()
-                        .map(|column| (column.name.as_str(), column.name.as_str())),
-                ),
-                SelectColumn::Expr {
-                    expr: Expr::Column(name),
-                    alias,
-                } => {
-                    let column = table
-                        .iter()
-                        .find(|column| column.name.eq_ignore_ascii_case(name))?;
-                    shown.push((alias.as_deref().unwrap_or(name), column.name.as_str()));
-                }
-                _ => return None,
-            }
-        }
-        Some(Self(shown))
-    }
-
-    /// The column behind a name the view shows. A name it shows twice, like one it does
-    /// not show, has none.
-    fn column(&self, shown: &str) -> std::result::Result<&'a str, Unmergeable> {
-        let mut named = self
-            .0
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case(shown));
-        match (named.next(), named.next()) {
-            (Some(&(_, column)), None) => Ok(column),
-            _ => Err(Unmergeable),
-        }
-    }
-
-    /// Makes `query`, which reads the view as `view`, a query on the view's table: every
-    /// column it names becomes the table's, under the name the query gave it.
-    fn rewrite(&self, query: &mut SelectStmt, view: &str) -> std::result::Result<(), Unmergeable> {
-        let mut columns = Vec::with_capacity(query.columns.len());
-        for item in std::mem::take(&mut query.columns) {
-            match item {
-                SelectColumn::AllColumns => {
-                    columns.extend(self.0.iter().map(|&(shown, column)| SelectColumn::Expr {
-                        expr: Expr::Column(column.to_owned()),
-                        alias: (shown != column).then(|| shown.to_owned()),
-                    }))
-                }
-                mut column @ SelectColumn::Expr { .. } => {
-                    column.try_rewrite(|expr| self.replace(expr, view))?;
-                    columns.push(column);
-                }
-                SelectColumn::AllFromOld | SelectColumn::AllFromNew => return Err(Unmergeable),
-            }
-        }
-        query.columns = columns;
-        query
-            .where_clause
-            .iter_mut()
-            .chain(&mut query.group_by)
-            .chain(&mut query.having)
-            .chain(query.order_by.iter_mut().map(|item| &mut item.expr))
-            .chain(&mut query.limit)
-            .chain(&mut query.offset)
-            .try_for_each(|expr| self.replace(expr, view))
-    }
-
-    /// Makes every column `expr` names a column of the table.
-    fn replace(&self, expr: &mut Expr, view: &str) -> std::result::Result<(), Unmergeable> {
-        match expr {
-            Expr::Column(name) => *name = self.column(name)?.to_owned(),
-            Expr::QualifiedColumn { table, column } => {
-                if !table.eq_ignore_ascii_case(view) {
-                    return Err(Unmergeable);
-                }
-                *column = self.column(column)?.to_owned();
-            }
-            _ => {
-                return expr.try_for_each_part_mut(&mut |part| match part {
-                    PartMut::Expr(expr) => self.replace(expr, view),
-                    PartMut::Subquery(_) => Err(Unmergeable),
-                })
-            }
-        }
-        Ok(())
     }
 }
 
