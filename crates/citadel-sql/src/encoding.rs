@@ -104,12 +104,17 @@ pub(crate) fn encode_key_value_into(value: &Value, buf: &mut Vec<u8>) {
 }
 
 /// A collation other than BINARY reorders text; interval keys hold fields rather than
-/// length, array keys may hold intervals, and vector keys hold little-endian floats.
+/// length, JSON keys hold documents as they are stored, array keys may hold either, and
+/// vector keys hold little-endian floats.
 pub(crate) fn keys_sort_in_sql_order(data_type: DataType, collation: Collation) -> bool {
     collation == Collation::Binary
         && !matches!(
             data_type,
-            DataType::Interval | DataType::Array | DataType::Vector { .. }
+            DataType::Interval
+                | DataType::Json
+                | DataType::Jsonb
+                | DataType::Array
+                | DataType::Vector { .. }
         )
 }
 
@@ -1453,8 +1458,8 @@ impl<'a> RawColumn<'a> {
                 (*am, *ad, *au),
                 (*bm, *bd, *bu),
             )),
-            (RawColumn::Json(a), Value::Json(b)) => Some((*a).cmp(b.as_str())),
-            (RawColumn::Jsonb(a), Value::Jsonb(b)) => Some((*a).cmp(b.as_ref())),
+            (RawColumn::Json(a), Value::Json(b)) => Some(crate::json::compare_texts(a, b)),
+            (RawColumn::Jsonb(a), Value::Jsonb(b)) => Some(crate::json::compare_documents(a, b)),
             (RawColumn::TsVector(a), Value::TsVector(b)) => Some((*a).cmp(b.as_ref())),
             (RawColumn::TsQuery(a), Value::TsQuery(b)) => Some((*a).cmp(b.as_ref())),
             _ => None,
@@ -1492,7 +1497,7 @@ impl<'a> RawColumn<'a> {
                 },
             ) => crate::datetime::pg_normalized_interval_cmp((*am, *ad, *au), (*bm, *bd, *bu))
                 .is_eq(),
-            (RawColumn::Json(a), Value::Json(b)) => *a == b.as_str(),
+            (RawColumn::Json(a), Value::Json(b)) => crate::json::compare_texts(a, b).is_eq(),
             (RawColumn::Jsonb(a), Value::Jsonb(b)) => *a == b.as_ref(),
             (RawColumn::TsVector(a), Value::TsVector(b)) => *a == b.as_ref(),
             (RawColumn::TsQuery(a), Value::TsQuery(b)) => *a == b.as_ref(),

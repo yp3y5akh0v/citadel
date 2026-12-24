@@ -6,6 +6,9 @@ use citadel::CancelToken;
 use crate::error::{Result, SqlError};
 use crate::types::Value;
 
+mod order;
+pub(crate) use order::{compare_documents, compare_texts, scalar};
+
 const CANCEL_CHECK_INTERVAL: usize = 256;
 const JSON_READ_CHUNK: usize = 8 * 1024;
 
@@ -1443,12 +1446,7 @@ pub fn op_contains(lhs: &Value, rhs: &Value) -> Result<Value> {
 }
 
 pub fn op_contained_by(lhs: &Value, rhs: &Value) -> Result<Value> {
-    if let (Value::Jsonb(l), Value::Jsonb(r)) = (lhs, rhs) {
-        return Ok(Value::Boolean(jsonb_contains_bytes(r, l)?));
-    }
-    let left = value_to_serde(lhs)?;
-    let right = value_to_serde(rhs)?;
-    Ok(Value::Boolean(json_contains(&right, &left)))
+    op_contains(rhs, lhs)
 }
 
 pub fn op_has_key(lhs: &Value, rhs: &Value) -> Result<Value> {
@@ -1728,28 +1726,6 @@ pub(crate) fn op_contains_with_cancel(
         let right = value_to_serde_with_work(rhs, work)?;
         Ok(Value::Boolean(json_contains_with_work(
             &left, &right, work,
-        )?))
-    })
-}
-
-pub(crate) fn op_contained_by_with_cancel(
-    lhs: &Value,
-    rhs: &Value,
-    cancel: Option<&CancelToken>,
-) -> Result<Value> {
-    let Some(cancel) = cancel else {
-        return op_contained_by(lhs, rhs);
-    };
-    run_json_work(Some(cancel), |work| {
-        if let (Value::Jsonb(left), Value::Jsonb(right)) = (lhs, rhs) {
-            return Ok(Value::Boolean(jsonb_contains_bytes_with_work(
-                right, left, work,
-            )?));
-        }
-        let left = value_to_serde_with_work(lhs, work)?;
-        let right = value_to_serde_with_work(rhs, work)?;
-        Ok(Value::Boolean(json_contains_with_work(
-            &right, &left, work,
         )?))
     })
 }

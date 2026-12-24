@@ -1,5 +1,6 @@
 //! Expression evaluator with SQL three-valued logic.
 
+use std::borrow::Cow;
 use std::panic::RefUnwindSafe;
 
 use rustc_hash::FxHashMap;
@@ -922,7 +923,7 @@ fn eval_text_compare(left: &Value, op: BinOp, right: &Value, coll: Collation) ->
 
 /// Whether a left operand ordered `ord` against the right one satisfies the comparison
 /// `op`; None when `op` is not a comparison.
-fn ordering_satisfies(op: BinOp, ord: std::cmp::Ordering) -> Option<bool> {
+pub(crate) fn ordering_satisfies(op: BinOp, ord: std::cmp::Ordering) -> Option<bool> {
     Some(match op {
         BinOp::Eq => ord.is_eq(),
         BinOp::NotEq => ord.is_ne(),
@@ -960,21 +961,26 @@ fn collated_compare_with_cancel(
     eval_binary_op_with_cancel(left, op, right, cancel)
 }
 
-/// The kinds of value in a set that `=` converts between: a date, time,
-/// timestamp or interval, and a text or integer that may convert to one.
+/// The kinds of value in a set that `=` converts between, as `Value::beside`
+/// does.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ConversionFamilies(u8);
+pub struct ConversionFamilies(u16);
 
 impl ConversionFamilies {
-    const DATE: u8 = 1;
-    const TIME: u8 = 2;
-    const TIMESTAMP: u8 = 4;
-    const INTERVAL: u8 = 8;
-    const TEXT: u8 = 16;
-    const INTEGER: u8 = 32;
-    const TEMPORAL: u8 = Self::DATE | Self::TIME | Self::TIMESTAMP | Self::INTERVAL;
-    const CONVERTIBLE: u8 = Self::TEXT | Self::INTEGER;
+    const DATE: u16 = 1;
+    const TIME: u16 = 1 << 1;
+    const TIMESTAMP: u16 = 1 << 2;
+    const INTERVAL: u16 = 1 << 3;
+    const TEXT: u16 = 1 << 4;
+    const INTEGER: u16 = 1 << 5;
+    const REAL: u16 = 1 << 6;
+    const BOOLEAN: u16 = 1 << 7;
+    const JSON: u16 = 1 << 8;
+    const JSONB: u16 = 1 << 9;
+    const TEMPORAL: u16 = Self::DATE | Self::TIME | Self::TIMESTAMP | Self::INTERVAL;
+    const CONVERTIBLE: u16 = Self::TEXT | Self::INTEGER;
+    const DOCUMENT: u16 = Self::JSON | Self::JSONB;
 
     pub(crate) fn of<'v>(values: impl IntoIterator<Item = &'v Value>) -> Self {
         let mut families = Self::default();
@@ -992,6 +998,10 @@ impl ConversionFamilies {
             Value::Interval { .. } => Self::INTERVAL,
             Value::Text(_) => Self::TEXT,
             Value::Integer(_) => Self::INTEGER,
+            Value::Real(_) => Self::REAL,
+            Value::Boolean(_) => Self::BOOLEAN,
+            Value::Json(_) => Self::JSON,
+            Value::Jsonb(_) => Self::JSONB,
             _ => 0,
         };
     }
@@ -1000,10 +1010,13 @@ impl ConversionFamilies {
     /// them to the other's type.
     pub(crate) fn needs_coercion(self, probe: &Value) -> bool {
         let other = match probe {
-            Value::Date(_) => Self::TIMESTAMP | Self::CONVERTIBLE,
-            Value::Timestamp(_) => Self::DATE | Self::CONVERTIBLE,
-            Value::Time(_) | Value::Interval { .. } => Self::CONVERTIBLE,
-            Value::Text(_) | Value::Integer(_) => Self::TEMPORAL,
+            Value::Date(_) => Self::TIMESTAMP | Self::CONVERTIBLE | Self::DOCUMENT,
+            Value::Timestamp(_) => Self::DATE | Self::CONVERTIBLE | Self::DOCUMENT,
+            Value::Time(_) | Value::Interval { .. } => Self::CONVERTIBLE | Self::DOCUMENT,
+            Value::Text(_) | Value::Integer(_) => Self::TEMPORAL | Self::DOCUMENT,
+            Value::Real(_) | Value::Boolean(_) => Self::DOCUMENT,
+            Value::Json(_) => !Self::JSON,
+            Value::Jsonb(_) => !Self::JSONB,
             _ => 0,
         };
         self.0 & other != 0
@@ -1011,15 +1024,16 @@ impl ConversionFamilies {
 
     /// Whether `=` between `probe` and a value of the set holds exactly when
     /// the two are the same value, so a hash of the raw values finds every
-    /// match. Intervals, alone or in arrays, are equal by normalized length
-    /// ('1 month' = '30 days'); the families do not follow arrays.
+    /// match. Values with other forms are not; the families do not follow
+    /// arrays.
     pub(crate) fn equal_as_values(self, probe: &Value) -> bool {
-        let by_length = match probe {
+        let other_forms = match probe {
             Value::Interval { .. } => self.0 & Self::INTERVAL != 0,
-            Value::Array(_) => probe.holds_interval(),
+            Value::Json(_) => self.0 & Self::JSON != 0,
+            Value::Array(_) => probe.has_other_forms(),
             _ => false,
         };
-        !self.needs_coercion(probe) && !by_length
+        !self.needs_coercion(probe) && !other_forms
     }
 }
 
@@ -1057,6 +1071,9 @@ pub(crate) fn eval_binary_op_with_cancel(
 
     if let Some(res) = eval_temporal_op(left, op, right) {
         return res;
+    }
+    if let Some(result) = compare_json(left, op, right) {
+        return Ok(result);
     }
     // Arrays compare element by element, each as its elements compare.
     if let (Value::Array(_), Value::Array(_)) = (left, right) {
@@ -1101,7 +1118,11 @@ pub(crate) fn eval_binary_op_with_cancel(
                 crate::fts::op_concat_with_cancel(a, b, cancel)
             }
             (Value::Json(_) | Value::Jsonb(_), _) | (_, Value::Json(_) | Value::Jsonb(_)) => {
-                crate::json::op_concat_with_cancel(left, right, cancel)
+                crate::json::op_concat_with_cancel(
+                    json_operand(left, right, cancel)?.as_ref(),
+                    json_operand(right, left, cancel)?.as_ref(),
+                    cancel,
+                )
             }
             _ => {
                 let ls = value_to_text_with_cancel(left, cancel)?;
@@ -1142,8 +1163,14 @@ fn eval_json_binary_op_with_cancel(
         BinOp::JsonGetText => crate::json::op_get_text_with_cancel(left, right, cancel),
         BinOp::JsonPath => crate::json::op_path_with_cancel(left, right, cancel),
         BinOp::JsonPathText => crate::json::op_path_text_with_cancel(left, right, cancel),
-        BinOp::JsonContains => crate::json::op_contains_with_cancel(left, right, cancel),
-        BinOp::JsonContainedBy => crate::json::op_contained_by_with_cancel(left, right, cancel),
+        BinOp::JsonContains => crate::json::op_contains_with_cancel(
+            json_operand(left, right, cancel)?.as_ref(),
+            json_operand(right, left, cancel)?.as_ref(),
+            cancel,
+        ),
+        BinOp::JsonContainedBy => {
+            eval_json_binary_op_with_cancel(right, BinOp::JsonContains, left, cancel)
+        }
         BinOp::JsonHasKey => crate::json::op_has_key_with_cancel(left, right, cancel),
         BinOp::JsonHasAnyKey => crate::json::op_has_any_key_with_cancel(left, right, cancel),
         BinOp::JsonHasAllKeys => crate::json::op_has_all_keys_with_cancel(left, right, cancel),
@@ -1560,39 +1587,50 @@ fn eval_temporal_op(left: &Value, op: BinOp, right: &Value) -> Option<Result<Val
     }
 }
 
-/// Compares values where one side is temporal, coercing the other to match.
+/// Compares values where one side is temporal, the other as that type if it converts to it.
 fn temporal_compare(left: &Value, op: BinOp, right: &Value) -> Option<Result<Value>> {
-    let (a, b) = coerce_temporal_pair(left, right)?;
-    ordering_satisfies(op, a.sql_cmp(&b)).map(|result| Ok(Value::Boolean(result)))
+    let ordering = converted_cmp(left, right)?;
+    ordering_satisfies(op, ordering).map(|result| Ok(Value::Boolean(result)))
 }
 
-/// Coerces a TEXT/INTEGER (or DATE/TIMESTAMP) operand to match the temporal side.
-fn coerce_temporal_pair(left: &Value, right: &Value) -> Option<(Value, Value)> {
-    use crate::types::DataType;
-    let temporal_type = |v: &Value| match v {
-        Value::Date(_) => Some(DataType::Date),
-        Value::Time(_) => Some(DataType::Time),
-        Value::Timestamp(_) => Some(DataType::Timestamp),
-        Value::Interval { .. } => Some(DataType::Interval),
-        _ => None,
-    };
-    match (temporal_type(left), temporal_type(right)) {
-        (Some(DataType::Date), Some(DataType::Timestamp))
-        | (Some(DataType::Timestamp), Some(DataType::Date)) => Some((
-            left.clone().coerce_into(DataType::Timestamp)?,
-            right.clone().coerce_into(DataType::Timestamp)?,
-        )),
-        (Some(_), Some(_)) => None,
-        (Some(t), None) => {
-            let coerced = right.clone().coerce_into(t)?;
-            Some((left.clone(), coerced))
-        }
-        (None, Some(t)) => {
-            let coerced = left.clone().coerce_into(t)?;
-            Some((coerced, right.clone()))
-        }
-        (None, None) => None,
+/// The order of two values, each read as a comparison reads it beside the other.
+fn converted_cmp(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
+    let (left_type, right_type) = (left.data_type(), right.data_type());
+    let (left, right) = (left.beside(right_type)?, right.beside(left_type)?);
+    Some(left.sql_cmp(&right))
+}
+
+/// Compares JSON with JSON or with a value of another type. Values of different kinds, and
+/// text that is no document beside JSON, are unequal and have no order.
+fn compare_json(left: &Value, op: BinOp, right: &Value) -> Option<Value> {
+    if !left.is_json() && !right.is_json() {
+        return None;
     }
+    let of_different_kinds = match op {
+        BinOp::Eq => Value::Boolean(false),
+        BinOp::NotEq => Value::Boolean(true),
+        BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq => Value::Null,
+        _ => return None,
+    };
+    match converted_cmp(left, right) {
+        Some(ordering) => ordering_satisfies(op, ordering).map(Value::Boolean),
+        None => Some(of_different_kinds),
+    }
+}
+
+/// An operand of `@>`, `<@` or `||`. Text beside JSON is JSON written as text.
+fn json_operand<'v>(
+    value: &'v Value,
+    beside: &Value,
+    cancel: Option<&citadel::CancelToken>,
+) -> Result<Cow<'v, Value>> {
+    Ok(match (value, beside) {
+        (Value::Text(text), Value::Jsonb(_)) => {
+            Cow::Owned(crate::json::text_to_jsonb_with_cancel(text, cancel)?)
+        }
+        (Value::Text(text), Value::Json(_)) => Cow::Owned(Value::Json(text.clone())),
+        _ => Cow::Borrowed(value),
+    })
 }
 
 fn interval_value((months, days, micros): (i32, i32, i64)) -> Value {

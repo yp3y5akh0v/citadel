@@ -173,7 +173,7 @@ fn hash_join_value(value: &Value, collation: Collation, state: &mut FxHasher) {
     {
         8u8.hash(state);
         crate::datetime::interval_to_total_micros(*months, *days, *micros).hash(state);
-    } else if value.holds_interval() {
+    } else if value.has_other_forms() {
         Collation::Binary.group_key(value.clone()).hash(state);
     } else if collation.folds_text() {
         collation.fold(value.clone()).hash(state);

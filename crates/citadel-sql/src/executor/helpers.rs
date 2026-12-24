@@ -2131,9 +2131,9 @@ pub(crate) fn fold_key(row: &[Value], collations: &[Collation]) -> Vec<Value> {
 }
 
 /// The set of rows already seen, under the collations that decide when two of them are
-/// the same row. When no collation folds text and the row holds no interval, the probe
-/// borrows the row, so only a surviving row is copied; folding a key for every row would
-/// allocate once per duplicate.
+/// the same row. When no collation folds text and no value of the row has other forms, the
+/// probe borrows the row, so only a surviving row is copied; folding a key for every row
+/// would allocate once per duplicate.
 pub(crate) struct RowKeys {
     seen: rustc_hash::FxHashSet<Vec<Value>>,
     collations: Vec<Collation>,
@@ -2178,7 +2178,7 @@ impl RowKeys {
 
     /// Whether the row has to be folded into its key.
     fn folds(&self, row: &[Value]) -> bool {
-        self.folding || row.iter().any(Value::holds_interval)
+        self.folding || row.iter().any(Value::has_other_forms)
     }
 }
 
