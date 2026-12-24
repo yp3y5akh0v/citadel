@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
-use super::view::view_query;
 use crate::eval::Volatility;
 use crate::parser::{BinOp, CompoundSelect, Expr, Part, QueryBody, SelectQuery, SelectStmt, SetOp};
 use crate::schema::SchemaManager;
@@ -345,7 +344,8 @@ fn cacheable_table_ref(ctx: &mut WalkCtx<'_>, name: &str) -> bool {
         // A stored view definition resolves independently of the caller's
         // CTE namespace. Keep cycle tracking shared across those scopes.
         let outer_ctes = std::mem::take(&mut ctx.cte_names);
-        let cacheable = view_query(view).is_ok_and(|query| cacheable_query(ctx, &query));
+        let query = ctx.schema.view_query(view);
+        let cacheable = query.is_ok_and(|query| cacheable_query(ctx, &query));
         ctx.cte_names = outer_ctes;
         return cacheable;
     }

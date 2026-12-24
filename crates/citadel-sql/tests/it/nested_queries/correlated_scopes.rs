@@ -650,6 +650,19 @@ fn a_subquery_reads_a_cte_before_the_table_of_its_name() {
 }
 
 #[test]
+fn a_subquery_reads_a_system_table_by_its_name_and_by_a_call() {
+    with_setup(|connection| {
+        for zones in ["pg_timezone_names", "timezone_names()"] {
+            let sql = format!(
+                "SELECT id FROM t1 \
+                 WHERE EXISTS (SELECT 1 FROM {zones} AS z WHERE z.name = 'UTC' AND t1.a = 2)"
+            );
+            assert_eq!(rows(connection, &sql), ints(&[&[2]]), "{sql}");
+        }
+    });
+}
+
+#[test]
 fn both_sides_of_a_comparison_can_be_subqueries() {
     with_setup(|connection| {
         let (first, last) = (

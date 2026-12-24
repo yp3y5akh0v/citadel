@@ -167,39 +167,48 @@ fn bump_generation_past_is_strictly_greater() {
     assert_eq!(s.generation(), cur);
 }
 
-#[test]
-fn each_trigger_sql_is_parsed_once_in_a_generation() {
-    let s = SchemaManager::empty();
-    let body = s.trigger_body("DELETE FROM audit").unwrap();
-    assert!(Arc::ptr_eq(
-        &body,
-        &s.trigger_body("DELETE FROM audit").unwrap()
-    ));
-    assert!(!Arc::ptr_eq(
-        &body,
-        &s.trigger_body("DELETE FROM other").unwrap()
-    ));
-    let condition = s.trigger_condition("new.id > 1").unwrap();
-    assert!(Arc::ptr_eq(
-        &condition,
-        &s.trigger_condition("new.id > 1").unwrap()
-    ));
-    assert!(!Arc::ptr_eq(
-        &condition,
-        &s.trigger_condition("new.id > 2").unwrap()
-    ));
+fn view(sql: &str) -> ViewDef {
+    ViewDef {
+        name: "v".into(),
+        sql: sql.into(),
+        column_aliases: vec![],
+    }
 }
 
 #[test]
-fn a_new_generation_drops_the_trigger_sql_parsed_before_it() {
+fn stored_sql_is_parsed_once_in_a_generation() {
+    fn check<T>(parsed: impl Fn(&str) -> Arc<T>, [sql, other]: [&str; 2]) {
+        assert!(Arc::ptr_eq(&parsed(sql), &parsed(sql)), "{sql}");
+        assert!(!Arc::ptr_eq(&parsed(sql), &parsed(other)), "{other}");
+    }
+    let s = SchemaManager::empty();
+    check(
+        |sql| s.trigger_body(sql).unwrap(),
+        ["DELETE FROM audit", "DELETE FROM other"],
+    );
+    check(
+        |sql| s.trigger_condition(sql).unwrap(),
+        ["new.id > 1", "new.id > 2"],
+    );
+    check(
+        |sql| s.view_query(&view(sql)).unwrap(),
+        ["SELECT 1", "SELECT 2"],
+    );
+}
+
+#[test]
+fn a_new_generation_drops_the_stored_sql_parsed_before_it() {
     let mut s = SchemaManager::empty();
     s.trigger_body("DELETE FROM audit").unwrap();
     s.trigger_condition("new.id > 1").unwrap();
+    s.view_query(&view("SELECT 1")).unwrap();
     s.register_trigger(sample_trigger("t", "x"));
     s.trigger_body("DELETE FROM other").unwrap();
     s.trigger_condition("new.id > 2").unwrap();
+    s.view_query(&view("SELECT 2")).unwrap();
     assert_eq!(s.trigger_bodies.borrow().parsed.len(), 1);
     assert_eq!(s.trigger_conditions.borrow().parsed.len(), 1);
+    assert_eq!(s.view_queries.borrow().parsed.len(), 1);
 }
 
 #[test]

@@ -9,6 +9,7 @@ use crate::planner::conjunction;
 use crate::schema::SchemaManager;
 use crate::types::*;
 
+use super::output_columns::query_output_collations;
 use super::{CteContext, CteRows};
 
 thread_local! {
@@ -35,14 +36,6 @@ impl ViewScope {
 impl Drop for ViewScope {
     fn drop(&mut self) {
         VIEW_DEPTH.set(VIEW_DEPTH.get() - 1);
-    }
-}
-
-/// The query that defines a view.
-pub(super) fn view_query(view: &ViewDef) -> Result<SelectQuery> {
-    match parse_sql(&view.sql)? {
-        Statement::Select(query) => Ok(*query),
-        _ => Err(SqlError::InvalidValue("view body is not a SELECT".into())),
     }
 }
 
@@ -75,15 +68,11 @@ fn view_rows(
     run: impl FnOnce(&SelectQuery) -> Result<ExecutionResult>,
 ) -> Result<CteRows> {
     let _scope = ViewScope::enter(view)?;
-    let query = view_query(view)?;
+    let query = schema.view_query(view)?;
     let mut result = query_result(run(&query)?)?;
     apply_view_aliases(&mut result, &view.column_aliases);
-    let collations = super::dml::query_output_collations(
-        schema,
-        &CteContext::default(),
-        &query,
-        result.columns.len(),
-    );
+    let ctes = CteContext::default();
+    let collations = query_output_collations(schema, &ctes, &query, result.columns.len());
     Ok(CteRows::new(result, collations))
 }
 
@@ -147,7 +136,7 @@ pub(super) fn try_fuse_view<'a>(
     view_def: &ViewDef,
     cte_names: impl IntoIterator<Item = &'a str>,
 ) -> Result<Option<SelectStmt>> {
-    let sq = view_query(view_def)?;
+    let sq = schema.view_query(view_def)?;
 
     // Column aliases require materialization
     if !view_def.column_aliases.is_empty() {

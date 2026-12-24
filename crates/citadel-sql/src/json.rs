@@ -3075,7 +3075,7 @@ pub(crate) fn materialize_json_table_with_cancel(
     Ok((names, rows))
 }
 
-fn json_table_column_names(columns: &[crate::parser::JsonTableCol]) -> Vec<String> {
+pub(crate) fn json_table_column_names(columns: &[crate::parser::JsonTableCol]) -> Vec<String> {
     use crate::parser::JsonTableCol as C;
     let mut out = Vec::new();
     for c in columns {
