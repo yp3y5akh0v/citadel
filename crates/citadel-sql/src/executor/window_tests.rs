@@ -621,26 +621,25 @@ fn forward_range_preserves_result_error_boundaries() {
 }
 
 #[test]
-fn forward_range_extrema_preserve_nan_representatives_across_peers() {
-    let nan1 = Value::Real(f64::from_bits(0x7ff8_0000_0000_0001));
-    let nan2 = Value::Real(f64::from_bits(0x7ff8_0000_0000_0002));
+fn forward_range_extrema_rank_nan_above_numbers_across_peers() {
+    let nan = Value::Real(f64::NAN);
     let mut key = column("k", DataType::Integer);
     key.position = 1;
     let columns = [column("x", DataType::Null), key];
     let rows = vec![
         vec![Value::Real(1.0), i(0)],
-        vec![nan1, i(0)],
+        vec![nan.clone(), i(0)],
         vec![Value::Real(0.0), i(0)],
-        vec![nan2.clone(), i(1)],
+        vec![nan.clone(), i(1)],
         vec![Value::Real(3.0), i(1)],
         vec![Value::Real(2.0), i(1)],
     ];
-    let first_peer = [Value::Real(0.0), Value::Real(1.0)];
+    let first_peer = [Value::Real(0.0), nan.clone()];
     for (frame, second_peer) in [
-        ("", vec![Value::Real(0.0), Value::Real(3.0)]),
+        ("", vec![Value::Real(0.0), nan.clone()]),
         (
             "RANGE BETWEEN CURRENT ROW AND CURRENT ROW",
-            vec![nan2.clone(), nan2],
+            vec![Value::Real(2.0), nan],
         ),
     ] {
         let ExecutionResult::Query(result) = evaluate_window_query(
@@ -1026,11 +1025,6 @@ fn full_partition_extrema_preserve_the_first_equal_value_representation() {
         vec![Value::Real(1.0), i(1)],
         vec![Value::Real(-0.0), Value::Real(0.0)],
         vec![
-            Value::Real(f64::from_bits(0x7ff8_0000_0000_0001)),
-            Value::Real(f64::from_bits(0x7ff8_0000_0000_0002)),
-            Value::Real(1.0),
-        ],
-        vec![
             Value::Text("First_heap_text_value_with_equal_collation".into()),
             Value::Text("first_heap_text_value_with_equal_collation".into()),
         ],
@@ -1064,82 +1058,73 @@ fn full_partition_extrema_preserve_the_first_equal_value_representation() {
     }
 }
 
-// These tests order by a distinct integer position so the extrema arguments
-// are not sort keys.
-fn assert_sliding_extreme_crosses_equal_bridge(function: &str, values: [Value; 3]) {
+#[test]
+fn sliding_extrema_rank_nan_large_integers_and_nested_arrays() {
+    let nan = Value::Real(f64::NAN);
+    let large = 1_i64 << 53;
+    let large_real = Value::Real(large as f64);
+    let nested = |value| Value::Array(vec![Value::Array(vec![value].into())].into());
+    // The extrema arguments are not sort keys.
     let mut position = column("position", DataType::Integer);
     position.position = 1;
     let columns = [column("x", DataType::Null), position];
-    for frame in [
-        "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
-        "ROWS BETWEEN 2 PRECEDING AND CURRENT ROW",
+    // The values of three rows and which of them is the extreme up to each row.
+    for (function, values, best) in [
+        (
+            "MIN",
+            [Value::Real(1.0), nan.clone(), Value::Real(0.0)],
+            [0, 0, 2],
+        ),
+        (
+            "MAX",
+            [Value::Real(1.0), nan.clone(), Value::Real(2.0)],
+            [0, 1, 1],
+        ),
+        (
+            "MIN",
+            [i(large + 1), large_real.clone(), i(large)],
+            [0, 1, 1],
+        ),
+        ("MAX", [i(large), large_real, i(large + 1)], [0, 0, 2]),
+        (
+            "MIN",
+            [
+                nested(Value::Real(1.0)),
+                nested(nan),
+                nested(Value::Real(0.0)),
+            ],
+            [0, 0, 2],
+        ),
     ] {
-        let rows = values
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(position, value)| vec![value, i(position as i64)])
-            .collect();
-        let ExecutionResult::Query(result) = evaluate_window_query(
-            &format!("SELECT {function}(x) OVER (ORDER BY position {frame}) FROM t"),
-            &columns,
-            rows,
-        )
-        .unwrap() else {
-            panic!("expected rows");
-        };
-        // The middle value compares equal to both neighbors. It must not stop
-        // the strictly better third value from replacing the first value.
-        assert_eq!(result.rows.len(), values.len());
-        let expected = [&values[0], &values[0], &values[2]];
-        for (position, (row, expected)) in result.rows.iter().zip(expected).enumerate() {
-            assert!(
-                row[0].bit_eq(expected),
-                "{function}, {frame}, row {position}: {:?}, expected {expected:?}",
-                row[0],
-            );
+        for frame in [
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+            "ROWS BETWEEN 2 PRECEDING AND CURRENT ROW",
+        ] {
+            let rows = values
+                .iter()
+                .cloned()
+                .zip(0..)
+                .map(|(value, position)| vec![value, i(position)])
+                .collect();
+            let ExecutionResult::Query(result) = evaluate_window_query(
+                &format!("SELECT {function}(x) OVER (ORDER BY position {frame}) FROM t"),
+                &columns,
+                rows,
+            )
+            .unwrap() else {
+                panic!("expected rows");
+            };
+            assert_eq!(result.rows.len(), values.len());
+            for (row, best) in result.rows.iter().zip(best) {
+                assert!(
+                    row[0].bit_eq(&values[best]),
+                    "{function}, {frame}: {:?}, expected {:?}",
+                    row[0],
+                    values[best],
+                );
+            }
         }
     }
-}
-
-#[test]
-fn sliding_extrema_do_not_treat_nan_as_a_transitive_equal_bridge() {
-    let nan = Value::Real(f64::from_bits(0x7ff8_0000_0000_0001));
-    assert_sliding_extreme_crosses_equal_bridge(
-        "MIN",
-        [Value::Real(1.0), nan.clone(), Value::Real(0.0)],
-    );
-    assert_sliding_extreme_crosses_equal_bridge("MAX", [Value::Real(1.0), nan, Value::Real(2.0)]);
-}
-
-#[test]
-fn sliding_extrema_preserve_large_integer_order_across_real_values() {
-    let boundary = 1_i64 << 53;
-    assert_sliding_extreme_crosses_equal_bridge(
-        "MIN",
-        [i(boundary + 1), Value::Real(boundary as f64), i(boundary)],
-    );
-    assert_sliding_extreme_crosses_equal_bridge(
-        "MAX",
-        [i(boundary), Value::Real(boundary as f64), i(boundary + 1)],
-    );
-}
-
-#[test]
-fn sliding_extrema_preserve_nested_array_comparison_order() {
-    let nested = |value| {
-        Value::Array(std::sync::Arc::new(vec![Value::Array(
-            std::sync::Arc::new(vec![value]),
-        )]))
-    };
-    assert_sliding_extreme_crosses_equal_bridge(
-        "MIN",
-        [
-            nested(Value::Real(1.0)),
-            nested(Value::Real(f64::from_bits(0x7ff8_0000_0000_0001))),
-            nested(Value::Real(0.0)),
-        ],
-    );
 }
 
 #[test]
@@ -1261,67 +1246,14 @@ fn sliding_extrema_match_frame_order_with_expiry_and_lookahead() {
 }
 
 #[test]
-fn sliding_extrema_certify_the_evaluated_comparison_domain() {
-    let exact_large = 1_i64 << 60;
-    for (values, expected) in [
-        (vec![i(i64::MAX), i(i64::MIN), Value::Null], true),
-        (vec![i(exact_large), Value::Real(exact_large as f64)], true),
-        (vec![i(i64::MIN), Value::Real(i64::MIN as f64)], true),
-        (
-            vec![Value::Real(-0.0), i(0), Value::Real(f64::INFINITY)],
-            true,
-        ),
-        (
-            vec![
-                Value::Vector(std::sync::Arc::from([f32::NAN])),
-                Value::Vector(std::sync::Arc::from([1.0_f32])),
-            ],
-            true,
-        ),
-        (
-            vec![
-                Value::Json("{\"n\":1}".into()),
-                Value::Json("{\"n\":0}".into()),
-            ],
-            true,
-        ),
-        (
-            vec![i(exact_large + 1), Value::Real(exact_large as f64)],
-            false,
-        ),
-        (vec![i(i64::MAX), Value::Real(i64::MAX as f64)], false),
-        (vec![Value::Real(f64::NAN)], false),
-        (vec![Value::Array(std::sync::Arc::new(vec![i(1)]))], false),
-    ] {
-        let mut arguments = WindowValues::with_capacity(values.len(), 1).unwrap();
-        for value in &values {
-            arguments
-                .push_row(std::iter::once(Ok(value.clone())))
-                .unwrap();
-        }
-        let indices: Vec<usize> = (0..values.len()).collect();
-        assert_eq!(
-            supports_monotonic_extrema(&indices, &arguments, None).unwrap(),
-            expected,
-            "{values:?}"
-        );
-    }
-}
-
-#[test]
-fn growing_rows_extrema_visit_unsafe_values_once() {
+fn growing_rows_extrema_visit_every_value_once() {
     let n = 128;
-    let nan = Value::Real(f64::from_bits(0x7ff8_0000_0000_0001));
+    let nan = Value::Real(f64::NAN);
+    let integer = i(i64::MAX);
     let rows = (0..n)
         .map(|position| {
-            vec![
-                if position % 2 == 0 {
-                    nan.clone()
-                } else {
-                    i(i64::MAX)
-                },
-                i(position),
-            ]
+            let value = if position % 2 == 0 { &nan } else { &integer };
+            vec![value.clone(), i(position)]
         })
         .collect();
     let mut position = column("position", DataType::Integer);
@@ -1333,8 +1265,9 @@ fn growing_rows_extrema_visit_unsafe_values_once() {
     ).unwrap() else { panic!("expected rows") };
     assert_eq!(result.rows.len(), n as usize);
     assert_eq!(take_window_aggregate_steps(), 2 * n as usize);
-    for row in result.rows {
-        assert!(row[0].bit_eq(&nan));
+    for (position, row) in result.rows.iter().enumerate() {
+        let least = if position == 0 { &nan } else { &integer };
+        assert!(row[0].bit_eq(least));
         assert!(row[1].bit_eq(&nan));
     }
 }

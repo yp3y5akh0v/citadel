@@ -124,44 +124,56 @@ fn sql_order_keeps_integers_exact_at_float_and_storage_boundaries() {
     }
 }
 
-#[test]
-fn sql_order_preserves_mixed_numbers_signed_zero_and_nan_behavior() {
-    let cases = [
-        (Value::Integer(0), Value::Real(-0.0), Ordering::Equal),
-        (Value::Real(-0.0), Value::Real(0.0), Ordering::Equal),
-        (Value::Integer(1), Value::Real(1.5), Ordering::Less),
-        (
-            Value::Integer(i64::MAX),
-            Value::Real(f64::INFINITY),
-            Ordering::Less,
-        ),
-        (
-            Value::Real(f64::NEG_INFINITY),
-            Value::Integer(i64::MIN),
-            Ordering::Less,
-        ),
-        // Mixed numeric comparisons retain their existing f64 promotion.
-        // Integer/integer comparisons above must not inherit its rounding.
-        (
-            Value::Integer((1i64 << 53) + 1),
-            Value::Real((1i64 << 53) as f64),
-            Ordering::Equal,
-        ),
-        (Value::Real(f64::NAN), Value::Integer(0), Ordering::Equal),
-        (
-            Value::Real(f64::from_bits(0xfff8_0000_0000_0001)),
-            Value::Real(f64::INFINITY),
-            Ordering::Equal,
-        ),
-        (Value::Null, Value::Integer(i64::MIN), Ordering::Less),
-        (Value::Boolean(true), Value::Integer(0), Ordering::Less),
+/// Numbers and their ranks in the order of all numbers. Equal numbers have the same rank.
+fn ranked_numbers() -> Vec<(usize, Value)> {
+    let integer = Value::Integer;
+    let real = Value::Real;
+    let large = 1i64 << 53;
+    let ranks = [
+        vec![real(-f64::NAN)],
+        vec![real(f64::NEG_INFINITY)],
+        vec![real(-1e300)],
+        vec![integer(i64::MIN), real(i64::MIN as f64)],
+        vec![integer(i64::MIN + 1)],
+        vec![integer(-large - 1)],
+        vec![integer(-large), real(-large as f64)],
+        vec![integer(-large + 1), real((-large + 1) as f64)],
+        vec![real(-1.5)],
+        vec![integer(-1), real(-1.0)],
+        vec![real(-0.5)],
+        vec![integer(0), real(-0.0), real(0.0)],
+        vec![real(f64::MIN_POSITIVE)],
+        vec![integer(1), real(1.0)],
+        vec![real(1.5)],
+        vec![integer(large), real(large as f64)],
+        vec![integer(large + 1)],
+        vec![integer(large + 2), real((large + 2) as f64)],
+        vec![integer(i64::MAX)],
+        vec![real(i64::MAX as f64)],
+        vec![real(f64::INFINITY)],
+        vec![real(f64::NAN)],
     ];
-    for (left, right, expected) in cases {
-        assert_eq!(left.sql_cmp(&right), expected, "{left:?} vs {right:?}");
-        assert_eq!(right.sql_cmp(&left), expected.reverse());
-        for collation in [Collation::Binary, Collation::NoCase, Collation::Rtrim] {
-            assert_eq!(collation.cmp_value(&left, &right), expected);
-            assert_eq!(collation.cmp_value(&right, &left), expected.reverse());
+    let ranked = ranks.into_iter().enumerate();
+    ranked
+        .flat_map(|(rank, equal)| equal.into_iter().map(move |number| (rank, number)))
+        .collect()
+}
+
+#[test]
+fn integers_and_reals_have_one_order_by_their_exact_values() {
+    let numbers = ranked_numbers();
+    let array = |number: &Value| Value::Array(vec![number.clone()].into());
+    for (i, left) in &numbers {
+        for (j, right) in &numbers {
+            let order = i.cmp(j);
+            assert_eq!(left.sql_cmp(right), order, "{left:?} vs {right:?}");
+            assert_eq!(array(left).sql_cmp(&array(right)), order);
+            for collation in [Collation::Binary, Collation::NoCase, Collation::Rtrim] {
+                assert_eq!(collation.cmp_value(left, right), order);
+            }
+            let is_nan = matches!(left, Value::Real(real) if real.is_nan());
+            let equal = order.is_eq() && !is_nan;
+            assert_eq!(left == right, equal, "{left:?} = {right:?}");
         }
     }
 }
@@ -221,7 +233,7 @@ fn value_numeric_mixed() {
 }
 
 #[test]
-fn equal_numeric_zeros_have_the_same_hash() {
+fn equal_numbers_have_the_same_hash() {
     use std::collections::hash_map::DefaultHasher;
 
     let hash = |value: &Value| {
@@ -229,10 +241,9 @@ fn equal_numeric_zeros_have_the_same_hash() {
         value.hash(&mut state);
         state.finish()
     };
-    let values = [Value::Integer(0), Value::Real(0.0), Value::Real(-0.0)];
-    for a in &values {
-        for b in &values {
-            assert_eq!(a, b);
+    let numbers = ranked_numbers();
+    for (i, a) in &numbers {
+        for (_, b) in numbers.iter().filter(|(j, _)| i == j) {
             assert_eq!(hash(a), hash(b), "{a:?}, {b:?}");
             assert_eq!(
                 hash(&Value::Array(vec![a.clone()].into())),

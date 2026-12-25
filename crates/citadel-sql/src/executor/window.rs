@@ -377,7 +377,6 @@ fn collated_keys_equal(left: &[Value], right: &[Value], collations: &[Collation]
 }
 
 /// Monotonic deque for sliding MIN/MAX.
-/// The caller must establish transitive ordering for the argument domain.
 pub(super) struct MonoDeque {
     deque: VecDeque<(usize, Value)>,
     is_min: bool,
@@ -604,35 +603,6 @@ impl WindowExtreme {
     fn result(&self) -> Value {
         self.result.clone()
     }
-}
-
-/// Deque pruning requires transitive comparisons. SQL mixed numeric equality
-/// can bridge distinct integers, and NaN compares equal to every numeric value.
-/// Array ordering recursively inherits those relations, so arrays use the exact
-/// fold. Vector ordering uses total_cmp; other value domains are transitive.
-fn supports_monotonic_extrema(
-    indices: &[usize],
-    arguments: &WindowValues,
-    cancel: Option<&citadel::CancelToken>,
-) -> Result<bool> {
-    let mut has_real = false;
-    let mut has_inexact_integer = false;
-    for (work, &index) in indices.iter().enumerate() {
-        check_cancel_at(cancel, work)?;
-        match &arguments[index][0] {
-            Value::Real(value) if value.is_nan() => return Ok(false),
-            Value::Real(_) => has_real = true,
-            value @ Value::Integer(_) => {
-                has_inexact_integer |= value.strict_coerce(DataType::Real).is_none();
-            }
-            Value::Array(_) => return Ok(false),
-            _ => {}
-        }
-        if has_real && has_inexact_integer {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn window_extreme(
@@ -1256,9 +1226,8 @@ pub(super) fn eval_window_select(
                             row_results[orig_idx][win_idx] = result.clone();
                         }
                     } else if frame.is_rows_prefix() || frame.supports_forward_range() {
-                        // Forward folds retain exact tie representatives without
-                        // assuming comparison transitivity. Peer-only frames reset
-                        // at each disjoint group; growing prefixes retain state.
+                        // Peer-only frames reset at each disjoint group; growing
+                        // prefixes retain state.
                         let mut acc = WindowExtreme::new(is_min, value_collation);
                         let mut previous = 0..0;
                         for (pos, &orig_idx) in part_indices.iter().enumerate() {
@@ -1276,9 +1245,7 @@ pub(super) fn eval_window_select(
                             row_results[orig_idx][win_idx] = acc.result();
                             previous = current;
                         }
-                    } else if frame.supports_sliding()
-                        && supports_monotonic_extrema(part_indices, &arg_values[win_idx], cancel)?
-                    {
+                    } else if frame.supports_sliding() {
                         let mut deque = MonoDeque::new(is_min, value_collation);
                         let mut prev_end = 0;
                         for (pos, &orig_idx) in part_indices.iter().enumerate() {

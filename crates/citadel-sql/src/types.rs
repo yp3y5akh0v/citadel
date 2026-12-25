@@ -425,17 +425,6 @@ impl Value {
         Some(Cow::Owned(read))
     }
 
-    /// Numeric ordering for Integer and Real values (promotes to f64 for mixed).
-    fn numeric_cmp(&self, other: &Value) -> Option<Ordering> {
-        match (self, other) {
-            (Value::Integer(a), Value::Integer(b)) => Some(a.cmp(b)),
-            (Value::Real(a), Value::Real(b)) => a.partial_cmp(b),
-            (Value::Integer(a), Value::Real(b)) => (*a as f64).partial_cmp(b),
-            (Value::Real(a), Value::Integer(b)) => a.partial_cmp(&(*b as f64)),
-            _ => None,
-        }
-    }
-
     /// The SQL order of two values without a collation: intervals by length with 30-day
     /// months (so '1 month' and '30 days' tie), JSON by the content of its documents, arrays
     /// element by element in this order and then by length, everything else in the total order.
@@ -478,6 +467,24 @@ impl Value {
     }
 }
 
+/// The order of two reals, which is the order of their keys but for the zeros, which tie: a NaN
+/// stands beyond the infinity of its sign.
+pub(crate) fn real_cmp(a: f64, b: f64) -> Ordering {
+    a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b))
+}
+
+/// The order of an integer and a real by their exact values. Rounding the integer to a real
+/// would tie one real with several integers, which leaves no order to sort by.
+pub(crate) fn integer_real_cmp(integer: i64, real: f64) -> Ordering {
+    /// The least real above all integers. Its negative is the least integer.
+    const LIMIT: f64 = -(i64::MIN as f64);
+    if !(-LIMIT..LIMIT).contains(&real) {
+        return real_cmp(0.0, real);
+    }
+    let whole = integer.cmp(&(real as i64));
+    whole.then_with(|| real_cmp(0.0, real.fract()))
+}
+
 impl PartialEq for Value {
     // Field-wise for Eq/Hash/Ord transitivity. SQL-level `=` on INTERVAL and JSON
     // goes by `Value::sql_cmp`.
@@ -486,8 +493,9 @@ impl PartialEq for Value {
             (Value::Null, Value::Null) => true,
             (Value::Integer(a), Value::Integer(b)) => a == b,
             (Value::Real(a), Value::Real(b)) => a == b,
-            (Value::Integer(a), Value::Real(b)) => (*a as f64) == *b,
-            (Value::Real(a), Value::Integer(b)) => *a == (*b as f64),
+            (Value::Integer(a), Value::Real(b)) | (Value::Real(b), Value::Integer(a)) => {
+                integer_real_cmp(*a, *b).is_eq()
+            }
             (Value::Text(a), Value::Text(b)) => a == b,
             (Value::Blob(a), Value::Blob(b)) => a == b,
             (Value::Boolean(a), Value::Boolean(b)) => a == b,
@@ -625,9 +633,10 @@ impl Ord for Value {
             (Value::Boolean(_), _) => Ordering::Less,
             (_, Value::Boolean(_)) => Ordering::Greater,
 
-            (Value::Integer(_) | Value::Real(_), Value::Integer(_) | Value::Real(_)) => {
-                self.numeric_cmp(other).unwrap_or(Ordering::Equal)
-            }
+            (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
+            (Value::Real(a), Value::Real(b)) => real_cmp(*a, *b),
+            (Value::Integer(a), Value::Real(b)) => integer_real_cmp(*a, *b),
+            (Value::Real(a), Value::Integer(b)) => integer_real_cmp(*b, *a).reverse(),
             (Value::Integer(_) | Value::Real(_), _) => Ordering::Less,
             (_, Value::Integer(_) | Value::Real(_)) => Ordering::Greater,
 

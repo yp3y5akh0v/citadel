@@ -2103,9 +2103,8 @@ pub(super) struct StreamAggPlan {
 }
 
 /// Whether the least and the greatest of a column's values come out the same however its
-/// rows are split and met, as they do for a type whose values compare in one order. A REAL
-/// column's do not: a NaN compares equal to every number and the two zeros to each other,
-/// so a fold keeps the one it meets first.
+/// rows are split and met, as they do for a type whose equal values are the same value. A
+/// REAL column's do not: the two zeros are equal, so a fold keeps the one it meets first.
 fn extremes_ignore_row_order(data_type: DataType) -> bool {
     matches!(
         data_type,
@@ -2479,7 +2478,8 @@ impl StreamAggPlan {
         };
 
         // Shard-mergeable ops only (see AggState::merge): AVG and REAL fold
-        // order-sensitively (f64, NaN compares Equal), INTERVAL saturates.
+        // order-sensitively (f64 sums round, the two zeros are equal), INTERVAL
+        // saturates.
         // Defaults fed for pre-ALTER rows join the fold: same bounds apply.
         #[cfg(not(target_arch = "wasm32"))]
         let parallel_ok = ops

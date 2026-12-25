@@ -2,6 +2,7 @@
 
 mod arithmetic_predicates;
 mod compound_projection;
+mod exact_numbers;
 mod is_distinct_from;
 mod order_by_alias;
 mod order_by_distinct;

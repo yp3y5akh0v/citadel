@@ -109,16 +109,23 @@ fn typed_key_bounds_preserve_numeric_comparison_sets() {
         (DataType::Real, &real_values),
     ] {
         for bound in integer_values.iter().chain(&real_values) {
+            let above_all_keys = data_type == DataType::Integer
+                && matches!(bound, Value::Real(real) if *real >= -(i64::MIN as f64));
             for op in [BinOp::Eq, BinOp::Lt, BinOp::LtEq, BinOp::Gt, BinOp::GtEq] {
-                if let Some((key_op, key_bound)) = key_predicate(data_type, op, bound) {
-                    assert_eq!(key_bound.data_type(), data_type);
-                    for actual in values {
-                        assert_eq!(
-                            matches(actual, op, bound),
-                            matches(actual, key_op, &key_bound),
-                            "{actual:?} {op:?} {bound:?} -> {key_op:?} {key_bound:?}"
-                        );
-                    }
+                let Some((key_op, key_bound)) = key_predicate(data_type, op, bound) else {
+                    assert!(
+                        op == BinOp::Eq || above_all_keys,
+                        "{data_type:?} {op:?} {bound:?} bounds no keys"
+                    );
+                    continue;
+                };
+                assert_eq!(key_bound.data_type(), data_type);
+                for actual in values {
+                    assert_eq!(
+                        matches(actual, op, bound),
+                        matches(actual, key_op, &key_bound),
+                        "{actual:?} {op:?} {bound:?} -> {key_op:?} {key_bound:?}"
+                    );
                 }
             }
         }
@@ -127,7 +134,13 @@ fn typed_key_bounds_preserve_numeric_comparison_sets() {
         key_predicate(DataType::Integer, BinOp::Eq, &Value::Real(2.0)),
         Some((BinOp::Eq, Value::Integer(2)))
     );
-    assert!(key_predicate(DataType::Integer, BinOp::Eq, &Value::Real(2f64.powi(53))).is_none());
+    assert_eq!(
+        key_predicate(DataType::Integer, BinOp::Eq, &Value::Real(2f64.powi(53))),
+        Some((BinOp::Eq, Value::Integer(1 << 53)))
+    );
+    // No REAL holds this integer, and two keys hold a zero.
+    let large = Value::Integer((1 << 53) + 1);
+    assert!(key_predicate(DataType::Real, BinOp::Eq, &large).is_none());
     assert!(key_predicate(DataType::Real, BinOp::Eq, &Value::Real(-0.0)).is_none());
 }
 
@@ -370,7 +383,7 @@ fn expression_probes_decline_unmatched_unbound_and_ambiguous_numeric_keys() {
         (
             "CAST(name AS INTEGER)",
             "CAST(name AS INTEGER) = $1",
-            vec![Value::Real(9_007_199_254_740_992.0)],
+            vec![Value::Real(1.5)],
         ),
         (
             "CAST(name AS REAL)",

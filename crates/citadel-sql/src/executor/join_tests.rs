@@ -172,11 +172,11 @@ fn join_key_hash_collision_does_not_imply_numeric_equality() {
     let real = Value::Real(9_007_199_254_740_992.0);
     assert_ne!(first, second);
     assert_eq!(first, real);
-    assert_eq!(second, real);
-    assert_eq!(
-        join_key_hash(&[first], &[0], &[]),
-        join_key_hash(&[second], &[0], &[])
-    );
+    assert_ne!(second, real);
+    // An integer hashes as the real it equals, or as the one it rounds to.
+    let hash = |value| join_key_hash(&[value], &[0], &[]);
+    let hashes = [first, second, real].map(hash);
+    assert_eq!(hashes, [hashes[0]; 3]);
 }
 
 /// The first column of `a` was selected as `t.id`. A pair compares under the collation of its
@@ -513,12 +513,11 @@ fn numeric_join_paths_recheck_colliding_large_integer_pairs() {
 }
 
 #[test]
-fn numeric_join_paths_keep_both_large_integer_matches_for_real_probe() {
+fn numeric_join_paths_match_a_real_probe_with_the_integer_it_equals() {
     let first = 9_007_199_254_740_992;
     let real = Value::Real(first as f64);
-    assert_ne!(i(first), i(first + 1));
     assert_eq!(real, i(first));
-    assert_eq!(real, i(first + 1));
+    assert_ne!(real, i(first + 1));
     check_numeric_join_paths(
         vec![vec![real, i(0), i(10)]],
         vec![vec![i(first), i(0), i(20)], vec![i(first + 1), i(0), i(30)]],

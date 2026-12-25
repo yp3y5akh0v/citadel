@@ -138,7 +138,7 @@ fn cast_index_uses_cast_values_not_source_values() {
 }
 
 #[test]
-fn cast_index_preserves_large_integer_equivalence_classes_and_signed_zero() {
+fn cast_index_finds_large_numbers_by_their_exact_values_and_both_zeros() {
     let db = database();
     let conn = Connection::open(&db).unwrap();
     conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, external_id INTEGER)")
@@ -150,9 +150,10 @@ fn cast_index_preserves_large_integer_equivalence_classes_and_signed_zero() {
         .prepare("SELECT id FROM items WHERE CAST(external_id AS INTEGER) = $1 ORDER BY id")
         .unwrap();
     for (value, ids) in [
-        (Value::Real(9_007_199_254_740_992.0), vec![1, 2]),
+        (Value::Real(9_007_199_254_740_992.0), vec![1]),
         (Value::Integer(9_007_199_254_740_992), vec![1]),
-        (Value::Real(i64::MAX as f64), vec![3, 4]),
+        // The real is one more than the greatest integer.
+        (Value::Real(i64::MAX as f64), vec![]),
         (Value::Integer(i64::MAX), vec![4]),
     ] {
         assert_eq!(
@@ -162,18 +163,21 @@ fn cast_index_preserves_large_integer_equivalence_classes_and_signed_zero() {
     }
     conn.execute("CREATE INDEX by_real ON items (CAST(external_id AS REAL))")
         .unwrap();
+    let as_real = "CAST(external_id AS REAL) = $1";
     assert_indexed(
         &db,
-        "CAST(external_id AS REAL) = $1",
-        &[Value::Integer(9_007_199_254_740_993)],
+        as_real,
+        &[Value::Integer(9_007_199_254_740_992)],
         &[1, 2],
     );
-    assert_indexed(
-        &db,
-        "CAST(external_id AS REAL) = $1",
-        &[Value::Integer(i64::MAX)],
-        &[3, 4],
-    );
+    assert_indexed(&db, as_real, &[Value::Real(i64::MAX as f64)], &[3, 4]);
+    let statement = conn
+        .prepare(&format!("SELECT id FROM items WHERE {as_real}"))
+        .unwrap();
+    for integer in [9_007_199_254_740_993, i64::MAX] {
+        let rows = statement.query_collect(&[Value::Integer(integer)]);
+        assert!(rows.unwrap().rows.is_empty(), "no real is {integer}");
+    }
     conn.execute("CREATE TABLE zeros (id INTEGER PRIMARY KEY, n REAL)")
         .unwrap();
     for (id, value) in [(1, -0.0), (2, 0.0), (3, 1.0)] {
