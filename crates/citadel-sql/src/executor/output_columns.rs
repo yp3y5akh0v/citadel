@@ -1,8 +1,15 @@
 //! The output columns of a query, worked out without running it: their names, and the collation
 //! that each one has from the column it shows.
 
+use std::borrow::Cow;
+use std::rc::Rc;
+use std::sync::Arc;
+
 use crate::eval::ColumnMap;
-use crate::parser::{DerivedTable, QueryBody, SelectColumn, SelectQuery, SelectStmt};
+use crate::parser::{
+    CteDefinition, DerivedTable, JoinClause, QueryBody, Relations, SelectColumn, SelectQuery,
+    SelectStmt,
+};
 use crate::schema::SchemaManager;
 use crate::types::{Collation, ColumnDef, TableSchema, ViewDef};
 
@@ -12,6 +19,47 @@ use super::join::extend_qualified_columns;
 use super::select::made_columns;
 use super::view::ViewScope;
 use super::{virtual_name, CteContext, CteRows};
+
+/// The columns of the tables and views of a schema and of the CTEs around a query.
+#[derive(Clone)]
+pub(super) struct Shapes<'s> {
+    schema: &'s SchemaManager,
+    ctes: CteContext,
+}
+
+impl<'s> Shapes<'s> {
+    pub(super) fn of(schema: &'s SchemaManager) -> Rc<Self> {
+        let ctes = CteContext::default();
+        Rc::new(Self { schema, ctes })
+    }
+}
+
+impl<'s> Relations<'s> for Shapes<'s> {
+    fn of_from(&self, select: &SelectStmt) -> Option<Cow<'s, ColumnMap>> {
+        first_shape(self.schema, &self.ctes, select).map(Shape::column_map)
+    }
+
+    fn of_join(&self, join: &JoinClause) -> Option<Cow<'s, ColumnMap>> {
+        let derived = join.subquery.as_deref();
+        Shape::of(self.schema, &self.ctes, derived, &join.table.name).map(Shape::column_map)
+    }
+
+    fn of_target(&self, name: &str) -> Option<Cow<'s, ColumnMap>> {
+        Shape::of(self.schema, &CteContext::default(), None, name).map(Shape::column_map)
+    }
+
+    fn of_output(&self, body: &QueryBody) -> Option<Cow<'s, ColumnMap>> {
+        let columns = body_output_columns(self.schema, &self.ctes, body)?;
+        Some(Shape::Made(columns).column_map())
+    }
+
+    fn with_cte(&self, cte: &CteDefinition) -> Option<Rc<dyn Relations<'s> + 's>> {
+        let shape = cte_shape(self.schema, &self.ctes, cte)?;
+        let mut extended = self.clone();
+        extended.ctes.insert(cte.name.clone(), shape);
+        Some(Rc::new(extended))
+    }
+}
 
 /// The collation of each output column of a query body, so a set operation compares its rows
 /// the way `=` would. SQL takes a compound's collation from its leftmost branch.
@@ -59,20 +107,29 @@ fn query_output_columns(
     }
     let mut ctx = outer.clone();
     for cte in &query.ctes {
-        // A recursive CTE takes its shape from its anchor, which is the leftmost branch
-        // `body_output_columns` already reads.
-        let Some(columns) = body_output_columns(schema, &ctx, &cte.body) else {
-            continue;
-        };
-        let names = if cte.column_aliases.is_empty() {
-            columns.iter().map(|col| col.name.clone()).collect()
-        } else {
-            cte.column_aliases.clone()
-        };
-        let collations = columns.iter().map(|col| col.collation).collect();
-        ctx.insert(cte.name.clone(), CteRows::shape(names, collations).shared());
+        if let Some(shape) = cte_shape(schema, &ctx, cte) {
+            ctx.insert(cte.name.clone(), shape);
+        }
     }
     body_output_columns(schema, &ctx, &query.body)
+}
+
+/// The shape of the relation that `cte` defines beside the CTEs before it.
+fn cte_shape(
+    schema: &SchemaManager,
+    ctes: &CteContext,
+    cte: &CteDefinition,
+) -> Option<Arc<CteRows>> {
+    // A recursive CTE takes its shape from its anchor, which is the leftmost branch
+    // `body_output_columns` already reads.
+    let columns = body_output_columns(schema, ctes, &cte.body)?;
+    let names = if cte.column_aliases.is_empty() {
+        columns.iter().map(|col| col.name.clone()).collect()
+    } else {
+        cte.column_aliases.clone()
+    };
+    let collations = columns.iter().map(|col| col.collation).collect();
+    Some(CteRows::shape(names, collations).shared())
 }
 
 /// The columns a query body produces: their names, and the collation each one inherits from
@@ -126,10 +183,7 @@ fn source_columns(
     if stmt.from.is_empty() {
         return Some(out);
     }
-    let first = match made_columns(schema, stmt, None).ok()? {
-        Some(names) => uncollated_columns(names),
-        None => relation_columns(schema, ctes, stmt.from_subquery.as_deref(), &stmt.from)?,
-    };
+    let first = first_shape(schema, ctes, stmt)?.columns();
     extend_qualified_columns(&mut out, stmt.source_name(), &first);
     for join in &stmt.joins {
         let joined = relation_columns(schema, ctes, join.subquery.as_deref(), &join.table.name)?;
@@ -137,6 +191,18 @@ fn source_columns(
         extend_qualified_columns(&mut out, join.source_name(), &joined);
     }
     Some(out)
+}
+
+/// The shape of the first source in the FROM of `stmt`.
+fn first_shape<'s>(
+    schema: &'s SchemaManager,
+    ctes: &CteContext,
+    stmt: &SelectStmt,
+) -> Option<Shape<'s>> {
+    match made_columns(schema, stmt, None).ok()? {
+        Some(names) => Some(Shape::Made(uncollated_columns(names))),
+        None => Shape::of(schema, ctes, stmt.from_subquery.as_deref(), &stmt.from),
+    }
 }
 
 /// The columns of one relation of a FROM or a JOIN: of a derived table, or of what `name`
@@ -147,21 +213,53 @@ pub(super) fn relation_columns(
     derived: Option<&DerivedTable>,
     name: &str,
 ) -> Option<Vec<ColumnDef>> {
-    if let Some(derived) = derived {
-        return query_output_columns(schema, ctes, &derived.query);
+    Shape::of(schema, ctes, derived, name).map(Shape::columns)
+}
+
+/// The columns of a relation: of a stored table, or made for a relation of another kind.
+enum Shape<'s> {
+    Table(&'s TableSchema),
+    Made(Vec<ColumnDef>),
+}
+
+impl<'s> Shape<'s> {
+    fn of(
+        schema: &'s SchemaManager,
+        ctes: &CteContext,
+        derived: Option<&DerivedTable>,
+        name: &str,
+    ) -> Option<Self> {
+        if let Some(derived) = derived {
+            return query_output_columns(schema, ctes, &derived.query).map(Self::Made);
+        }
+        let name = name.to_ascii_lowercase();
+        if let Some(cte) = ctes.get(&name) {
+            return Some(Self::Made(build_cte_schema(&name, cte).ok()?.columns));
+        }
+        if let Some(view) = schema.get_view(&name) {
+            return view_columns(schema, view).map(Self::Made);
+        }
+        if let Some(table) = schema.get(&name) {
+            return Some(Self::Table(table));
+        }
+        let names = schema.virtual_columns(virtual_name(&name))?;
+        let names = names.iter().map(ToString::to_string);
+        Some(Self::Made(uncollated_columns(names)))
     }
-    let name = name.to_ascii_lowercase();
-    if let Some(cte) = ctes.get(&name) {
-        return Some(build_cte_schema(&name, cte).ok()?.columns);
+
+    fn columns(self) -> Vec<ColumnDef> {
+        match self {
+            Self::Table(table) => table.columns.clone(),
+            Self::Made(columns) => columns,
+        }
     }
-    if let Some(view) = schema.get_view(&name) {
-        return view_columns(schema, view);
+
+    fn column_map(self) -> Cow<'s, ColumnMap> {
+        match self {
+            Self::Table(table) => Cow::Borrowed(table.column_map()),
+            Self::Made(columns) => Cow::Owned(ColumnMap::new(&columns)),
+        }
     }
-    if let Some(table) = schema.get(&name) {
-        return Some(table.columns.clone());
-    }
-    let names = schema.virtual_columns(virtual_name(&name))?;
-    Some(uncollated_columns(names.iter().map(ToString::to_string)))
 }
 
 fn view_columns(schema: &SchemaManager, view: &ViewDef) -> Option<Vec<ColumnDef>> {

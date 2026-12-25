@@ -738,11 +738,11 @@ impl<'a> Connection<'a> {
                 match budget.filter(|_| is_read(&stmt)) {
                     Some(budget) => {
                         inner.execute_bounded_read(self.db, &[], budget.clone(), |conn| {
-                            Ok(Arc::new(conn.normalized(&stmt)))
+                            conn.normalized(&stmt).map(Arc::new)
                         })
                     }
                     None => inner.with_statement_txn(self.db, &stmt, |conn| {
-                        conn.dispatch(self.db, &conn.normalized(&stmt), &[])
+                        conn.dispatch(self.db, &conn.normalized(&stmt)?, &[])
                     }),
                 }
             };
@@ -971,7 +971,7 @@ impl<'a> ConnectionInner<'a> {
         }
         if matches!(sql.as_bytes().first(), Some(b'I' | b'i')) {
             if let Some((normalized_key, extracted)) = try_normalize_insert(sql) {
-                let (stmt, _) = self.get_or_parse(&normalized_key)?;
+                let (stmt, _) = self.parse_ahead(db, &normalized_key)?;
                 return self.with_statement_txn(db, &stmt, |conn| {
                     let gen = conn.schema.generation();
                     let bindable = match conn.stmt_cache.get_mut(&normalized_key) {
@@ -1126,8 +1126,8 @@ impl<'a> ConnectionInner<'a> {
         let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut results = Vec::with_capacity(stmts.len());
             for stmt in &mut stmts {
-                executor::normalize(&self.schema, stmt);
-                match self.dispatch(db, stmt, &[]) {
+                let resolved = executor::normalize_submitted(&self.schema, stmt);
+                match resolved.and_then(|()| self.dispatch(db, stmt, &[])) {
                     Ok(r) => results.push(r),
                     Err(e) => {
                         self.abort_active_txn(db);
@@ -1232,7 +1232,7 @@ impl<'a> ConnectionInner<'a> {
                     entry.compiled.as_ref().map(Arc::clone),
                 )
             } else {
-                let (stmt, count) = self.get_or_parse(sql)?;
+                let (stmt, count) = self.parse_ahead(db, sql)?;
                 (stmt, count, self.schema.generation(), None)
             };
         if param_count != params.len() {
@@ -1404,7 +1404,8 @@ impl<'a> ConnectionInner<'a> {
         let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut values = Vec::with_capacity(parsed.len());
             for (stmt, params) in &parsed {
-                match self.dispatch_clocked(db, &self.normalized(stmt), params) {
+                let resolved = self.normalized(stmt);
+                match resolved.and_then(|stmt| self.dispatch_clocked(db, &stmt, params)) {
                     Ok(value) => values.push(value),
                     Err(error) => {
                         if let ActiveTxn::Write(wtx) = self.active_txn.take() {
@@ -1459,10 +1460,10 @@ impl<'a> ConnectionInner<'a> {
     }
 
     /// `stmt` in the form it has for the current schema.
-    fn normalized(&self, stmt: &Statement) -> Statement {
+    fn normalized(&self, stmt: &Statement) -> Result<Statement> {
         let mut stmt = stmt.clone();
-        executor::normalize(&self.schema, &mut stmt);
-        stmt
+        executor::normalize_submitted(&self.schema, &mut stmt)?;
+        Ok(stmt)
     }
 
     pub(crate) fn parse_and_cache(
@@ -1486,15 +1487,30 @@ impl<'a> ConnectionInner<'a> {
         Ok(literal_bindings_safe.then_some(stmt))
     }
 
-    pub(crate) fn get_or_parse(&mut self, sql: &str) -> Result<(Arc<Statement>, usize)> {
+    /// The statement that `sql` was parsed as for the current schema, with the number of its
+    /// parameters.
+    fn known_statement(&mut self, sql: &str) -> Option<(Arc<Statement>, usize)> {
         let gen = self.schema.generation();
+        let entry = self.stmt_cache.get(sql)?;
+        (entry.schema_gen == gen).then(|| (Arc::clone(&entry.stmt), entry.param_count))
+    }
 
-        if let Some(entry) = self.stmt_cache.get(sql) {
-            if entry.schema_gen == gen {
-                return Ok((Arc::clone(&entry.stmt), entry.param_count));
-            }
+    /// `get_or_parse` before the statement has a transaction, whose snapshot would bring the
+    /// schema with it: a new statement may name what another connection has made since.
+    fn parse_ahead(&mut self, db: &'a Database, sql: &str) -> Result<(Arc<Statement>, usize)> {
+        if let Some(known) = self.known_statement(sql) {
+            return Ok(known);
+        }
+        self.admit_schema_for_prepare(db)?;
+        self.get_or_parse(sql)
+    }
+
+    pub(crate) fn get_or_parse(&mut self, sql: &str) -> Result<(Arc<Statement>, usize)> {
+        if let Some(known) = self.known_statement(sql) {
+            return Ok(known);
         }
 
+        let gen = self.schema.generation();
         let stmt = Arc::new(executor::parse_normalized(&self.schema, sql)?);
         let param_count = parser::count_params(&stmt);
 
@@ -2406,7 +2422,8 @@ mod tests {
         ] {
             for prepared in [false, true] {
                 let error = if prepared {
-                    conn.prepare(sql).unwrap().execute(&[]).unwrap_err()
+                    let run = conn.prepare(sql).and_then(|stmt| stmt.execute(&[]));
+                    run.unwrap_err()
                 } else {
                     let stmt = parser::parse_sql(sql).unwrap();
                     conn.inner

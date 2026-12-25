@@ -13,3 +13,4 @@ mod shared_columns;
 mod truth_tests;
 mod union;
 mod union_torture;
+mod unknown_columns;

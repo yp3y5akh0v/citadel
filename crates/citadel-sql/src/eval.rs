@@ -105,6 +105,11 @@ impl ColumnMap {
         self.exact.get(name).or_else(|| self.short.get(name))
     }
 
+    /// How many columns `name` can mean.
+    pub(crate) fn count(&self, name: &str) -> usize {
+        self.named(name).map_or(0, |found| found.places().len())
+    }
+
     pub(crate) fn resolve(&self, name: &str) -> Result<usize> {
         match self.named(name) {
             Some(Found::One(place)) => Ok(*place),

@@ -11,12 +11,13 @@ use crate::types::{Collation, DataType, Value};
 
 mod dml_aliases;
 mod expr_name;
-mod qualifiers;
+mod names;
 mod walk;
 pub(crate) use expr_name::expr_display_name;
 #[cfg(test)]
 pub(crate) use expr_name::op_symbol;
-use qualifiers::{resolve_qualifiers, resolve_trigger_body, RowValues, Unresolved};
+pub(crate) use names::{resolve_columns, Relations};
+use names::{resolve_names, resolve_trigger_body, RowValues, Unresolved};
 use walk::visit_statement;
 pub(crate) use walk::{visit_expr, walk_body, Node, Part, PartMut};
 
@@ -807,14 +808,14 @@ pub fn parse_sql_multi(sql: &str) -> Result<Vec<Statement>> {
 
 pub fn parse_submitted_multi(sql: &str) -> Result<Vec<Statement>> {
     resolve_each(parse_unresolved_multi(sql)?, |stmt| {
-        resolve_qualifiers(stmt, Unresolved::Reject)
+        resolve_names(stmt, Unresolved::Reject)
     })
 }
 
 /// Resolves what [`parse_unresolved_multi`] parsed from stored SQL: the second half of
 /// [`parse_sql_multi`], for a caller that keeps the first.
 pub(crate) fn resolve_stored(stmts: Vec<Statement>) -> Result<Vec<Statement>> {
-    resolve_each(stmts, |stmt| resolve_qualifiers(stmt, Unresolved::Keep))
+    resolve_each(stmts, |stmt| resolve_names(stmt, Unresolved::Keep))
 }
 
 /// Resolves the parsed body of a row trigger for one firing: each column it reads from OLD
@@ -835,6 +836,13 @@ fn resolve_each(
 }
 
 fn parse_resolved(sql: &str, unresolved: Unresolved) -> Result<Statement> {
+    let mut stmt = parse_unresolved(sql)?;
+    resolve_names(&mut stmt, unresolved)?;
+    Ok(stmt)
+}
+
+/// Parses the statement `sql` and leaves its columns as written, for the caller to resolve.
+pub(crate) fn parse_unresolved(sql: &str) -> Result<Statement> {
     if let Some(stmt) = try_parse_unsupported_by_sqlparser(sql) {
         return stmt;
     }
@@ -851,7 +859,6 @@ fn parse_resolved(sql: &str, unresolved: Unresolved) -> Result<Statement> {
 
     let mut converted = convert_statement(stmts.into_iter().next().unwrap())?;
     apply_no_data_flags(std::slice::from_mut(&mut converted), &no_data_flags);
-    resolve_qualifiers(&mut converted, unresolved)?;
     Ok(converted)
 }
 

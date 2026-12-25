@@ -50,7 +50,7 @@ use delete::exec_delete_in_txn;
 use dml::*;
 use explain::*;
 use join::*;
-pub(crate) use normalize::{normalize, normalize_query, parse_normalized};
+pub(crate) use normalize::{normalize_query, normalize_submitted, parse_normalized};
 use query_read::QueryRead;
 use scan::*;
 use select::*;
