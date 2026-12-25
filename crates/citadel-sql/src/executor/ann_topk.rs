@@ -22,15 +22,15 @@ use crate::encoding::{
 use crate::error::{Result, SqlError};
 use crate::eval::{eval_expr, is_truthy, ColumnMap, EvalCtx};
 use crate::parser::*;
-use crate::planner::conjunction;
+use crate::planner::{conjunction, index_key_bound, resolve_literal, KeyBound};
 use crate::schema::SchemaManager;
 use crate::types::*;
 
 use super::aggregate::is_grouped;
 use super::ann_persist;
 use super::helpers::{
-    check_cancel, check_cancel_at, eval_const_expr, eval_row_count, project_rows_with_cancel,
-    sort_vec_by, SelectRowDecoder,
+    check_cancel, check_cancel_at, eval_row_count, project_rows_with_cancel, sort_vec_by,
+    SelectRowDecoder,
 };
 use super::window::has_any_window_function;
 
@@ -1596,39 +1596,10 @@ fn split_where(
     }
 }
 
-/// Outcome of coercing a pushdown literal to the filter column's stored type.
-enum Coerced {
-    /// Encodes exactly like a stored value; safe for the dictionary lookup.
-    Exact(Value),
-    /// Can never equal any stored value of this column (e.g. a fractional
-    /// literal vs INTEGER); contributes no codes.
-    NeverMatches,
-    /// Eval equality may diverge from encoded-byte equality (NULL three-valued
-    /// logic, cross-type comparisons); the whole leaf must stay in the residual
-    /// so the eval path decides.
-    Residual,
-}
-
-fn coerce_pushdown_literal(val: Value, col_type: DataType) -> Coerced {
-    if val.is_null() {
-        return Coerced::Residual;
-    }
-    if val.data_type() == col_type {
-        return Coerced::Exact(val);
-    }
-    match (&val, col_type) {
-        // An integer equals a real of its exact value only.
-        (Value::Real(_), DataType::Integer) | (Value::Integer(_), DataType::Real) => val
-            .strict_coerce(col_type)
-            .map_or(Coerced::NeverMatches, Coerced::Exact),
-        _ => Coerced::Residual,
-    }
-}
-
 /// A leaf is pushable if it is `col = literal` or `col IN (literal, ...)` on a
-/// declared filter column whose constant right-hand side coerces exactly to
-/// the column's stored type. An empty value list means the leaf is provably
-/// unsatisfiable (the caller short-circuits to an empty result).
+/// declared filter column and the column's keys tell which rows pass it. An
+/// empty value list means the leaf is provably unsatisfiable (the caller
+/// short-circuits to an empty result).
 fn classify_leaf(
     leaf: &Expr,
     filter_cols: &[u16],
@@ -1648,13 +1619,14 @@ fn classify_leaf(
         _ => return None,
     };
     let dim = filter_dim(col_expr, filter_cols, table_schema)?;
-    let col_type = table_schema.columns[filter_cols[dim] as usize].data_type;
+    let column = &table_schema.columns[filter_cols[dim] as usize];
     let mut vals = Vec::with_capacity(rhs.len());
     for e in rhs {
-        match coerce_pushdown_literal(eval_const_expr(e).ok()?, col_type) {
-            Coerced::Exact(v) => vals.push(v),
-            Coerced::NeverMatches => {}
-            Coerced::Residual => return None,
+        let literal = resolve_literal(e)?;
+        match index_key_bound(column.data_type, column.collation, BinOp::Eq, &literal) {
+            KeyBound::Key(_, key) => vals.push(key),
+            KeyBound::Nothing => {}
+            KeyBound::Unknown => return None,
         }
     }
     Some((dim, vals))

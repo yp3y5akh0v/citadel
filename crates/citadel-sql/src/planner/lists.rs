@@ -38,16 +38,8 @@ pub(super) fn bounds(expr: &Expr, schema: &TableSchema) -> Option<[SimplePredica
     let high = values.pop()?;
     let low = values.into_iter().next().unwrap_or_else(|| high.clone());
     Some([
-        SimplePredicate {
-            col_idx,
-            op: BinOp::GtEq,
-            value: low,
-        },
-        SimplePredicate {
-            col_idx,
-            op: BinOp::LtEq,
-            value: high,
-        },
+        SimplePredicate::new(schema, col_idx, BinOp::GtEq, low),
+        SimplePredicate::new(schema, col_idx, BinOp::LtEq, high),
     ])
 }
 

@@ -300,112 +300,61 @@ impl CoercedTupleIndex {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Domain {
-    Date,
-    Time,
-    Timestamp,
-    Interval,
-}
-
-impl Domain {
-    const ALL: [Self; 4] = [Self::Date, Self::Time, Self::Timestamp, Self::Interval];
-
-    fn data_type(self) -> DataType {
-        match self {
-            Self::Date => DataType::Date,
-            Self::Time => DataType::Time,
-            Self::Timestamp => DataType::Timestamp,
-            Self::Interval => DataType::Interval,
-        }
-    }
-
-    fn of(value: &Value) -> Option<Self> {
-        match value {
-            Value::Date(_) => Some(Self::Date),
-            Value::Time(_) => Some(Self::Time),
-            Value::Timestamp(_) => Some(Self::Timestamp),
-            Value::Interval { .. } => Some(Self::Interval),
-            _ => None,
-        }
-    }
-}
-
 fn scalar_hash(value: &Value, collation: Collation) -> u64 {
     join_key_hash(std::slice::from_ref(value), &[0], &[collation])
 }
 
-#[derive(Default)]
-struct DomainIndex {
-    actual: Buckets,
-    converted: Buckets,
+/// The types that a comparison reads values of other types as. Every number
+/// is read as it is beside an integer.
+const READ_AS: [DataType; 7] = [
+    DataType::Integer,
+    DataType::Boolean,
+    DataType::Date,
+    DataType::Time,
+    DataType::Timestamp,
+    DataType::Interval,
+    DataType::Jsonb,
+];
+
+/// The hashes of what `value` converts to beside values of other types, each
+/// once.
+fn converted_hashes(value: &Value) -> Vec<u64> {
+    let mut hashes = Vec::new();
+    for data_type in READ_AS {
+        let Some(Cow::Owned(converted)) = value.beside(data_type) else {
+            continue;
+        };
+        let hash = scalar_hash(&converted, Collation::Binary);
+        if !hashes.contains(&hash) {
+            hashes.push(hash);
+        }
+    }
+    hashes
 }
 
+/// The rows by the values of one key column. Of two equal values of different
+/// types, one converts to the other.
 #[derive(Default)]
 struct ColumnIndex {
     native: Buckets,
-    domains: [DomainIndex; 4],
-    holds_json: bool,
+    converted: Buckets,
 }
 
 impl ColumnIndex {
     fn insert(&mut self, value: &Value, collation: Collation, row: usize) {
-        self.holds_json |= value.is_json();
         insert_candidate(&mut self.native, scalar_hash(value, collation), row);
-        if let Some(domain) = Domain::of(value) {
-            insert_candidate(
-                &mut self.domains[domain as usize].actual,
-                scalar_hash(value, Collation::Binary),
-                row,
-            );
-            if let Value::Date(_) = value {
-                if let Some(timestamp) = value.clone().coerce_into(DataType::Timestamp) {
-                    insert_candidate(
-                        &mut self.domains[Domain::Timestamp as usize].actual,
-                        scalar_hash(&timestamp, Collation::Binary),
-                        row,
-                    );
-                }
-            }
-        } else if matches!(value, Value::Text(_) | Value::Integer(_)) {
-            for domain in Domain::ALL {
-                if let Some(converted) = value.clone().coerce_into(domain.data_type()) {
-                    insert_candidate(
-                        &mut self.domains[domain as usize].converted,
-                        scalar_hash(&converted, Collation::Binary),
-                        row,
-                    );
-                }
-            }
+        for hash in converted_hashes(value) {
+            insert_candidate(&mut self.converted, hash, row);
         }
     }
 
     fn lists(&self, outer: &Value, collation: Collation) -> CandidateLists<'_> {
         let mut lists = CandidateLists::default();
-        lists.push(self.native.get(&scalar_hash(outer, collation)));
-        if let Some(domain) = Domain::of(outer) {
-            let key = scalar_hash(outer, Collation::Binary);
-            lists.push(self.domains[domain as usize].converted.get(&key));
-            if matches!(outer, Value::Date(_) | Value::Timestamp(_)) {
-                if let Some(timestamp) = outer.clone().coerce_into(DataType::Timestamp) {
-                    lists.push(
-                        self.domains[Domain::Timestamp as usize]
-                            .actual
-                            .get(&scalar_hash(&timestamp, Collation::Binary)),
-                    );
-                }
-            }
-        } else if matches!(outer, Value::Text(_) | Value::Integer(_)) {
-            for domain in Domain::ALL {
-                if let Some(converted) = outer.clone().coerce_into(domain.data_type()) {
-                    // Converted values only probe actual temporals, never other conversions.
-                    lists.push(
-                        self.domains[domain as usize]
-                            .actual
-                            .get(&scalar_hash(&converted, Collation::Binary)),
-                    );
-                }
-            }
+        let itself = scalar_hash(outer, collation);
+        lists.push(self.native.get(&itself));
+        lists.push(self.converted.get(&itself));
+        for hash in converted_hashes(outer) {
+            lists.push(self.native.get(&hash));
         }
         lists
     }
@@ -414,9 +363,6 @@ impl ColumnIndex {
 struct ComparisonIndex {
     columns: Vec<ColumnIndex>,
     pair_columns: Vec<usize>,
-    /// Every row without a NULL key. Among values of several types it depends on each document
-    /// what JSON is read as, so a JSON key does not narrow the candidates.
-    rows: RowBucket,
 }
 
 impl ComparisonIndex {
@@ -439,7 +385,6 @@ impl ComparisonIndex {
             pair_columns.push(column);
         }
         let mut columns: Vec<_> = definitions.iter().map(|_| ColumnIndex::default()).collect();
-        let mut rows = Vec::with_capacity(inner_rows.len());
         for (row, inner) in inner_rows.iter() {
             cancel.work()?;
             if equi.pairs.iter().any(|pair| inner[pair.inner].is_null()) {
@@ -449,13 +394,11 @@ impl ComparisonIndex {
                 cancel.work()?;
                 index.insert(&inner[column], collation, row);
             }
-            rows.push(row);
         }
         cancel.check()?;
         Ok(Self {
             columns,
             pair_columns,
-            rows: RowBucket::Multiple(rows),
         })
     }
 
@@ -474,12 +417,7 @@ impl ComparisonIndex {
             .zip(&equi.key_colls)
         {
             cancel.work()?;
-            let (index, value) = (&self.columns[column], &outer[pair.outer]);
-            let lists = if index.holds_json || value.is_json() {
-                CandidateLists::from(&self.rows)
-            } else {
-                index.lists(value, collation)
-            };
+            let lists = self.columns[column].lists(&outer[pair.outer], collation);
             let count = lists.total_len();
             if count < shortest {
                 smallest = lists;
@@ -495,16 +433,9 @@ impl ComparisonIndex {
 
 #[derive(Default)]
 struct CandidateLists<'a> {
-    lists: [&'a [usize]; 5],
+    /// Of the value itself, of values that convert to it, and of its conversions.
+    lists: [&'a [usize]; READ_AS.len() + 2],
     count: usize,
-}
-
-impl<'a> From<&'a RowBucket> for CandidateLists<'a> {
-    fn from(rows: &'a RowBucket) -> Self {
-        let mut lists = Self::default();
-        lists.push(Some(rows));
-        lists
-    }
 }
 
 impl<'a> CandidateLists<'a> {
@@ -753,7 +684,7 @@ mod tests {
         }
     }
 
-    fn temporal_values() -> Vec<Value> {
+    fn comparable_values() -> Vec<Value> {
         vec![
             Value::Date(i32::MIN),
             Value::Date(0),
@@ -783,13 +714,25 @@ mod tests {
             Value::Text("30 days".into()),
             Value::Text("1 month".into()),
             Value::Text("not a date".into()),
+            Value::Text("1".into()),
+            Value::Text(" 0.0 ".into()),
+            Value::Text("yes".into()),
+            Value::Boolean(true),
+            Value::Boolean(false),
+            Value::Json("1".into()),
+            Value::Json("true".into()),
+            Value::Json("[ 1 ]".into()),
+            Value::Json("[1]".into()),
+            Value::Text("[1]".into())
+                .coerce_into(DataType::Jsonb)
+                .unwrap(),
             Value::Null,
         ]
     }
 
     #[test]
-    fn temporal_candidates_cover_scalar_equality_without_duplicate_rows() {
-        let values = temporal_values();
+    fn candidates_cover_scalar_equality_without_duplicate_rows() {
+        let values = comparable_values();
         let inner: Vec<_> = values.iter().cloned().map(|value| vec![value]).collect();
         for collation in [Collation::Binary, Collation::NoCase, Collation::Rtrim] {
             let equi = keys(&[collation]);
@@ -860,29 +803,8 @@ mod tests {
         let entries: usize = comparison
             .columns
             .iter()
-            .map(|column| {
-                column
-                    .native
-                    .values()
-                    .map(|bucket| bucket.as_slice().len())
-                    .sum::<usize>()
-                    + column
-                        .domains
-                        .iter()
-                        .map(|domain| {
-                            domain
-                                .actual
-                                .values()
-                                .map(|bucket| bucket.as_slice().len())
-                                .sum::<usize>()
-                                + domain
-                                    .converted
-                                    .values()
-                                    .map(|bucket| bucket.as_slice().len())
-                                    .sum::<usize>()
-                        })
-                        .sum::<usize>()
-            })
+            .flat_map(|column| column.native.values().chain(column.converted.values()))
+            .map(|bucket| bucket.as_slice().len())
             .sum();
         assert!(entries <= 5 * KEYS * ROWS);
     }
@@ -1006,7 +928,7 @@ mod tests {
 
     #[test]
     fn homogeneous_coercion_hashes_cover_all_scalar_type_pairs() {
-        let values = temporal_values();
+        let values = comparable_values();
         let mut kinds = Vec::new();
         for value in &values {
             if !kinds.contains(&value.data_type()) {

@@ -4751,7 +4751,7 @@ impl PkPointPlan {
         if !self.key.encode_into(schema, &mut key)? {
             let condition = &Some(self.where_expr.clone());
             let decoder = self.decode_plan.as_ref().map(|decode| decode.bind(schema));
-            let plan = ScanPlan::SeqScan;
+            let plan = plan_select(schema, condition);
             let rows = collect_rows_decoded(txn, schema, condition, None, plan, decoder.as_ref())?;
             return self.proj.project_rows(rows, cancel);
         }

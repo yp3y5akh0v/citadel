@@ -96,15 +96,20 @@ fn in_list_plan_holds_distinct_keys_in_order_and_knows_when_it_is_the_whole_pred
     };
     let plan_where = |predicate: &str| plan_select(table, &predicate_of(predicate));
 
-    let whole = plan_where("id IN (9, 3, 9, NULL, 4.0)");
-    let ScanPlan::PkInList { keys, residual } = &whole else {
-        panic!("{whole:?}");
-    };
-    assert_eq!(
-        *keys,
-        vec![Value::Integer(3), Value::Integer(4), Value::Integer(9)]
-    );
-    assert!(residual.is_none() && whole.covers_where());
+    // A value that no key has leaves the list.
+    for (predicate, listed) in [
+        ("id IN (9, 3, 9, NULL, 4.0)", vec![3, 4, 9]),
+        ("id IN ('2', 1, 2.5, 'x')", vec![1, 2]),
+        ("id IN (2.5)", vec![]),
+    ] {
+        let whole = plan_where(predicate);
+        let ScanPlan::PkInList { keys, residual } = &whole else {
+            panic!("{predicate}: {whole:?}");
+        };
+        let listed: Vec<_> = listed.into_iter().map(Value::Integer).collect();
+        assert_eq!(*keys, listed, "{predicate}");
+        assert!(residual.is_none() && whole.covers_where(), "{predicate}");
+    }
 
     // The list leaves the predicate; the conjuncts around it stay, in their order.
     let partial = plan_where("grp = 1 AND id IN (9, 3) AND body IS NOT NULL");
@@ -124,13 +129,7 @@ fn in_list_plan_holds_distinct_keys_in_order_and_knows_when_it_is_the_whole_pred
     );
     assert!(!partial.covers_where());
 
-    for predicate in [
-        "id NOT IN (1, 2)",
-        "id IN (1, 2.5)",
-        "id IN (1, '2')",
-        "grp IN (1, 2)",
-        "id + 0 IN (1, 2)",
-    ] {
+    for predicate in ["id NOT IN (1, 2)", "grp IN (1, 2)", "id + 0 IN (1, 2)"] {
         assert!(
             !matches!(plan_where(predicate), ScanPlan::PkInList { .. }),
             "{predicate}"

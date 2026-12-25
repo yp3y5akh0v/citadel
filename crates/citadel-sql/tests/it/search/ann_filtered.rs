@@ -415,3 +415,70 @@ fn filtered_eq_nocase_text_matches_across_cases() {
         assert_ne!(*id as u64 % 6, 5, "row {id} is 'BAR'");
     }
 }
+
+/// The rows with these values in turn, each with another vector, in an index that filters by
+/// all of the columns.
+#[test]
+fn a_filter_selects_the_rows_that_the_comparison_selects() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, r REAL, b BOOLEAN, s TEXT, \
+         c TEXT COLLATE NOCASE, j JSON, i INTERVAL, v VECTOR(8))",
+    )
+    .unwrap();
+    for id in 0..60 {
+        let at = id as usize % 4;
+        let row = [
+            ["1", "2", "3", "NULL"][at],
+            ["0.0", "-0.0", "1.5", "2.0"][at],
+            ["TRUE", "FALSE", "TRUE", "NULL"][at],
+            ["'ash'", "'Ash'", "'elm'", "'2'"][at],
+            ["'ash'", "'Ash'", "'elm'", "NULL"][at],
+            ["'[1,2]'", "'[1, 2]'", "'2'", "NULL"][at],
+            ["'1 month'", "'30 days'", "'31 days'", "NULL"][at],
+        ];
+        let vector = vec_literal(&vec_for(id));
+        conn.execute(&format!(
+            "INSERT INTO t VALUES ({id}, {}, {vector})",
+            row.join(", ")
+        ))
+        .unwrap();
+    }
+    let conditions = [
+        "n = '2'",
+        "n = 2.0",
+        "n = 2.5",
+        "n = 'x'",
+        "n IN (1, '3', NULL)",
+        "r = 0",
+        "r = '1.5'",
+        "b = 1",
+        "b = 'no'",
+        "s = 'ash'",
+        "s = 'ash' COLLATE NOCASE",
+        "s = 2",
+        "c = 'ASH'",
+        "j = CAST('[1, 2]' AS JSON)",
+        "j = 2",
+        "i = INTERVAL '30 days'",
+    ];
+    let selected = |condition: &str| {
+        let mut ids = query_ids(&conn, &format!("SELECT id FROM t WHERE {condition}"));
+        ids.sort_unstable();
+        ids
+    };
+    let expected = conditions.map(selected);
+    conn.execute(
+        "CREATE INDEX t_v ON t USING ann (v) WITH (metric = 'l2', filters = 'n, r, b, s, c, j, i')",
+    )
+    .unwrap();
+    let near = vec_literal(&vec_for(7));
+    for (condition, expected) in conditions.iter().zip(expected) {
+        let sql = format!("SELECT id FROM t WHERE {condition} ORDER BY v <-> {near} LIMIT 60");
+        let mut found = query_ids(&conn, &sql);
+        found.sort_unstable();
+        assert_eq!(found, expected, "{condition}");
+    }
+}

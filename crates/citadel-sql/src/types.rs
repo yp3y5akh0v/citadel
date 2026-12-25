@@ -399,20 +399,27 @@ impl Value {
     }
 
     /// What a comparison reads this value as beside one of the type `other`, or `None` if it
-    /// converts to nothing there. Text or an integer beside a date, time or interval is read as
-    /// one, a date beside a timestamp too, and text beside JSON is a document. JSON beside a
-    /// number, a boolean or one of the former is read as what it holds.
+    /// converts to nothing there. Text is read as the number, boolean, date, time, interval or
+    /// document that it spells, and a boolean beside a number as 1 or 0. An integer beside a
+    /// date, time or interval is read as one, a date beside a timestamp too, and JSON beside a
+    /// number, a boolean, a date, a time or an interval as what it holds.
     pub(crate) fn beside(&self, other: DataType) -> Option<Cow<'_, Value>> {
         use DataType::{
             Boolean, Date, Integer, Interval, Json, Jsonb, Real, Text, Time, Timestamp,
         };
-        let read = match (self.data_type(), other) {
-            (Text | Integer, Date | Time | Timestamp | Interval) | (Date, Timestamp) => {
-                self.clone().coerce_into(other)?
+        let read = match (self, other) {
+            (Value::Text(text), Integer | Real) => number_in(text)?,
+            (Value::Text(text), Boolean) => Value::Boolean(boolean_in(text)?),
+            (Value::Boolean(boolean), Integer | Real) => Value::Integer(i64::from(*boolean)),
+            (Value::Text(_) | Value::Integer(_), Date | Time | Timestamp | Interval)
+            | (Value::Date(_), Timestamp) => self.clone().coerce_into(other)?,
+            (Value::Json(_), Jsonb | Text) | (Value::Text(_), Json | Jsonb) => {
+                self.clone().coerce_into(Jsonb)?
             }
-            (Json, Jsonb | Text) | (Text, Json | Jsonb) => self.clone().coerce_into(Jsonb)?,
-            (Json | Jsonb, Json | Jsonb | Text) => return Some(Cow::Borrowed(self)),
-            (Json | Jsonb, _) => {
+            (Value::Json(_) | Value::Jsonb(_), Json | Jsonb | Text) => {
+                return Some(Cow::Borrowed(self))
+            }
+            (Value::Json(_) | Value::Jsonb(_), _) => {
                 let held = crate::json::scalar(self)?;
                 match (held.data_type(), other) {
                     (Integer | Real, Integer | Real) | (Boolean, Boolean) => held,
@@ -464,6 +471,22 @@ impl Value {
             Value::Array(elements) => elements.iter().any(Value::has_other_forms),
             _ => false,
         }
+    }
+}
+
+/// The number that a text spells: an integer if it is one that fits, else a real.
+pub(crate) fn number_in(text: &str) -> Option<Value> {
+    let text = text.trim();
+    let integer = text.parse().map(Value::Integer);
+    integer.or_else(|_| text.parse().map(Value::Real)).ok()
+}
+
+/// The boolean that a text spells.
+pub(crate) fn boolean_in(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" | "t" | "yes" | "y" | "on" | "1" => Some(true),
+        "false" | "f" | "no" | "n" | "off" | "0" => Some(false),
+        _ => None,
     }
 }
 

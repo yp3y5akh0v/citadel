@@ -108,7 +108,8 @@ fn prepared_cast_expression_probe_rebinds_numeric_types_and_null() {
         (Value::Real(3.0), vec![3]),
         (Value::Real(3.5), vec![]),
         (Value::Null, vec![]),
-        (Value::Text("2".into()), vec![]),
+        (Value::Text("2".into()), vec![2]),
+        (Value::Text("two".into()), vec![]),
         (Value::Integer(4), vec![4]),
     ] {
         assert_eq!(
