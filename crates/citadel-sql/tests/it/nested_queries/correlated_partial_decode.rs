@@ -1,13 +1,6 @@
-use citadel::{Argon2Profile, Database, DatabaseBuilder};
 use citadel_sql::{Connection, Value};
 
-fn database() -> Database {
-    DatabaseBuilder::new("")
-        .passphrase(b"correlated-partial-decode")
-        .argon2_profile(Argon2Profile::Iot)
-        .create_in_memory()
-        .unwrap()
-}
+use crate::answers::{database, shown};
 
 fn assert_filter(
     connection: &Connection<'_>,
@@ -138,6 +131,44 @@ fn correlated_filters_materialize_virtual_correlation_keys() {
             predicate,
             vec![vec![Value::Integer(1)], vec![Value::Integer(2)]],
         );
+    }
+}
+
+/// The condition of these rows reads only `base`, and the rest of a row is decoded after it.
+#[test]
+fn rows_completed_after_their_condition_have_their_virtual_columns() {
+    let db = database();
+    let connection = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, base INTEGER, \
+         twice INTEGER GENERATED ALWAYS AS (base * 2) VIRTUAL)",
+        "INSERT INTO items (id, base) VALUES (1, 10), (2, 20), (3, 30)",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, item INTEGER)",
+        "INSERT INTO notes VALUES (1, 1), (2, 1), (3, 2)",
+    ] {
+        connection.execute(sql).unwrap();
+    }
+    for (sql, expected) in [
+        (
+            "SELECT id, twice, (SELECT COUNT(*) FROM notes WHERE item = items.id) FROM items \
+             WHERE base % 20 = 10 ORDER BY id",
+            ["1|20|2", "3|60|0"],
+        ),
+        (
+            "SELECT id FROM items o WHERE EXISTS (SELECT 1 FROM items i \
+             WHERE i.twice = o.twice AND i.base % 20 = 10) ORDER BY id",
+            ["1", "3"],
+        ),
+        (
+            "SELECT id FROM items o WHERE twice IN (SELECT i.twice FROM items i \
+             WHERE i.id = o.id AND i.base % 20 = 10) ORDER BY id",
+            ["1", "3"],
+        ),
+    ] {
+        assert_eq!(shown(&connection, sql), expected, "{sql}");
+        connection.execute("BEGIN").unwrap();
+        assert_eq!(shown(&connection, sql), expected, "{sql} in a transaction");
+        connection.execute("ROLLBACK").unwrap();
     }
 }
 

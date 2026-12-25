@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use citadel_core::{MAX_KEY_SIZE, MAX_VALUE_SIZE};
 
 use crate::encoding::{
-    decode_column_raw, decode_columns, decode_columns_into, decode_composite_key, decode_key_value,
+    decode_column_raw, decode_columns_into, decode_composite_key, decode_key_value,
     decode_pk_integer, decode_pk_into, decode_row_into, decode_row_push, key_holds_components,
     row_non_pk_count, ProjectedOffsetPlan, RowLayout,
 };
@@ -821,13 +823,9 @@ pub(super) struct PartialDecodeCtx {
     nonpk_schema: Vec<usize>,
     num_cols: usize,
     num_pk_cols: usize,
-    remaining_pk: Vec<(usize, usize)>,
-    remaining_nonpk_targets: Vec<usize>,
-    remaining_nonpk_schema: Vec<usize>,
     nonpk_defaults: Vec<(usize, usize, ColumnDefault)>,
-    remaining_defaults: Vec<(usize, usize, ColumnDefault)>,
     virtuals_to_eval: Vec<(usize, Expr, DataType, bool, FastGenEval)>,
-    col_map: ColumnMap,
+    col_map: Arc<ColumnMap>,
     /// Columns this ctx writes; the only ones a reused buffer must clear.
     reset_cols: Vec<usize>,
 }
@@ -916,35 +914,10 @@ impl PartialDecodeCtx {
         nonpk_targets = paired.iter().map(|&(t, _)| t).collect();
         nonpk_schema = paired.iter().map(|&(_, s)| s).collect();
 
-        let needed_set: rustc_hash::FxHashSet<usize> = needed.iter().copied().collect();
-        let mut remaining_pk = Vec::new();
-        for (pk_pos, &pk_col) in schema.primary_key_columns.iter().enumerate() {
-            if !needed_set.contains(&(pk_col as usize)) {
-                remaining_pk.push((pk_pos, pk_col as usize));
-            }
-        }
-        let mut remaining_nonpk_targets = Vec::new();
-        let mut remaining_nonpk_schema = Vec::new();
-        for (nonpk_order, &col) in non_pk.iter().enumerate() {
-            if !needed_set.contains(&col) {
-                remaining_nonpk_targets.push(enc_pos[nonpk_order] as usize);
-                remaining_nonpk_schema.push(col);
-            }
-        }
-
         let mut nonpk_defaults = Vec::new();
         for (&phys_pos, &schema_col) in nonpk_targets.iter().zip(nonpk_schema.iter()) {
             if let Some(default) = ColumnDefault::new(&schema.columns[schema_col]) {
                 nonpk_defaults.push((phys_pos, schema_col, default));
-            }
-        }
-        let mut remaining_defaults = Vec::new();
-        for (&phys_pos, &schema_col) in remaining_nonpk_targets
-            .iter()
-            .zip(remaining_nonpk_schema.iter())
-        {
-            if let Some(default) = ColumnDefault::new(&schema.columns[schema_col]) {
-                remaining_defaults.push((phys_pos, schema_col, default));
             }
         }
 
@@ -974,13 +947,9 @@ impl PartialDecodeCtx {
             nonpk_schema,
             num_cols: schema.columns.len(),
             num_pk_cols: schema.primary_key_columns.len(),
-            remaining_pk,
-            remaining_nonpk_targets,
-            remaining_nonpk_schema,
             nonpk_defaults,
-            remaining_defaults,
             virtuals_to_eval,
-            col_map: ColumnMap::new(&schema.columns),
+            col_map: schema.shared_column_map(),
             reset_cols,
         }
     }
@@ -1097,36 +1066,6 @@ impl PartialDecodeCtx {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn complete_with_cancel(
-        &self,
-        mut row: Vec<Value>,
-        key: &[u8],
-        value: &[u8],
-        cancel: Option<&citadel::CancelToken>,
-    ) -> Result<Vec<Value>> {
-        if !self.remaining_pk.is_empty() {
-            let mut pk_values = decode_composite_key(key, self.num_pk_cols)?;
-            for &(pk_pos, schema_col) in &self.remaining_pk {
-                row[schema_col] = std::mem::take(&mut pk_values[pk_pos]);
-            }
-        }
-        if !self.remaining_nonpk_targets.is_empty() {
-            let mut values = decode_columns(value, &self.remaining_nonpk_targets)?;
-            for (i, &schema_col) in self.remaining_nonpk_schema.iter().enumerate() {
-                row[schema_col] = std::mem::take(&mut values[i]);
-            }
-        }
-        if !self.remaining_defaults.is_empty() {
-            let stored = row_non_pk_count(value);
-            for (nonpk_idx, schema_col, default) in &self.remaining_defaults {
-                if *nonpk_idx >= stored {
-                    row[*schema_col] = default.evaluate(self.strict, cancel)?;
-                }
-            }
-        }
-        Ok(row)
     }
 }
 
@@ -2340,7 +2279,7 @@ pub(super) fn project_rows_with_resolver(
     let mut col_names = Vec::new();
     type Projector<'a> = Box<dyn Fn(&[Value], Option<&citadel::CancelToken>) -> Result<Value> + 'a>;
     let mut projectors: Vec<Projector> = Vec::new();
-    let col_map = std::sync::Arc::new(ColumnMap::new(columns));
+    let col_map = Arc::new(ColumnMap::new(columns));
 
     for sel_col in select_cols {
         match sel_col {

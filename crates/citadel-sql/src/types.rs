@@ -1630,7 +1630,7 @@ pub struct TableSchema {
     /// Logical non-PK order -> physical encoding position.
     encoding_positions_cache: Vec<u16>,
     has_virtual_columns_cache: bool,
-    column_map_cache: std::sync::OnceLock<ColumnMap>,
+    column_map_cache: std::sync::OnceLock<Arc<ColumnMap>>,
 }
 
 impl Clone for TableSchema {
@@ -1928,8 +1928,17 @@ impl TableSchema {
 
     #[inline]
     pub fn column_map(&self) -> &ColumnMap {
+        self.cached_column_map()
+    }
+
+    /// The same map, for what outlives the borrow of the schema.
+    pub(crate) fn shared_column_map(&self) -> Arc<ColumnMap> {
+        Arc::clone(self.cached_column_map())
+    }
+
+    fn cached_column_map(&self) -> &Arc<ColumnMap> {
         self.column_map_cache
-            .get_or_init(|| ColumnMap::new(&self.columns))
+            .get_or_init(|| Arc::new(ColumnMap::new(&self.columns)))
     }
 
     pub fn is_strict(&self) -> bool {
