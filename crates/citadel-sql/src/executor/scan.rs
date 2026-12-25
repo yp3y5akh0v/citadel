@@ -326,6 +326,20 @@ struct PredicateDecode {
     remaining: PartialDecodeCtx,
 }
 
+impl PredicateDecode {
+    /// For rows that are tested on the columns `read` and then have those of `output`.
+    fn new(
+        schema: &TableSchema,
+        read: &[usize],
+        output: &[usize],
+        cancel: Option<&CancelToken>,
+    ) -> Result<Self> {
+        let input = PartialDecodeCtx::new_with_cancel(schema, read, cancel)?;
+        let remaining = PartialDecodeCtx::new(schema, output).remaining_after(&input);
+        Ok(Self { input, remaining })
+    }
+}
+
 impl SelectScanDecodePlan {
     pub(super) fn new(
         schema: &TableSchema,
@@ -365,11 +379,10 @@ impl SelectScanDecodePlan {
         cancel: Option<&CancelToken>,
     ) -> Result<Self> {
         let output = PartialDecodeCtx::new_with_cancel(schema, needed, cancel)?;
-        let predicate = filter.map(|filter| {
-            let input = PartialDecodeCtx::new(schema, &schema.column_map().read_by(filter));
-            let remaining = PartialDecodeCtx::new(schema, needed).remaining_after(&input);
-            PredicateDecode { input, remaining }
-        });
+        let read = filter.map(|filter| schema.column_map().read_by(filter));
+        let predicate = read
+            .map(|read| PredicateDecode::new(schema, &read, needed, cancel))
+            .transpose()?;
         Ok(Self { output, predicate })
     }
 
@@ -444,7 +457,7 @@ enum ScanTest<'a> {
     /// On the columns that a projection decodes first.
     Projected(&'a Expr),
     /// On the columns that the condition reads, decoded before the others if there are others.
-    Compiled(CompiledExpr<'a>, Option<Box<PartialDecodeCtx>>),
+    Compiled(CompiledExpr<'a>, Option<Box<PredicateDecode>>),
 }
 
 impl<'a> ScanTest<'a> {
@@ -465,8 +478,9 @@ impl<'a> ScanTest<'a> {
         }
         let columns = schema.column_map();
         let read = columns.read_by(condition);
-        let first = (read.len() < schema.columns.len())
-            .then(|| PartialDecodeCtx::new_with_cancel(schema, &read, cancel))
+        let all: Vec<usize> = (0..schema.columns.len()).collect();
+        let first = (read.len() < all.len())
+            .then(|| PredicateDecode::new(schema, &read, &all, cancel))
             .transpose()?;
         let condition = CompiledExpr::compile(condition, columns);
         Ok(Self::Compiled(condition, first.map(Box::new)))
@@ -528,22 +542,21 @@ impl<'a> ScanReader<'a> {
         key: &[u8],
         value: &[u8],
         condition: &CompiledExpr<'_>,
-        first: Option<&PartialDecodeCtx>,
+        first: Option<&PredicateDecode>,
     ) -> Result<Option<Vec<Value>>> {
-        let row = match first {
-            Some(columns) => columns.decode_with_cancel(key, value, self.cancel)?,
+        let mut row = match first {
+            Some(columns) => columns.input.decode_with_cancel(key, value, self.cancel)?,
             None => decode_full_row_with_cancel(self.schema, key, value, self.cancel)?,
         };
         let ctx = EvalCtx::new(self.schema.column_map(), &row).with_cancel(self.cancel);
         if !holds(&condition.eval(&ctx)?)? {
             return Ok(None);
         }
-        match first {
-            Some(columns) => columns
-                .complete_with_cancel(row, key, value, self.cancel)
-                .map(Some),
-            None => Ok(Some(row)),
+        if let Some(columns) = first {
+            let left = &columns.remaining;
+            left.decode_additional_into_with_cancel(key, value, &mut row, self.cancel)?;
         }
+        Ok(Some(row))
     }
 }
 
