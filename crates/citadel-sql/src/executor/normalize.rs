@@ -16,20 +16,28 @@ use crate::schema::SchemaManager;
 use crate::types::TableSchema;
 
 use super::helpers::reads_qualified_column;
+use super::output_columns::Shapes;
 use super::view::ViewScope;
 use ctes::inline_ctes;
 use shown::{Reader, Shown};
 
-/// Parses a statement that a caller submits, see [`normalize`].
+/// Parses a statement that a caller submits, see [`normalize_submitted`].
 pub(crate) fn parse_normalized(schema: &SchemaManager, sql: &str) -> Result<Statement> {
-    let mut stmt = parse_submitted(sql)?;
-    normalize(schema, &mut stmt);
+    let mut stmt = parse_unresolved(sql)?;
+    normalize_submitted(schema, &mut stmt)?;
     Ok(stmt)
+}
+
+/// [`normalize`] for a statement that a caller submits, whose columns must exist.
+pub(crate) fn normalize_submitted(schema: &SchemaManager, stmt: &mut Statement) -> Result<()> {
+    resolve_columns(stmt, Shapes::of(schema))?;
+    normalize(schema, stmt);
+    Ok(())
 }
 
 /// The form of a statement depends on the definitions of its views and tables: it is good for
 /// the generation of `schema` that it was made with.
-pub(crate) fn normalize(schema: &SchemaManager, stmt: &mut Statement) {
+pub(super) fn normalize(schema: &SchemaManager, stmt: &mut Statement) {
     Normalizer::new(schema).statement(stmt);
 }
 

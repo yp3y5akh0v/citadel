@@ -23,6 +23,9 @@ allocating an overflow buffer. A prepared read uses the active transaction
 or opens a read snapshot for that execution. The connection recompiles the
 statement if its schema generation has changed.
 
+A statement that names a column which no source has is an error before it reads
+a row, in `prepare` as in `execute`. So are a view and a trigger that do.
+
 ## Live queries
 
 `watch` follows the answer of a `SELECT` through the commits of every connection.

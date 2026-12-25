@@ -1,7 +1,7 @@
 //! What one connection sees of another's commits, over the same database.
 
 use citadel::{Argon2Profile, DatabaseBuilder};
-use citadel_sql::Connection;
+use citadel_sql::{Connection, ExecutionResult};
 
 fn db(dir: &std::path::Path) -> citadel::Database {
     DatabaseBuilder::new(dir.join("x.cdl"))
@@ -42,6 +42,29 @@ fn a_connection_sees_a_column_added_after_it_opened() {
 
     let rows = b.query("SELECT extra FROM t").unwrap();
     assert_eq!(rows.rows.len(), 1);
+}
+
+#[test]
+fn a_connection_writes_a_column_added_after_it_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db(dir.path());
+    let a = Connection::open(&db).unwrap();
+    a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    for (column, statement) in [
+        ("c", "INSERT INTO t (id, c) VALUES (1, 'hello')"),
+        ("d", "UPDATE t SET d = c WHERE d IS NULL"),
+        ("e", "DELETE FROM t WHERE e IS NULL"),
+    ] {
+        let b = Connection::open(&db).unwrap();
+        a.execute(&format!("ALTER TABLE t ADD COLUMN {column} TEXT"))
+            .unwrap();
+        let written = b.execute(statement).unwrap();
+        assert!(
+            matches!(written, ExecutionResult::RowsAffected(1)),
+            "{statement}: {written:?}"
+        );
+    }
 }
 
 #[test]
