@@ -10,10 +10,14 @@ use crate::parser::{BinOp, Expr, Part, QuantifiedRhs, UnaryOp};
 use crate::types::{Collation, ColumnDef, CompactString, DataType, Value};
 
 mod date_functions;
+mod in_set;
 mod text_search;
 mod volatility;
 
 use date_functions::DateFunction;
+#[doc(hidden)]
+pub use in_set::ConversionFamilies;
+pub(crate) use in_set::ValueKinds;
 pub(crate) use volatility::{applies_json_path, Volatility};
 
 /// The places of a row's columns by their names.
@@ -620,7 +624,7 @@ fn eval_expr_inner(expr: &Expr, ctx: &EvalFrame<'_, '_>) -> Result<Value> {
             // operand, left first.
             let coll = operand_collation(e, ctx.col_map).unwrap_or(*collation);
             let coll = coll.folds_text().then_some(coll);
-            eval_in_set(&lhs, values, *families, *has_null, *negated, coll)
+            eval_in_set(&lhs, values, families, *has_null, *negated, coll)
         }
 
         Expr::Between {
@@ -959,82 +963,6 @@ fn collated_compare_with_cancel(
         }
     }
     eval_binary_op_with_cancel(left, op, right, cancel)
-}
-
-/// The kinds of value in a set that `=` converts between, as `Value::beside`
-/// does.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ConversionFamilies(u16);
-
-impl ConversionFamilies {
-    const DATE: u16 = 1;
-    const TIME: u16 = 1 << 1;
-    const TIMESTAMP: u16 = 1 << 2;
-    const INTERVAL: u16 = 1 << 3;
-    const TEXT: u16 = 1 << 4;
-    const INTEGER: u16 = 1 << 5;
-    const REAL: u16 = 1 << 6;
-    const BOOLEAN: u16 = 1 << 7;
-    const JSON: u16 = 1 << 8;
-    const JSONB: u16 = 1 << 9;
-    const TEMPORAL: u16 = Self::DATE | Self::TIME | Self::TIMESTAMP | Self::INTERVAL;
-    const CONVERTIBLE: u16 = Self::TEXT | Self::INTEGER;
-    const DOCUMENT: u16 = Self::JSON | Self::JSONB;
-
-    pub(crate) fn of<'v>(values: impl IntoIterator<Item = &'v Value>) -> Self {
-        let mut families = Self::default();
-        for value in values {
-            families.add(value);
-        }
-        families
-    }
-
-    pub(crate) fn add(&mut self, value: &Value) {
-        self.0 |= match value {
-            Value::Date(_) => Self::DATE,
-            Value::Time(_) => Self::TIME,
-            Value::Timestamp(_) => Self::TIMESTAMP,
-            Value::Interval { .. } => Self::INTERVAL,
-            Value::Text(_) => Self::TEXT,
-            Value::Integer(_) => Self::INTEGER,
-            Value::Real(_) => Self::REAL,
-            Value::Boolean(_) => Self::BOOLEAN,
-            Value::Json(_) => Self::JSON,
-            Value::Jsonb(_) => Self::JSONB,
-            _ => 0,
-        };
-    }
-
-    /// Whether `=` between `probe` and a value of the set may convert one of
-    /// them to the other's type.
-    pub(crate) fn needs_coercion(self, probe: &Value) -> bool {
-        let other = match probe {
-            Value::Date(_) => Self::TIMESTAMP | Self::CONVERTIBLE | Self::DOCUMENT,
-            Value::Timestamp(_) => Self::DATE | Self::CONVERTIBLE | Self::DOCUMENT,
-            Value::Time(_) | Value::Interval { .. } => Self::CONVERTIBLE | Self::DOCUMENT,
-            Value::Text(_) | Value::Integer(_) => Self::TEMPORAL | Self::DOCUMENT,
-            Value::Real(_) | Value::Boolean(_) => Self::DOCUMENT,
-            Value::Json(_) => !Self::JSON,
-            Value::Jsonb(_) => !Self::JSONB,
-            _ => 0,
-        };
-        self.0 & other != 0
-    }
-
-    /// Whether `=` between `probe` and a value of the set holds exactly when
-    /// the two are the same value, so a hash of the raw values finds every
-    /// match. Values with other forms are not; the families do not follow
-    /// arrays.
-    pub(crate) fn equal_as_values(self, probe: &Value) -> bool {
-        let other_forms = match probe {
-            Value::Interval { .. } => self.0 & Self::INTERVAL != 0,
-            Value::Json(_) => self.0 & Self::JSON != 0,
-            Value::Array(_) => probe.has_other_forms(),
-            _ => false,
-        };
-        !self.needs_coercion(probe) && !other_forms
-    }
 }
 
 /// Equality under `coll`, including the temporal normalization used by the `=` operator.
@@ -1728,7 +1656,7 @@ fn eval_in_values(
 fn eval_in_set(
     lhs: &Value,
     values: &rustc_hash::FxHashSet<Value>,
-    families: ConversionFamilies,
+    families: &ConversionFamilies,
     has_null: bool,
     negated: bool,
     coll: Option<Collation>,
@@ -1739,23 +1667,7 @@ fn eval_in_set(
     if lhs.is_null() {
         return Ok(Value::Null);
     }
-    // The set is hashed on the raw values, so neither a collation that calls distinct text
-    // equal nor `=` converting between types can be answered by a lookup: those compare
-    // `x = y` against each member.
-    let found =
-        if matches!((coll, lhs), (Some(_), Value::Text(_))) || !families.equal_as_values(lhs) {
-            let mut found = false;
-            for value in values {
-                if collated_eq(lhs, value, coll)? {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        } else {
-            values.contains(lhs)
-        };
-    if found {
+    if families.contain(values, lhs, coll)? {
         return Ok(Value::Boolean(!negated));
     }
     if has_null {

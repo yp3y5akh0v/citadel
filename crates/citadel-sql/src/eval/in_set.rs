@@ -1,0 +1,187 @@
+//! The values of an `IN` set, found as `=` finds them.
+
+use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
+
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use super::collated_eq;
+use crate::error::Result;
+use crate::types::{Collation, DataType, Value};
+
+/// The kinds of value in a set that `=` converts between, as `Value::beside`
+/// does.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ValueKinds(u16);
+
+impl ValueKinds {
+    const DATE: u16 = 1;
+    const TIME: u16 = 1 << 1;
+    const TIMESTAMP: u16 = 1 << 2;
+    const INTERVAL: u16 = 1 << 3;
+    const TEXT: u16 = 1 << 4;
+    const INTEGER: u16 = 1 << 5;
+    const REAL: u16 = 1 << 6;
+    const BOOLEAN: u16 = 1 << 7;
+    const JSON: u16 = 1 << 8;
+    const JSONB: u16 = 1 << 9;
+    const TEMPORAL: u16 = Self::DATE | Self::TIME | Self::TIMESTAMP | Self::INTERVAL;
+    const CONVERTIBLE: u16 = Self::TEXT | Self::INTEGER;
+    const DOCUMENT: u16 = Self::JSON | Self::JSONB;
+
+    pub(crate) fn add(&mut self, value: &Value) {
+        self.0 |= match value {
+            Value::Date(_) => Self::DATE,
+            Value::Time(_) => Self::TIME,
+            Value::Timestamp(_) => Self::TIMESTAMP,
+            Value::Interval { .. } => Self::INTERVAL,
+            Value::Text(_) => Self::TEXT,
+            Value::Integer(_) => Self::INTEGER,
+            Value::Real(_) => Self::REAL,
+            Value::Boolean(_) => Self::BOOLEAN,
+            Value::Json(_) => Self::JSON,
+            Value::Jsonb(_) => Self::JSONB,
+            _ => 0,
+        };
+    }
+
+    /// Whether `=` between `probe` and a value of the set may convert one of
+    /// them to the other's type.
+    pub(crate) fn needs_coercion(self, probe: &Value) -> bool {
+        let other = match probe {
+            Value::Date(_) => Self::TIMESTAMP | Self::CONVERTIBLE | Self::DOCUMENT,
+            Value::Timestamp(_) => Self::DATE | Self::CONVERTIBLE | Self::DOCUMENT,
+            Value::Time(_) | Value::Interval { .. } => Self::CONVERTIBLE | Self::DOCUMENT,
+            Value::Text(_) | Value::Integer(_) => Self::TEMPORAL | Self::DOCUMENT,
+            Value::Real(_) | Value::Boolean(_) => Self::DOCUMENT,
+            Value::Json(_) => !Self::JSON,
+            Value::Jsonb(_) => !Self::JSONB,
+            _ => 0,
+        };
+        self.0 & other != 0
+    }
+
+    /// Whether `=` between `probe` and a value of the set holds exactly when
+    /// the two are the same value, so a hash of the raw values finds every
+    /// match. Values with other forms are not; the kinds do not follow arrays.
+    fn equal_as_values(self, probe: &Value) -> bool {
+        let other_forms = match probe {
+            Value::Interval { .. } => self.0 & Self::INTERVAL != 0,
+            Value::Json(_) => self.0 & Self::JSON != 0,
+            Value::Array(_) => probe.has_other_forms(),
+            _ => false,
+        };
+        !self.needs_coercion(probe) && !other_forms
+    }
+}
+
+/// The values of a set in families: those that a conversion or a collation can
+/// make equal.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct ConversionFamilies {
+    kinds: ValueKinds,
+    /// Made for the first probe that a hash of the raw values cannot answer.
+    families: OnceLock<Arc<Families>>,
+}
+
+impl ConversionFamilies {
+    pub(crate) fn of(values: &FxHashSet<Value>) -> Self {
+        let mut kinds = ValueKinds::default();
+        for value in values {
+            kinds.add(value);
+        }
+        Self {
+            kinds,
+            families: OnceLock::new(),
+        }
+    }
+
+    /// Whether `probe` equals one of `values`, the set these are the families
+    /// of, under `collation`. No value is NULL.
+    pub(super) fn contain(
+        &self,
+        values: &FxHashSet<Value>,
+        probe: &Value,
+        collation: Option<Collation>,
+    ) -> Result<bool> {
+        let folds = collation.is_some() && matches!(probe, Value::Text(_));
+        if !folds && self.kinds.equal_as_values(probe) {
+            return Ok(values.contains(probe));
+        }
+        let probe_type = probe.data_type();
+        let families = self
+            .families
+            .get_or_init(|| Arc::new(Families::beside(probe_type, values)));
+        if families.probe_type == probe_type {
+            any_equal(probe, families.of_probe(probe), collation)
+        } else {
+            any_equal(probe, values, collation)
+        }
+    }
+}
+
+fn any_equal<'v>(
+    probe: &Value,
+    values: impl IntoIterator<Item = &'v Value>,
+    collation: Option<Collation>,
+) -> Result<bool> {
+    for value in values {
+        if collated_eq(probe, value, collation)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The families of a set beside probes of one type.
+#[derive(Debug)]
+struct Families {
+    probe_type: DataType,
+    /// The types of the values.
+    types: Vec<DataType>,
+    /// The values by what they are read as beside a probe.
+    by_reading: FxHashMap<Value, Vec<Value>>,
+}
+
+impl Families {
+    fn beside(probe_type: DataType, values: &FxHashSet<Value>) -> Self {
+        let mut types = Vec::new();
+        let mut by_reading: FxHashMap<Value, Vec<Value>> = FxHashMap::default();
+        for value in values {
+            let data_type = value.data_type();
+            if !types.contains(&data_type) {
+                types.push(data_type);
+            }
+            if let Some(reading) = value.beside(probe_type) {
+                let family = by_reading.entry(shared_form(reading)).or_default();
+                family.push(value.clone());
+            }
+        }
+        Self {
+            probe_type,
+            types,
+            by_reading,
+        }
+    }
+
+    /// The values that can equal `probe`: each is read beside it as the probe
+    /// is read beside a value of that type.
+    fn of_probe<'a>(&'a self, probe: &'a Value) -> impl Iterator<Item = &'a Value> {
+        self.types
+            .iter()
+            .filter_map(|&data_type| probe.beside(data_type))
+            .filter_map(|reading| self.by_reading.get(&shared_form(reading)))
+            .flatten()
+    }
+}
+
+/// The form of a value that all values share which are equal to it under any
+/// collation.
+fn shared_form(value: Cow<'_, Value>) -> Value {
+    Collation::NoCase.group_key(Collation::Rtrim.fold(value.into_owned()))
+}
+
+#[cfg(test)]
+#[path = "in_set_tests.rs"]
+mod tests;

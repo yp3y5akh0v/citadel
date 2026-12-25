@@ -4113,7 +4113,7 @@ fn convert_quantified(
     right: &sp::Expr,
     quantifier: Quantifier,
 ) -> Result<Expr> {
-    let left_expr = convert_expr(left)?;
+    let left = Box::new(convert_expr(left)?);
     let op = convert_bin_op(compare_op)?;
     if !matches!(
         op,
@@ -4123,18 +4123,27 @@ fn convert_quantified(
             "ANY/ALL only supports comparison operators, got {op:?}"
         )));
     }
-    let rhs = match right {
-        sp::Expr::Subquery(query) => {
-            let stmt = convert_subquery(query)?;
-            QuantifiedRhs::Subquery(Box::new(stmt))
-        }
-        other => QuantifiedRhs::Array(Box::new(convert_expr(other)?)),
+    let sp::Expr::Subquery(query) = right else {
+        return Ok(Expr::Quantified {
+            left,
+            op,
+            quantifier,
+            right: QuantifiedRhs::Array(Box::new(convert_expr(right)?)),
+        });
     };
-    Ok(Expr::Quantified {
-        left: Box::new(left_expr),
-        op,
-        quantifier,
-        right: rhs,
+    let subquery = Box::new(convert_subquery(query)?);
+    Ok(match (op, quantifier) {
+        (BinOp::Eq, Quantifier::Any) | (BinOp::NotEq, Quantifier::All) => Expr::InSubquery {
+            expr: left,
+            subquery,
+            negated: op == BinOp::NotEq,
+        },
+        _ => Expr::Quantified {
+            left,
+            op,
+            quantifier,
+            right: QuantifiedRhs::Subquery(subquery),
+        },
     })
 }
 

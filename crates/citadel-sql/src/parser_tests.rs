@@ -1936,6 +1936,26 @@ fn has_subquery_follows_collation_and_window_expression_wrappers() {
 }
 
 #[test]
+fn equality_with_any_row_of_a_subquery_is_in() {
+    let parsed = |sql: &str| parse_sql_expr(sql).unwrap();
+    for (quantified, plain) in [
+        ("a = ANY (SELECT b FROM t)", "a IN (SELECT b FROM t)"),
+        ("a <> ALL (SELECT b FROM t)", "a NOT IN (SELECT b FROM t)"),
+    ] {
+        let [quantified, plain] = [quantified, plain].map(|sql| format!("{:?}", parsed(sql)));
+        assert_eq!(quantified, plain);
+    }
+    for sql in [
+        "a = ALL (SELECT b FROM t)",
+        "a <> ANY (SELECT b FROM t)",
+        "a > ANY (SELECT b FROM t)",
+        "a = ANY (ARRAY[1, 2])",
+    ] {
+        assert!(matches!(parsed(sql), Expr::Quantified { .. }), "{sql}");
+    }
+}
+
+#[test]
 fn has_subquery_follows_both_window_frame_bounds() {
     let subquery = parse_sql_expr("(SELECT 1)").unwrap();
     for use_start in [false, true] {

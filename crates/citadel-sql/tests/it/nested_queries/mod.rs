@@ -9,6 +9,7 @@ mod correlated_scopes;
 mod correlated_torture;
 mod cte;
 mod cte_torture;
+mod in_subqueries;
 mod subqueries;
 mod subqueries_in_expressions;
 mod subquery_torture;
