@@ -21,6 +21,9 @@ const DOCUMENTS: &[&str] = &[
     "255",
     "256",
     "70000",
+    "9007199254740992.0",
+    "9007199254740993",
+    "9007199254740994.0",
     "1e30",
     "false",
     "true",
@@ -144,8 +147,9 @@ fn json_values_sort_by_their_content() {
                 "CREATE TABLE docs (id INTEGER, place INTEGER, v {column}, PRIMARY KEY ({key}))"
             ))
             .unwrap();
+            // Steps of a prime number come to every document once.
             for id in 0..DOCUMENTS.len() {
-                let place = id * 10 % DOCUMENTS.len();
+                let place = id * 101 % DOCUMENTS.len();
                 let document = DOCUMENTS[place];
                 conn.execute(&format!(
                     "INSERT INTO docs VALUES ({id}, {place}, '{document}')"

@@ -283,8 +283,7 @@ fn a_real_key_answers_as_its_fold_does_whatever_its_ends_hold() {
     let conn = Connection::open(&db).unwrap();
     conn.execute("CREATE TABLE levels (level REAL PRIMARY KEY)")
         .unwrap();
-    // Arithmetic gives the NaN with the sign bit set, whose key sorts first. A NaN
-    // compares equal to every number, so a fold keeps the one it meets first.
+    // Arithmetic gives the NaN with the sign bit set, whose key sorts first.
     for level in [0.5, 2.5, -f64::NAN] {
         conn.execute_params("INSERT INTO levels VALUES ($1)", &[Value::Real(level)])
             .unwrap();
@@ -293,11 +292,10 @@ fn a_real_key_answers_as_its_fold_does_whatever_its_ends_hold() {
         Value::Real(level) => level.to_bits(),
         ref other => panic!("{sql}: {other:?}"),
     };
-    for aggregate in ["MIN(level)", "MAX(level)"] {
-        assert_eq!(
-            first_bits(&format!("SELECT {aggregate} FROM levels")),
-            first_bits(&format!("SELECT {aggregate}, COUNT(*) FROM levels")),
-            "{aggregate}"
-        );
+    for (aggregate, expected) in [("MIN(level)", -f64::NAN), ("MAX(level)", 2.5)] {
+        for others in ["", ", COUNT(*)"] {
+            let sql = format!("SELECT {aggregate}{others} FROM levels");
+            assert_eq!(first_bits(&sql), expected.to_bits(), "{sql}");
+        }
     }
 }

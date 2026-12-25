@@ -1,7 +1,7 @@
 //! Order-preserving key encoding and row encoding for non-PK column storage.
 
 use crate::error::{Result, SqlError};
-use crate::types::{Collation, CompactString, DataType, Value};
+use crate::types::{integer_real_cmp, real_cmp, Collation, CompactString, DataType, Value};
 
 /// Type tags for order-preserving key encoding.
 pub(crate) const TAG_NULL: u8 = 0x00;
@@ -9,7 +9,7 @@ const TAG_BLOB: u8 = 0x01;
 const TAG_TEXT: u8 = 0x02;
 const TAG_BOOLEAN: u8 = 0x03;
 const TAG_INTEGER: u8 = 0x04;
-pub(crate) const TAG_REAL: u8 = 0x05;
+const TAG_REAL: u8 = 0x05;
 const TAG_TIME: u8 = 0x06;
 const TAG_DATE: u8 = 0x07;
 const TAG_TIMESTAMP: u8 = 0x08;
@@ -1434,9 +1434,9 @@ impl<'a> RawColumn<'a> {
             (RawColumn::Null, Value::Null) => Some(Ordering::Equal),
             (RawColumn::Null, _) | (_, Value::Null) => None,
             (RawColumn::Integer(a), Value::Integer(b)) => Some(a.cmp(b)),
-            (RawColumn::Integer(a), Value::Real(b)) => (*a as f64).partial_cmp(b),
-            (RawColumn::Real(a), Value::Real(b)) => a.partial_cmp(b),
-            (RawColumn::Real(a), Value::Integer(b)) => a.partial_cmp(&(*b as f64)),
+            (RawColumn::Integer(a), Value::Real(b)) => Some(integer_real_cmp(*a, *b)),
+            (RawColumn::Real(a), Value::Real(b)) => Some(real_cmp(*a, *b)),
+            (RawColumn::Real(a), Value::Integer(b)) => Some(integer_real_cmp(*b, *a).reverse()),
             (RawColumn::Text(a), Value::Text(b)) => Some((*a).cmp(b.as_str())),
             (RawColumn::Blob(a), Value::Blob(b)) => Some((*a).cmp(b.as_slice())),
             (RawColumn::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
@@ -1475,9 +1475,10 @@ impl<'a> RawColumn<'a> {
             (RawColumn::Vector(bytes), other) => decode_vector(bytes)? == *other,
             (RawColumn::Null, Value::Null) => true,
             (RawColumn::Integer(a), Value::Integer(b)) => a == b,
-            (RawColumn::Integer(a), Value::Real(b)) => (*a as f64) == *b,
             (RawColumn::Real(a), Value::Real(b)) => a == b,
-            (RawColumn::Real(a), Value::Integer(b)) => *a == (*b as f64),
+            (RawColumn::Integer(a), Value::Real(b)) | (RawColumn::Real(b), Value::Integer(a)) => {
+                integer_real_cmp(*a, *b).is_eq()
+            }
             (RawColumn::Text(a), Value::Text(b)) => *a == b.as_str(),
             (RawColumn::Blob(a), Value::Blob(b)) => *a == b.as_slice(),
             (RawColumn::Boolean(a), Value::Boolean(b)) => a == b,

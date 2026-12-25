@@ -1106,9 +1106,8 @@ mod tests {
             .candidates(&outer, &equi, &inner, &mut cancel)
             .unwrap();
         assert_eq!(candidates.as_ref(), &[0, 1]);
-        assert!(candidates
-            .iter()
-            .all(|&row| equi.keys_match(&outer, &inner[row]).unwrap()));
+        let matches = [0, 1].map(|row: usize| equi.keys_match(&outer, &inner[row]).unwrap());
+        assert_eq!(matches, [true, false]);
         assert!(probe.coerced_tuples.get().unwrap().is_some());
     }
 

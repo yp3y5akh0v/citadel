@@ -1,5 +1,7 @@
 //! Query planner: chooses between seq scan, PK lookup, or index scan.
 
+use std::cmp::Ordering;
+
 use crate::encoding::{encode_composite_key, keys_sort_in_sql_order};
 use crate::eval::{
     bound_column_operand, collation_of, compile_collation, eval_expr, is_statement_constant,
@@ -24,42 +26,28 @@ pub(crate) fn key_predicate(
         return None;
     }
     match (data_type, value) {
-        (DataType::Integer, Value::Real(v)) if v.is_finite() => {
-            if op == BinOp::Eq {
-                let i = *v as i64;
-                if i as f64 != *v
-                    || i.checked_sub(1).is_some_and(|n| n as f64 == *v)
-                    || i.checked_add(1).is_some_and(|n| n as f64 == *v)
-                {
-                    return None;
-                }
-                return Some((op, Value::Integer(i)));
-            }
-            if !is_range_op(op) {
-                return None;
-            }
-            let strict = matches!(op, BinOp::Gt | BinOp::LtEq);
-            let mut low = i64::MIN as i128;
-            let mut high = i64::MAX as i128 + 1;
-            while low < high {
-                let mid = low + (high - low) / 2;
-                let candidate = mid as i64 as f64;
-                if candidate > *v || (!strict && candidate == *v) {
-                    high = mid;
-                } else {
-                    low = mid + 1;
-                }
-            }
-            let bound = i64::try_from(low).ok()?;
-            let op = if matches!(op, BinOp::Gt | BinOp::GtEq) {
-                BinOp::GtEq
-            } else {
-                BinOp::Lt
+        // The integers on one side of a real are those on that side of the integer next to it.
+        (DataType::Integer, Value::Real(v)) => {
+            let integer = match op {
+                BinOp::Gt | BinOp::LtEq => v.floor(),
+                BinOp::GtEq | BinOp::Lt => v.ceil(),
+                _ => *v,
             };
-            Some((op, Value::Integer(bound)))
+            let integer = Value::Real(integer).strict_coerce(data_type)?;
+            Some((op, integer))
         }
+        // The real next to an integer that no real holds is itself on one side of it.
         (DataType::Real, Value::Integer(v)) => {
-            key_predicate(data_type, op, &Value::Real(*v as f64))
+            let nearest = Value::Real(*v as f64);
+            let op = match (op, nearest.cmp(value)) {
+                (BinOp::Eq, Ordering::Less | Ordering::Greater) => return None,
+                (BinOp::Gt, Ordering::Greater) => BinOp::GtEq,
+                (BinOp::GtEq, Ordering::Less) => BinOp::Gt,
+                (BinOp::Lt, Ordering::Less) => BinOp::LtEq,
+                (BinOp::LtEq, Ordering::Greater) => BinOp::Lt,
+                _ => op,
+            };
+            key_predicate(data_type, op, &nearest)
         }
         (DataType::Real, Value::Real(v)) if !v.is_nan() => {
             if *v == 0.0 {

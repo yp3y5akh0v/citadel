@@ -175,15 +175,14 @@ fn real_index_queries_match_the_filter_on_both_signs_of_nan() {
         "CREATE UNIQUE INDEX by_level ON readings(level)",
     ] {
         readings(&conn, index, &stored);
-        // SQL's existing numeric order ties NaNs with any number. A strict
-        // comparison rejects either sign. An inclusive one accepts both.
+        // A NaN stands beyond the infinity of its sign.
         for (predicate, expected) in [
-            ("level < 0", vec![1, 2]),
-            ("level > 0", vec![4, 5]),
-            ("level <= 0", vec![0, 1, 2, 3, 6]),
-            ("level >= 0", vec![0, 3, 4, 5, 6]),
-            ("level BETWEEN -1.0 AND 1.0", vec![0, 2, 3, 4, 6]),
-            ("level >= 1 AND level <= -1", vec![0, 6]),
+            ("level < 0", vec![0, 1, 2]),
+            ("level > 0", vec![4, 5, 6]),
+            ("level <= 0", vec![0, 1, 2, 3]),
+            ("level >= 0", vec![3, 4, 5, 6]),
+            ("level BETWEEN -1.0 AND 1.0", vec![2, 3, 4]),
+            ("level >= 1 AND level <= -1", vec![]),
             ("level > -1 AND level <= 1", vec![3, 4]),
         ] {
             assert_eq!(ids(&conn, predicate), expected, "{index}: {predicate}");
@@ -347,19 +346,6 @@ fn a_projection_from_a_base_row_preserves_the_range_and_the_rest_of_the_filter()
             .collect();
         assert_eq!(page.rows, expected, "{sql}");
     }
-}
-
-#[test]
-fn a_base_row_from_a_real_range_still_has_to_pass_a_strict_bound() {
-    let db = database();
-    let conn = Connection::open(&db).unwrap();
-    readings(
-        &conn,
-        "CREATE INDEX readings_level ON readings (level)",
-        &[Some(-f64::NAN), Some(0.0), Some(f64::NAN)],
-    );
-    assert_eq!(ids(&conn, "level < 1.0"), [1]);
-    assert_eq!(ids(&conn, "level > -1.0"), [1]);
 }
 
 #[test]

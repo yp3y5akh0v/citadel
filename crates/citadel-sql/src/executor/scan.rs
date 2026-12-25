@@ -1757,16 +1757,6 @@ pub(super) fn raw_matches_op(raw: &RawColumn, op: BinOp, literal: &Value) -> Res
     if matches!(raw, RawColumn::Null) || literal.is_null() {
         return Ok(false);
     }
-    // Keep mixed numeric and NaN comparisons identical to expression evaluation.
-    match raw {
-        RawColumn::Integer(value) => {
-            return Ok(raw_matches_op_value(&Value::Integer(*value), op, literal));
-        }
-        RawColumn::Real(value) => {
-            return Ok(raw_matches_op_value(&Value::Real(*value), op, literal));
-        }
-        _ => {}
-    }
     Ok(match op {
         BinOp::Eq => raw.eq_value(literal)?,
         BinOp::NotEq => !raw.eq_value(literal)?,

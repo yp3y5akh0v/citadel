@@ -127,44 +127,83 @@ fn integer_primary_key_ranges_match_fractional_and_negative_bounds() {
     });
 }
 
+/// Compares `numbers`, as keys and in a plain column, with `bound`. The rows that are less, equal
+/// and greater are given by their markers, which count the numbers from 1 on.
+fn assert_compared(
+    data_type: &str,
+    numbers: &[Value],
+    bound: Value,
+    [less, equal, greater]: [&[i64]; 3],
+) {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(&format!(
+        "CREATE TABLE items (id {data_type} PRIMARY KEY, plain {data_type}, marker INTEGER)"
+    ))
+    .unwrap();
+    for (number, marker) in numbers.iter().zip(1..) {
+        conn.execute_params(
+            "INSERT INTO items VALUES ($1, $1, $2)",
+            &[number.clone(), Value::Integer(marker)],
+        )
+        .unwrap();
+    }
+    let bound = [bound];
+    in_transactions(&conn, || {
+        for column in ["id", "plain"] {
+            for (op, markers) in [
+                ("=", equal),
+                ("<", less),
+                ("<=", &[less, equal].concat()),
+                (">", greater),
+                (">=", &[equal, greater].concat()),
+            ] {
+                assert_markers(&conn, &format!("{column} {op} $1"), &bound, markers);
+            }
+        }
+    });
+}
+
 #[test]
-fn integer_key_comparisons_preserve_f64_rounding_equivalence_classes() {
-    let base = 1i64 << 53;
-    for (ids, bound, equal, greater) in [
+fn integers_compare_with_a_real_by_its_exact_value() {
+    let large = 1i64 << 53;
+    for (integers, bound, compared) in [
+        (vec![1, 2], 1.5, [&[1][..], &[], &[2]]),
         (
-            vec![base, base + 1, base + 2],
-            base as f64,
-            vec![1, 2],
-            vec![3],
+            vec![large, large + 1, large + 2],
+            large as f64,
+            [&[], &[1], &[2, 3]],
         ),
         (
-            vec![-base - 2, -base - 1, -base],
-            -(base as f64),
-            vec![2, 3],
-            vec![],
+            vec![-large - 2, -large - 1, -large],
+            -large as f64,
+            [&[1, 2], &[3], &[]],
         ),
+        // The real is one more than the greatest integer.
         (
             vec![i64::MAX - 1, i64::MAX],
             i64::MAX as f64,
-            vec![1, 2],
-            vec![],
+            [&[1, 2], &[], &[]],
         ),
     ] {
-        let db = database();
-        let conn = Connection::open(&db).unwrap();
-        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, marker INTEGER)")
-            .unwrap();
-        for (index, id) in ids.iter().enumerate() {
-            conn.execute_params(
-                "INSERT INTO items VALUES ($1, $2)",
-                &[Value::Integer(*id), Value::Integer(index as i64 + 1)],
-            )
-            .unwrap();
-        }
-        in_transactions(&conn, || {
-            assert_markers(&conn, "id = $1", &[Value::Real(bound)], &equal);
-            assert_markers(&conn, "id > $1", &[Value::Real(bound)], &greater);
-        });
+        let integers: Vec<_> = integers.into_iter().map(Value::Integer).collect();
+        assert_compared("INTEGER", &integers, Value::Real(bound), compared);
+    }
+}
+
+#[test]
+fn reals_compare_with_an_integer_by_its_exact_value() {
+    let large = 1i64 << 53;
+    let next = [large, large + 2, large + 4].map(|integer| integer as f64);
+    for (reals, bound, compared) in [
+        ([0.5, 1.0, 1.5], 1, [&[1][..], &[2], &[3]]),
+        (next, large + 2, [&[1], &[2], &[3]]),
+        // No real holds these integers: the first rounds down to one and the second up.
+        (next, large + 1, [&[1], &[], &[2, 3]]),
+        (next, large + 3, [&[1, 2], &[], &[3]]),
+    ] {
+        let reals = reals.map(Value::Real);
+        assert_compared("REAL", &reals, Value::Integer(bound), compared);
     }
 }
 

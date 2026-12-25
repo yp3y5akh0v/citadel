@@ -508,9 +508,9 @@ fn real_key_writes_touch_the_same_rows_as_the_comparison() {
     }
     for prepared in [false, true] {
         for (predicate, expected) in [
-            ("level < 0", vec![1]),
-            ("level > 0", vec![3]),
-            ("level >= 0 AND level <= 0", vec![0, 2, 4]),
+            ("level < 0", vec![0, 1]),
+            ("level > 0", vec![3, 4]),
+            ("level >= 0 AND level <= 0", vec![2]),
         ] {
             let selected: Vec<_> = expected
                 .iter()

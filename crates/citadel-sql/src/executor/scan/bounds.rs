@@ -1,7 +1,7 @@
 //! Physical key intervals for one column after a fixed equality prefix.
 
 use super::ReadOrder;
-use crate::encoding::{components_end, encode_key_value, TAG_NULL, TAG_REAL};
+use crate::encoding::{components_end, encode_key_value, TAG_NULL};
 use crate::parser::BinOp;
 use crate::types::Value;
 
@@ -50,9 +50,8 @@ impl KeyRange {
     }
 }
 
-/// Most predicates need one seek. REAL keys place negative NaNs below
-/// negative infinity and positive NaNs above positive infinity. Both signs
-/// tie with any number for ordered SQL comparisons (see `Value::cmp`).
+/// The keys that a condition selects: those between the bounds of one column, or
+/// those under each key that a list names.
 pub(in crate::executor) enum KeyRanges {
     Single(KeyRange),
     Disjoint(Box<[KeyRange]>),
@@ -72,39 +71,7 @@ impl KeyRanges {
     }
 
     pub(in crate::executor) fn new(prefix: &[u8], bounds: &[(BinOp, Value)]) -> Self {
-        if !matches!(bounds.first(), Some((_, Value::Real(_)))) {
-            return Self::Single(KeyRange::for_index(prefix, bounds));
-        }
-        // The planner typed every bound for the same column. The contiguous
-        // numeric interval cannot extend beyond either infinity.
-        let mut middle = KeyRange::new(prefix, bounds);
-        let key = |x| [prefix, &encode_key_value(&Value::Real(x))].concat();
-        let low = key(f64::NEG_INFINITY);
-        let high = components_end(&key(f64::INFINITY));
-        if bounds
-            .iter()
-            .any(|(op, _)| matches!(op, BinOp::Gt | BinOp::Lt))
-        {
-            // One strict comparison rejects every NaN.
-            middle.first = middle.first.max(low);
-            middle.end = middle.end.into_iter().chain([high]).min();
-            return Self::Single(middle);
-        }
-        // Every comparison is inclusive. The two NaN intervals survive
-        // even if the numeric bounds contradict one another.
-        middle.first = middle.first.max(low.clone());
-        middle.end = middle.end.into_iter().chain([high.clone()]).min();
-        Self::Disjoint(Box::new([
-            KeyRange {
-                first: [prefix, &[TAG_REAL]].concat(),
-                end: Some(low),
-            },
-            middle,
-            KeyRange {
-                first: high,
-                end: Some([prefix, &[TAG_REAL + 1]].concat()),
-            },
-        ]))
+        Self::Single(KeyRange::for_index(prefix, bounds))
     }
 
     pub(in crate::executor) fn iter(&self, order: ReadOrder) -> impl Iterator<Item = &KeyRange> {

@@ -151,8 +151,13 @@ fn mixed_numeric_scalar_equality_contract() {
         (Value::Real(1.0), Value::Integer(1), Value::Boolean(true)),
         (
             Value::Real(9_007_199_254_740_992.0),
-            Value::Integer(9_007_199_254_740_993),
+            Value::Integer(9_007_199_254_740_992),
             Value::Boolean(true),
+        ),
+        (
+            Value::Real(9_007_199_254_740_992.0),
+            Value::Integer(9_007_199_254_740_993),
+            Value::Boolean(false),
         ),
         (
             Value::Integer(9_007_199_254_740_992),

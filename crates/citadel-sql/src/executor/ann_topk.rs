@@ -1604,39 +1604,23 @@ enum Coerced {
     /// literal vs INTEGER); contributes no codes.
     NeverMatches,
     /// Eval equality may diverge from encoded-byte equality (NULL three-valued
-    /// logic, cross-type comparisons, floats past 2^53); the whole leaf must
-    /// stay in the residual so the eval path decides.
+    /// logic, cross-type comparisons); the whole leaf must stay in the residual
+    /// so the eval path decides.
     Residual,
 }
 
 fn coerce_pushdown_literal(val: Value, col_type: DataType) -> Coerced {
-    // Past 2^53 int<->f64 is not 1:1, so encoded and numeric equality diverge.
-    const EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
     if val.is_null() {
         return Coerced::Residual;
     }
     if val.data_type() == col_type {
         return Coerced::Exact(val);
     }
-    match (val, col_type) {
-        (Value::Real(r), DataType::Integer) => {
-            if r.is_nan() || r.is_infinite() {
-                Coerced::NeverMatches
-            } else if r.abs() > EXACT_F64_INT {
-                Coerced::Residual
-            } else if r.fract() == 0.0 {
-                Coerced::Exact(Value::Integer(r as i64))
-            } else {
-                Coerced::NeverMatches
-            }
-        }
-        (Value::Integer(i), DataType::Real) => {
-            if i.unsigned_abs() <= EXACT_F64_INT as u64 {
-                Coerced::Exact(Value::Real(i as f64))
-            } else {
-                Coerced::Residual
-            }
-        }
+    match (&val, col_type) {
+        // An integer equals a real of its exact value only.
+        (Value::Real(_), DataType::Integer) | (Value::Integer(_), DataType::Real) => val
+            .strict_coerce(col_type)
+            .map_or(Coerced::NeverMatches, Coerced::Exact),
         _ => Coerced::Residual,
     }
 }
