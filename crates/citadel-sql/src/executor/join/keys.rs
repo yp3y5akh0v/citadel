@@ -6,7 +6,7 @@ use rustc_hash::{FxHashMap, FxHasher};
 
 use super::{hash_join_value, join_key_hash, EquiJoin, JoinCancel};
 use crate::error::Result;
-use crate::eval::ConversionFamilies;
+use crate::eval::ValueKinds;
 use crate::types::{Collation, DataType, Value};
 
 /// Most distinct keys have one candidate. Keep that row in the hash table and
@@ -72,7 +72,8 @@ impl<'a> IndexedRows<'a> {
 
 pub(in crate::executor) struct ProbeTable {
     tuples: Buckets,
-    families: Vec<ConversionFamilies>,
+    /// Of the values in each key column.
+    kinds: Vec<ValueKinds>,
     coerced_tuples: OnceLock<Option<CoercedTupleIndex>>,
     comparison: OnceLock<ComparisonIndex>,
 }
@@ -93,7 +94,7 @@ impl ProbeTable {
     ) -> Result<Self> {
         let columns = equi.inner_cols();
         let mut tuples = Buckets::with_capacity_and_hasher(inner_rows.len(), Default::default());
-        let mut families = vec![ConversionFamilies::default(); columns.len()];
+        let mut kinds = vec![ValueKinds::default(); columns.len()];
         for (index, inner) in inner_rows.iter() {
             cancel.work()?;
             if columns.iter().any(|&column| inner[column].is_null()) {
@@ -104,14 +105,14 @@ impl ProbeTable {
                 join_key_hash(inner, &columns, &equi.key_colls),
                 index,
             );
-            for (family, &column) in families.iter_mut().zip(&columns) {
-                family.add(&inner[column]);
+            for (kinds, &column) in kinds.iter_mut().zip(&columns) {
+                kinds.add(&inner[column]);
             }
         }
         cancel.check()?;
         Ok(Self {
             tuples,
-            families,
+            kinds,
             coerced_tuples: OnceLock::new(),
             comparison: OnceLock::new(),
         })
@@ -125,12 +126,12 @@ impl ProbeTable {
             }
         }
         let mut needs_comparison = false;
-        for (family, pair) in self.families.iter().zip(&equi.pairs) {
+        for (kinds, pair) in self.kinds.iter().zip(&equi.pairs) {
             let value = &outer[pair.outer];
             if value.is_null() {
                 return Some(&[]);
             }
-            needs_comparison |= family.needs_coercion(value);
+            needs_comparison |= kinds.needs_coercion(value);
         }
         if needs_comparison {
             return None;
