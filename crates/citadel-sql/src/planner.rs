@@ -1044,7 +1044,7 @@ pub(crate) fn plan_preserves_pk_order(schema: &TableSchema, plan: &ScanPlan) -> 
 
 /// How many leading key columns the plan holds to one value each. Its rows, read in key
 /// order, come in the order of the key column after those.
-pub(crate) fn key_columns_held(plan: &ScanPlan) -> usize {
+fn key_columns_held(plan: &ScanPlan) -> usize {
     match plan {
         ScanPlan::PkLookup { pk_values, .. } => pk_values.len(),
         ScanPlan::PkPrefixScan { prefix_values, .. } => prefix_values.len(),
@@ -1441,9 +1441,10 @@ pub fn describe_plan(plan: &ScanPlan, table_schema: &TableSchema) -> String {
             }
             if let Some(&column) = index_range_column(table_schema, plan) {
                 let col_name = &table_schema.columns[column as usize].name;
-                for (op, _) in range_conds {
-                    conditions.push(format!("{col_name} {} ?", op_symbol(*op)));
-                }
+                conditions.extend(range_conds.iter().map(|(op, bound)| match bound {
+                    Value::Null => format!("{col_name} IS NOT NULL"),
+                    _ => format!("{col_name} {} ?", op_symbol(*op)),
+                }));
             }
             if conditions.is_empty() {
                 format!("USING INDEX {index_name}")

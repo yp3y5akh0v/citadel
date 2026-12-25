@@ -15,8 +15,8 @@ use crate::eval::{
 };
 use crate::parser::*;
 use crate::planner::{
-    conjunction, flatten_and, fts_ast_is_pure_phrase, holds_condition, key_columns_held,
-    plan_preserves_pk_order, plan_select, plan_select_inverted, ScanPlan,
+    conjunction, flatten_and, fts_ast_is_pure_phrase, holds_condition, order_index_scans,
+    plan_select, plan_select_inverted, plan_select_ordered, plan_sorts_by, ScanPlan,
 };
 use crate::schema::SchemaManager;
 use crate::types::*;
@@ -2098,7 +2098,7 @@ pub(super) struct StreamAggPlan {
     /// no-WHERE scan may fan leaves across shards.
     #[cfg(not(target_arch = "wasm32"))]
     parallel_ok: bool,
-    /// How the ends of rows read in key order answer the aggregates, when they can.
+    /// The ends that hold the answers when every aggregate is a least or a greatest value.
     key_ends: Option<KeyEnds>,
 }
 
@@ -2118,47 +2118,85 @@ fn extremes_ignore_row_order(data_type: DataType) -> bool {
     )
 }
 
-/// How aggregates that are each the least or the greatest value of a key column are
-/// answered from the ends of rows read in key order.
-struct KeyEnds {
-    /// The reads that each meet, in the first row they take, the answer of some of the
-    /// aggregates: one from the start for a least value, one from the end for a greatest.
-    orders: Vec<ReadOrder>,
-    /// The place in the key of the last key column an aggregate reads. Rows come in the
-    /// order of that column once every key column before it holds one value.
-    deepest: usize,
+/// The columns whose least or greatest values answer the aggregates of a statement, each with
+/// the end that holds the value when rows come in the order of the column.
+struct KeyEnds(Vec<(u16, ReadOrder)>);
+
+/// A read whose first row holds the least or the greatest value of a column.
+pub(super) struct EndRead {
+    pub(super) plan: ScanPlan,
+    pub(super) order: ReadOrder,
+    /// Whether it leaves out rows that pass the condition: those with NULL in the column.
+    skips_nulls: bool,
 }
 
 impl KeyEnds {
-    /// `None` unless every one of `ops` is the least or the greatest value of a key column
-    /// whose keys sort as its values compare.
+    /// `None` unless every one of `ops` is the least or the greatest value of a column whose
+    /// keys sort as its values compare.
     fn of(ops: &[(StreamAgg, String)], table_schema: &TableSchema) -> Option<Self> {
-        let mut ends = Self {
-            orders: Vec::new(),
-            deepest: 0,
-        };
+        let mut ends = Vec::new();
         for (op, _) in ops {
             let (column, order) = match op {
                 StreamAgg::Min(column, _) => (*column, ReadOrder::Forward),
                 StreamAgg::Max(column, _) => (*column, ReadOrder::Backward),
                 _ => return None,
             };
-            let place = table_schema
-                .primary_key_columns
-                .iter()
-                .position(|&key| usize::from(key) == column)?;
             let definition = &table_schema.columns[column];
-            if !keys_sort_in_sql_order(definition.data_type, definition.collation)
-                || !extremes_ignore_row_order(definition.data_type)
-            {
+            if !keys_sort_in_sql_order(definition.data_type, definition.collation) {
                 return None;
             }
-            ends.deepest = ends.deepest.max(place);
-            if !ends.orders.contains(&order) {
-                ends.orders.push(order);
+            let end = (column as u16, order);
+            if !ends.contains(&end) {
+                ends.push(end);
             }
         }
-        Some(ends)
+        Some(Self(ends))
+    }
+
+    /// The reads that meet all the values, or `None` if neither the key nor an index gives the
+    /// rows that pass `condition` in the order of each column.
+    fn reads(&self, schema: &TableSchema, condition: &Option<Expr>) -> Option<Vec<EndRead>> {
+        let mut reads: Vec<EndRead> = Vec::with_capacity(self.0.len());
+        for &(column, order) in &self.0 {
+            let sorts = |plan: &ScanPlan| plan_sorts_by(schema, plan, &[column]);
+            let meets_it =
+                |read: &EndRead| read.order == order && !read.skips_nulls && sorts(&read.plan);
+            if reads.iter().any(meets_it) {
+                continue;
+            }
+            let mut plan = plan_select_ordered(schema, condition, false, &[column]);
+            if !sorts(&plan) {
+                // Under a condition the first row that passes can be far from the end of an index.
+                if condition.is_some() {
+                    return None;
+                }
+                plan = order_index_scans(schema, &[column]).next()?;
+            }
+            let skips_nulls = order == ReadOrder::Forward && start_after_nulls(&mut plan, column);
+            reads.push(EndRead {
+                plan,
+                order,
+                skips_nulls,
+            });
+        }
+        Some(reads)
+    }
+}
+
+/// Lets an index scan begin after the entries that hold NULL in `column`, which sort first,
+/// where nothing else keeps them out. Whether it does.
+fn start_after_nulls(plan: &mut ScanPlan, column: u16) -> bool {
+    match plan {
+        ScanPlan::IndexScan {
+            num_prefix_cols,
+            range_conds,
+            index_columns,
+            ..
+        } if range_conds.is_empty() && index_columns.get(*num_prefix_cols) == Some(&column) => {
+            range_conds.push((BinOp::Gt, Value::Null));
+            true
+        }
+        _ => false,
     }
 }
 
@@ -2527,10 +2565,18 @@ impl StreamAggPlan {
         }))
     }
 
-    /// The states of the aggregates when each is the least or the greatest value of a key
-    /// column and the rows `where_clause` names come in the order of those columns: the
-    /// first passing row from an end holds the answers of that end, so those rows are all
-    /// the aggregates need. `None` for any other statement.
+    /// The reads that answer the aggregates with one row each. `None` if the rows that pass
+    /// `where_clause` have to be folded.
+    pub(super) fn end_reads(
+        &self,
+        table_schema: &TableSchema,
+        where_clause: &Option<Expr>,
+    ) -> Option<Vec<EndRead>> {
+        self.key_ends.as_ref()?.reads(table_schema, where_clause)
+    }
+
+    /// The states of the aggregates after the first passing row of each of their `end_reads`.
+    /// `None` for a statement without them.
     pub(super) fn fold_key_ends(
         &self,
         txn: &mut impl TableRead,
@@ -2538,28 +2584,22 @@ impl StreamAggPlan {
         where_clause: &Option<Expr>,
         cancel: Option<&CancelToken>,
     ) -> Result<Option<Vec<AggState>>> {
-        let Some(ends) = &self.key_ends else {
+        let Some(reads) = self.end_reads(table_schema, where_clause) else {
             return Ok(None);
         };
-        let scan_plan = plan_select(table_schema, where_clause);
-        if !plan_preserves_pk_order(table_schema, &scan_plan)
-            || ends.deepest > key_columns_held(&scan_plan)
-        {
-            return Ok(None);
-        }
         let condition = where_clause.as_ref();
         let test = self.condition.on(table_schema, condition, cancel);
-        let test = test.left_by(&scan_plan);
         let feed = self.raw_feed();
         let mut states = self.empty_states();
-        for &order in &ends.orders {
+        for read in &reads {
+            let test = test.left_by(&read.plan);
             let mut found = false;
             visit_planned_rows(
                 txn,
                 table_schema,
-                &scan_plan,
+                &read.plan,
                 condition,
-                order,
+                read.order,
                 Some(1),
                 |key, value| {
                     found = test.passes(key, value)?;
@@ -2569,8 +2609,8 @@ impl StreamAggPlan {
                     Ok(found)
                 },
             )?;
-            // No row passes on the way from one end, so none does from the other.
-            if !found {
+            // No row passes on the way from one end, so none does from another.
+            if !found && !read.skips_nulls {
                 break;
             }
         }

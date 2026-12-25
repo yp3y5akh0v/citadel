@@ -70,6 +70,8 @@ WHERE region = 7 AND id > 100 ORDER BY id LIMIT 20;
   reads the table directly, through its keys and indexes.
 - A matching ordered scan can stop after the requested number of qualifying
   rows. Use `ORDER BY` for deterministic pages.
+- `MIN` and `MAX` of a column that the key or an index sorts by read one entry
+  each, also under equality filters on the columns before it.
 - The planner can seek individual keys for eligible `IN` lists, including
   lists after a fixed index prefix. Repeated values do not duplicate rows.
   Exact matches can supply `COUNT(*)` directly. Additional conditions may
