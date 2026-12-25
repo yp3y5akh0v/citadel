@@ -25,8 +25,8 @@ impl ValueKinds {
     const BOOLEAN: u16 = 1 << 7;
     const JSON: u16 = 1 << 8;
     const JSONB: u16 = 1 << 9;
-    const TEMPORAL: u16 = Self::DATE | Self::TIME | Self::TIMESTAMP | Self::INTERVAL;
     const CONVERTIBLE: u16 = Self::TEXT | Self::INTEGER;
+    const NUMBER: u16 = Self::INTEGER | Self::REAL;
     const DOCUMENT: u16 = Self::JSON | Self::JSONB;
 
     pub(crate) fn add(&mut self, value: &Value) {
@@ -52,8 +52,10 @@ impl ValueKinds {
             Value::Date(_) => Self::TIMESTAMP | Self::CONVERTIBLE | Self::DOCUMENT,
             Value::Timestamp(_) => Self::DATE | Self::CONVERTIBLE | Self::DOCUMENT,
             Value::Time(_) | Value::Interval { .. } => Self::CONVERTIBLE | Self::DOCUMENT,
-            Value::Text(_) | Value::Integer(_) => Self::TEMPORAL | Self::DOCUMENT,
-            Value::Real(_) | Value::Boolean(_) => Self::DOCUMENT,
+            Value::Text(_) => !Self::TEXT,
+            Value::Integer(_) => !Self::NUMBER,
+            Value::Real(_) => Self::TEXT | Self::BOOLEAN | Self::DOCUMENT,
+            Value::Boolean(_) => Self::TEXT | Self::NUMBER | Self::DOCUMENT,
             Value::Json(_) => !Self::JSON,
             Value::Jsonb(_) => !Self::JSONB,
             _ => 0,

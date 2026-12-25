@@ -76,21 +76,10 @@ fn a_condition_splits_at_each_and_that_is_not_inside_another_operator() {
     }
 }
 
-/// Whether `actual` stands in the comparison `op` to `bound` by the order of values.
-fn matches(actual: &Value, op: BinOp, bound: &Value) -> bool {
-    let order = actual.cmp(bound);
-    match op {
-        BinOp::Eq => order.is_eq(),
-        BinOp::Lt => order.is_lt(),
-        BinOp::LtEq => order.is_le(),
-        BinOp::Gt => order.is_gt(),
-        BinOp::GtEq => order.is_ge(),
-        _ => unreachable!(),
-    }
-}
+const INEQUALITIES: [BinOp; 4] = [BinOp::Lt, BinOp::LtEq, BinOp::Gt, BinOp::GtEq];
 
-#[test]
-fn typed_key_bounds_preserve_numeric_comparison_sets() {
+/// Integers and the reals around them, up to the ends of both types.
+fn stored_numbers() -> [(DataType, Vec<Value>); 2] {
     let mut integers = vec![i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX, 0];
     for exponent in [0, 1, 31, 52, 53, 54, 62] {
         for sign in [-1, 1] {
@@ -98,50 +87,166 @@ fn typed_key_bounds_preserve_numeric_comparison_sets() {
             integers.extend([center - 1, center, center + 1]);
         }
     }
-    let mut reals = vec![-0.0, 0.0];
+    let mut reals = vec![
+        -0.0,
+        0.0,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        -f64::NAN,
+        f64::NAN,
+    ];
     for &integer in &integers {
         reals.extend([integer as f64 - 0.5, integer as f64, integer as f64 + 0.5]);
     }
-    let integer_values: Vec<_> = integers.into_iter().map(Value::Integer).collect();
-    let real_values: Vec<_> = reals.into_iter().map(Value::Real).collect();
-    for (data_type, values) in [
-        (DataType::Integer, &integer_values),
-        (DataType::Real, &real_values),
-    ] {
-        for bound in integer_values.iter().chain(&real_values) {
-            let above_all_keys = data_type == DataType::Integer
-                && matches!(bound, Value::Real(real) if *real >= -(i64::MIN as f64));
-            for op in [BinOp::Eq, BinOp::Lt, BinOp::LtEq, BinOp::Gt, BinOp::GtEq] {
-                let Some((key_op, key_bound)) = key_predicate(data_type, op, bound) else {
-                    assert!(
-                        op == BinOp::Eq || above_all_keys,
-                        "{data_type:?} {op:?} {bound:?} bounds no keys"
-                    );
-                    continue;
-                };
-                assert_eq!(key_bound.data_type(), data_type);
-                for actual in values {
-                    assert_eq!(
-                        matches(actual, op, bound),
-                        matches(actual, key_op, &key_bound),
-                        "{actual:?} {op:?} {bound:?} -> {key_op:?} {key_bound:?}"
-                    );
+    let integers = integers.into_iter().map(Value::Integer).collect();
+    let reals = reals.into_iter().map(Value::Real).collect();
+    [(DataType::Integer, integers), (DataType::Real, reals)]
+}
+
+/// Values that a key column of each type holds.
+fn stored_values() -> Vec<(DataType, Vec<Value>)> {
+    let spelled: [(DataType, &[&str]); 8] = [
+        (
+            DataType::Text,
+            &[
+                "",
+                " 2 ",
+                "-1",
+                "1.5",
+                "2",
+                "2.50",
+                "No",
+                "someday",
+                "t",
+                "1e400",
+                "12:00",
+                "1970-01-01",
+                "2024-02-29",
+                "2024-03-01 10:50:00",
+                "9007199254740993",
+                "30 days",
+                "[1, 2]",
+                "infinity",
+            ],
+        ),
+        (
+            DataType::Date,
+            &[
+                "-infinity",
+                "1969-12-31",
+                "1970-01-01",
+                "2024-02-29",
+                "2024-03-01",
+                "infinity",
+            ],
+        ),
+        (
+            DataType::Time,
+            &["00:00:00", "12:00:00", "23:59:59.999999", "24:00:00"],
+        ),
+        (
+            DataType::Timestamp,
+            &[
+                "-infinity",
+                "1969-12-31 23:59:59",
+                "1970-01-01 00:00:00",
+                "2024-03-01 10:50:00",
+                "2024-03-01 10:50:00.000001",
+                "infinity",
+            ],
+        ),
+        (DataType::Interval, &["1 month", "30 days", "12 hours"]),
+        (DataType::Json, &["[1,2]", "[1, 2]", "2"]),
+        (DataType::Jsonb, &["[1, 2]", "2", "true"]),
+        (DataType::Boolean, &["false", "true"]),
+    ];
+    let read = |data_type, text: &str| {
+        let text = Value::Text(text.into());
+        crate::eval::eval_cast(&text, data_type).unwrap()
+    };
+    let mut stored = Vec::from(stored_numbers());
+    stored.extend(spelled.map(|(data_type, texts)| {
+        let values = texts.iter().map(|text| read(data_type, text));
+        (data_type, values.collect())
+    }));
+    stored.extend([
+        (
+            DataType::Blob,
+            vec![Value::Blob(vec![]), Value::Blob(b"2".to_vec())],
+        ),
+        (
+            DataType::Array,
+            vec![Value::Array(vec![Value::Integer(1)].into())],
+        ),
+        (
+            DataType::Vector { dim: 1 },
+            vec![Value::Vector(vec![1.0].into())],
+        ),
+    ]);
+    stored
+}
+
+/// Whether the key of `value` stands in the comparison `op` to the key of `bound`.
+fn key_stands(value: &Value, op: BinOp, bound: &Value) -> bool {
+    let key = |value: &Value| encode_composite_key(std::slice::from_ref(value));
+    let order = key(value).cmp(&key(bound));
+    crate::eval::ordering_satisfies(op, order).unwrap()
+}
+
+#[test]
+fn a_key_bound_selects_the_keys_that_the_comparison_selects() {
+    use crate::eval::{eval_binary_op_public, is_truthy};
+
+    let stored = stored_values();
+    let mut bounds = vec![Value::Null];
+    bounds.extend(stored.iter().flat_map(|(_, values)| values.clone()));
+    for (data_type, values) in &stored {
+        for bound in &bounds {
+            for op in [BinOp::Eq, BinOp::NotEq].into_iter().chain(INEQUALITIES) {
+                let passes =
+                    |value: &Value| is_truthy(&eval_binary_op_public(value, op, bound).unwrap());
+                match key_bound(*data_type, op, bound) {
+                    KeyBound::Key(key_op, key) => {
+                        assert_eq!(key.data_type(), *data_type);
+                        for value in values {
+                            assert_eq!(
+                                key_stands(value, key_op, &key),
+                                passes(value),
+                                "{value:?} {op:?} {bound:?} -> {key_op:?} {key:?}"
+                            );
+                        }
+                    }
+                    KeyBound::Nothing => {
+                        assert!(!values.iter().any(passes), "{data_type:?} {op:?} {bound:?}");
+                    }
+                    KeyBound::Unknown => {}
                 }
             }
         }
     }
-    assert_eq!(
-        key_predicate(DataType::Integer, BinOp::Eq, &Value::Real(2.0)),
-        Some((BinOp::Eq, Value::Integer(2)))
-    );
-    assert_eq!(
-        key_predicate(DataType::Integer, BinOp::Eq, &Value::Real(2f64.powi(53))),
-        Some((BinOp::Eq, Value::Integer(1 << 53)))
-    );
-    // No REAL holds this integer, and two keys hold a zero.
-    let large = Value::Integer((1 << 53) + 1);
-    assert!(key_predicate(DataType::Real, BinOp::Eq, &large).is_none());
-    assert!(key_predicate(DataType::Real, BinOp::Eq, &Value::Real(-0.0)).is_none());
+}
+
+#[test]
+fn an_inequality_with_any_number_bounds_numeric_keys() {
+    let stored = stored_numbers();
+    let integers = i64::MIN as f64..-(i64::MIN as f64);
+    for (data_type, _) in &stored {
+        for bound in stored.iter().flat_map(|(_, values)| values) {
+            // No integer stands next to a real beyond them all.
+            let has_key = match bound {
+                Value::Real(real) => *data_type == DataType::Real || integers.contains(real),
+                _ => true,
+            };
+            for op in INEQUALITIES {
+                let found = key_bound(*data_type, op, bound);
+                assert_eq!(
+                    matches!(found, KeyBound::Key(..)),
+                    has_key,
+                    "{data_type:?} {op:?} {bound:?}: {found:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -152,125 +257,66 @@ fn an_inequality_bounds_no_keys_that_sort_in_another_order_than_their_values() {
         (DataType::Vector { dim: 1 }, &vector),
         (DataType::Array, &array),
     ] {
-        for op in [BinOp::Lt, BinOp::LtEq, BinOp::Gt, BinOp::GtEq] {
-            assert!(
-                key_predicate(data_type, op, bound).is_none(),
+        for op in INEQUALITIES {
+            assert_eq!(
+                key_bound(data_type, op, bound),
+                KeyBound::Unknown,
                 "{data_type:?} {op:?}"
             );
         }
+        assert_eq!(
+            key_bound(data_type, BinOp::Eq, bound),
+            KeyBound::Key(BinOp::Eq, bound.clone())
+        );
     }
-    assert_eq!(
-        key_predicate(DataType::Vector { dim: 1 }, BinOp::Eq, &vector),
-        Some((BinOp::Eq, vector))
-    );
 }
 
 #[test]
-fn a_date_or_time_key_is_bounded_by_what_a_comparison_converts() {
-    use crate::eval::{eval_binary_op_public, is_truthy};
+fn a_bound_of_another_type_is_a_key_where_it_converts_to_one() {
+    use BinOp::{Eq, Gt, Lt};
+    use DataType::{Boolean, Date, Integer, Real, Text, Time, Timestamp};
+    use KeyBound::{Key, Nothing, Unknown};
 
+    /// No real holds this integer.
+    const LARGE: i64 = (1 << 53) + 1;
+    let int = Value::Integer;
     let text = |text: &str| Value::Text(text.into());
-    let stored = |data_type: DataType, spelled: &[&str]| -> Vec<Value> {
-        spelled
-            .iter()
-            .map(|value| text(value).coerce_into(data_type).unwrap())
-            .collect()
-    };
-    // A key type, values it holds, bounds a comparison converts to the type and bounds it
-    // compares by type instead.
-    let cases = [
-        (
-            DataType::Date,
-            stored(
-                DataType::Date,
-                &[
-                    "-infinity",
-                    "1969-12-31",
-                    "1970-01-01",
-                    "2024-02-29",
-                    "2024-03-01",
-                    "infinity",
-                ],
-            ),
-            vec![
-                text("1970-01-01"),
-                text("2024-02-29"),
-                text("infinity"),
-                Value::Integer(0),
-                Value::Integer(19_782),
-            ],
-            vec![
-                text("someday"),
-                text("2024-02-29 12:00:00"),
-                Value::Integer(i64::from(i32::MAX)),
-                Value::Timestamp(0),
-                Value::Boolean(true),
-            ],
-        ),
-        (
-            DataType::Time,
-            stored(
-                DataType::Time,
-                &["00:00:00", "12:00:00", "23:59:59.999999", "24:00:00"],
-            ),
-            vec![
-                text("12:00:00"),
-                text("12:00"),
-                Value::Integer(0),
-                Value::Integer(43_200_000_000),
-            ],
-            vec![text("noon"), Value::Integer(-1), Value::Date(0)],
-        ),
-        (
-            DataType::Timestamp,
-            stored(
-                DataType::Timestamp,
-                &[
-                    "-infinity",
-                    "1969-12-31 23:59:59",
-                    "1970-01-01 00:00:00",
-                    "2024-03-01 10:50:00",
-                    "2024-03-01 10:50:00.000001",
-                    "infinity",
-                ],
-            ),
-            vec![
-                text("2024-03-01 10:50:00"),
-                text("2024-03-01T10:50:00Z"),
-                Value::Integer(0),
-                Value::Integer(1_709_290_200),
-                Value::Date(19_783),
-            ],
-            vec![
-                text("soon"),
-                Value::Integer(i64::MAX),
-                Value::Time(0),
-                Value::Boolean(true),
-            ],
-        ),
-    ];
-    for (data_type, values, converted, compared_by_type) in &cases {
-        for op in [BinOp::Eq, BinOp::Lt, BinOp::LtEq, BinOp::Gt, BinOp::GtEq] {
-            for bound in converted {
-                let (key_op, key_bound) = key_predicate(*data_type, op, bound)
-                    .unwrap_or_else(|| panic!("{data_type:?} {op:?} {bound:?} gives no key"));
-                assert_eq!(key_bound.data_type(), *data_type);
-                for actual in values {
-                    let compared = eval_binary_op_public(actual, op, bound).unwrap();
-                    assert_eq!(
-                        is_truthy(&compared),
-                        matches(actual, key_op, &key_bound),
-                        "{actual:?} {op:?} {bound:?} -> {key_op:?} {key_bound:?}"
-                    );
-                }
-            }
-            for bound in compared_by_type {
-                assert!(
-                    key_predicate(*data_type, op, bound).is_none(),
-                    "{data_type:?} {op:?} {bound:?}"
-                );
-            }
-        }
+    for (data_type, op, bound, expected) in [
+        (Integer, Eq, text("2"), Key(Eq, int(2))),
+        (Integer, Gt, text("1.5"), Key(Gt, int(1))),
+        (Integer, Lt, Value::Real(1.5), Key(Lt, int(2))),
+        (Integer, Eq, Value::Real(2.0), Key(Eq, int(2))),
+        (Integer, Eq, Value::Real(2.5), Nothing),
+        (Integer, Eq, text("two"), Nothing),
+        (Integer, Lt, text("two"), Unknown),
+        (Integer, Gt, Value::Null, Nothing),
+        // Two keys hold a zero.
+        (Real, Eq, int(0), Unknown),
+        (Real, Eq, int(LARGE), Nothing),
+        (Real, Eq, Value::Real(f64::NAN), Nothing),
+        (Real, Eq, text("1.5"), Key(Eq, Value::Real(1.5))),
+        (Boolean, Eq, int(1), Key(Eq, Value::Boolean(true))),
+        (Boolean, Eq, text("no"), Key(Eq, Value::Boolean(false))),
+        (Boolean, Eq, int(2), Nothing),
+        (Boolean, Gt, int(0), Unknown),
+        (Text, Eq, int(5), Unknown),
+        (Date, Gt, text("2024-02-29"), Key(Gt, Value::Date(19_782))),
+        (Date, Eq, int(1), Key(Eq, Value::Date(1))),
+        (Date, Eq, text("someday"), Nothing),
+        (Date, Gt, text("someday"), Unknown),
+        (Date, Gt, Value::Timestamp(0), Unknown),
+        (Time, Lt, text("00:00:01"), Key(Lt, Value::Time(1_000_000))),
+        (Time, Gt, int(1), Key(Gt, Value::Time(1))),
+        (Time, Eq, int(-1), Nothing),
+        (Timestamp, Eq, int(1), Key(Eq, Value::Timestamp(1_000_000))),
+        (Timestamp, Gt, Value::Date(0), Key(Gt, Value::Timestamp(0))),
+        (Timestamp, Eq, int(i64::MAX), Nothing),
+    ] {
+        assert_eq!(
+            key_bound(data_type, op, &bound),
+            expected,
+            "{data_type:?} {op:?} {bound:?}"
+        );
     }
 }
 

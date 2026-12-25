@@ -418,8 +418,8 @@ fn leading<'t>(rng: &mut StdRng, columns: &[Operand<'t>]) -> Operand<'t> {
     }
 }
 
-/// A constant compared with a column, now and then of the other number type, computed, or
-/// NULL.
+/// A constant compared with a column, now and then of the other number type, written as text,
+/// computed, or NULL.
 fn constant(rng: &mut StdRng, sql: &mut Sql, operand: Operand<'_>) -> String {
     let value = operand.table.value(rng, operand.column);
     match (operand.column.ty, &value) {
@@ -433,6 +433,9 @@ fn constant(rng: &mut StdRng, sql: &mut Sql, operand: Operand<'_>) -> String {
         (Ty::Int, Cell::Int(value)) if rng.one_in(16) => {
             let part = sql.constant(Cell::Int(value - 2));
             format!("({part} + 2)")
+        }
+        (Ty::Int | Ty::Real, Cell::Int(_) | Cell::Real(_)) if rng.one_in(12) => {
+            sql.constant(Cell::Text(value.literal()))
         }
         _ => sql.constant(value),
     }

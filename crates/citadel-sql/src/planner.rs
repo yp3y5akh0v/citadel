@@ -15,63 +15,80 @@ use crate::types::{
 mod lists;
 pub(crate) use lists::list_probe_keys;
 
-/// Normalize comparison bounds for typed key encoding.
-pub(crate) fn key_predicate(
-    data_type: DataType,
-    op: BinOp,
-    value: &Value,
-) -> Option<(BinOp, Value)> {
+/// What a comparison of a column with a value says about the column's keys.
+#[derive(Debug, PartialEq)]
+pub(crate) enum KeyBound {
+    /// It holds for the keys that stand in this comparison to this value of the column's type.
+    Key(BinOp, Value),
+    /// It holds for no key.
+    Nothing,
+    /// The keys alone do not tell.
+    Unknown,
+}
+
+/// What `column op value` says about the keys of a column of type `data_type`.
+pub(crate) fn key_bound(data_type: DataType, op: BinOp, value: &Value) -> KeyBound {
+    if value.is_null() {
+        return KeyBound::Nothing;
+    }
     // An inequality selects a range of keys only where keys sort as their values compare.
     if is_range_op(op) && !keys_sort_in_sql_order(data_type, Collation::Binary) {
-        return None;
+        return KeyBound::Unknown;
     }
-    match (data_type, value) {
+    // Where no key has the value, none is equal to it.
+    let without_key = match op {
+        BinOp::Eq => KeyBound::Nothing,
+        _ => KeyBound::Unknown,
+    };
+    let Some(read) = value.beside(data_type) else {
+        return without_key;
+    };
+    match (data_type, read.as_ref()) {
         // The integers on one side of a real are those on that side of the integer next to it.
-        (DataType::Integer, Value::Real(v)) => {
-            let integer = match op {
-                BinOp::Gt | BinOp::LtEq => v.floor(),
-                BinOp::GtEq | BinOp::Lt => v.ceil(),
-                _ => *v,
+        (DataType::Integer, Value::Real(real)) => {
+            let next = match op {
+                BinOp::Gt | BinOp::LtEq => real.floor(),
+                BinOp::GtEq | BinOp::Lt => real.ceil(),
+                _ => *real,
             };
-            let integer = Value::Real(integer).strict_coerce(data_type)?;
-            Some((op, integer))
+            let integer = Value::Real(next).strict_coerce(data_type);
+            integer.map_or(without_key, |integer| KeyBound::Key(op, integer))
         }
         // The real next to an integer that no real holds is itself on one side of it.
-        (DataType::Real, Value::Integer(v)) => {
-            let nearest = Value::Real(*v as f64);
-            let op = match (op, nearest.cmp(value)) {
-                (BinOp::Eq, Ordering::Less | Ordering::Greater) => return None,
+        (DataType::Real, integer @ Value::Integer(i)) => {
+            let nearest = Value::Real(*i as f64);
+            let op = match (op, nearest.cmp(integer)) {
+                (BinOp::Eq | BinOp::NotEq, Ordering::Less | Ordering::Greater) => {
+                    return without_key;
+                }
                 (BinOp::Gt, Ordering::Greater) => BinOp::GtEq,
                 (BinOp::GtEq, Ordering::Less) => BinOp::Gt,
                 (BinOp::Lt, Ordering::Less) => BinOp::LtEq,
                 (BinOp::LtEq, Ordering::Greater) => BinOp::Lt,
                 _ => op,
             };
-            key_predicate(data_type, op, &nearest)
+            key_bound(data_type, op, &nearest)
         }
-        (DataType::Real, Value::Real(v)) if !v.is_nan() => {
-            if *v == 0.0 {
-                // Both zero encodings compare equal; bracket the entire pair.
-                let bound = match op {
-                    BinOp::Gt | BinOp::LtEq => 0.0,
-                    BinOp::GtEq | BinOp::Lt => -0.0,
-                    _ => return None,
-                };
-                Some((op, Value::Real(bound)))
-            } else {
-                Some((op, value.clone()))
-            }
+        // Two keys hold a zero: a range takes both or neither.
+        (DataType::Real, Value::Real(real)) if *real == 0.0 => match op {
+            BinOp::Gt | BinOp::LtEq => KeyBound::Key(op, Value::Real(0.0)),
+            BinOp::GtEq | BinOp::Lt => KeyBound::Key(op, Value::Real(-0.0)),
+            _ => KeyBound::Unknown,
+        },
+        (DataType::Real, Value::Real(real)) if real.is_nan() && !is_range_op(op) => without_key,
+        // FALSE is 0 and TRUE is 1.
+        (DataType::Boolean, number @ (Value::Integer(_) | Value::Real(_))) if !is_range_op(op) => {
+            let integer = number.strict_coerce(DataType::Integer);
+            let boolean = integer.and_then(|integer| integer.strict_coerce(data_type));
+            boolean.map_or(without_key, |boolean| KeyBound::Key(op, boolean))
         }
-        (_, Value::Null | Value::Real(_)) => None,
-        // A value that a comparison does not read as one of the column's type is compared by
-        // type instead. Keys hold the fields of a value, but SQL compares an interval by its
-        // length with 30-day months ('1 month' = '30 days' < '31 days') and a JSON text by the
-        // document it spells, so no key range holds exactly the rows such a comparison selects.
-        _ => {
-            let read = value.beside(data_type)?;
-            let has_key = read.data_type() == data_type && !read.has_other_forms();
-            has_key.then(|| (op, read.into_owned()))
+        // Keys hold the fields of a value, but SQL compares an interval by its length with
+        // 30-day months ('1 month' = '30 days' < '31 days') and a JSON text by the document it
+        // spells, so no key range holds exactly the rows such a comparison selects.
+        (_, read) if read.data_type() == data_type && !read.has_other_forms() => {
+            KeyBound::Key(op, read.clone())
         }
+        _ => KeyBound::Unknown,
     }
 }
 
@@ -206,6 +223,20 @@ struct SimplePredicate {
     col_idx: usize,
     op: BinOp,
     value: Value,
+    /// What it says about the column's keys.
+    keys: KeyBound,
+}
+
+impl SimplePredicate {
+    fn new(schema: &TableSchema, col_idx: usize, op: BinOp, value: Value) -> Self {
+        let keys = key_bound(schema.columns[col_idx].data_type, op, &value);
+        Self {
+            col_idx,
+            op,
+            value,
+            keys,
+        }
+    }
 }
 
 pub(crate) fn flatten_and(expr: &Expr) -> Vec<&Expr> {
@@ -289,19 +320,11 @@ fn extract_simple_predicate(expr: &Expr, schema: &TableSchema) -> Option<SimpleP
         Expr::BinaryOp { left, op, right } if is_comparison(*op) => {
             if let (Some(name), Some(val)) = (resolve_column_name(left), resolve_literal(right)) {
                 let col_idx = schema.column_index(name)?;
-                return Some(SimplePredicate {
-                    col_idx,
-                    op: *op,
-                    value: val,
-                });
+                return Some(SimplePredicate::new(schema, col_idx, *op, val));
             }
             if let (Some(val), Some(name)) = (resolve_literal(left), resolve_column_name(right)) {
                 let col_idx = schema.column_index(name)?;
-                return Some(SimplePredicate {
-                    col_idx,
-                    op: flip_op(*op),
-                    value: val,
-                });
+                return Some(SimplePredicate::new(schema, col_idx, flip_op(*op), val));
             }
             None
         }
@@ -321,7 +344,7 @@ fn between_bounds(expr: &Expr, schema: &TableSchema) -> Option<[SimplePredicate;
         return None;
     };
     let col_idx = schema.column_index(resolve_column_name(column)?)?;
-    let bound = |op, value| SimplePredicate { col_idx, op, value };
+    let bound = |op, value| SimplePredicate::new(schema, col_idx, op, value);
     Some([
         bound(BinOp::GtEq, resolve_literal(low)?),
         bound(BinOp::LtEq, resolve_literal(high)?),
@@ -367,6 +390,12 @@ pub(crate) fn plan_select_ordered(
         .iter()
         .map(|p| extract_simple_predicate(p, schema))
         .collect();
+    if simple.iter().flatten().any(|p| p.keys == KeyBound::Nothing) {
+        return ScanPlan::PkInList {
+            keys: Vec::new(),
+            residual: None,
+        };
+    }
 
     if let Some(plan) = try_pk_lookup(schema, &simple) {
         return plan;
@@ -615,7 +644,7 @@ fn try_pk_range_scan(
     if !schema.primary_key_has_binary_collation() {
         return None;
     }
-    let conds = key_bounds(schema, usize::from(*pk_col), range_preds)?;
+    let conds = key_bounds(usize::from(*pk_col), range_preds);
     if conds.is_empty() {
         return None;
     }
@@ -733,17 +762,15 @@ fn key_range_holds(
     equalities == prefix.len() && bounding == bounds.len()
 }
 
-/// The bounds `range_preds` put on `column` as bounds on its keys, or `None` when no key
-/// stands for one of them.
-fn key_bounds(
-    schema: &TableSchema,
-    column: usize,
-    range_preds: &[&SimplePredicate],
-) -> Option<Vec<(BinOp, Value)>> {
+/// The bounds `range_preds` put on `column` that are bounds on its keys.
+fn key_bounds(column: usize, range_preds: &[&SimplePredicate]) -> Vec<(BinOp, Value)> {
     range_preds
         .iter()
         .filter(|p| p.col_idx == column)
-        .map(|p| key_predicate(schema.columns[column].data_type, p.op, &p.value))
+        .filter_map(|p| match &p.keys {
+            KeyBound::Key(op, value) => Some((*op, value.clone())),
+            KeyBound::Nothing | KeyBound::Unknown => None,
+        })
         .collect()
 }
 
@@ -783,20 +810,18 @@ fn try_pk_prefix_scan(
         else {
             break;
         };
-        let definition = &schema.columns[column];
-        let value = &predicate.value;
-        if value.is_null()
-            || value.data_type() != definition.data_type
-            || !plain_key_column(definition)
-        {
+        if !plain_key_column(&schema.columns[column]) {
             break;
         }
+        let KeyBound::Key(_, value) = &predicate.keys else {
+            break;
+        };
         prefix_values.push(value.clone());
     }
     let range_column = usize::from(*schema.primary_key_columns.get(prefix_values.len())?);
     // Keys sort as the column's values compare only under its binary collation.
     let range_conds = if schema.columns[range_column].key_collation() == Collation::Binary {
-        key_bounds(schema, range_column, range_preds).unwrap_or_default()
+        key_bounds(range_column, range_preds)
     } else {
         Vec::new()
     };
@@ -821,9 +846,10 @@ fn try_pk_lookup(schema: &TableSchema, predicates: &[Option<SimplePredicate>]) -
     for pred in predicates.iter().flatten() {
         if pred.op == BinOp::Eq {
             if let Some(pk_pos) = pk_cols.iter().position(|&c| c == pred.col_idx as u16) {
-                pk_values[pk_pos] =
-                    key_predicate(schema.columns[pred.col_idx].data_type, pred.op, &pred.value)
-                        .map(|(_, value)| value);
+                pk_values[pk_pos] = match &pred.keys {
+                    KeyBound::Key(_, value) => Some(value.clone()),
+                    KeyBound::Nothing | KeyBound::Unknown => None,
+                };
             }
         }
     }
@@ -894,19 +920,21 @@ fn in_list_keys(data_type: DataType, list: &[Expr]) -> Option<Vec<Value>> {
     lookup_keys(data_type, values)
 }
 
-/// The distinct keys that equal one of `values`, in key order, or `None` when no key
-/// stands for one of them. NULL equals nothing and is dropped.
+/// The distinct keys that equal one of `values`, in key order, or `None` when the keys do
+/// not tell which equal one of them.
 pub(crate) fn lookup_keys(
     data_type: DataType,
     values: impl IntoIterator<Item = Value>,
 ) -> Option<Vec<Value>> {
     let mut keys = Vec::new();
     for value in values {
-        if value.is_null() {
-            continue;
+        match key_bound(data_type, BinOp::Eq, &value) {
+            KeyBound::Key(_, key) => {
+                keys.push((encode_composite_key(std::slice::from_ref(&key)), key));
+            }
+            KeyBound::Nothing => {}
+            KeyBound::Unknown => return None,
         }
-        let (_, key) = key_predicate(data_type, BinOp::Eq, &value)?;
-        keys.push((encode_composite_key(std::slice::from_ref(&key)), key));
     }
     keys.sort_by(|left, right| left.0.cmp(&right.0));
     keys.dedup_by(|later, earlier| later.0 == earlier.0);
@@ -1193,7 +1221,11 @@ fn try_expr_index_scan(
             if matches_key {
                 let collation = idx.collation_at(0);
                 let literal = resolve_literal(value_side)?;
-                let (_, value) = index_key_bound(key_type, collation, BinOp::Eq, &literal)?;
+                let KeyBound::Key(_, value) =
+                    index_key_bound(key_type, collation, BinOp::Eq, &literal)
+                else {
+                    return None;
+                };
                 if matches!(value, Value::Text(_)) {
                     let comparison =
                         compile_collation(left, right, schema.column_map()).unwrap_or_default();
@@ -1266,16 +1298,21 @@ fn conjunct_proves_not_null(expr: &Expr, col: &str) -> bool {
 
 /// Folded the way index keys are folded at write time (`encode_key_value_collated_into`),
 /// so probe bytes match stored key bytes.
-fn index_key_bound(
+pub(crate) fn index_key_bound(
     data_type: DataType,
     coll: Collation,
     op: BinOp,
     value: &Value,
-) -> Option<(BinOp, Value)> {
+) -> KeyBound {
     match (coll, value) {
         // Canonical fields order as the lengths they hold.
-        (Collation::IntervalLength, Value::Interval { .. }) => Some((op, coll.fold(value.clone()))),
-        _ => key_predicate(data_type, op, value).map(|(op, value)| (op, coll.fold(value))),
+        (Collation::IntervalLength, Value::Interval { .. }) => {
+            KeyBound::Key(op, coll.fold(value.clone()))
+        }
+        _ => match key_bound(data_type, op, value) {
+            KeyBound::Key(op, value) => KeyBound::Key(op, coll.fold(value)),
+            other => other,
+        },
     }
 }
 
@@ -1310,7 +1347,7 @@ fn try_index_scan(
             }
             if let Some(sp) = pred {
                 if sp.col_idx == col_idx as usize && sp.op == BinOp::Eq {
-                    let Some((_, value)) = index_key_bound(
+                    let KeyBound::Key(_, value) = index_key_bound(
                         schema.columns[col_idx as usize].data_type,
                         coll,
                         sp.op,
@@ -1327,12 +1364,12 @@ fn try_index_scan(
         }
         if !found_eq {
             for bound in range_preds.iter().filter(|p| p.col_idx == col_idx as usize) {
-                range_conds.push(index_key_bound(
-                    schema.columns[col_idx as usize].data_type,
-                    coll,
-                    bound.op,
-                    &bound.value,
-                )?);
+                let data_type = schema.columns[col_idx as usize].data_type;
+                if let KeyBound::Key(op, value) =
+                    index_key_bound(data_type, coll, bound.op, &bound.value)
+                {
+                    range_conds.push((op, value));
+                }
             }
             break;
         }

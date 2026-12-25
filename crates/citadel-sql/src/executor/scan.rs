@@ -9,11 +9,10 @@ use crate::encoding::{
 };
 use crate::error::{Result, SqlError};
 use crate::eval::{
-    eval_binary_op_public, eval_expr, is_truthy, ordering_satisfies, ColumnMap, CompiledExpr,
-    EvalCtx,
+    comparison_holds, eval_binary_op_public, eval_expr, is_truthy, ColumnMap, CompiledExpr, EvalCtx,
 };
 use crate::parser::*;
-use crate::planner::{self, ScanPlan};
+use crate::planner::{self, KeyBound, ScanPlan};
 use crate::types::*;
 
 use super::helpers::*;
@@ -1607,7 +1606,14 @@ pub(super) fn try_simple_predicate(expr: &Expr, schema: &TableSchema) -> Option<
         if reversed {
             op = flip_cmp_op(op)?;
         }
-        let literal = literal.beside(col_type)?.into_owned();
+        // The same comparison with a value of the column's own type, where there is one.
+        let literal = match planner::key_bound(col_type, op, &literal) {
+            KeyBound::Key(key_op, key) => {
+                op = key_op;
+                key
+            }
+            KeyBound::Nothing | KeyBound::Unknown => literal.beside(col_type)?.into_owned(),
+        };
         if !raw_comparison_supported(col_type, &literal) {
             return None;
         }
@@ -1773,25 +1779,7 @@ pub(super) fn raw_matches_op(raw: &RawColumn, op: BinOp, literal: &Value) -> Res
 }
 
 pub(super) fn raw_matches_op_value(val: &Value, op: BinOp, literal: &Value) -> bool {
-    if val.is_null() || literal.is_null() {
-        return false;
-    }
-    // Decoded keys and missing-column defaults must compare arrays and JSON just
-    // as their stored RawColumn and the expression evaluator do: arrays recursively
-    // in SQL order, with intervals by length rather than physical fields, and JSON
-    // by its content.
-    if val.is_json() || matches!((val, literal), (Value::Array(_), Value::Array(_))) {
-        return ordering_satisfies(op, val.sql_cmp(literal)).unwrap_or(false);
-    }
-    match op {
-        BinOp::Eq => val == literal,
-        BinOp::NotEq => val != literal,
-        BinOp::Lt => val < literal,
-        BinOp::Gt => val > literal,
-        BinOp::LtEq => val <= literal,
-        BinOp::GtEq => val >= literal,
-        _ => false,
-    }
+    !val.is_null() && !literal.is_null() && comparison_holds(val, op, literal)
 }
 
 #[cfg(test)]

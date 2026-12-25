@@ -102,6 +102,10 @@ Full-text functions include `plainto_tsquery`, `phraseto_tsquery`,
 JSON and JSONB support path operators, `JSON_TABLE`, `JSON_EXISTS`,
 `JSON_VALUE`, `JSON_QUERY` and the SQL/JSON item methods.
 
+A number compares with the number that a text spells, and a boolean with a text
+such as `'true'` or `'no'` or with 1 and 0. So `id = '7'` and `active = 1` find
+their rows. A text that spells no number equals none.
+
 JSON values compare and sort by their content: null, strings, numbers by value,
 false, true, arrays, objects. Text beside a JSON value is read as JSON. A number,
 a boolean or a date compares with the one that the JSON value holds.

@@ -4,7 +4,7 @@
 use citadel::Database;
 use citadel_sql::{Connection, Value};
 
-use crate::answers::{database, INTERPRETED};
+use crate::answers::{database, shown, INTERPRETED};
 
 /// 2^53. No real holds the integer after it.
 const LARGE: i64 = 1 << 53;
@@ -94,6 +94,29 @@ fn an_integer_equals_the_real_of_its_exact_value_alone() {
         conn.query(distinct).unwrap().rows,
         [[Value::Integer(ORDERED.len() as i64 - 3)]]
     );
+}
+
+#[test]
+fn a_nan_equals_no_number_and_not_itself() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE readings (id INTEGER PRIMARY KEY, level REAL)")
+        .unwrap();
+    conn.execute("INSERT INTO readings VALUES (1, 1.5), (2, CAST('nan' AS REAL))")
+        .unwrap();
+    for (condition, ids) in [
+        ("level = CAST('nan' AS REAL)", &[][..]),
+        ("level <> CAST('nan' AS REAL)", &["1", "2"]),
+        ("level IN (CAST('nan' AS REAL))", &[]),
+        ("level NOT IN (CAST('nan' AS REAL))", &["1", "2"]),
+        ("level = level", &["1"]),
+        ("level <> level", &["2"]),
+    ] {
+        for prefix in ["", INTERPRETED] {
+            let sql = format!("{prefix}SELECT id FROM readings WHERE {condition} ORDER BY id");
+            assert_eq!(shown(&conn, &sql), ids, "{sql}");
+        }
+    }
 }
 
 #[test]

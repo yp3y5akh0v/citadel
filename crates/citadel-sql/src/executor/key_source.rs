@@ -4,7 +4,7 @@ use crate::encoding::encode_key_value_into;
 use crate::error::Result;
 use crate::eval::resolve_scoped_param;
 use crate::parser::{BinOp, Expr};
-use crate::planner::{flatten_and, key_predicate};
+use crate::planner::{flatten_and, key_bound, KeyBound};
 use crate::types::{TableSchema, Value};
 
 /// The key of the one row that a condition can hold for.
@@ -95,13 +95,13 @@ impl KeySource {
         Self::find_alone(table, where_clause.as_ref()?, column_of)
     }
 
-    /// Puts the stored form of the key into `key`. False if the key alone cannot tell which rows
-    /// have one of the values, as for a fraction or a NULL.
+    /// Puts the stored form of the key into `key`. False if the values are not those of one key,
+    /// as a fraction beside integers, a NULL or the zero of a REAL key, which two keys hold.
     pub(super) fn encode_into(&self, table: &TableSchema, key: &mut Vec<u8>) -> Result<bool> {
         key.clear();
         for (part, &column) in self.parts.iter().zip(table.pk_indices()) {
             let data_type = table.columns[column].data_type;
-            let Some((_, value)) = key_predicate(data_type, BinOp::Eq, &part.value()?) else {
+            let KeyBound::Key(_, value) = key_bound(data_type, BinOp::Eq, &part.value()?) else {
                 return Ok(false);
             };
             encode_key_value_into(&value, key);

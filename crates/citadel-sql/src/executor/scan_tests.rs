@@ -219,6 +219,13 @@ fn an_index_range_reads_only_the_entries_that_hold_its_prefix() {
     assert!(under("a").is_empty());
 }
 
+fn bound_of_real_keys((op, value): &(BinOp, Value)) -> (BinOp, Value) {
+    match planner::key_bound(DataType::Real, *op, value) {
+        KeyBound::Key(op, key) => (op, key),
+        other => panic!("{op:?} {value:?}: {other:?}"),
+    }
+}
+
 #[test]
 fn real_key_intervals_give_each_matching_key_exactly_once_in_either_direction() {
     let prefix = encode_composite_key(&[Value::Text("x\0y".into())]);
@@ -238,9 +245,7 @@ fn real_key_intervals_give_each_matching_key_exactly_once_in_either_direction() 
             for lower in [BinOp::GtEq, BinOp::Gt] {
                 for upper in [BinOp::LtEq, BinOp::Lt] {
                     let conditions = [(lower, Value::Real(lo)), (upper, Value::Real(hi))];
-                    let bounds = conditions.each_ref().map(|(op, value)| {
-                        planner::key_predicate(DataType::Real, *op, value).unwrap()
-                    });
+                    let bounds = conditions.each_ref().map(bound_of_real_keys);
                     let ranges = KeyRanges::new(&prefix, &bounds);
                     let mut wanted: Vec<_> = keys
                         .iter()

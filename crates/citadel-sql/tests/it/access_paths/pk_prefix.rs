@@ -246,6 +246,10 @@ fn a_prefix_plan_takes_the_bounds_of_the_key_column_after_its_prefix() {
     let conn = Connection::open(&db).unwrap();
     setup(&conn);
     let schema = conn.table_schema("edges").unwrap();
+    let plan_of = |condition: &str| {
+        let predicate = citadel_sql::parser::parse_sql_expr(condition).unwrap();
+        plan_select(&schema, &Some(predicate))
+    };
     for (condition, described) in [
         (
             "src = 42 AND dst >= 4 AND dst < 8",
@@ -264,15 +268,14 @@ fn a_prefix_plan_takes_the_bounds_of_the_key_column_after_its_prefix() {
             "src > 10 AND dst = 3 AND src < 12",
             "USING PRIMARY KEY RANGE (src > 10, src < 12)",
         ),
-        // A bound no key stands for stays with the rest of the condition, and so do all the
-        // bounds of its column.
         (
-            "src = 42 AND dst > NULL",
-            "USING PRIMARY KEY PREFIX (src = 42)",
+            "src = '42' AND dst > '3.5'",
+            "USING PRIMARY KEY PREFIX (src = 42, dst > 3)",
         ),
+        // A bound that is none of the keys stays with the rest of the condition.
         (
             "src = 42 AND dst > 'x' AND dst < 8",
-            "USING PRIMARY KEY PREFIX (src = 42)",
+            "USING PRIMARY KEY PREFIX (src = 42, dst < 8)",
         ),
         // A bound on a later key column bounds nothing under this prefix.
         (
@@ -280,8 +283,7 @@ fn a_prefix_plan_takes_the_bounds_of_the_key_column_after_its_prefix() {
             "USING PRIMARY KEY PREFIX (src = 42)",
         ),
     ] {
-        let predicate = Some(citadel_sql::parser::parse_sql_expr(condition).unwrap());
-        let plan = plan_select(&schema, &predicate);
+        let plan = plan_of(condition);
         assert!(
             matches!(plan, ScanPlan::PkPrefixScan { .. }),
             "{condition}: {plan:?}"
@@ -293,12 +295,24 @@ fn a_prefix_plan_takes_the_bounds_of_the_key_column_after_its_prefix() {
             "{condition}"
         );
     }
-    for condition in ["dst > 3", "kind > 'a'", "src + 0 > 3", "src > NULL"] {
-        let predicate = Some(citadel_sql::parser::parse_sql_expr(condition).unwrap());
+    for condition in ["dst > 3", "kind > 'a'", "src + 0 > 3"] {
+        let plan = plan_of(condition);
+        assert!(matches!(plan, ScanPlan::SeqScan), "{condition}: {plan:?}");
+    }
+    // No row passes, so none is read.
+    for condition in [
+        "src > NULL",
+        "src = 42 AND dst > NULL",
+        "src = 42.5",
+        "dst = 'x'",
+        "kind = NULL AND src > 3",
+    ] {
+        let plan = plan_of(condition);
         assert!(
-            matches!(plan_select(&schema, &predicate), ScanPlan::SeqScan),
-            "{condition}"
+            matches!(&plan, ScanPlan::PkInList { keys, .. } if keys.is_empty()),
+            "{condition}: {plan:?}"
         );
+        assert!(plan.covers_where(), "{condition}");
     }
 }
 
@@ -578,33 +592,34 @@ fn binary_text_prefixes_keep_component_boundaries() {
 }
 
 #[test]
-fn prefix_planning_refuses_coercions_collations_and_volatile_bounds() {
+fn prefix_planning_refuses_collations_and_volatile_bounds() {
     let db = database();
     let conn = Connection::open(&db).unwrap();
     conn.execute("CREATE TABLE items (a INTEGER, b INTEGER, PRIMARY KEY (a,b))")
         .unwrap();
     let schema = conn.table_schema("items").unwrap();
-    for expression in [
+    let plan_of = |condition: &str| {
+        let predicate = citadel_sql::parser::parse_sql_expr(condition).unwrap();
+        plan_select(&schema, &Some(predicate))
+    };
+    for condition in [
         "a = RANDOM()",
         "a = ABS(RANDOM())",
         "a = CAST(RANDOM() AS INTEGER)",
-        "a = 1.0",
-        "a = NULL",
         "b = 1",
     ] {
-        let predicate = Some(citadel_sql::parser::parse_sql_expr(expression).unwrap());
-        assert!(
-            matches!(plan_select(&schema, &predicate), ScanPlan::SeqScan),
-            "{expression}"
+        let plan = plan_of(condition);
+        assert!(matches!(plan, ScanPlan::SeqScan), "{condition}: {plan:?}");
+    }
+    for condition in ["a = 1", "a = 1.0", "a = '1'"] {
+        let plan = plan_of(condition);
+        assert!(!plan.covers_where(), "{condition}");
+        assert_eq!(
+            citadel_sql::planner::describe_plan(&plan, &schema),
+            "USING PRIMARY KEY PREFIX (a = 1)",
+            "{condition}"
         );
     }
-    let predicate = Some(citadel_sql::parser::parse_sql_expr("a = 1").unwrap());
-    let plan = plan_select(&schema, &predicate);
-    assert!(matches!(plan, ScanPlan::PkPrefixScan { .. }));
-    assert!(!plan.covers_where());
-    assert!(
-        citadel_sql::planner::describe_plan(&plan, &schema).contains("PRIMARY KEY PREFIX (a = 1)")
-    );
 
     conn.execute("CREATE TABLE names (a TEXT COLLATE NOCASE, b INTEGER, PRIMARY KEY (a,b))")
         .unwrap();

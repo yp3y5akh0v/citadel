@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 
 use crate::error::{Result, SqlError};
 use crate::parser::{BinOp, Expr, Part, QuantifiedRhs, UnaryOp};
-use crate::types::{Collation, ColumnDef, CompactString, DataType, Value};
+use crate::types::{boolean_in, number_in, Collation, ColumnDef, CompactString, DataType, Value};
 
 mod date_functions;
 mod in_set;
@@ -1000,23 +1000,11 @@ pub(crate) fn eval_binary_op_with_cancel(
     if let Some(res) = eval_temporal_op(left, op, right) {
         return res;
     }
-    if let Some(result) = compare_json(left, op, right) {
-        return Ok(result);
-    }
-    // Arrays compare element by element, each as its elements compare.
-    if let (Value::Array(_), Value::Array(_)) = (left, right) {
-        if let Some(result) = ordering_satisfies(op, left.sql_cmp(right)) {
-            return Ok(Value::Boolean(result));
-        }
-    }
 
     match op {
-        BinOp::Eq => Ok(Value::Boolean(left == right)),
-        BinOp::NotEq => Ok(Value::Boolean(left != right)),
-        BinOp::Lt => Ok(Value::Boolean(left < right)),
-        BinOp::Gt => Ok(Value::Boolean(left > right)),
-        BinOp::LtEq => Ok(Value::Boolean(left <= right)),
-        BinOp::GtEq => Ok(Value::Boolean(left >= right)),
+        BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq => {
+            Ok(compare_values(left, op, right))
+        }
         BinOp::Add => eval_arithmetic(left, right, i64::checked_add, |a, b| a + b),
         BinOp::Sub => match left {
             Value::Json(_) | Value::Jsonb(_) => {
@@ -1473,27 +1461,6 @@ fn eval_temporal_op(left: &Value, op: BinOp, right: &Value) -> Option<Result<Val
             BinOp::Div,
             Value::Real(r),
         ) => Some(dt::divide_interval(*months, *days, *micros, *r).map(interval_value)),
-        // PG-normalized INTERVAL compare: 30-day month, 24-hour day.
-        (
-            Value::Interval {
-                months: am,
-                days: ad,
-                micros: au,
-            },
-            op,
-            Value::Interval {
-                months: bm,
-                days: bd,
-                micros: bu,
-            },
-        ) if matches!(
-            op,
-            BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq
-        ) =>
-        {
-            let ord = dt::pg_normalized_interval_cmp((*am, *ad, *au), (*bm, *bd, *bu));
-            ordering_satisfies(op, ord).map(|b| Ok(Value::Boolean(b)))
-        }
         // PG rejects TIMESTAMP ± INTEGER; require CAST to INTERVAL.
         (Value::Timestamp(_), BinOp::Add | BinOp::Sub, Value::Integer(_))
         | (Value::Integer(_), BinOp::Add, Value::Timestamp(_)) => {
@@ -1502,47 +1469,39 @@ fn eval_temporal_op(left: &Value, op: BinOp, right: &Value) -> Option<Result<Val
                 got: format!("{} and {}", left.data_type(), right.data_type()),
             }))
         }
-        // Comparison with one temporal side: coerce the literal to that type.
-        (l, op, r)
-            if matches!(
-                op,
-                BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq
-            ) =>
-        {
-            temporal_compare(l, op, r)
-        }
         _ => None,
     }
 }
 
-/// Compares values where one side is temporal, the other as that type if it converts to it.
-fn temporal_compare(left: &Value, op: BinOp, right: &Value) -> Option<Result<Value>> {
-    let ordering = converted_cmp(left, right)?;
-    ordering_satisfies(op, ordering).map(|result| Ok(Value::Boolean(result)))
-}
-
-/// The order of two values, each read as a comparison reads it beside the other.
-fn converted_cmp(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
-    let (left_type, right_type) = (left.data_type(), right.data_type());
-    let (left, right) = (left.beside(right_type)?, right.beside(left_type)?);
-    Some(left.sql_cmp(&right))
-}
-
-/// Compares JSON with JSON or with a value of another type. Values of different kinds, and
-/// text that is no document beside JSON, are unequal and have no order.
-fn compare_json(left: &Value, op: BinOp, right: &Value) -> Option<Value> {
-    if !left.is_json() && !right.is_json() {
-        return None;
+/// `left op right` for a comparison `op` of two values that are not NULL, each read as it is
+/// beside the other.
+fn compare_values(left: &Value, op: BinOp, right: &Value) -> Value {
+    if std::mem::discriminant(left) == std::mem::discriminant(right) {
+        return Value::Boolean(comparison_holds(left, op, right));
     }
-    let of_different_kinds = match op {
-        BinOp::Eq => Value::Boolean(false),
-        BinOp::NotEq => Value::Boolean(true),
-        BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq => Value::Null,
-        _ => return None,
-    };
-    match converted_cmp(left, right) {
-        Some(ordering) => ordering_satisfies(op, ordering).map(Value::Boolean),
-        None => Some(of_different_kinds),
+    match (
+        left.beside(right.data_type()),
+        right.beside(left.data_type()),
+    ) {
+        (Some(left), Some(right)) => Value::Boolean(comparison_holds(&left, op, &right)),
+        // JSON beside a value of another kind has no order.
+        _ if left.is_json() || right.is_json() => match op {
+            BinOp::Eq => Value::Boolean(false),
+            BinOp::NotEq => Value::Boolean(true),
+            _ => Value::Null,
+        },
+        // A text that spells no such value has the place of its type.
+        _ => Value::Boolean(comparison_holds(left, op, right)),
+    }
+}
+
+/// Whether two values stand in the comparison `op`, each as it is.
+pub(crate) fn comparison_holds(left: &Value, op: BinOp, right: &Value) -> bool {
+    match (op, left) {
+        // A NaN has a place in the order and equals nothing.
+        (BinOp::Eq, Value::Real(real)) if real.is_nan() => false,
+        (BinOp::NotEq, Value::Real(real)) if real.is_nan() => true,
+        _ => ordering_satisfies(op, left.sql_cmp(right)).unwrap_or(false),
     }
 }
 
@@ -1995,12 +1954,9 @@ pub(crate) fn eval_cast(val: &Value, target: DataType) -> Result<Value> {
             Value::Integer(_) => Ok(val.clone()),
             Value::Real(r) => Ok(Value::Integer(*r as i64)),
             Value::Boolean(b) => Ok(Value::Integer(if *b { 1 } else { 0 })),
-            Value::Text(s) => s
-                .trim()
-                .parse::<i64>()
-                .map(Value::Integer)
-                .or_else(|_| s.trim().parse::<f64>().map(|f| Value::Integer(f as i64)))
-                .map_err(|_| SqlError::InvalidValue(format!("cannot cast '{s}' to INTEGER"))),
+            Value::Text(s) => number_in(s)
+                .and_then(|number| number.coerce_into(target))
+                .ok_or_else(|| SqlError::InvalidValue(format!("cannot cast '{s}' to INTEGER"))),
             _ => Err(SqlError::InvalidValue(format!(
                 "cannot cast {} to INTEGER",
                 val.data_type()
@@ -2024,16 +1980,9 @@ pub(crate) fn eval_cast(val: &Value, target: DataType) -> Result<Value> {
         DataType::Boolean => match val {
             Value::Boolean(_) => Ok(val.clone()),
             Value::Integer(i) => Ok(Value::Boolean(*i != 0)),
-            Value::Text(s) => {
-                let lower = s.trim().to_ascii_lowercase();
-                match lower.as_str() {
-                    "true" | "1" | "yes" | "on" => Ok(Value::Boolean(true)),
-                    "false" | "0" | "no" | "off" => Ok(Value::Boolean(false)),
-                    _ => Err(SqlError::InvalidValue(format!(
-                        "cannot cast '{s}' to BOOLEAN"
-                    ))),
-                }
-            }
+            Value::Text(s) => boolean_in(s)
+                .map(Value::Boolean)
+                .ok_or_else(|| SqlError::InvalidValue(format!("cannot cast '{s}' to BOOLEAN"))),
             _ => Err(SqlError::InvalidValue(format!(
                 "cannot cast {} to BOOLEAN",
                 val.data_type()
