@@ -1,5 +1,5 @@
-//! The least and the greatest value of a key's first column are read from the ends of the
-//! rows a statement names, in key order, and not folded from all of them.
+//! The least and the greatest value of a column are read from the ends of the rows that a key
+//! or an index gives in its order, and not folded from all of them.
 
 use citadel::{Argon2Profile, DatabaseBuilder};
 use citadel_sql::{Connection, Value};
@@ -195,9 +195,9 @@ fn an_aggregate_no_end_of_the_key_answers_folds_the_rows_it_did_before() {
                 vec![int(1_023), int(1_023)],
                 1_024,
             ),
-            // A column outside the key comes in no order, and a key's second column in none
+            // A column outside the keys comes in no order, and a key's second column in none
             // across the values of its first.
-            ("SELECT MAX(grp) FROM items", vec![int(2)], 1_024),
+            ("SELECT MAX(n) FROM names", vec![int(99)], 100),
             (
                 "SELECT MIN(b), MAX(b) FROM pairs",
                 vec![int(0), int(9)],
@@ -211,6 +211,180 @@ fn an_aggregate_no_end_of_the_key_answers_folds_the_rows_it_did_before() {
                 vec![int(1_023)],
                 1_076,
             ),
+        ],
+    );
+}
+
+/// `readings`: 900 of 30 sensors, `at` from 0 to 899 in no order. Every tenth `at` has a level,
+/// a half more, and none has a note. `marks`: 0 to 99, those below 50 in an index.
+fn indexed_database() -> citadel::Database {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE readings (id INTEGER PRIMARY KEY, sensor INTEGER NOT NULL, \
+         at INTEGER NOT NULL, level REAL, note TEXT, code TEXT COLLATE NOCASE NOT NULL)",
+        "CREATE INDEX readings_at ON readings (at)",
+        "CREATE INDEX readings_sensor ON readings (sensor, at)",
+        "CREATE UNIQUE INDEX readings_level ON readings (level)",
+        "CREATE INDEX readings_note ON readings (note)",
+        "CREATE INDEX readings_sensor_note ON readings (sensor, note)",
+        "CREATE INDEX readings_code ON readings (code)",
+        "CREATE TABLE marks (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)",
+        "CREATE INDEX marks_n ON marks (n) WHERE n < 50",
+        "BEGIN",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for id in 0..900 {
+        let at = id * 7 % 900;
+        let level = if at % 10 == 0 {
+            format!("{at}.5")
+        } else {
+            "NULL".into()
+        };
+        let row = format!("{id}, {}, {at}, {level}, NULL, 'c{at:03}'", at % 30);
+        conn.execute(&format!("INSERT INTO readings VALUES ({row})"))
+            .unwrap();
+    }
+    for n in 0..100 {
+        conn.execute(&format!("INSERT INTO marks VALUES ({n}, {n})"))
+            .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+    drop(conn);
+    db
+}
+
+#[test]
+fn the_ends_of_an_index_hold_the_extremes_of_the_columns_it_sorts() {
+    let int = Value::Integer;
+    assert_reads(
+        &indexed_database(),
+        &[
+            ("SELECT MAX(at) FROM readings", vec![int(899)], 1),
+            (
+                "SELECT MIN(at), MAX(at) FROM readings",
+                vec![int(0), int(899)],
+                2,
+            ),
+            ("SELECT MAX(sensor) FROM readings", vec![int(29)], 1),
+            // Each column by its own index, and the key by the table.
+            (
+                "SELECT MAX(id), MAX(at), MIN(sensor) FROM readings",
+                vec![int(899), int(899), int(0)],
+                3,
+            ),
+            // Under one sensor the entries come in the order of `at`.
+            (
+                "SELECT MIN(at), MAX(at) FROM readings WHERE sensor = 7",
+                vec![int(7), int(877)],
+                2,
+            ),
+            (
+                "SELECT MIN(at) FROM readings WHERE sensor = 7 AND at > 500",
+                vec![int(517)],
+                1,
+            ),
+            // One read meets the least of both.
+            (
+                "SELECT MIN(sensor), MIN(at) FROM readings WHERE sensor = 7",
+                vec![int(7), int(7)],
+                1,
+            ),
+            (
+                "SELECT MAX(at) FROM readings WHERE at < 450",
+                vec![int(449)],
+                1,
+            ),
+            (
+                "SELECT MIN(at), MAX(at) FROM readings WHERE at > 899",
+                vec![Value::Null, Value::Null],
+                0,
+            ),
+            // The index holds every row that the condition selects.
+            ("SELECT MAX(n) FROM marks WHERE n < 50", vec![int(49)], 1),
+        ],
+    );
+}
+
+#[test]
+fn an_extreme_leaves_out_the_entries_that_hold_null() {
+    let (int, real) = (Value::Integer, Value::Real);
+    assert_reads(
+        &indexed_database(),
+        &[
+            (
+                "SELECT MIN(level), MAX(level) FROM readings",
+                vec![real(0.5), real(890.5)],
+                2,
+            ),
+            (
+                "SELECT MIN(note), MAX(note) FROM readings",
+                vec![Value::Null, Value::Null],
+                1,
+            ),
+            // That no row has a note says nothing about the other columns.
+            (
+                "SELECT MIN(note), MAX(at) FROM readings",
+                vec![Value::Null, int(899)],
+                1,
+            ),
+            (
+                "SELECT MIN(note), MIN(sensor) FROM readings WHERE sensor = 7",
+                vec![Value::Null, int(7)],
+                1,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn keys_that_sort_in_another_order_than_their_values_answer_no_extreme() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE tags (tag TEXT COLLATE NOCASE PRIMARY KEY)",
+        "INSERT INTO tags VALUES ('b'), ('A'), ('C')",
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, doc JSON NOT NULL)",
+        "CREATE INDEX docs_doc ON docs (doc)",
+        "INSERT INTO docs VALUES (1, '10'), (2, '9')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    drop(conn);
+    let json = |document: &str| Value::Json(document.into());
+    assert_reads(
+        &db,
+        &[
+            (
+                "SELECT MIN(tag), MAX(tag) FROM tags",
+                vec![text("A"), text("C")],
+                3,
+            ),
+            (
+                "SELECT MIN(doc), MAX(doc) FROM docs",
+                vec![json("9"), json("10")],
+                2,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn an_index_that_sorts_the_rows_by_no_such_column_answers_no_extreme() {
+    assert_reads(
+        &indexed_database(),
+        &[
+            // Its keys are the folded codes.
+            ("SELECT MAX(code) FROM readings", vec![text("c899")], 900),
+            // It leads to the rows in the order of their levels.
+            (
+                "SELECT MAX(at) FROM readings WHERE level > 800",
+                vec![Value::Integer(890)],
+                10,
+            ),
+            // It holds some of the rows.
+            ("SELECT MAX(n) FROM marks", vec![Value::Integer(99)], 100),
         ],
     );
 }

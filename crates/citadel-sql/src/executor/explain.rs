@@ -11,7 +11,7 @@ use super::join::{
     build_joined_columns, compute_equi_join_meta, extend_joined_columns, from_table_filter,
     join_tables, key_fetch_is_cheaper, key_fetch_pair, validate_join_sources,
 };
-use super::scan::{page_is_covered, predicate_scan, IndexEntries};
+use super::scan::{page_is_covered, predicate_scan, IndexEntries, ReadOrder};
 use super::select::{choose_strategy, select_would_cover, table_function_args, Strategy};
 use super::triggers::FireEvent;
 use super::view::{rows_to_change, ViewScope};
@@ -476,6 +476,20 @@ fn explain_table(
                 probe.entries,
                 planner::describe_plan(&probe.plan, table)
             ));
+        }
+    }
+    if let Strategy::StreamAgg(aggregates) = &strategy {
+        if let Some(reads) = aggregates.end_reads(table, &stmt.where_clause) {
+            lines.extend(reads.iter().map(|read| {
+                let row = match read.order {
+                    ReadOrder::Forward => "FIRST ROW",
+                    ReadOrder::Backward => "LAST ROW",
+                };
+                let line = format_scan_line(&stmt.from, &stmt.from_alias, &read.plan, table, n);
+                format!("{row} of {line}")
+            }));
+            lines.extend(stmt.limit.as_ref().map(|_| "LIMIT".into()));
+            return Ok(Start::Whole(lines));
         }
     }
     let planned;

@@ -131,6 +131,40 @@ fn explain_names_the_fused_strategy_that_runs() {
     );
 }
 
+/// A least or a greatest value is the first or the last row of a read in the column's order.
+#[test]
+fn explain_names_the_rows_that_answer_min_and_max() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    setup_schema(&conn);
+    seeded(&conn, 20);
+    for (query, plan) in [
+        (
+            "SELECT MAX(id) FROM users",
+            &["LAST ROW of SCAN TABLE users rows=20"][..],
+        ),
+        (
+            "SELECT MIN(email) FROM users",
+            &["FIRST ROW of SEARCH TABLE users USING INDEX idx_email \
+               (email IS NOT NULL) of 20 rows"],
+        ),
+        (
+            "SELECT MAX(age), MIN(name) FROM users WHERE name = 'u3'",
+            &[
+                "LAST ROW of SEARCH TABLE users USING INDEX idx_name_age (name = ?) of 20 rows",
+                "FIRST ROW of SEARCH TABLE users USING INDEX idx_name (name = ?) of 20 rows",
+            ],
+        ),
+        (
+            "SELECT MAX(age) FROM users",
+            &["STREAM AGGREGATE (fused scan+aggregate) over SCAN TABLE users rows=20"],
+        ),
+    ] {
+        assert_eq!(explain_lines(&conn, &format!("EXPLAIN {query}")), plan);
+    }
+}
+
 fn seeded(conn: &Connection<'_>, n: i64) {
     for k in 0..n {
         conn.execute(&format!(
