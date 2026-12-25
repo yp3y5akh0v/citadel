@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use super::{KeyRanges, ReadOrder, ScanLimit, TableRead, INDEX_KEY_MIN_BATCH_SIZE};
 use crate::encoding::{decode_key_value, skip_key_value};
 use crate::error::Result;
-use crate::eval::{eval_expr, is_truthy, EvalCtx};
+use crate::eval::{eval_expr, holds, EvalCtx};
 use crate::parser::Expr;
 use crate::planner::{self, ScanPlan};
 use crate::types::{Collation, IndexDef, IndexKey, IndexKind, TableSchema, Value};
@@ -321,7 +321,7 @@ pub(in crate::executor) fn covered_index_rows(
         decode_slots(pk, key_slots, &mut row)?;
         if let Some(expr) = where_clause {
             let ctx = EvalCtx::new(col_map, &row).with_cancel(cancel.as_ref());
-            if !is_truthy(&eval_expr(expr, &ctx)?) {
+            if !holds(&eval_expr(expr, &ctx)?)? {
                 return Ok(true);
             }
         }

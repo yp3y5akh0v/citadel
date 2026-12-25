@@ -947,6 +947,10 @@ fn is_truthy_values() {
     assert!(!is_truthy(&Value::Null));
     assert!(is_truthy(&Value::Integer(1)));
     assert!(!is_truthy(&Value::Integer(0)));
+    assert!(is_truthy(&Value::Real(0.5)));
+    assert!(!is_truthy(&Value::Real(0.0)));
+    assert!(is_truthy(&Value::Text("yes".into())));
+    assert!(!is_truthy(&Value::Text("someday".into())));
 }
 
 fn array_lit(elems: Vec<Value>) -> Expr {

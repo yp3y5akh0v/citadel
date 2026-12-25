@@ -132,6 +132,10 @@ ORDER BY data -> 'seconds';
 
 ### Evaluation rules
 
+As a condition, a number is true if it is not 0, a text is the boolean that it
+spells and JSON is what it holds. Any other value is an error. `AND` and `OR`
+evaluate their right side only if the left side does not settle the result.
+
 Correlated subqueries work in `UPDATE ... SET`, with their values computed from
 the rows before the update. `LATERAL` subqueries support joins, subqueries and
 grouping with `INNER`, `CROSS` or `LEFT` joins. Window functions in grouped queries

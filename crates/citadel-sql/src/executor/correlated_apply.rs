@@ -383,10 +383,10 @@ pub(in crate::executor) fn finish_subqueries(
         let mut kept = Vec::with_capacity(rows.len());
         for (index, row) in rows.into_iter().enumerate() {
             check_cancel_at(cancel, index)?;
-            if is_truthy(&eval_expr(
+            if holds(&eval_expr(
                 &filter,
                 &EvalCtx::new(&col_map, &row).with_cancel(cancel),
-            )?) {
+            )?)? {
                 kept.push(row);
             }
         }

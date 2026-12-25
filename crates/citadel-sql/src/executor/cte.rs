@@ -1,5 +1,5 @@
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, is_truthy, ColumnMap, EvalCtx};
+use crate::eval::{eval_expr, holds, ColumnMap, EvalCtx};
 use crate::parser::*;
 use crate::schema::SchemaManager;
 use crate::types::*;
@@ -248,10 +248,8 @@ pub(super) fn materialize_recursive_cte(
                 }
                 let ctx = EvalCtx::new(&col_map, row).with_cancel(cancel);
                 if let Some(ref w) = sel.where_clause {
-                    match eval_expr(w, &ctx) {
-                        Ok(val) if is_truthy(&val) => {}
-                        Ok(_) => continue,
-                        Err(e) => return Err(e),
+                    if !holds(&eval_expr(w, &ctx)?)? {
+                        continue;
                     }
                 }
                 row_buf.clear();
@@ -458,10 +456,10 @@ pub(super) fn exec_select_from_cte(
             let mut filtered = Vec::new();
             for (row_idx, row) in cte.result.rows.iter().enumerate() {
                 super::check_cte_cancel_at(cancel, row_idx)?;
-                if is_truthy(&eval_expr(
+                if holds(&eval_expr(
                     where_expr,
                     &EvalCtx::new(&col_map, row).with_cancel(cancel),
-                )?) {
+                )?)? {
                     filtered.push(row.clone());
                 }
             }

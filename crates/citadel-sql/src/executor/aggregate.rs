@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::error::{Result, SqlError};
 use crate::eval::{
-    eval_expr_with_resolver, is_truthy, operand_collation, ColumnMap, EvalCtx, InputResolver,
+    eval_expr_with_resolver, holds, operand_collation, ColumnMap, EvalCtx, InputResolver,
 };
 use crate::parser::*;
 use crate::types::*;
@@ -315,7 +315,7 @@ impl<'a> Grouping<'a> {
                 group.row.to_mut().push(value);
             }
             let is_kept = match &self.having {
-                Some(condition) => is_truthy(&group.value(condition)?),
+                Some(condition) => holds(&group.value(condition)?)?,
                 None => true,
             };
             if is_kept {
@@ -532,7 +532,7 @@ impl<'a> Group<'a> {
         for (row_idx, row) in self.rows.iter().enumerate() {
             check_cancel_at(self.cancel, row_idx)?;
             let ctx = EvalCtx::new(self.col_map, row).with_cancel(self.cancel);
-            if is_truthy(&eval_expr_with_resolver(filter, &ctx, self.resolver)?) {
+            if holds(&eval_expr_with_resolver(filter, &ctx, self.resolver)?)? {
                 passing.push(*row);
             }
         }

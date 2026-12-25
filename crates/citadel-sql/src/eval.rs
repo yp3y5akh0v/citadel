@@ -1,6 +1,6 @@
 //! Expression evaluator with SQL three-valued logic.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::panic::RefUnwindSafe;
 
 use rustc_hash::FxHashMap;
@@ -382,6 +382,12 @@ impl<'a> CompiledExpr<'a> {
             }
             CompiledExpr::BinaryOp {
                 left,
+                op: op @ (BinOp::And | BinOp::Or),
+                right,
+                ..
+            } => eval_connective(*op, &left.eval(ctx)?, || right.eval(ctx)),
+            CompiledExpr::BinaryOp {
+                left,
                 op,
                 right,
                 collation,
@@ -572,6 +578,15 @@ fn eval_expr_inner(expr: &Expr, ctx: &EvalFrame<'_, '_>) -> Result<Value> {
             }
             let idx = ctx.col_map.resolve_qualified(table, column)?;
             Ok(ctx.row[idx].clone())
+        }
+
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinOp::And | BinOp::Or),
+            right,
+        } => {
+            let left = eval_expr_scoped(left, ctx)?;
+            eval_connective(*op, &left, || eval_expr_scoped(right, ctx))
         }
 
         Expr::BinaryOp { left, op, right } => {
@@ -992,12 +1007,9 @@ pub(crate) fn eval_binary_op_with_cancel(
     right: &Value,
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<Value> {
-    match op {
-        BinOp::And => return eval_and(left, right),
-        BinOp::Or => return eval_or(left, right),
-        _ => {}
+    if matches!(op, BinOp::And | BinOp::Or) {
+        return eval_connective(op, left, || Ok(right));
     }
-
     if left.is_null() || right.is_null() {
         return Ok(Value::Null);
     }
@@ -1533,38 +1545,52 @@ fn interval_value((months, days, micros): (i32, i32, i64)) -> Value {
     }
 }
 
-/// SQL three-valued AND: NULL AND false = false, NULL AND true = NULL
-fn eval_and(left: &Value, right: &Value) -> Result<Value> {
-    let l = to_bool_or_null(left)?;
-    let r = to_bool_or_null(right)?;
-    match (l, r) {
-        (Some(false), _) | (_, Some(false)) => Ok(Value::Boolean(false)),
-        (Some(true), Some(true)) => Ok(Value::Boolean(true)),
-        _ => Ok(Value::Null),
+/// `left AND right` or `left OR right`. One operand settles the result whatever the other is,
+/// even NULL: a false one that of AND, a true one that of OR. The right operand is evaluated only
+/// if the left one does not.
+fn eval_connective<V: Borrow<Value>>(
+    op: BinOp,
+    left: &Value,
+    right: impl FnOnce() -> Result<V>,
+) -> Result<Value> {
+    let settling = op == BinOp::Or;
+    let left = truth(left)?;
+    if left == Some(settling) {
+        return Ok(Value::Boolean(settling));
     }
+    let right = truth(right()?.borrow())?;
+    let result = if right == Some(settling) {
+        right
+    } else {
+        left.and(right)
+    };
+    Ok(result.map_or(Value::Null, Value::Boolean))
 }
 
-/// SQL three-valued OR: NULL OR true = true, NULL OR false = NULL
-fn eval_or(left: &Value, right: &Value) -> Result<Value> {
-    let l = to_bool_or_null(left)?;
-    let r = to_bool_or_null(right)?;
-    match (l, r) {
-        (Some(true), _) | (_, Some(true)) => Ok(Value::Boolean(true)),
-        (Some(false), Some(false)) => Ok(Value::Boolean(false)),
-        _ => Ok(Value::Null),
-    }
+/// Whether a value is true or false as a condition, `None` for NULL: a number is true if it is
+/// not 0, a text is the boolean that it spells and JSON is what it holds.
+pub(crate) fn truth(value: &Value) -> Result<Option<bool>> {
+    let known = match value {
+        Value::Null => return Ok(None),
+        Value::Boolean(boolean) => Some(*boolean),
+        Value::Integer(integer) => Some(*integer != 0),
+        Value::Real(real) => Some(*real != 0.0),
+        Value::Text(text) => boolean_in(text),
+        Value::Json(_) | Value::Jsonb(_) => match crate::json::scalar(value) {
+            Some(held) => return truth(&held),
+            None => None,
+        },
+        _ => None,
+    };
+    known.map(Some).ok_or_else(|| SqlError::TypeMismatch {
+        expected: "BOOLEAN".into(),
+        got: value.data_type().to_string(),
+    })
 }
 
-fn to_bool_or_null(val: &Value) -> Result<Option<bool>> {
-    match val {
-        Value::Boolean(b) => Ok(Some(*b)),
-        Value::Null => Ok(None),
-        Value::Integer(i) => Ok(Some(*i != 0)),
-        _ => Err(SqlError::TypeMismatch {
-            expected: "BOOLEAN".into(),
-            got: format!("{}", val.data_type()),
-        }),
-    }
+/// Whether a condition with this value holds. NULL does not.
+pub(crate) fn holds(value: &Value) -> Result<bool> {
+    Ok(truth(value)? == Some(true))
 }
 
 fn eval_arithmetic(
@@ -1662,14 +1688,7 @@ fn eval_unary_op(op: UnaryOp, val: &Value) -> Result<Value> {
                 got: format!("{}", val.data_type()),
             }),
         },
-        UnaryOp::Not => match val {
-            Value::Boolean(b) => Ok(Value::Boolean(!b)),
-            Value::Integer(i) => Ok(Value::Boolean(*i == 0)),
-            _ => Err(SqlError::TypeMismatch {
-                expected: "BOOLEAN".into(),
-                got: format!("{}", val.data_type()),
-            }),
-        },
+        UnaryOp::Not => Ok(truth(val)?.map_or(Value::Null, |known| Value::Boolean(!known))),
     }
 }
 
@@ -1938,8 +1957,7 @@ fn eval_case(
         }
     } else {
         for (cond, result) in conditions {
-            let cond_val = eval_expr_scoped(cond, ctx)?;
-            if is_truthy(&cond_val) {
+            if holds(&eval_expr_scoped(cond, ctx)?)? {
                 return eval_expr_scoped(result, ctx);
             }
         }
@@ -3699,13 +3717,9 @@ pub fn referenced_columns(expr: &Expr, columns: &[ColumnDef]) -> Vec<usize> {
     ColumnMap::new(columns).read_by(expr)
 }
 
+/// Whether a condition with this value holds. A value that is neither true nor false does not.
 pub fn is_truthy(val: &Value) -> bool {
-    match val {
-        Value::Boolean(b) => *b,
-        Value::Integer(i) => *i != 0,
-        Value::Null => false,
-        _ => true,
-    }
+    holds(val).unwrap_or(false)
 }
 
 #[cfg(test)]

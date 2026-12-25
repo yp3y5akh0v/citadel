@@ -6,7 +6,7 @@ use super::dml::stmt_has_subquery;
 use super::helpers::{select_columns, PartialDecodeCtx};
 use super::result_cache::tables_read;
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, is_truthy, ColumnMap, EvalCtx};
+use crate::eval::{eval_expr, holds, ColumnMap, EvalCtx};
 use crate::parser::{Expr, QueryBody, SelectQuery, SelectStmt};
 use crate::schema::SchemaManager;
 use crate::types::{TableSchema, Value};
@@ -98,7 +98,7 @@ impl WatchedRows {
         };
         for values in old.iter().chain(&new) {
             let value = eval_expr(condition, &EvalCtx::new(&self.names, values))?;
-            if is_truthy(&value) {
+            if holds(&value)? {
                 return Ok(true);
             }
         }

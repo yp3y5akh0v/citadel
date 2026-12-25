@@ -9,7 +9,7 @@ use crate::encoding::{
 };
 use crate::error::{Result, SqlError};
 use crate::eval::{
-    comparison_holds, eval_binary_op_public, eval_expr, is_truthy, ColumnMap, CompiledExpr, EvalCtx,
+    comparison_holds, eval_binary_op_public, eval_expr, holds, ColumnMap, CompiledExpr, EvalCtx,
 };
 use crate::parser::*;
 use crate::planner::{self, KeyBound, ScanPlan};
@@ -396,10 +396,10 @@ impl SelectScanDecoder<'_> {
                 .as_ref()
                 .expect("scan filter has a decode plan");
             let mut row = predicate.input.decode_with_cancel(key, value, cancel)?;
-            if !is_truthy(&eval_expr(
+            if !holds(&eval_expr(
                 expr,
                 &EvalCtx::new(self.col_map, &row).with_cancel(cancel),
-            )?) {
+            )?)? {
                 return Ok(None);
             }
             predicate
@@ -427,10 +427,10 @@ fn read_scan_row(
     }
     let row = decode_full_row_with_cancel(schema, key, value, cancel)?;
     if let Some(expr) = filter {
-        if !is_truthy(&eval_expr(
+        if !holds(&eval_expr(
             expr,
             &EvalCtx::new(schema.column_map(), &row).with_cancel(cancel),
-        )?) {
+        )?)? {
             return Ok(None);
         }
     }
@@ -535,7 +535,7 @@ impl<'a> ScanReader<'a> {
             None => decode_full_row_with_cancel(self.schema, key, value, self.cancel)?,
         };
         let ctx = EvalCtx::new(self.schema.column_map(), &row).with_cancel(self.cancel);
-        if !is_truthy(&condition.eval(&ctx)?) {
+        if !holds(&condition.eval(&ctx)?)? {
             return Ok(None);
         }
         match first {
@@ -1275,7 +1275,7 @@ impl RowTest<'_> {
                     None => decode_full_row_with_cancel(self.schema, key, value, self.cancel)?,
                 };
                 let ctx = EvalCtx::new(self.col_map, &row).with_cancel(self.cancel);
-                Ok(is_truthy(&eval_expr(condition, &ctx)?))
+                holds(&eval_expr(condition, &ctx)?)
             }
         }
     }
@@ -1414,7 +1414,7 @@ impl SimplePredicate {
         } else {
             eval_binary_op_public(&computed, self.op, &self.literal)?
         };
-        Ok(is_truthy(&result))
+        holds(&result)
     }
 }
 

@@ -20,7 +20,7 @@ use crate::encoding::{
     encode_key_value_collated_into,
 };
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, is_truthy, ColumnMap, EvalCtx};
+use crate::eval::{eval_expr, holds, ColumnMap, EvalCtx};
 use crate::parser::*;
 use crate::planner::{conjunction, index_key_bound, resolve_literal, KeyBound};
 use crate::schema::SchemaManager;
@@ -684,7 +684,7 @@ impl AnnTopKPlan {
                     None => true,
                     Some(expr) => {
                         let ctx = EvalCtx::new(&col_map, &row).with_cancel(cancel);
-                        is_truthy(&eval_expr(expr, &ctx)?)
+                        holds(&eval_expr(expr, &ctx)?)?
                     }
                 };
                 if keep {
@@ -777,7 +777,7 @@ impl AnnTopKPlan {
                 }
                 if let Some(expr) = &self.residual {
                     let ctx = EvalCtx::new(&col_map, &row).with_cancel(cancel);
-                    if !is_truthy(&eval_expr(expr, &ctx)?) {
+                    if !holds(&eval_expr(expr, &ctx)?)? {
                         return Ok(true);
                     }
                 }
@@ -1489,7 +1489,7 @@ impl VectorTopKPlan {
             let row = decoder.decode(key, value, cancel)?;
             let ctx = EvalCtx::new(&col_map, &row).with_cancel(cancel);
             if let Some(w) = &self.where_clause {
-                if !is_truthy(&eval_expr(w, &ctx)?) {
+                if !holds(&eval_expr(w, &ctx)?)? {
                     return Ok(true);
                 }
             }

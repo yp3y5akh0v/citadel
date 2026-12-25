@@ -10,9 +10,7 @@ use crate::encoding::{
     keys_sort_in_sql_order, RawColumn, StoredRow,
 };
 use crate::error::{Result, SqlError};
-use crate::eval::{
-    eval_expr, eval_expr_with_resolver, is_truthy, ColumnMap, EvalCtx, InputResolver,
-};
+use crate::eval::{eval_expr, eval_expr_with_resolver, holds, ColumnMap, EvalCtx, InputResolver};
 use crate::parser::*;
 use crate::planner::{
     conjunction, flatten_and, fts_ast_is_pure_phrase, holds_condition, order_index_scans,
@@ -434,10 +432,10 @@ fn exec_correlated_scan(
         let mut kept = Vec::with_capacity(rows.len());
         for (index, row) in rows.into_iter().enumerate() {
             check_cancel_at(cancel, index)?;
-            if is_truthy(&eval_expr(
+            if holds(&eval_expr(
                 &predicate,
                 &EvalCtx::new(column_map, &row).with_cancel(cancel),
-            )?) {
+            )?)? {
                 kept.push(row);
             }
         }
@@ -3839,7 +3837,7 @@ fn lateral_rows_per_outer_row(
                     })?,
                     None => eval_expr(&condition.expression, &ctx)?,
                 };
-                if !is_truthy(&value) {
+                if !holds(&value)? {
                     continue;
                 }
             }
@@ -4258,7 +4256,7 @@ pub(super) fn process_select(
                     &EvalCtx::new(&col_map, row).with_cancel(ctx.cancel),
                     ctx.resolver,
                 )?;
-                keep.push(is_truthy(&value));
+                keep.push(holds(&value)?);
             }
             let mut keep = keep.into_iter();
             rows.retain(|_| keep.next().expect("one filter decision per row"));
