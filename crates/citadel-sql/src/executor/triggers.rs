@@ -2,7 +2,7 @@ use super::normalize::normalize;
 use super::output_columns::relation_columns;
 use super::CteContext;
 use crate::error::{Result, SqlError};
-use crate::eval::ColumnMap;
+use crate::eval::{eval_expr, holds, ColumnMap, EvalCtx};
 use crate::parser::{
     CreateTriggerStmt, DropTriggerStmt, Expr, Statement, TriggerEvent, TriggerGranularity,
     TriggerTiming,
@@ -375,7 +375,7 @@ fn evaluate_when(
     let when_expr = schema.trigger_condition(when_sql)?;
     let no_columns = ColumnMap::new(&[]);
     let row_for_default = bindings.new_row.or(bindings.old_row).unwrap_or(&[]);
-    let ctx = crate::eval::EvalCtx::with_old_new(
+    let ctx = EvalCtx::with_old_new(
         bindings
             .table
             .map_or(&no_columns, |table| table.column_map()),
@@ -384,8 +384,7 @@ fn evaluate_when(
         bindings.new_row,
     )
     .with_cancel(cancel);
-    let val = crate::eval::eval_expr(&when_expr, &ctx)?;
-    Ok(crate::eval::is_truthy(&val))
+    holds(&eval_expr(&when_expr, &ctx)?)
 }
 
 /// `REFERENCING NEW/OLD TABLE AS` is materialized as ephemeral real tables in `wtx`

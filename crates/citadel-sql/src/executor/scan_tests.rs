@@ -1124,7 +1124,8 @@ fn assert_arithmetic_predicate_matches_eval(
     )]);
     let col_map = ColumnMap::new(&eval_columns);
     let row = [value.clone()];
-    let expected = eval_expr(expr, &EvalCtx::new(&col_map, &row)).map(|value| is_truthy(&value));
+    let value_of = crate::eval::eval_expr(expr, &EvalCtx::new(&col_map, &row));
+    let expected = value_of.and_then(|value| holds(&value));
     let predicate = try_simple_predicate(expr, table).expect("scalar arithmetic predicate");
     assert!(predicate.arithmetic.is_some());
     let actual = predicate.matches_raw(key, encoded);
@@ -1856,6 +1857,10 @@ fn raw_array_predicates_match_operator_for_keys_cells_and_missing_defaults() {
                 crate::encoding::encode_row(&[]),
             ),
         ];
+        let stands = |op, bound: &Value| {
+            let compared = eval_binary_op_public(value, op, bound).unwrap();
+            holds(&compared).unwrap()
+        };
         for bound in &values {
             for op in [
                 BinOp::Eq,
@@ -1865,7 +1870,7 @@ fn raw_array_predicates_match_operator_for_keys_cells_and_missing_defaults() {
                 BinOp::Gt,
                 BinOp::GtEq,
             ] {
-                let expected = is_truthy(&eval_binary_op_public(value, op, bound).unwrap());
+                let expected = stands(op, bound);
                 let expr = Expr::BinaryOp {
                     left: Box::new(Expr::Column("v".into())),
                     op,
@@ -1887,8 +1892,7 @@ fn raw_array_predicates_match_operator_for_keys_cells_and_missing_defaults() {
         }
         let low = array(vec![interval(0, 30)]);
         let high = array(vec![interval(0, 31)]);
-        let expected = is_truthy(&eval_binary_op_public(value, BinOp::GtEq, &low).unwrap())
-            && is_truthy(&eval_binary_op_public(value, BinOp::LtEq, &high).unwrap());
+        let expected = stands(BinOp::GtEq, &low) && stands(BinOp::LtEq, &high);
         for negated in [false, true] {
             let expr = Expr::Between {
                 expr: Box::new(Expr::Column("v".into())),

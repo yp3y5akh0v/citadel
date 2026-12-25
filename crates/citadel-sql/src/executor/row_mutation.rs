@@ -15,7 +15,7 @@ use citadel_txn::write_txn::WriteTxn;
 use rustc_hash::FxHashMap;
 
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, is_truthy, EvalCtx};
+use crate::eval::{eval_expr, truth, EvalCtx};
 use crate::parser::{Expr, SelectColumn, TriggerTiming, UpdateStmt};
 use crate::schema::SchemaManager;
 use crate::types::{ColumnDef, ExecutionResult, TableSchema, Value};
@@ -371,7 +371,7 @@ fn check_row(
     let col_map = table.column_map();
     let violates = |expr: &Expr| -> Result<bool> {
         let value = eval_expr(expr, &EvalCtx::new(col_map, new).with_cancel(cancel))?;
-        Ok(!is_truthy(&value) && !value.is_null())
+        Ok(truth(&value)? == Some(false))
     };
     for column in &table.columns {
         if !column.nullable && new[column.position as usize].is_null() {

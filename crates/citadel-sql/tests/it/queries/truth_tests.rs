@@ -54,7 +54,7 @@ fn a_truth_test_answers_for_true_false_and_unknown() {
 fn a_truth_test_of_what_is_no_truth_value_is_refused() {
     let db = database();
     let conn = Connection::open(&db).unwrap();
-    for (operand, named) in [("'yes'", "TEXT"), ("1.5", "REAL")] {
+    for (operand, named) in [("'someday'", "TEXT"), ("DATE '2024-01-01'", "DATE")] {
         for test in [
             "TRUE",
             "NOT TRUE",

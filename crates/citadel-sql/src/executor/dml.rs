@@ -8,7 +8,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::encoding::{encode_composite_key_into, encode_row_into};
 use crate::error::{Result, SqlError};
 use crate::eval::{
-    eval_expr, is_truthy, with_scoped_params, ColumnMap, ConversionFamilies, EvalCtx,
+    eval_expr, holds, truth, with_scoped_params, ColumnMap, ConversionFamilies, EvalCtx,
 };
 use crate::parser::*;
 use crate::types::*;
@@ -983,7 +983,7 @@ fn exec_insert_in_txn_impl(
                         check,
                         &EvalCtx::new(col_map, &bufs.row).with_cancel(cancel.as_ref()),
                     )?;
-                    if !is_truthy(&result) && !result.is_null() {
+                    if truth(&result)? == Some(false) {
                         let name = col.check_name.as_deref().unwrap_or(&col.name);
                         return Err(SqlError::CheckViolation(name.to_string()));
                     }
@@ -994,7 +994,7 @@ fn exec_insert_in_txn_impl(
                     &tc.expr,
                     &EvalCtx::new(col_map, &bufs.row).with_cancel(cancel.as_ref()),
                 )?;
-                if !is_truthy(&result) && !result.is_null() {
+                if truth(&result)? == Some(false) {
                     let name = tc.name.as_deref().unwrap_or(&tc.sql);
                     return Err(SqlError::CheckViolation(name.to_string()));
                 }
@@ -2165,8 +2165,7 @@ fn apply_do_update_with_old_row(
         ctx = ctx.with_excluded_resolver(&resolve_excluded);
     }
     if let Some(w) = where_clause {
-        let result = eval_expr(w, &ctx)?;
-        if result.is_null() || !is_truthy(&result) {
+        if !holds(&eval_expr(w, &ctx)?)? {
             return Ok(InsertRowOutcome::Skipped);
         }
     }

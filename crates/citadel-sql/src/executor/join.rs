@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr_with_resolver, is_truthy, ColumnMap, EvalCtx, InputResolver};
+use crate::eval::{eval_expr_with_resolver, holds, ColumnMap, EvalCtx, InputResolver};
 use crate::parser::*;
 use crate::planner::{
     conjunction, flatten_and, lookup_keys, plan_preserves_pk_order, plan_select, resolve_literal,
@@ -975,7 +975,7 @@ fn exec_hash_join(
             if let Some((on, columns)) = condition {
                 let combined = combine_row(&outer, inner, cap);
                 let context = EvalCtx::new(columns, &combined).with_cancel(cancel.token);
-                if !is_truthy(&eval_expr_with_resolver(on, &context, resolver)?) {
+                if !holds(&eval_expr_with_resolver(on, &context, resolver)?)? {
                     continue;
                 }
                 emit(combined);

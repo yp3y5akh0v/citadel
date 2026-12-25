@@ -349,13 +349,9 @@ fn scalar_join_rows(
         let mut matched = false;
         for (index, right) in inner.iter().enumerate() {
             let combined: Vec<_> = left.iter().chain(right).cloned().collect();
-            if is_truthy(
-                &eval_expr(
-                    join.on_clause.as_ref().unwrap(),
-                    &EvalCtx::new(&column_map, &combined),
-                )
-                .unwrap(),
-            ) {
+            let condition = join.on_clause.as_ref().unwrap();
+            let value = eval_expr(condition, &EvalCtx::new(&column_map, &combined)).unwrap();
+            if holds(&value).unwrap() {
                 rows.push(combined);
                 matched = true;
                 inner_matched[index] = true;

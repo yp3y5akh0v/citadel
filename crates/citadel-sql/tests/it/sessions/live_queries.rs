@@ -97,24 +97,47 @@ fn a_change_that_cannot_matter_is_told_from_the_few_rows_it_touches() {
         insert.execute(&[Value::Integer(id)]).unwrap();
     }
     run(&conn, "COMMIT");
-    // Without an index on balance the query reads the whole table.
-    let sql = "SELECT COUNT(*), SUM(id) FROM accounts WHERE balance > $1";
-    let mut query = conn.watch(sql, &[Value::Integer(100)]).unwrap();
-    for (sql, expected) in [
-        ("UPDATE accounts SET balance = 50 WHERE id = 777", None),
+    // Without an index on balance or note both queries read the whole table.
+    for (sql, params, changes) in [
         (
-            "UPDATE accounts SET balance = 500 WHERE id = 777",
-            Some("1,777"),
+            "SELECT COUNT(*), SUM(id) FROM accounts WHERE balance > $1",
+            vec![Value::Integer(100)],
+            [
+                ("balance = 50", None),
+                ("balance = 500", Some("1,777")),
+                ("note = 'off'", None),
+            ],
         ),
-        ("UPDATE accounts SET note = 'z' WHERE id = 777", None),
+        (
+            "SELECT COUNT(*), SUM(id) FROM accounts WHERE note",
+            vec![],
+            [
+                ("note = 'no'", None),
+                ("note = 'yes'", Some("1,777")),
+                ("balance = 5", None),
+            ],
+        ),
     ] {
-        run(&conn, sql);
-        let before = db.manager().rows_scanned();
-        assert_eq!(changed(&mut query).as_deref(), expected, "{sql}");
-        let read = db.manager().rows_scanned() - before;
-        let whole_table = read >= 20_000;
-        assert_eq!(whole_table, expected.is_some(), "{sql}: {read} rows read");
-        assert!(whole_table || (1..1_000).contains(&read), "{sql}: {read}");
+        let mut query = conn.watch(sql, &params).unwrap();
+        for (change, expected) in changes {
+            run(
+                &conn,
+                &format!("UPDATE accounts SET {change} WHERE id = 777"),
+            );
+            let before = db.manager().rows_scanned();
+            assert_eq!(changed(&mut query).as_deref(), expected, "{sql}: {change}");
+            let read = db.manager().rows_scanned() - before;
+            let whole_table = read >= 20_000;
+            assert_eq!(
+                whole_table,
+                expected.is_some(),
+                "{sql}: {change}: {read} rows read"
+            );
+            assert!(
+                whole_table || (1..1_000).contains(&read),
+                "{sql}: {change}: {read}"
+            );
+        }
     }
 }
 

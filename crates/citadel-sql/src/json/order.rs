@@ -91,7 +91,7 @@ pub(crate) fn compare_texts(left: &str, right: &str) -> Ordering {
     }
 }
 
-/// The number, text or boolean that a JSON value holds, as a SQL value.
+/// The number, text or boolean that a JSON value holds, as a SQL value, or NULL for a JSON null.
 pub(crate) fn scalar(json: &Value) -> Option<Value> {
     let Value::Jsonb(document) = json.clone().coerce_into(DataType::Jsonb)? else {
         return None;
@@ -103,6 +103,7 @@ pub(crate) fn scalar(json: &Value) -> Option<Value> {
             let text = std::str::from_utf8(text).ok()?;
             Some(Value::Text(text.into()))
         }
-        Node::Null | Node::Array(_) | Node::Object(_) | Node::Broken(_) => None,
+        Node::Null => Some(Value::Null),
+        Node::Array(_) | Node::Object(_) | Node::Broken(_) => None,
     }
 }

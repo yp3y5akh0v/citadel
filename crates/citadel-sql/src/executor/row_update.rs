@@ -18,7 +18,7 @@ use super::row_editor::{RowEditor, RowEditorScratch};
 use super::table_writes::{EntryWrites, IndexWrites};
 use super::triggers::{FireEvent, FiredTriggers};
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, is_truthy, EvalCtx, ExcludedRow};
+use crate::eval::{eval_expr, holds, truth, EvalCtx, ExcludedRow};
 use crate::parser::{has_subquery, visit_expr, Expr};
 use crate::schema::SchemaManager;
 use crate::types::{ColumnDef, DataType, IndexDef, TableSchema, Value};
@@ -390,7 +390,7 @@ impl<'u> RowUpdater<'u> {
             ctx
         };
         if let Some(condition) = &update.condition {
-            if !is_truthy(&eval_expr(condition, &before())?) {
+            if !holds(&eval_expr(condition, &before())?)? {
                 return Ok(false);
             }
         }
@@ -416,7 +416,7 @@ impl<'u> RowUpdater<'u> {
         for check in &update.checks {
             let after = EvalCtx::new(names, new).with_cancel(cancel);
             let value = eval_expr(&check.expr, &after)?;
-            if !value.is_null() && !is_truthy(&value) {
+            if truth(&value)? == Some(false) {
                 return Err(SqlError::CheckViolation(check.name.clone()));
             }
         }

@@ -11,7 +11,7 @@ pub(crate) use crate::parser::op_symbol;
 
 use crate::error::{Result, SqlError};
 use crate::eval::{
-    eval_expr, eval_expr_with_resolver, is_truthy, operand_collation, ColumnMap, EvalCtx,
+    eval_expr, eval_expr_with_resolver, holds, operand_collation, ColumnMap, EvalCtx,
     InputResolver, Volatility,
 };
 use crate::parser::*;
@@ -1353,7 +1353,7 @@ pub(super) fn filter_keyed_rows(
             where_expr,
             &EvalCtx::new(col_map, &row.1).with_cancel(cancel),
         )?;
-        if is_truthy(&value) {
+        if holds(&value)? {
             kept.push(row);
         }
     }
@@ -3099,10 +3099,8 @@ pub(super) fn row_matches_partial_with_cancel(
     let Some(expr) = idx.predicate_expr.as_ref() else {
         return Ok(true);
     };
-    Ok(is_truthy(&crate::eval::eval_expr(
-        expr,
-        &EvalCtx::new(col_map, row).with_cancel(cancel),
-    )?))
+    let ctx = EvalCtx::new(col_map, row).with_cancel(cancel);
+    holds(&eval_expr(expr, &ctx)?)
 }
 
 pub(super) fn any_partial_index(table_schema: &TableSchema) -> bool {

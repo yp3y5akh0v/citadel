@@ -2,7 +2,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::error::{Result, SqlError};
 use crate::eval::{
-    eval_expr, eval_expr_with_resolver, is_truthy, ColumnMap, EvalCtx, InputResolver, Volatility,
+    eval_expr, eval_expr_with_resolver, holds, ColumnMap, EvalCtx, InputResolver, Volatility,
 };
 use crate::parser::*;
 use crate::planner::{conjunction, flatten_and};
@@ -252,13 +252,9 @@ pub(super) fn filter_mutation_correlated_rows<T>(
     )?;
     retain_cancellable(rows, cancel.as_ref(), |item| {
         let row = EvalCtx::new(columns, values(item)).with_cancel(cancel.as_ref());
-        Ok(is_truthy(&expressions.eval(
-            0,
-            schema,
-            ctx.ctes,
-            &row,
-            &mut |query| exec_subquery(wtx, schema, query, ctx.ctes),
-        )?))
+        holds(&expressions.eval(0, schema, ctx.ctes, &row, &mut |query| {
+            exec_subquery(wtx, schema, query, ctx.ctes)
+        })?)
     })?;
     Ok(None)
 }
@@ -1115,7 +1111,7 @@ impl ExistsRows {
         any_cancellable(candidates, cancel, |inner_row| {
             let ctx = EvalCtx::new(columns, inner_row).with_cancel(cancel);
             for predicate in &self.non_eq_predicates {
-                if !is_truthy(&eval_expr_with_resolver(predicate, &ctx, Some(&outer))?) {
+                if !holds(&eval_expr_with_resolver(predicate, &ctx, Some(&outer))?)? {
                     return Ok(false);
                 }
             }
@@ -1148,10 +1144,10 @@ fn decorrelate_exists(
             let mut filtered = Vec::new();
             for (row_idx, row) in vqr.result.rows.into_iter().enumerate() {
                 check_cancel_at(cancel, row_idx)?;
-                if is_truthy(&eval_expr(
+                if holds(&eval_expr(
                     w,
                     &EvalCtx::new(&col_map, &row).with_cancel(cancel),
-                )?) {
+                )?)? {
                     filtered.push(row);
                 }
             }
@@ -1778,10 +1774,10 @@ pub(super) fn handle_correlated_where(
                                         op: *op,
                                         right: Box::new(Expr::Literal(value)),
                                     };
-                                    Ok(is_truthy(&eval_expr(
+                                    holds(&eval_expr(
                                         &cmp_expr,
                                         &EvalCtx::new(&col_map, row).with_cancel(cancel),
-                                    )?))
+                                    )?)
                                 })?;
                                 handled = true;
                             }
