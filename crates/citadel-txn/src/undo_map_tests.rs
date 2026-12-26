@@ -102,3 +102,26 @@ fn clearing_forgets_the_marks_too() {
     map.go_back(0);
     assert_eq!(*map, FxHashMap::from_iter([(3, 3)]));
 }
+
+#[test]
+fn nested_savepoints_preserve_the_first_change_when_released_together() {
+    let mut rows = UndoMap::default();
+    rows.insert(1, "original");
+    rows.mark();
+    rows.mark();
+    rows.mark();
+    rows.insert(1, "first");
+    rows.insert(2, "added");
+    rows.mark();
+    rows.remove(&1);
+    rows.insert(2, "second");
+    rows.forget(1);
+    assert_eq!(rows.get(&1), None);
+    assert_eq!(rows.get(&2), Some(&"second"));
+    rows.go_back(0);
+    assert_eq!(rows.get(&1), Some(&"original"));
+    assert_eq!(rows.get(&2), None);
+    rows.insert(2, "again");
+    rows.go_back(0);
+    assert_eq!(rows.get(&2), None);
+}
