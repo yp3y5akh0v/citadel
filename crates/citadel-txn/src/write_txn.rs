@@ -1671,7 +1671,8 @@ impl<'db> WriteTxn<'db> {
         }
     }
 
-    /// Batch-update existing keys. Keys must be sorted.
+    /// Batch-update existing keys in sorted order. Only the first value
+    /// for each key is used. Returns the number of distinct keys found.
     pub fn table_update_sorted(&mut self, table: &[u8], pairs: &[(&[u8], &[u8])]) -> Result<u64> {
         self.check_cancel()?;
         if pairs.is_empty() {

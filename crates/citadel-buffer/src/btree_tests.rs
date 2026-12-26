@@ -914,6 +914,8 @@ fn update_sorted_split_fallback_preserves_grown_row() {
             TxnId(1),
             &[
                 (b"k05".as_slice(), ValueType::Inline, grown.as_slice()),
+                (b"k05".as_slice(), ValueType::Inline, b"duplicate"),
+                (b"k05".as_slice(), ValueType::Inline, b"another duplicate"),
                 (b"k50".as_slice(), ValueType::Inline, small.as_slice()),
             ],
             &mut replaced,
@@ -922,7 +924,8 @@ fn update_sorted_split_fallback_preserves_grown_row() {
         .unwrap();
     assert_eq!(count, 2);
     assert!(replaced.is_empty());
-    assert!(skipped.is_empty());
+    assert_eq!(tree.depth, 2);
+    assert_eq!(skipped, [1, 2]);
     assert_eq!(tree.entry_count, 60);
     assert_eq!(
         tree.search(&pages, b"k05").unwrap(),
