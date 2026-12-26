@@ -6,12 +6,15 @@ use std::ops::Deref;
 
 use rustc_hash::FxHashMap;
 
+type Changes<K, V> = FxHashMap<K, Option<V>>;
+
 /// Reads go to the map itself. A change also records what was there before, once for each key,
 /// if a mark is set.
 pub(crate) struct UndoMap<K, V> {
     entries: FxHashMap<K, V>,
     /// For each mark, oldest first: what was there then under the keys changed since.
-    marks: Vec<FxHashMap<K, Option<V>>>,
+    /// An unchanged mark needs no map. It may acquire one when a nested mark is released.
+    marks: Vec<Option<Changes<K, V>>>,
 }
 
 impl<K, V> Default for UndoMap<K, V> {
@@ -46,6 +49,7 @@ impl<K: Eq + Hash + Clone, V: Clone> UndoMap<K, V> {
     {
         let value = self.entries.get_mut(key)?;
         if let Some(mark) = self.marks.last_mut() {
+            let mark = mark.get_or_insert_default();
             if !mark.contains_key(key) {
                 mark.insert(key.to_owned(), Some(value.clone()));
             }
@@ -60,7 +64,7 @@ impl<K: Eq + Hash + Clone, V: Clone> UndoMap<K, V> {
             return;
         };
         let before = self.entries.insert(key.clone(), value);
-        mark.entry(key).or_insert(before);
+        mark.get_or_insert_default().entry(key).or_insert(before);
     }
 
     pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
@@ -70,7 +74,9 @@ impl<K: Eq + Hash + Clone, V: Clone> UndoMap<K, V> {
     {
         let (key, value) = self.entries.remove_entry(key)?;
         if let Some(mark) = self.marks.last_mut() {
-            mark.entry(key).or_insert_with(|| Some(value.clone()));
+            mark.get_or_insert_default()
+                .entry(key)
+                .or_insert_with(|| Some(value.clone()));
         }
         Some(value)
     }
@@ -92,12 +98,12 @@ impl<K: Eq + Hash + Clone, V: Clone> UndoMap<K, V> {
 
     /// Sets a mark. Those that are set are numbered from 0, oldest first.
     pub(crate) fn mark(&mut self) {
-        self.marks.push(FxHashMap::default());
+        self.marks.push(None);
     }
 
     /// Takes back every change since a mark, which stays set. Later marks are forgotten.
     pub(crate) fn go_back(&mut self, mark: usize) {
-        for changed in self.marks.drain(mark..).rev() {
+        for changed in self.marks.drain(mark..).rev().flatten() {
             for (key, before) in changed {
                 match before {
                     Some(value) => self.entries.insert(key, value),
@@ -113,8 +119,14 @@ impl<K: Eq + Hash + Clone, V: Clone> UndoMap<K, V> {
     pub(crate) fn forget(&mut self, mark: usize) {
         let (kept, forgotten) = self.marks.split_at_mut(mark);
         if let Some(earlier) = kept.last_mut() {
-            for (key, before) in forgotten.iter_mut().flat_map(FxHashMap::drain) {
-                earlier.entry(key).or_insert(before);
+            for changes in forgotten.iter_mut().filter_map(Option::take) {
+                if let Some(map) = earlier {
+                    for (key, before) in changes {
+                        map.entry(key).or_insert(before);
+                    }
+                } else {
+                    *earlier = Some(changes);
+                }
             }
         }
         self.marks.truncate(mark);
