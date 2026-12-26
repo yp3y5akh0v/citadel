@@ -5,13 +5,15 @@ use super::*;
 use std::cell::RefCell;
 use std::sync::Arc;
 
+type Memo = RefCell<FxHashMap<ExactKey<Vec<Value>>, Arc<Expr>>>;
+
 /// A deferred subquery addressed by an unnamed execution slot.
 struct Capture {
     node: Expr,
     array_result: bool,
     cache_row_value: bool,
     positions: Vec<usize>,
-    memo: Option<RefCell<FxHashMap<Vec<Value>, Arc<Expr>>>>,
+    memo: Option<Memo>,
     row_values: RefCell<Vec<Option<Value>>>,
 }
 
@@ -201,7 +203,7 @@ impl InputResolver for SubqueryRuntime<'_, '_> {
                 return Ok(Some(value.clone()));
             }
         }
-        let key = capture
+        let values = capture
             .positions
             .iter()
             .map(|&position| {
@@ -210,6 +212,7 @@ impl InputResolver for SubqueryRuntime<'_, '_> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let key = ExactKey(values);
         let cached = capture
             .memo
             .as_ref()

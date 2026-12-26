@@ -274,24 +274,20 @@ pub(super) struct InRows {
     values: KeyedRowIndex,
 }
 
-/// Deduplication must retain type distinctions used by SQL coercion. In
-/// particular, equal INTEGER/REAL values do not compare alike to a DATE.
-struct InTupleKey<T>(T);
+/// A subquery can distinguish inputs that SQL considers equal. It can
+/// return the sign of zero, or compare an integer (but not a real) to a date.
+struct ExactKey<T>(T);
 
-impl<T: AsRef<[Value]>> PartialEq for InTupleKey<T> {
+impl<T: AsRef<[Value]>> PartialEq for ExactKey<T> {
     fn eq(&self, other: &Self) -> bool {
         let (left, right) = (self.0.as_ref(), other.0.as_ref());
-        left.len() == right.len()
-            && left
-                .iter()
-                .zip(right)
-                .all(|(a, b)| a.data_type() == b.data_type() && a == b)
+        left.len() == right.len() && left.iter().zip(right).all(|(a, b)| a.bit_eq(b))
     }
 }
 
-impl<T: AsRef<[Value]>> Eq for InTupleKey<T> {}
+impl<T: AsRef<[Value]>> Eq for ExactKey<T> {}
 
-impl<T: AsRef<[Value]>> std::hash::Hash for InTupleKey<T> {
+impl<T: AsRef<[Value]>> std::hash::Hash for ExactKey<T> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         let values = self.0.as_ref();
         values.len().hash(state);
@@ -315,7 +311,7 @@ impl InRows {
         let mut nulls = Vec::new();
         for (index, row) in tuples.iter().enumerate() {
             check_cancel_at(cancel, index)?;
-            if seen_groups.insert(InTupleKey(&row[..width])) {
+            if seen_groups.insert(ExactKey(&row[..width])) {
                 groups.push(index);
             }
             if row[width].is_null() {
@@ -1218,7 +1214,7 @@ fn decorrelate_in(
         let mut tuple = Vec::with_capacity(keys.len() + 1);
         tuple.extend(key_columns.iter().map(|&column| row[column].clone()));
         tuple.push(row[in_col_idx].clone());
-        tuples.insert(InTupleKey(tuple));
+        tuples.insert(ExactKey(tuple));
     }
     let key_collations: Vec<_> = keys.iter().map(|&(_, collation)| collation).collect();
     InRows::from_distinct_tuples(
@@ -1248,30 +1244,29 @@ fn decorrelate_scalar(
         .get(&inner_name)
         .ok_or_else(|| SqlError::TableNotFound(subquery.from.clone()))?;
 
-    let corr_col_names: Vec<String> = corr_pairs
-        .iter()
-        .map(|p| p.inner_col_name.clone())
-        .collect();
-
-    // An aggregate is computed per key; a plain value keeps every row so a key
-    // with more than one row is caught.
-    let group_by: Vec<Expr> = match shape {
-        HashedScalar::Aggregate(_) => corr_col_names
-            .iter()
-            .map(|name| Expr::Column(name.clone()))
-            .collect(),
-        HashedScalar::Row => Vec::new(),
-    };
-
     let (inner_where, _) = strip_correlation_predicates(subquery, ctx, inner_schema);
-
-    let mut select_cols: Vec<SelectColumn> = corr_col_names
-        .iter()
-        .map(|name| SelectColumn::Expr {
-            expr: Expr::Column(name.clone()),
+    let mut select_cols = Vec::with_capacity(corr_pairs.len() + subquery.columns.len());
+    let mut group_by = Vec::new();
+    for (index, collation) in inner_keys(corr_pairs, inner_schema)? {
+        let column = &inner_schema.columns[index];
+        let key = Expr::Column(column.name.clone());
+        if matches!(shape, HashedScalar::Aggregate(_)) {
+            // Group by the equality from WHERE. When the outer column is
+            // on the left, it can distinguish keys the inner column folds.
+            group_by.push(if column.collation == collation {
+                key.clone()
+            } else {
+                Expr::Collate {
+                    expr: Box::new(key.clone()),
+                    collation,
+                }
+            });
+        }
+        select_cols.push(SelectColumn::Expr {
+            expr: key,
             alias: None,
-        })
-        .collect();
+        });
+    }
     select_cols.extend(subquery.columns.clone());
 
     let rewritten = SelectStmt {
