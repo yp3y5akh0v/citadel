@@ -80,3 +80,31 @@ fn a_value_is_in_a_subquery_when_it_equals_one_of_its_rows() {
         }
     }
 }
+
+/// Integer zero denotes the epoch beside a date. A real does not, even when it
+/// compares equal to that integer. The order in which a subquery returns them
+/// must not affect membership.
+#[test]
+fn in_subqueries_keep_integer_conversions_among_equal_numbers() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE offsets (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO offsets VALUES (1), (2)").unwrap();
+    for order in ["ASC", "DESC"] {
+        let offsets = format!(
+            "SELECT CASE id WHEN 1 THEN CAST(0 AS REAL) ELSE 0 END \
+             FROM offsets ORDER BY id {order}"
+        );
+        for temporal in [
+            "DATE '1970-01-01'",
+            "TIME '00:00:00'",
+            "TIMESTAMP '1970-01-01 00:00:00'",
+            "INTERVAL '0 days'",
+        ] {
+            let eq = format!("SELECT {temporal} = 0 OR {temporal} = CAST(0 AS REAL)");
+            let sql = format!("SELECT {temporal} IN ({offsets})");
+            assert_eq!(shown(&conn, &sql), shown(&conn, &eq), "{sql}");
+        }
+    }
+}

@@ -3,12 +3,12 @@ use std::sync::Arc;
 
 use citadel_buffer::btree::{UpsertAction, UpsertOutcome};
 use citadel_txn::write_txn::WriteTxn;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::encoding::{encode_composite_key_into, encode_row_into};
 use crate::error::{Result, SqlError};
 use crate::eval::{
-    eval_expr, holds, truth, with_scoped_params, ColumnMap, ConversionFamilies, EvalCtx,
+    eval_expr, holds, truth, with_scoped_params, ColumnMap, ConversionFamilies, EvalCtx, Members,
 };
 use crate::parser::*;
 use crate::types::*;
@@ -156,8 +156,7 @@ pub(super) fn materialize_expr_selective(
             // Carried because the set is bare values from here on: `x IN (SELECT y)`
             // compares as `x = y` does, and there the collation may come from `y`.
             let collation = rows.collation_at(0);
-            let mut values: FxHashSet<Value> = rows.into_column()?.collect();
-            let has_null = values.remove(&Value::Null);
+            let Members { values, has_null } = rows.into_column()?.collect();
             Expr::InSet {
                 expr,
                 families: ConversionFamilies::of(&values),
