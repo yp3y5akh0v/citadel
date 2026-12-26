@@ -11,7 +11,7 @@ use crate::types::*;
 
 use super::aggregate::is_grouped;
 use super::helpers::*;
-use super::scan::{FastPredicate, OrderProbe, ReadOrder, TableRead};
+use super::scan::{Condition, OrderProbe, ReadOrder, RowRead, TableRead};
 use super::window::has_any_window_function;
 
 enum SortTarget {
@@ -139,10 +139,10 @@ impl Ord for Candidate {
     }
 }
 
-pub(super) struct TopKScanPlan {
+pub(super) struct TopKScanPlan<'e> {
     sort_target: SortTarget,
     sort_column: usize,
-    fast_pred: Option<FastPredicate>,
+    condition: Option<Condition<'e>>,
     num_pk_cols: usize,
     pk_is_int: bool,
     descending: bool,
@@ -221,8 +221,8 @@ pub(super) fn take_topk_sort_comparisons() -> usize {
     })
 }
 
-impl TopKScanPlan {
-    pub(super) fn try_new(stmt: &SelectStmt, schema: &TableSchema) -> Result<Option<Self>> {
+impl<'e> TopKScanPlan<'e> {
+    pub(super) fn try_new(stmt: &'e SelectStmt, schema: &TableSchema) -> Result<Option<Self>> {
         if stmt.order_by.len() != 1
             || stmt.limit.is_none()
             || !stmt.joins.is_empty()
@@ -233,19 +233,21 @@ impl TopKScanPlan {
             return Ok(None);
         }
 
-        let fast_pred = match &stmt.where_clause {
+        let condition = match &stmt.where_clause {
             None => None,
+            // How a subquery is answered is settled before a plan is chosen. The condition and
+            // the result each read the row, which must be the same one.
+            Some(expr) if has_subquery(expr) || schema.reads_volatile_default(expr) => {
+                return Ok(None);
+            }
             Some(expr) => {
-                let Some(predicate) = FastPredicate::try_new(expr, schema) else {
-                    return Ok(None);
-                };
                 if !matches!(
                     crate::planner::plan_select_inverted(schema, &stmt.where_clause),
                     crate::planner::ScanPlan::SeqScan
                 ) {
                     return Ok(None);
                 }
-                Some(predicate)
+                Some(Condition::new(expr, schema, None)?)
             }
         };
         let ob = &stmt.order_by[0];
@@ -261,14 +263,8 @@ impl TopKScanPlan {
         };
         // Virtual generated columns are stored as NULL placeholders; the
         // raw-bytes scan cannot compute them.
-        if matches!(
-            schema.columns[col_idx].generated_kind,
-            Some(crate::parser::GeneratedKind::Virtual)
-        ) || schema.columns[col_idx]
-            .default_expr
-            .as_ref()
-            .is_some_and(|expr| crate::parser::volatile_function_in_expr(expr).is_some())
-        {
+        let sorted = &schema.columns[col_idx];
+        if sorted.is_virtual() || sorted.has_volatile_default() {
             return Ok(None);
         }
         let collation = explicit_coll.unwrap_or_else(|| schema.columns[col_idx].collation);
@@ -302,7 +298,7 @@ impl TopKScanPlan {
         Ok(Some(Self {
             sort_target,
             sort_column: col_idx,
-            fast_pred,
+            condition,
             num_pk_cols: schema.primary_key_columns.len(),
             pk_is_int: schema.primary_key_columns.len() == 1
                 && schema.columns[schema.primary_key_columns[0] as usize].data_type
@@ -338,10 +334,7 @@ impl TopKScanPlan {
         table_rows: impl FnOnce() -> Result<u64>,
     ) -> Result<Option<OrderProbe>> {
         let column = &schema.columns[self.sort_column];
-        if !self
-            .fast_pred
-            .as_ref()
-            .is_some_and(FastPredicate::can_stop_early)
+        if self.condition.as_ref().is_none_or(Condition::can_fail)
             || self.tree_order(schema).is_some()
             || !keys_sort_in_sql_order(column.data_type, self.collation)
             || (column.nullable && self.nulls_first == self.descending)
@@ -383,12 +376,12 @@ impl TopKScanPlan {
         cancel: Option<&CancelToken>,
         probe: OrderProbe,
     ) -> Result<Option<Vec<Vec<Value>>>> {
-        let Some(predicate) = &self.fast_pred else {
+        let Some(condition) = &self.condition else {
             return Ok(None);
         };
         let mut hits = Vec::with_capacity(self.keep);
         probe.visit(txn, schema, self.read_order(), |key, value| {
-            if predicate.matches_raw(key, value)? {
+            if condition.passes(&mut RowRead::new(schema, key, value, cancel))? {
                 hits.push((key.to_vec(), value.to_vec()));
             }
             Ok(hits.len() < self.keep)
@@ -423,9 +416,9 @@ impl TopKScanPlan {
         let mut accepts = |key: &[u8], value: &[u8]| -> Result<bool> {
             check_cancel_at(cancel, visited)?;
             visited += 1;
-            self.fast_pred
-                .as_ref()
-                .map_or(Ok(true), |predicate| predicate.matches_raw(key, value))
+            self.condition.as_ref().map_or(Ok(true), |condition| {
+                condition.passes(&mut RowRead::new(schema, key, value, cancel))
+            })
         };
         let k = self.keep;
         if k == 0 {

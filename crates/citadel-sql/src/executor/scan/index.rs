@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use super::{KeyRanges, ReadOrder, ScanLimit, TableRead, INDEX_KEY_MIN_BATCH_SIZE};
 use crate::encoding::{decode_key_value, skip_key_value};
 use crate::error::Result;
-use crate::eval::{eval_expr, holds, EvalCtx};
+use crate::eval::{holds, CompiledExpr, EvalCtx};
 use crate::parser::Expr;
 use crate::planner::{self, ScanPlan};
 use crate::types::{Collation, IndexDef, IndexKey, IndexKind, TableSchema, Value};
@@ -230,7 +230,11 @@ pub(in crate::executor) fn covered_index_components(
     needed: &[usize],
 ) -> Option<FxHashMap<usize, usize>> {
     let index = index_def(schema, plan)?;
-    if index.predicate_expr.is_some() {
+    // The key and its primary-key suffix bound how many distinct columns
+    // this index can supply. A wider projection always needs the base row.
+    if index.predicate_expr.is_some()
+        || needed.len() > index.keys.len() + schema.primary_key_columns.len()
+    {
         return None;
     }
     let mut components = FxHashMap::default();
@@ -309,6 +313,9 @@ pub(in crate::executor) fn covered_index_rows(
     let order = limit.map_or(ReadOrder::Forward, |page| page.order);
     let cancel = txn.operation_token();
     let col_map = schema.column_map();
+    let condition = where_clause
+        .as_ref()
+        .map(|condition| CompiledExpr::compile(condition, col_map));
     let mut rows = Vec::new();
     entries.scan(txn, order, |key, value| {
         let mut row = vec![Value::Null; width];
@@ -319,9 +326,9 @@ pub(in crate::executor) fn covered_index_rows(
             suffix
         };
         decode_slots(pk, key_slots, &mut row)?;
-        if let Some(expr) = where_clause {
+        if let Some(condition) = &condition {
             let ctx = EvalCtx::new(col_map, &row).with_cancel(cancel.as_ref());
-            if !holds(&eval_expr(expr, &ctx)?)? {
+            if !holds(&condition.eval(&ctx)?)? {
                 return Ok(true);
             }
         }

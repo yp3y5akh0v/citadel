@@ -140,7 +140,11 @@ fn filtered_numeric_topk_matches_generic_ordering() {
             ("bucket < 0", true),
             ("bucket < -1", true),
             ("bucket + 1 >= 3", true),
-            ("bucket * 2 >= 4", false),
+            ("bucket * 2 >= 4", true),
+            ("bucket = 1 OR bucket = 3", true),
+            ("bucket IN (1, 3) AND score > 10", true),
+            ("NOT (bucket = 1 OR name LIKE 'item-01%')", true),
+            ("name IS NOT NULL AND LENGTH(name) < 10", true),
         ] {
             for suffix in [
                 "ASC NULLS FIRST",
@@ -283,7 +287,7 @@ fn filtered_topk_respects_write_savepoint_and_read_snapshot_visibility() {
 }
 
 #[test]
-fn unsupported_and_virtual_filters_keep_generic_execution() {
+fn filters_by_functions_and_virtual_columns_match_generic_ordering() {
     let db = database();
     let conn = Connection::open(&db).unwrap();
     seed(&conn);
@@ -292,7 +296,7 @@ fn unsupported_and_virtual_filters_keep_generic_execution() {
         "ABS(bucket) >= 3",
         "score DESC",
         "score + 0 DESC",
-        false,
+        true,
     );
     conn.execute(
         "ALTER TABLE events ADD COLUMN adjusted INTEGER GENERATED ALWAYS AS (bucket + 1) VIRTUAL",
@@ -304,7 +308,7 @@ fn unsupported_and_virtual_filters_keep_generic_execution() {
             "adjusted BETWEEN 2 AND 4",
             "score DESC",
             "score + 0 DESC",
-            false,
+            true,
         );
     });
 }

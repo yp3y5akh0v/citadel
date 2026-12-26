@@ -607,7 +607,7 @@ fn reads_index_alone(
     schema: &SchemaManager,
     table: &TableSchema,
     stmt: &SelectStmt,
-    strategy: &Strategy,
+    strategy: &Strategy<'_>,
     plan: &ScanPlan,
 ) -> bool {
     if stmt_has_subquery(stmt) {

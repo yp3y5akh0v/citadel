@@ -7,7 +7,7 @@ use std::sync::Arc;
 pub use compact_str::CompactString;
 
 use crate::eval::ColumnMap;
-use crate::parser::{Expr, GeneratedKind};
+use crate::parser::{volatile_function_in_expr, Expr, GeneratedKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataType {
@@ -981,6 +981,13 @@ impl ColumnDef {
     pub(crate) fn is_virtual(&self) -> bool {
         self.generated_kind == Some(GeneratedKind::Virtual)
     }
+
+    /// Whether a row that was stored before the column existed has another value of it at each
+    /// read.
+    pub(crate) fn has_volatile_default(&self) -> bool {
+        let default = self.default_expr.as_ref();
+        default.is_some_and(|expr| volatile_function_in_expr(expr).is_some())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1630,6 +1637,7 @@ pub struct TableSchema {
     /// Logical non-PK order -> physical encoding position.
     encoding_positions_cache: Vec<u16>,
     has_virtual_columns_cache: bool,
+    has_volatile_defaults_cache: bool,
     column_map_cache: std::sync::OnceLock<Arc<ColumnMap>>,
 }
 
@@ -1649,6 +1657,7 @@ impl Clone for TableSchema {
             decode_mapping_cache: self.decode_mapping_cache.clone(),
             encoding_positions_cache: self.encoding_positions_cache.clone(),
             has_virtual_columns_cache: self.has_virtual_columns_cache,
+            has_volatile_defaults_cache: self.has_volatile_defaults_cache,
             column_map_cache: std::sync::OnceLock::new(),
         }
     }
@@ -1859,6 +1868,8 @@ impl TableSchema {
             )
         });
 
+        let has_volatile_defaults_cache = columns.iter().any(ColumnDef::has_volatile_default);
+
         Ok(Self {
             name,
             columns,
@@ -1873,6 +1884,7 @@ impl TableSchema {
             decode_mapping_cache,
             encoding_positions_cache,
             has_virtual_columns_cache,
+            has_volatile_defaults_cache,
             column_map_cache: std::sync::OnceLock::new(),
         })
     }
@@ -1947,6 +1959,12 @@ impl TableSchema {
 
     pub fn has_virtual_columns(&self) -> bool {
         self.has_virtual_columns_cache
+    }
+
+    /// Whether `expr` reads a column whose default is another value at each read.
+    pub(crate) fn reads_volatile_default(&self, expr: &Expr) -> bool {
+        let volatile = |&column: &usize| self.columns[column].has_volatile_default();
+        self.has_volatile_defaults_cache && self.column_map().read_by(expr).iter().any(volatile)
     }
 
     /// Rebuild caches (preserving dropped slots). Use after mutating fields in place.

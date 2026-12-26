@@ -1,5 +1,65 @@
 use super::*;
+use crate::datetime::{
+    fixed_timezone, with_session_timezone, with_txn_clock, MICROS_PER_HOUR, MICROS_PER_SEC,
+};
 use crate::types::{Collation, DataType};
+
+#[test]
+fn literal_resolution_takes_the_clock_and_the_zone_of_the_statement() {
+    let clock = 1_700_000_000 * MICROS_PER_SEC;
+    let zone = fixed_timezone(3_600).unwrap();
+    let resolve = |sql| resolve_literal(&crate::parser::parse_sql_expr(sql).unwrap());
+    with_session_timezone(zone, || {
+        with_txn_clock(Some(clock), || {
+            for (sql, expected) in [
+                ("NOW()", Value::Timestamp(clock)),
+                (
+                    "NOW() - INTERVAL '1 second'",
+                    Value::Timestamp(clock - MICROS_PER_SEC),
+                ),
+                ("UNIXEPOCH('now') + 1", Value::Integer(1_700_000_001)),
+                (
+                    "DATETIME(CAST('now' AS TEXT))",
+                    Value::Timestamp(clock + MICROS_PER_HOUR),
+                ),
+            ] {
+                assert_eq!(resolve(sql), Some(expected), "{sql}");
+            }
+        });
+    });
+}
+
+#[test]
+fn literal_resolution_does_not_evaluate_volatile_expressions() {
+    for expression in [
+        "RANDOM()",
+        "ABS(RANDOM())",
+        "CLOCK_TIMESTAMP()",
+        "TO_TSQUERY(CASE WHEN RANDOM() > 0 THEN 'cat' ELSE 'dog' END)",
+    ] {
+        let expression = crate::parser::parse_sql_expr(expression).unwrap();
+        assert!(resolve_literal(&expression).is_none(), "{expression:?}");
+    }
+    let query = crate::parser::parse_sql_expr("TO_TSQUERY('cat')").unwrap();
+    assert!(matches!(resolve_literal(&query), Some(Value::TsQuery(_))));
+    for expression in [
+        "CAST(1 + 2 AS INTEGER)",
+        "CAST(CASE WHEN 1 < 2 THEN 3 ELSE 4 END AS INTEGER)",
+        "CAST(COALESCE(NULL, 3) AS INTEGER)",
+    ] {
+        let expression = crate::parser::parse_sql_expr(expression).unwrap();
+        assert_eq!(resolve_literal(&expression), Some(Value::Integer(3)));
+    }
+    let quantified_path = Expr::Quantified {
+        left: Box::new(Expr::Literal(Value::Json("{}".into()))),
+        op: BinOp::JsonPathMatch,
+        quantifier: crate::parser::Quantifier::Any,
+        right: crate::parser::QuantifiedRhs::Array(Box::new(Expr::Literal(Value::Array(
+            vec![Value::Text("$.time_tz()".into())].into(),
+        )))),
+    };
+    assert!(!crate::eval::is_statement_constant(&quantified_path));
+}
 
 const TEXT_SEARCH_CONSTRUCTORS: [&str; 5] = [
     "to_tsvector",
@@ -1378,6 +1438,32 @@ fn bound_columns_preserve_implicit_collation_without_promoting_it() {
         else_result: None,
     };
     assert_eq!(compile_collation(&case, &literal(), &map), None);
+}
+
+#[test]
+fn a_list_of_constants_under_one_collation_compiles_to_a_set() {
+    let map = ColumnMap::new(&[
+        col("a", DataType::Text, true, 0),
+        col("b", DataType::Text, true, 1),
+    ]);
+    let params = [Value::Text("x".into())];
+    for (list, expected) in [
+        ("a IN ('x', 'y')", true),
+        ("a IN ('x', NULL, 1 + 1)", true),
+        ("a || 'z' NOT IN ($1, 'y')", true),
+        ("a COLLATE NOCASE IN ('x', 'y')", true),
+        ("a IN ('x' COLLATE NOCASE, 'y')", false),
+        ("a IN ('x', b)", false),
+        ("a IN ('x', RANDOM())", false),
+        ("a IN (1, 1 / 0)", false),
+    ] {
+        let expr = crate::parser::parse_sql_expr(list).unwrap();
+        let is_set = with_scoped_params(&params, || {
+            let compiled = CompiledExpr::compile(&expr, &map);
+            matches!(compiled, CompiledExpr::In { .. })
+        });
+        assert_eq!(is_set, expected, "{list}");
+    }
 }
 
 #[test]

@@ -95,3 +95,27 @@ fn and_or_of_three_truth_values() {
         }
     }
 }
+
+#[test]
+fn an_empty_plan_must_preserve_errors_before_the_guard() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    for condition in [
+        "1 / total > 0 AND FALSE",
+        "1 / total > 0 AND NULL",
+        "1 / total > 0 AND total = NULL",
+        "NULL AND 1 / total > 0",
+        "total = NULL AND 1 / total > 0",
+    ] {
+        for prefix in ["", INTERPRETED] {
+            let sql = format!("{prefix}SELECT id FROM jobs WHERE {condition}");
+            assert!(
+                matches!(conn.query(&sql), Err(citadel_sql::SqlError::DivisionByZero)),
+                "{sql}"
+            );
+        }
+    }
+    let sql = "SELECT id FROM jobs WHERE FALSE AND 1 / total > 0";
+    assert!(shown(&conn, sql).is_empty());
+}

@@ -290,7 +290,7 @@ mod strategy {
     }
 
     /// The strategy of `stmt` on a table of `schema` that holds `rows` rows.
-    fn chosen(stmt: &SelectStmt, schema: &TableSchema, rows: u64) -> Strategy {
+    fn chosen<'e>(stmt: &'e SelectStmt, schema: &TableSchema, rows: u64) -> Strategy<'e> {
         choose_strategy(stmt, schema, || Ok(rows)).unwrap()
     }
 
@@ -373,7 +373,8 @@ mod strategy {
         };
         let ordered = |schema: &TableSchema, rows: u64| {
             [false, true].map(|descending| {
-                let strategy = chosen(&first_ten_by_x(descending), schema, rows);
+                let stmt = first_ten_by_x(descending);
+                let strategy = chosen(&stmt, schema, rows);
                 matches!(strategy, Strategy::Scan { order: Some(_), .. })
             })
         };
@@ -399,11 +400,12 @@ mod strategy {
     /// plain scan does not, because its plan lines describe it already.
     #[test]
     fn only_the_fused_strategies_claim_an_explain_label() {
-        let plain = chosen(&empty_select("t"), &schema(), 0);
-        assert_eq!(plain.label(), None);
+        let plain = empty_select("t");
+        assert_eq!(chosen(&plain, &schema(), 0).label(), None);
 
-        let fused = chosen(&count_star_stmt(), &schema(), 0);
-        let label = fused.label().expect("a fused strategy must name itself");
+        let fused = count_star_stmt();
+        let label = chosen(&fused, &schema(), 0).label();
+        let label = label.expect("a fused strategy must name itself");
         assert!(!label.is_empty());
     }
 }
@@ -1287,7 +1289,7 @@ fn a_derived_table_is_seen_in_from_and_in_joins() {
     assert!(!reads("SELECT t.id FROM t JOIN u ON u.id = t.id"));
 }
 
-fn agg_rows(plan: StreamAggPlan, states: Vec<AggState>, stmt: &SelectStmt) -> Vec<Vec<Value>> {
+fn agg_rows(plan: StreamAggPlan<'_>, states: Vec<AggState>, stmt: &SelectStmt) -> Vec<Vec<Value>> {
     match plan.finish(states, stmt).unwrap() {
         ExecutionResult::Query(q) => q.rows,
         other => panic!("expected query result, got {other:?}"),
@@ -1928,40 +1930,6 @@ mod plain_projection_scan {
             Err(SqlError::Storage(citadel_core::Error::Interrupted))
         ));
     }
-}
-
-#[test]
-fn jsonb_contains_raw_admission_requires_statement_constant_rhs() {
-    let table = TableSchema::new(
-        "items".into(),
-        cols(&[("id", DataType::Integer), ("doc", DataType::Jsonb)]),
-        vec![0],
-        vec![],
-        vec![],
-        vec![],
-    );
-    for expression in [
-        "JSONB_BUILD_OBJECT('x',RANDOM())",
-        "JSONB_BUILD_OBJECT('x',id)",
-    ] {
-        let select = agg_select_stmt(&format!("SELECT id FROM items WHERE doc @> {expression}"));
-        assert!(
-            super::super::scan::try_jsonb_contains_predicate(
-                select.where_clause.as_ref().unwrap(),
-                &table
-            )
-            .is_none(),
-            "{expression}"
-        );
-    }
-    let select = agg_select_stmt("SELECT id FROM items WHERE doc @> $1::jsonb");
-    crate::eval::with_scoped_params(&[Value::Text("{\"x\":1}".into())], || {
-        assert!(super::super::scan::try_jsonb_contains_predicate(
-            select.where_clause.as_ref().unwrap(),
-            &table
-        )
-        .is_some());
-    });
 }
 
 #[test]

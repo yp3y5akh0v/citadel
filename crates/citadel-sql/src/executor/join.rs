@@ -3,11 +3,10 @@ use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr_with_resolver, holds, ColumnMap, EvalCtx, InputResolver};
+use crate::eval::{holds, resolve_literal, ColumnMap, CompiledExpr, EvalCtx, InputResolver};
 use crate::parser::*;
 use crate::planner::{
-    conjunction, flatten_and, lookup_keys, plan_preserves_pk_order, plan_select, resolve_literal,
-    ScanPlan,
+    conjunction, flatten_and, lookup_keys, plan_preserves_pk_order, plan_select, ScanPlan,
 };
 use crate::schema::SchemaManager;
 use crate::types::*;
@@ -947,7 +946,11 @@ fn exec_hash_join(
         Vec::new()
     };
     let cap = outer_col_count + inner_col_count;
-    let condition = join.on_clause.as_ref().zip(equi.columns.as_ref());
+    let condition = join
+        .on_clause
+        .as_ref()
+        .zip(equi.columns.as_ref())
+        .map(|(on, columns)| (CompiledExpr::compile(on, columns), columns));
     let capacity_hint = outer_rows.len();
     let mut result = Vec::new();
     let mut emit = |row| {
@@ -972,10 +975,10 @@ fn exec_hash_join(
         for &index in indices {
             cancel.work()?;
             let inner = &inner_rows[index];
-            if let Some((on, columns)) = condition {
+            if let Some((on, columns)) = &condition {
                 let combined = combine_row(&outer, inner, cap);
                 let context = EvalCtx::new(columns, &combined).with_cancel(cancel.token);
-                if !holds(&eval_expr_with_resolver(on, &context, resolver)?)? {
+                if !holds(&on.eval_with_resolver(&context, resolver)?)? {
                     continue;
                 }
                 emit(combined);
