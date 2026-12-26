@@ -3,10 +3,7 @@
 use std::cmp::Ordering;
 
 use crate::encoding::{encode_composite_key, keys_sort_in_sql_order};
-use crate::eval::{
-    bound_column_operand, collation_of, compile_collation, eval_expr, is_statement_constant,
-    resolve_scoped_param, ColumnMap, EvalCtx,
-};
+use crate::eval::{collation_of, compile_collation, resolve_literal, truth};
 use crate::parser::{BinOp, Expr};
 use crate::types::{
     Collation, ColumnDef, DataType, IndexDef, IndexKey, IndexKind, InvertedKind, TableSchema, Value,
@@ -240,18 +237,60 @@ impl SimplePredicate {
 }
 
 pub(crate) fn flatten_and(expr: &Expr) -> Vec<&Expr> {
-    match expr {
-        Expr::BinaryOp {
-            left,
-            op: BinOp::And,
-            right,
-        } => {
-            let mut v = flatten_and(left);
-            v.extend(flatten_and(right));
-            v
+    operands(BinOp::And, expr)
+}
+
+/// What `op` connects in `expr`, in its order: `expr` itself if that is no `op`.
+pub(crate) fn operands(op: BinOp, expr: &Expr) -> Vec<&Expr> {
+    fn collect<'e>(op: BinOp, expr: &'e Expr, operands: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::BinaryOp {
+                left,
+                op: connecting,
+                right,
+            } if *connecting == op => {
+                collect(op, left, operands);
+                collect(op, right, operands);
+            }
+            _ => operands.push(expr),
         }
-        _ => vec![expr],
     }
+    if !matches!(expr, Expr::BinaryOp { op: connecting, .. } if *connecting == op) {
+        return vec![expr];
+    }
+    let mut operands = Vec::new();
+    collect(op, expr, &mut operands);
+    operands
+}
+
+/// Can we skip the scan without hiding an error? FALSE ends the test
+/// immediately. NULL still requires the operands on its right.
+fn rejects_every_row(
+    schema: &TableSchema,
+    predicates: &[&Expr],
+    simple: &[Option<SimplePredicate>],
+) -> bool {
+    let mut impossible = false;
+    for (expr, comparison) in predicates.iter().zip(simple) {
+        if let Some(comparison) = comparison {
+            let column = &schema.columns[comparison.col_idx];
+            if column.is_virtual() || column.default_expr.is_some() {
+                return false;
+            }
+            impossible |= comparison.keys == KeyBound::Nothing;
+            continue;
+        }
+        let Some(value) = resolve_literal(expr) else {
+            return false;
+        };
+        match truth(&value) {
+            Ok(Some(false)) => return true,
+            Ok(Some(true)) => {}
+            Ok(None) => impossible = true,
+            Err(_) => return false,
+        }
+    }
+    impossible
 }
 
 /// The condition that all of `conditions` hold; `None` when there are none.
@@ -274,7 +313,8 @@ fn is_range_op(op: BinOp) -> bool {
     matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq)
 }
 
-fn flip_op(op: BinOp) -> BinOp {
+/// The comparison that `op` is with its sides exchanged.
+pub(crate) fn flip_op(op: BinOp) -> BinOp {
     match op {
         BinOp::Lt => BinOp::Gt,
         BinOp::LtEq => BinOp::GtEq,
@@ -290,29 +330,6 @@ fn resolve_column_name(expr: &Expr) -> Option<&str> {
         Expr::QualifiedColumn { column, .. } => Some(column.as_str()),
         _ => None,
     }
-}
-
-/// The value of an expression that is one value for the whole statement and compares as
-/// that value alone would.
-pub(crate) fn resolve_literal(expr: &Expr) -> Option<Value> {
-    match expr {
-        Expr::Literal(value) => Some(value.clone()),
-        Expr::Parameter(n) => resolve_scoped_param(*n).ok(),
-        computed => constant_value(computed),
-    }
-}
-
-/// What a constant expression evaluates to. An expression that names a collation has no
-/// such value, and neither has a text read from a column, which brings the column's
-/// collation: both compare differently from the bare value.
-fn constant_value(expr: &Expr) -> Option<Value> {
-    if !is_statement_constant(expr) || collation_of(expr).is_some() {
-        return None;
-    }
-    let no_columns = ColumnMap::new(&[]);
-    let value = eval_expr(expr, &EvalCtx::new(&no_columns, &[])).ok()?;
-    let collated = matches!(value, Value::Text(_)) && bound_column_operand(expr);
-    (!collated).then_some(value)
 }
 
 fn extract_simple_predicate(expr: &Expr, schema: &TableSchema) -> Option<SimplePredicate> {
@@ -385,23 +402,54 @@ pub(crate) fn plan_select_ordered(
         None => return ScanPlan::SeqScan,
     };
 
+    // A single term needs no heap allocation. Split an AND just once
+    // and share its terms between the primary and secondary index plans.
+    if !matches!(where_expr, Expr::BinaryOp { op: BinOp::And, .. }) {
+        let test = extract_simple_predicate(where_expr, schema);
+        return plan_terms(
+            schema,
+            where_expr,
+            &[where_expr],
+            &[test],
+            allow_inverted,
+            order,
+        );
+    }
     let predicates = flatten_and(where_expr);
-    let simple: Vec<Option<SimplePredicate>> = predicates
+    let simple: Vec<_> = predicates
         .iter()
         .map(|p| extract_simple_predicate(p, schema))
         .collect();
-    if simple.iter().flatten().any(|p| p.keys == KeyBound::Nothing) {
+    plan_terms(
+        schema,
+        where_expr,
+        &predicates,
+        &simple,
+        allow_inverted,
+        order,
+    )
+}
+
+fn plan_terms(
+    schema: &TableSchema,
+    where_expr: &Expr,
+    predicates: &[&Expr],
+    simple: &[Option<SimplePredicate>],
+    allow_inverted: bool,
+    order: &[u16],
+) -> ScanPlan {
+    if rejects_every_row(schema, predicates, simple) {
         return ScanPlan::PkInList {
             keys: Vec::new(),
             residual: None,
         };
     }
 
-    if let Some(plan) = try_pk_lookup(schema, &simple) {
+    if let Some(plan) = try_pk_lookup(schema, simple) {
         return plan;
     }
 
-    if let Some(plan) = try_pk_in_list(schema, &predicates) {
+    if let Some(plan) = try_pk_in_list(schema, predicates) {
         return plan;
     }
 
@@ -422,7 +470,8 @@ pub(crate) fn plan_select_ordered(
         .collect();
 
     if let Some(plan) = try_pk_range_scan(schema, where_expr, &range_preds) {
-        let narrower = try_narrower_pk_index(schema, where_expr, &simple, &range_preds, &plan);
+        let narrower =
+            try_narrower_pk_index(schema, where_expr, predicates, simple, &range_preds, &plan);
         return narrower.unwrap_or(plan);
     }
 
@@ -432,13 +481,14 @@ pub(crate) fn plan_select_ordered(
         }
     }
 
-    let mut pk_prefix = try_pk_prefix_scan(schema, &simple, &range_preds);
+    let mut pk_prefix = try_pk_prefix_scan(schema, simple, &range_preds);
     // A prefix that holds the whole condition leaves an index nothing to add.
     if let Some(plan) = pk_prefix.take_if(|plan| holds_condition(schema, plan, where_expr)) {
         return plan;
     }
 
-    if let Some(plan) = try_best_index(schema, where_expr, &simple, &range_preds, order) {
+    if let Some(plan) = try_best_index(schema, where_expr, predicates, simple, &range_preds, order)
+    {
         return plan;
     }
 
@@ -734,7 +784,14 @@ fn key_range_holds(
 ) -> bool {
     let mut equalities = 0;
     let mut bounding = 0;
-    for conjunct in flatten_and(condition) {
+    let terms;
+    let checks = if matches!(condition, Expr::BinaryOp { op: BinOp::And, .. }) {
+        terms = flatten_and(condition);
+        terms.as_slice()
+    } else {
+        &[condition]
+    };
+    for &conjunct in checks {
         let Some(simple) = extract_simple_predicate(conjunct, schema) else {
             // A literal BETWEEN on the range column is two of the bounds.
             let Some([low, _]) = between_bounds(conjunct, schema) else {
@@ -951,20 +1008,20 @@ struct IndexScore {
 fn try_best_index(
     schema: &TableSchema,
     where_expr: &Expr,
+    conjuncts: &[&Expr],
     predicates: &[Option<SimplePredicate>],
     range_preds: &[&SimplePredicate],
     order: &[u16],
 ) -> Option<ScanPlan> {
     let mut best: Option<(IndexScore, ScanPlan)> = None;
-    let conjuncts = flatten_and(where_expr);
     for idx in &schema.indices {
-        if !partial_predicate_implied(idx, where_expr, &conjuncts) {
+        if !partial_predicate_implied(idx, where_expr, conjuncts) {
             continue;
         }
         let candidate = if idx.is_pure_column_index() {
             try_index_scan(schema, idx, predicates, range_preds)
         } else {
-            try_expr_index_scan(schema, idx, &conjuncts)
+            try_expr_index_scan(schema, idx, conjuncts)
         };
         let Some((score, plan)) = candidate else {
             continue;
@@ -988,6 +1045,7 @@ fn try_best_index(
 fn try_narrower_pk_index(
     schema: &TableSchema,
     where_expr: &Expr,
+    conjuncts: &[&Expr],
     predicates: &[Option<SimplePredicate>],
     range_preds: &[&SimplePredicate],
     primary: &ScanPlan,
@@ -1000,10 +1058,9 @@ fn try_narrower_pk_index(
     else {
         return None;
     };
-    let conjuncts = flatten_and(where_expr);
     let mut best = None;
     for index in &schema.indices {
-        if !partial_predicate_implied(index, where_expr, &conjuncts) {
+        if !partial_predicate_implied(index, where_expr, conjuncts) {
             continue;
         }
         let Some((mut score, mut plan)) = try_index_scan(schema, index, predicates, range_preds)

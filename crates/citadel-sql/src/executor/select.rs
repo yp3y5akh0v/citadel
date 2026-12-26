@@ -10,7 +10,9 @@ use crate::encoding::{
     keys_sort_in_sql_order, RawColumn, StoredRow,
 };
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, eval_expr_with_resolver, holds, ColumnMap, EvalCtx, InputResolver};
+use crate::eval::{
+    eval_expr, eval_expr_with_resolver, holds, ColumnMap, CompiledExpr, EvalCtx, InputResolver,
+};
 use crate::parser::*;
 use crate::planner::{
     conjunction, flatten_and, fts_ast_is_pure_phrase, holds_condition, order_index_scans,
@@ -40,13 +42,13 @@ use super::{CteContext, CteRows, SelectCtx};
 ///
 /// One decision procedure, consulted by the executor and by EXPLAIN, so the two
 /// cannot describe different plans. Plans are boxed to keep the enum small.
-pub(super) enum Strategy {
+pub(super) enum Strategy<'e> {
     CountStar,
-    StreamAgg(Box<StreamAggPlan>),
-    StreamGroupBy(Box<StreamGroupByPlan>),
+    StreamAgg(Box<StreamAggPlan<'e>>),
+    StreamGroupBy(Box<StreamGroupByPlan<'e>>),
     AnnTopK(Box<super::ann_topk::AnnTopKPlan>),
     VectorTopK(Box<super::ann_topk::VectorTopKPlan>),
-    TopKScan(Box<TopKScanPlan>),
+    TopKScan(Box<TopKScanPlan<'e>>),
     /// A row scan, reading at most `limit` rows when the shape allows one, through the
     /// index `order` scans when that gives a page the order no condition of its
     /// statement leads to.
@@ -59,7 +61,7 @@ pub(super) enum Strategy {
     },
 }
 
-impl Strategy {
+impl Strategy<'_> {
     /// The EXPLAIN line for this strategy, naming what will run.
     pub(super) fn label(&self) -> Option<&'static str> {
         match self {
@@ -79,20 +81,20 @@ impl Strategy {
 /// Pure over `(stmt, table_schema)` and the table's row count, which `table_rows`
 /// reads from the catalog when a page's order asks for it: no transaction, no rows
 /// read. That is what lets EXPLAIN report the same answer the executor acts on.
-pub(super) fn choose_strategy(
-    stmt: &SelectStmt,
+pub(super) fn choose_strategy<'e>(
+    stmt: &'e SelectStmt,
     table_schema: &TableSchema,
     table_rows: impl FnOnce() -> Result<u64>,
-) -> Result<Strategy> {
+) -> Result<Strategy<'e>> {
     choose_strategy_with_cancel(stmt, table_schema, None, table_rows)
 }
 
-fn choose_strategy_with_cancel(
-    stmt: &SelectStmt,
+fn choose_strategy_with_cancel<'e>(
+    stmt: &'e SelectStmt,
     table_schema: &TableSchema,
     cancel: Option<&CancelToken>,
     table_rows: impl FnOnce() -> Result<u64>,
-) -> Result<Strategy> {
+) -> Result<Strategy<'e>> {
     if stmt.order_by.iter().any(order_by_uses_projected_output) {
         let output_columns = build_output_columns(&stmt.columns, &table_schema.columns);
         let output_map = ColumnMap::new(&output_columns);
@@ -409,7 +411,7 @@ pub(super) fn split_outer_predicate(
         Expr::Column(name) | Expr::QualifiedColumn { column: name, .. } => table
             .column_index(name)
             .is_some_and(|index| !table.columns[index].nullable),
-        _ => crate::planner::resolve_literal(expr).is_some_and(|value| !value.is_null()),
+        _ => crate::eval::resolve_literal(expr).is_some_and(|value| !value.is_null()),
     };
     let two_valued = |term: &Expr| match term {
         Expr::IsNull(_) | Expr::IsNotNull(_) => true,
@@ -427,7 +429,7 @@ pub(super) fn split_outer_predicate(
                     )
             })
         }
-        _ => crate::planner::resolve_literal(term)
+        _ => crate::eval::resolve_literal(term)
             .is_some_and(|value| matches!(crate::eval::truth(&value), Ok(Some(_)))),
     };
     let mut early = Vec::new();
@@ -571,7 +573,7 @@ fn exec_stream_agg(
     txn: &mut impl QueryRead,
     stmt: &SelectStmt,
     table_schema: &TableSchema,
-    plan: StreamAggPlan,
+    plan: StreamAggPlan<'_>,
 ) -> Result<ExecutionResult> {
     let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
@@ -2130,10 +2132,10 @@ impl AggState {
     }
 }
 
-pub(super) struct StreamAggPlan {
+pub(super) struct StreamAggPlan<'e> {
     pub(super) ops: Vec<(StreamAgg, String)>,
     /// The WHERE as it is tested on a stored row.
-    condition: StoredCondition,
+    condition: Option<StoredCondition<'e>>,
     raw_targets: Vec<RawAggTarget>,
     num_pk_cols: usize,
     nonpk_agg_defaults: Vec<Option<Value>>,
@@ -2369,7 +2371,7 @@ const MIN_PARALLEL_LEAVES: usize = 256;
 #[cfg(not(target_arch = "wasm32"))]
 fn try_parallel_stream_agg(
     rtx: &ReadView<'_, '_>,
-    plan: &StreamAggPlan,
+    plan: &StreamAggPlan<'_>,
     leaves: &citadel_txn::read_txn::LeafPages,
 ) -> Result<Option<Vec<AggState>>> {
     if !plan.parallel_ok || leaves.len() < MIN_PARALLEL_LEAVES || rayon::current_num_threads() < 2 {
@@ -2381,7 +2383,7 @@ fn try_parallel_stream_agg(
 #[cfg(target_arch = "wasm32")]
 fn try_parallel_stream_agg(
     _rtx: &ReadView<'_, '_>,
-    _plan: &StreamAggPlan,
+    _plan: &StreamAggPlan<'_>,
     _leaves: &citadel_txn::read_txn::LeafPages,
 ) -> Result<Option<Vec<AggState>>> {
     Ok(None)
@@ -2394,7 +2396,7 @@ fn try_parallel_stream_agg(
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn parallel_stream_agg_sharded(
     rtx: &ReadView<'_, '_>,
-    plan: &StreamAggPlan,
+    plan: &StreamAggPlan<'_>,
     leaves: &citadel_txn::read_txn::LeafPages,
     leaves_per_shard: usize,
 ) -> Result<Vec<AggState>> {
@@ -2435,9 +2437,9 @@ pub(super) fn parallel_stream_agg_sharded(
     Ok(merged.expect("at least one shard"))
 }
 
-impl StreamAggPlan {
+impl<'e> StreamAggPlan<'e> {
     fn try_new(
-        stmt: &SelectStmt,
+        stmt: &'e SelectStmt,
         table_schema: &TableSchema,
         cancel: Option<&CancelToken>,
     ) -> Result<Option<Self>> {
@@ -2503,7 +2505,11 @@ impl StreamAggPlan {
             return Ok(None);
         }
 
-        let condition = StoredCondition::new(stmt.where_clause.as_ref(), table_schema, cancel)?;
+        let condition = stmt
+            .where_clause
+            .as_ref()
+            .map(|condition| StoredCondition::new(condition, table_schema, cancel))
+            .transpose()?;
 
         let non_pk = table_schema.non_pk_indices();
         let enc_pos = table_schema.encoding_positions();
@@ -2631,7 +2637,7 @@ impl StreamAggPlan {
             return Ok(None);
         };
         let condition = where_clause.as_ref();
-        let test = self.condition.on(table_schema, condition, cancel);
+        let test = RowTest::new(self.condition.as_ref(), table_schema, cancel);
         let feed = self.raw_feed();
         let mut states = self.empty_states();
         for read in &reads {
@@ -2682,7 +2688,7 @@ impl StreamAggPlan {
 
         let mut states = self.empty_states();
         let feed = self.raw_feed();
-        let test = self.condition.on(table_schema, condition, cancel);
+        let test = RowTest::new(self.condition.as_ref(), table_schema, cancel);
         visit_candidate_rows(txn, table_schema, &scan_plan, test, |key, value, passes| {
             if passes {
                 feed.try_feed(key, value, &mut states)?;
@@ -2714,7 +2720,7 @@ impl StreamAggPlan {
 
         // Each answer is added as a number: a branch on it would mispredict under a
         // condition that about half the rows pass.
-        let test = self.condition.on(table_schema, condition, cancel);
+        let test = RowTest::new(self.condition.as_ref(), table_schema, cancel);
         let mut count = 0;
         visit_candidate_rows(txn, table_schema, scan_plan, test, |_, _, passes| {
             count += i64::from(passes);
@@ -2805,7 +2811,7 @@ pub(super) enum GroupByOutputCol {
     Agg(usize),
 }
 
-pub(super) struct StreamGroupByPlan {
+pub(super) struct StreamGroupByPlan<'e> {
     group_target: RawAggTarget,
     group_default: Option<i64>,
     num_pk_cols: usize,
@@ -2814,7 +2820,7 @@ pub(super) struct StreamGroupByPlan {
     nonpk_agg_defaults: Vec<Option<Value>>,
     output: Vec<(GroupByOutputCol, String)>,
     /// The WHERE as it is tested on a stored row.
-    condition: StoredCondition,
+    condition: Option<StoredCondition<'e>>,
     output_order: Option<StreamGroupOrder>,
 }
 
@@ -2823,8 +2829,8 @@ struct StreamGroupOrder {
     columns: Vec<ColumnDef>,
 }
 
-impl StreamGroupByPlan {
-    pub(super) fn try_new(stmt: &SelectStmt, schema: &TableSchema) -> Result<Option<Self>> {
+impl<'e> StreamGroupByPlan<'e> {
+    pub(super) fn try_new(stmt: &'e SelectStmt, schema: &TableSchema) -> Result<Option<Self>> {
         if stmt.group_by.len() != 1
             || stmt.having.is_some()
             || !stmt.joins.is_empty()
@@ -3007,7 +3013,11 @@ impl StreamGroupByPlan {
             raw_targets,
             nonpk_agg_defaults,
             output,
-            condition: StoredCondition::new(stmt.where_clause.as_ref(), schema, None)?,
+            condition: stmt
+                .where_clause
+                .as_ref()
+                .map(|condition| StoredCondition::new(condition, schema, None))
+                .transpose()?,
             output_order,
         }))
     }
@@ -3056,9 +3066,7 @@ impl StreamGroupByPlan {
         };
 
         let scan_plan = plan_select(table_schema, where_clause);
-        let test = self
-            .condition
-            .on(table_schema, where_clause.as_ref(), cancel);
+        let test = RowTest::new(self.condition.as_ref(), table_schema, cancel);
         visit_candidate_rows(txn, table_schema, &scan_plan, test, |key, value, passes| {
             if !passes {
                 return Ok(());
@@ -4293,15 +4301,12 @@ pub(super) fn process_select(
     if !predicate_applied {
         if let Some(ref where_expr) = stmt.where_clause {
             let col_map = ColumnMap::new(columns);
+            let condition = CompiledExpr::compile(where_expr, &col_map);
             let mut keep = Vec::with_capacity(rows.len());
             for (row_idx, row) in rows.iter().enumerate() {
                 check_cancel_at(ctx.cancel, row_idx)?;
-                let value = eval_expr_with_resolver(
-                    where_expr,
-                    &EvalCtx::new(&col_map, row).with_cancel(ctx.cancel),
-                    ctx.resolver,
-                )?;
-                keep.push(holds(&value)?);
+                let input = EvalCtx::new(&col_map, row).with_cancel(ctx.cancel);
+                keep.push(holds(&condition.eval_with_resolver(&input, ctx.resolver)?)?);
             }
             let mut keep = keep.into_iter();
             rows.retain(|_| keep.next().expect("one filter decision per row"));

@@ -3,23 +3,21 @@ use citadel_core::Result as StorageResult;
 use citadel_txn::read_txn::ReadView;
 use citadel_txn::write_txn::WriteTxn;
 
-use crate::encoding::{
-    decode_composite_key, decode_key_value, decode_stored_column_raw, encode_composite_key,
-    RawColumn,
-};
+use crate::encoding::encode_composite_key;
 use crate::error::{Result, SqlError};
-use crate::eval::{
-    comparison_holds, eval_binary_op_public, eval_expr, holds, ColumnMap, CompiledExpr, EvalCtx,
-};
+use crate::eval::{holds, ColumnMap, CompiledExpr, EvalCtx};
 use crate::parser::*;
-use crate::planner::{self, KeyBound, ScanPlan};
+use crate::planner::{self, ScanPlan};
 use crate::types::*;
 
 use super::helpers::*;
 
 mod bounds;
+mod condition;
 mod index;
 pub(super) use bounds::KeyRanges;
+use condition::Expression;
+pub(super) use condition::{Condition, RowRead};
 use index::IndexKeyBatch;
 pub(super) use index::{covered_index_components, covered_index_rows, IndexEntries};
 
@@ -399,20 +397,18 @@ impl SelectScanDecoder<'_> {
         &self,
         key: &[u8],
         value: &[u8],
-        filter: Option<&Expr>,
+        filter: Option<&CompiledExpr<'_>>,
         cancel: Option<&CancelToken>,
     ) -> Result<Option<Vec<Value>>> {
-        if let Some(expr) = filter {
+        if let Some(condition) = filter {
             let predicate = self
                 .plan
                 .predicate
                 .as_ref()
                 .expect("scan filter has a decode plan");
             let mut row = predicate.input.decode_with_cancel(key, value, cancel)?;
-            if !holds(&eval_expr(
-                expr,
-                &EvalCtx::new(self.col_map, &row).with_cancel(cancel),
-            )?)? {
+            let ctx = EvalCtx::new(self.col_map, &row).with_cancel(cancel);
+            if !holds(&condition.eval(&ctx)?)? {
                 return Ok(None);
             }
             predicate
@@ -427,71 +423,16 @@ impl SelectScanDecoder<'_> {
     }
 }
 
-fn read_scan_row(
-    schema: &TableSchema,
-    key: &[u8],
-    value: &[u8],
-    filter: Option<&Expr>,
-    projection: Option<&SelectScanDecoder<'_>>,
-    cancel: Option<&CancelToken>,
-) -> Result<Option<Vec<Value>>> {
-    if let Some(projection) = projection {
-        return projection.read(key, value, filter, cancel);
-    }
-    let row = decode_full_row_with_cancel(schema, key, value, cancel)?;
-    if let Some(expr) = filter {
-        if !holds(&eval_expr(
-            expr,
-            &EvalCtx::new(schema.column_map(), &row).with_cancel(cancel),
-        )?)? {
-            return Ok(None);
-        }
-    }
-    Ok(Some(row))
-}
-
-/// How a scan tests the rows that it decodes.
-enum ScanTest<'a> {
-    Nothing,
-    JsonbContains(JsonbContainsPredicate<'a>),
-    /// On the columns that a projection decodes first.
-    Projected(&'a Expr),
-    /// On the columns that the condition reads, decoded before the others if there are others.
-    Compiled(CompiledExpr<'a>, Option<Box<PredicateDecode>>),
-}
-
-impl<'a> ScanTest<'a> {
-    fn new(
-        schema: &'a TableSchema,
-        condition: Option<&'a Expr>,
-        projected: bool,
-        cancel: Option<&CancelToken>,
-    ) -> Result<Self> {
-        let Some(condition) = condition else {
-            return Ok(Self::Nothing);
-        };
-        if let Some(contains) = try_jsonb_contains_predicate(condition, schema) {
-            return Ok(Self::JsonbContains(contains));
-        }
-        if projected {
-            return Ok(Self::Projected(condition));
-        }
-        let columns = schema.column_map();
-        let read = columns.read_by(condition);
-        let all: Vec<usize> = (0..schema.columns.len()).collect();
-        let first = (read.len() < all.len())
-            .then(|| PredicateDecode::new(schema, &read, &all, cancel))
-            .transpose()?;
-        let condition = CompiledExpr::compile(condition, columns);
-        Ok(Self::Compiled(condition, first.map(Box::new)))
-    }
-}
-
-/// Decodes the rows of a scan that pass its condition.
+/// Makes the rows of a read from the stored ones that pass its condition.
 struct ScanReader<'a> {
     schema: &'a TableSchema,
     projection: Option<&'a SelectScanDecoder<'a>>,
-    test: ScanTest<'a>,
+    /// What a stored row is tested for before any of it is decoded.
+    stored: Option<Condition<'a>>,
+    /// What is left for the columns that it reads, which stay in the row.
+    decoded: Option<Box<Expression<'a>>>,
+    /// Decodes the other columns of a row that keeps those, unless a projection does.
+    rest: Option<PartialDecodeCtx>,
     cancel: Option<&'a CancelToken>,
 }
 
@@ -502,61 +443,39 @@ impl<'a> ScanReader<'a> {
         projection: Option<&'a SelectScanDecoder<'a>>,
         cancel: Option<&'a CancelToken>,
     ) -> Result<Self> {
+        let condition = condition
+            .map(|condition| Condition::new(condition, schema, cancel))
+            .transpose()?;
+        let (stored, decoded) = condition.map_or((None, None), Condition::split_expression);
+        let completed = decoded.as_ref().filter(|_| projection.is_none());
+        let rest = completed.and_then(|expression| expression.rest_of_row(schema));
         Ok(Self {
             schema,
             projection,
-            test: ScanTest::new(schema, condition, projection.is_some(), cancel)?,
+            stored,
+            decoded,
+            rest,
             cancel,
         })
     }
 
     /// The row of an entry, or `None` for one that fails the condition.
     fn read(&self, key: &[u8], value: &[u8]) -> Result<Option<Vec<Value>>> {
-        let condition = match &self.test {
-            ScanTest::Nothing => None,
-            ScanTest::Projected(condition) => Some(*condition),
-            ScanTest::JsonbContains(contains) => match contains.matches_raw(value, self.cancel)? {
-                Some(true) => None,
+        let mut row = RowRead::new(self.schema, key, value, self.cancel);
+        if let Some(condition) = &self.stored {
+            match condition.evaluate(&mut row)? {
+                Some(true) => {}
                 Some(false) => return Ok(None),
-                // Missing or differently typed stored values need the same
-                // default/virtual materialization and operator semantics as an
-                // ordinary scan. Keep that work in the existing row evaluator.
-                None => Some(contains.expr),
-            },
-            ScanTest::Compiled(condition, first) => {
-                return self.read_compiled(key, value, condition, first.as_deref())
+                None => {
+                    // NULL AND expr never passes, but expr must still run.
+                    if let Some(tail) = &self.decoded {
+                        tail.evaluate(&row)?;
+                    }
+                    return Ok(None);
+                }
             }
-        };
-        read_scan_row(
-            self.schema,
-            key,
-            value,
-            condition,
-            self.projection,
-            self.cancel,
-        )
-    }
-
-    fn read_compiled(
-        &self,
-        key: &[u8],
-        value: &[u8],
-        condition: &CompiledExpr<'_>,
-        first: Option<&PredicateDecode>,
-    ) -> Result<Option<Vec<Value>>> {
-        let mut row = match first {
-            Some(columns) => columns.input.decode_with_cancel(key, value, self.cancel)?,
-            None => decode_full_row_with_cancel(self.schema, key, value, self.cancel)?,
-        };
-        let ctx = EvalCtx::new(self.schema.column_map(), &row).with_cancel(self.cancel);
-        if !holds(&condition.eval(&ctx)?)? {
-            return Ok(None);
         }
-        if let Some(columns) = first {
-            let left = &columns.remaining;
-            left.decode_additional_into_with_cancel(key, value, &mut row, self.cancel)?;
-        }
-        Ok(Some(row))
+        row.project(self.projection, self.decoded.as_deref(), self.rest.as_ref())
     }
 }
 
@@ -796,7 +715,7 @@ pub(super) fn visit_candidate_rows(
     mut visit: impl FnMut(&[u8], &[u8], bool) -> Result<()>,
 ) -> Result<()> {
     let plan = usable_inverted_plan(txn, plan)?;
-    let condition = test.condition;
+    let condition = test.stored.map(|stored| stored.condition);
     let left = test.left_by(plan);
     let mut offer = |test: &RowTest<'_>, key: &[u8], value: &[u8]| {
         visit(key, value, test.passes(key, value)?).map(|()| true)
@@ -919,7 +838,7 @@ pub(super) fn order_scan(
     }
     if let Some(expr) = &stmt.where_clause {
         // Keep any plan that can look the condition up directly.
-        if !FastPredicate::try_new(expr, schema).is_some_and(|p| p.can_stop_early())
+        if Condition::new(expr, schema, None)?.can_fail()
             || !matches!(
                 planner::plan_select_inverted(schema, &stmt.where_clause),
                 ScanPlan::SeqScan
@@ -957,11 +876,30 @@ fn collect_planned_rows(
     let cancel = txn.operation_token();
     let plan = usable_inverted_plan(txn, plan)?;
     let filter = row_filter(schema, plan, where_clause);
+    if let ScanPlan::PkLookup { pk_values, .. } = plan {
+        // One possible match. Test the expression on the row, without
+        // building a scan or compiling a predicate for repeated use.
+        if limit.is_some_and(|limit| limit.rows == 0) {
+            return Ok(Vec::new());
+        }
+        let mut matched = None;
+        txn.visit_keys(
+            schema.name.as_bytes(),
+            [encode_composite_key(pk_values)],
+            |key, value| {
+                let row = RowRead::new(schema, key, value, cancel.as_ref());
+                matched = row.project(projection, filter.map(Expression::once).as_ref(), None)?;
+                Ok(false)
+            },
+        )?;
+        return Ok(matched.into_iter().collect());
+    }
+    let reader = ScanReader::new(schema, filter, projection, cancel.as_ref())?;
     let order = limit.map_or(ReadOrder::Forward, |limit| limit.order);
     let limit = limit.map(|limit| limit.rows);
     let mut rows = Vec::new();
     visit_planned_rows(txn, schema, plan, filter, order, limit, |key, value| {
-        let row = read_scan_row(schema, key, value, filter, projection, cancel.as_ref())?;
+        let row = reader.read(key, value)?;
         let kept = row.is_some();
         rows.extend(row);
         Ok(kept)
@@ -1105,9 +1043,7 @@ fn collect_scanned_rows(
     projection: Option<&SelectScanDecoder<'_>>,
 ) -> Result<Vec<Vec<Value>>> {
     let cancel = txn.operation_token();
-    let bytes_test = condition.and_then(|condition| FastPredicate::try_new(condition, schema));
-    let left = condition.filter(|_| bytes_test.is_none());
-    let reader = ScanReader::new(schema, left, projection, cancel.as_ref())?;
+    let reader = ScanReader::new(schema, condition, projection, cancel.as_ref())?;
     let table = schema.name.as_bytes();
     let entry_count = txn.row_count(table)? as usize;
     let capacity = if condition.is_some() {
@@ -1118,12 +1054,9 @@ fn collect_scanned_rows(
     // A read that ends at a limit keeps no more rows than it.
     let mut rows = Vec::with_capacity(limit.map_or(capacity, |limit| limit.min(capacity)));
     txn.scan(table, |key, value| {
-        if let Some(predicate) = &bytes_test {
-            if !predicate.matches_raw(key, value)? {
-                return Ok(true);
-            }
+        if let Some(row) = reader.read(key, value)? {
+            rows.push(row);
         }
-        rows.extend(reader.read(key, value)?);
         Ok(limit.is_none_or(|limit| rows.len() < limit))
     })?;
     Ok(rows)
@@ -1214,83 +1147,59 @@ fn sorted_intersect_unchecked(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<Vec<u8>> {
     out
 }
 
-/// A condition as a reader tests it on stored rows: on a row's bytes when the condition
-/// has that form, and otherwise on the columns it reads, decoded.
-pub(super) struct StoredCondition {
-    bytes: Option<FastPredicate>,
-    /// Decodes the columns the condition reads. `None` when the bytes answer it or it
-    /// reads every column.
-    columns: Option<PartialDecodeCtx>,
+/// A condition and its test on the stored rows of one execution.
+pub(super) struct StoredCondition<'e> {
+    condition: &'e Expr,
+    test: Condition<'e>,
 }
 
-impl StoredCondition {
+impl<'e> StoredCondition<'e> {
     pub(super) fn new(
-        condition: Option<&Expr>,
+        condition: &'e Expr,
         schema: &TableSchema,
         cancel: Option<&CancelToken>,
     ) -> Result<Self> {
-        let bytes = condition.and_then(|condition| FastPredicate::try_new(condition, schema));
-        let columns = match condition {
-            Some(condition) if bytes.is_none() => {
-                let needed = schema.column_map().read_by(condition);
-                (needed.len() < schema.columns.len())
-                    .then(|| PartialDecodeCtx::new_with_cancel(schema, &needed, cancel))
-                    .transpose()?
-            }
-            _ => None,
-        };
-        Ok(Self { bytes, columns })
-    }
-
-    /// The test of `condition` on the stored rows of `schema`: the condition this was made
-    /// for, or none for rows that need no test.
-    pub(super) fn on<'a>(
-        &'a self,
-        schema: &'a TableSchema,
-        condition: Option<&'a Expr>,
-        cancel: Option<&'a CancelToken>,
-    ) -> RowTest<'a> {
-        RowTest {
-            stored: self,
-            schema,
-            col_map: schema.column_map(),
-            condition,
-            cancel,
-        }
+        let test = Condition::new(condition, schema, cancel)?;
+        Ok(Self { condition, test })
     }
 }
 
-/// A stored condition bound to the rows of one read.
+/// The test of the rows of one read.
 pub(super) struct RowTest<'a> {
-    stored: &'a StoredCondition,
+    /// `None` for rows that need no test.
+    stored: Option<&'a StoredCondition<'a>>,
     schema: &'a TableSchema,
-    col_map: &'a ColumnMap,
-    condition: Option<&'a Expr>,
     cancel: Option<&'a CancelToken>,
 }
 
-impl RowTest<'_> {
-    /// What this test, of the condition `plan` was made for, leaves for the rows `plan` reads.
-    pub(super) fn left_by(&self, plan: &ScanPlan) -> Self {
-        let condition = self
-            .condition
-            .filter(|condition| !planner::holds_condition(self.schema, plan, condition));
-        Self { condition, ..*self }
+impl<'a> RowTest<'a> {
+    pub(super) fn new(
+        stored: Option<&'a StoredCondition<'a>>,
+        schema: &'a TableSchema,
+        cancel: Option<&'a CancelToken>,
+    ) -> Self {
+        Self {
+            stored,
+            schema,
+            cancel,
+        }
     }
 
+    /// What this test, of the condition `plan` was made for, leaves for the rows `plan` reads.
+    pub(super) fn left_by(&self, plan: &ScanPlan) -> Self {
+        let stored = self
+            .stored
+            .filter(|stored| !planner::holds_condition(self.schema, plan, stored.condition));
+        Self { stored, ..*self }
+    }
+
+    #[inline]
     pub(super) fn passes(&self, key: &[u8], value: &[u8]) -> Result<bool> {
-        match (self.condition, &self.stored.bytes) {
-            (None, _) => Ok(true),
-            (Some(_), Some(predicate)) => predicate.matches_raw(key, value),
-            (Some(condition), None) => {
-                let row = match &self.stored.columns {
-                    Some(columns) => columns.decode_with_cancel(key, value, self.cancel)?,
-                    None => decode_full_row_with_cancel(self.schema, key, value, self.cancel)?,
-                };
-                let ctx = EvalCtx::new(self.col_map, &row).with_cancel(self.cancel);
-                holds(&eval_expr(condition, &ctx)?)
-            }
-        }
+        let Some(stored) = self.stored else {
+            return Ok(true);
+        };
+        let mut row = RowRead::new(self.schema, key, value, self.cancel);
+        stored.test.passes(&mut row)
     }
 }
 
@@ -1308,8 +1217,10 @@ pub(super) fn visit_passing_rows(
     let cancel = cancel.as_ref();
     let plan = usable_inverted_plan(txn, plan)?;
     let condition = row_filter(schema, plan, where_clause);
-    let stored = StoredCondition::new(condition, schema, cancel)?;
-    let test = stored.on(schema, condition, cancel);
+    let stored = condition
+        .map(|condition| StoredCondition::new(condition, schema, cancel))
+        .transpose()?;
+    let test = RowTest::new(stored.as_ref(), schema, cancel);
     visit_planned_rows(
         txn,
         schema,
@@ -1357,442 +1268,6 @@ pub(super) fn collect_keyed_rows_write(
         Ok(())
     })?;
     Ok(rows)
-}
-
-pub(super) enum FastPredicate {
-    Simple(SimplePredicate),
-    Between(BetweenPredicate),
-}
-
-impl FastPredicate {
-    /// Skipping the tail must not suppress an overflow in the filter.
-    pub(super) fn can_stop_early(&self) -> bool {
-        !matches!(self, Self::Simple(p) if p.arithmetic.is_some())
-    }
-
-    pub(super) fn try_new(expr: &Expr, schema: &TableSchema) -> Option<Self> {
-        try_simple_predicate(expr, schema)
-            .map(Self::Simple)
-            .or_else(|| try_between_predicate(expr, schema).map(Self::Between))
-    }
-
-    pub(super) fn matches_raw(&self, key: &[u8], value: &[u8]) -> Result<bool> {
-        match self {
-            Self::Simple(predicate) => predicate.matches_raw(key, value),
-            Self::Between(predicate) => predicate.matches_raw(key, value),
-        }
-    }
-}
-
-pub(super) struct SimplePredicate {
-    is_pk: bool,
-    pk_pos: usize,
-    nonpk_idx: usize,
-    op: BinOp,
-    literal: Value,
-    arithmetic: Option<Box<ArithmeticTransform>>,
-    num_pk_cols: usize,
-    default_val: Option<Value>,
-}
-
-struct ArithmeticTransform {
-    op: BinOp,
-    offset: Value,
-    comparison_reversed: bool,
-}
-
-impl SimplePredicate {
-    pub(super) fn matches_raw(&self, key: &[u8], value: &[u8]) -> Result<bool> {
-        if self.is_pk {
-            if self.num_pk_cols == 1 {
-                return self.matches_value(&decode_key_value(key)?.0);
-            }
-            let pk = decode_composite_key(key, self.num_pk_cols)?;
-            return self.matches_value(&pk[self.pk_pos]);
-        }
-        match decode_stored_column_raw(value, self.nonpk_idx)? {
-            Some(raw) if self.arithmetic.is_none() => raw_matches_op(&raw, self.op, &self.literal),
-            Some(raw) => self.matches_value(&raw.to_value()?),
-            None => self.matches_value(self.default_val.as_ref().unwrap_or(&Value::Null)),
-        }
-    }
-
-    fn matches_value(&self, value: &Value) -> Result<bool> {
-        let Some(arithmetic) = self.arithmetic.as_deref() else {
-            return Ok(raw_matches_op_value(value, self.op, &self.literal));
-        };
-        let computed = eval_binary_op_public(value, arithmetic.op, &arithmetic.offset)?;
-        let result = if arithmetic.comparison_reversed {
-            eval_binary_op_public(&self.literal, self.op, &computed)?
-        } else {
-            eval_binary_op_public(&computed, self.op, &self.literal)?
-        };
-        holds(&result)
-    }
-}
-
-/// Single-column `BETWEEN` compiled into raw-bytes comparisons.
-pub(super) struct BetweenPredicate {
-    is_pk: bool,
-    pk_pos: usize,
-    nonpk_idx: usize,
-    low: Value,
-    high: Value,
-    negated: bool,
-    num_pk_cols: usize,
-    default_val: Option<Value>,
-}
-
-impl BetweenPredicate {
-    pub(super) fn matches_raw(&self, key: &[u8], value: &[u8]) -> Result<bool> {
-        if self.is_pk {
-            if self.num_pk_cols == 1 {
-                return Ok(self.matches_value(&decode_key_value(key)?.0));
-            }
-            let pk = decode_composite_key(key, self.num_pk_cols)?;
-            return Ok(self.matches_value(&pk[self.pk_pos]));
-        }
-        let Some(raw) = decode_stored_column_raw(value, self.nonpk_idx)? else {
-            return Ok(self
-                .default_val
-                .as_ref()
-                .is_some_and(|default| self.matches_value(default)));
-        };
-        if matches!(raw, RawColumn::Null) {
-            return Ok(false);
-        }
-        let ge = raw_matches_op(&raw, BinOp::GtEq, &self.low)?;
-        let le = raw_matches_op(&raw, BinOp::LtEq, &self.high)?;
-        let in_range = ge && le;
-        Ok(if self.negated { !in_range } else { in_range })
-    }
-
-    fn matches_value(&self, value: &Value) -> bool {
-        if value.is_null() {
-            return false;
-        }
-        let in_range = raw_matches_op_value(value, BinOp::GtEq, &self.low)
-            && raw_matches_op_value(value, BinOp::LtEq, &self.high);
-        if self.negated {
-            !in_range
-        } else {
-            in_range
-        }
-    }
-}
-
-pub(super) fn try_between_predicate(expr: &Expr, schema: &TableSchema) -> Option<BetweenPredicate> {
-    let Expr::Between {
-        expr: operand,
-        low,
-        high,
-        negated,
-    } = expr
-    else {
-        return None;
-    };
-    let Expr::Column(col_name) = operand.as_ref() else {
-        return None;
-    };
-    let low = planner::resolve_literal(low)?;
-    let high = planner::resolve_literal(high)?;
-    let negated = *negated;
-
-    let col_idx = schema.column_index(col_name)?;
-    if matches!(
-        schema.columns[col_idx].generated_kind,
-        Some(crate::parser::GeneratedKind::Virtual)
-    ) {
-        return None;
-    }
-    if schema.columns[col_idx].collation != Collation::Binary {
-        return None;
-    }
-
-    let col_type = schema.columns[col_idx].data_type;
-    let low = low.beside(col_type)?.into_owned();
-    let high = high.beside(col_type)?.into_owned();
-    if !raw_comparison_supported(col_type, &low) || !raw_comparison_supported(col_type, &high) {
-        return None;
-    }
-
-    let non_pk = schema.non_pk_indices();
-
-    if let Some(pk_pos) = schema
-        .primary_key_columns
-        .iter()
-        .position(|&i| i as usize == col_idx)
-    {
-        Some(BetweenPredicate {
-            is_pk: true,
-            pk_pos,
-            nonpk_idx: 0,
-            low,
-            high,
-            negated,
-            num_pk_cols: schema.primary_key_columns.len(),
-            default_val: None,
-        })
-    } else {
-        let nonpk_order = non_pk.iter().position(|&i| i == col_idx)?;
-        let nonpk_idx = schema.encoding_positions()[nonpk_order] as usize;
-        let default_val =
-            try_cached_column_default(&schema.columns[col_idx], schema.is_strict(), None)?;
-        Some(BetweenPredicate {
-            is_pk: false,
-            pk_pos: 0,
-            nonpk_idx,
-            low,
-            high,
-            negated,
-            num_pk_cols: schema.primary_key_columns.len(),
-            default_val,
-        })
-    }
-}
-
-pub(super) fn try_simple_predicate(expr: &Expr, schema: &TableSchema) -> Option<SimplePredicate> {
-    let Expr::BinaryOp { left, op, right } = expr else {
-        return None;
-    };
-    // These raw predicates are constructed for one execution, never retained in a compiled
-    // plan, so a constant of the statement stands for its value.
-    let (operand, mut op, literal, reversed) = match (
-        planner::resolve_literal(left),
-        planner::resolve_literal(right),
-    ) {
-        (None, Some(literal)) => (left.as_ref(), *op, literal, false),
-        (Some(literal), None) => (right.as_ref(), *op, literal, true),
-        _ => return None,
-    };
-
-    if !matches!(
-        op,
-        BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq
-    ) {
-        return None;
-    }
-
-    let (col_name, arithmetic) = match operand {
-        Expr::Column(name) => (name.as_str(), None),
-        Expr::BinaryOp { left, op, right } if matches!(op, BinOp::Add | BinOp::Sub) => {
-            let Expr::Column(name) = left.as_ref() else {
-                return None;
-            };
-            (
-                name.as_str(),
-                Some(Box::new(ArithmeticTransform {
-                    op: *op,
-                    offset: planner::resolve_literal(right)?,
-                    comparison_reversed: reversed,
-                })),
-            )
-        }
-        _ => return None,
-    };
-
-    let col_idx = schema.column_index(col_name)?;
-    if matches!(
-        schema.columns[col_idx].generated_kind,
-        Some(crate::parser::GeneratedKind::Virtual)
-    ) {
-        return None;
-    }
-    if schema.columns[col_idx].collation != Collation::Binary {
-        return None;
-    }
-
-    let col_type = schema.columns[col_idx].data_type;
-    let literal = if arithmetic.is_some() {
-        if !matches!(
-            col_type,
-            DataType::Integer
-                | DataType::Real
-                | DataType::Date
-                | DataType::Time
-                | DataType::Timestamp
-        ) {
-            return None;
-        }
-        literal
-    } else {
-        if reversed {
-            op = flip_cmp_op(op)?;
-        }
-        // The same comparison with a value of the column's own type, where there is one.
-        let literal = match planner::key_bound(col_type, op, &literal) {
-            KeyBound::Key(key_op, key) => {
-                op = key_op;
-                key
-            }
-            KeyBound::Nothing | KeyBound::Unknown => literal.beside(col_type)?.into_owned(),
-        };
-        if !raw_comparison_supported(col_type, &literal) {
-            return None;
-        }
-        literal
-    };
-    let non_pk = schema.non_pk_indices();
-
-    if let Some(pk_pos) = schema
-        .primary_key_columns
-        .iter()
-        .position(|&i| i as usize == col_idx)
-    {
-        Some(SimplePredicate {
-            is_pk: true,
-            pk_pos,
-            nonpk_idx: 0,
-            op,
-            literal,
-            arithmetic,
-            num_pk_cols: schema.primary_key_columns.len(),
-            default_val: None,
-        })
-    } else {
-        let nonpk_order = non_pk.iter().position(|&i| i == col_idx)?;
-        let nonpk_idx = schema.encoding_positions()[nonpk_order] as usize;
-        let default_val =
-            try_cached_column_default(&schema.columns[col_idx], schema.is_strict(), None)?;
-        if arithmetic.is_some()
-            && default_val.as_ref().is_some_and(|value| {
-                !matches!(
-                    value,
-                    Value::Null
-                        | Value::Integer(_)
-                        | Value::Real(_)
-                        | Value::Date(_)
-                        | Value::Time(_)
-                        | Value::Timestamp(_)
-                        | Value::Interval { .. }
-                )
-            })
-        {
-            return None;
-        }
-        Some(SimplePredicate {
-            is_pk: false,
-            pk_pos: 0,
-            nonpk_idx,
-            op,
-            literal,
-            arithmetic,
-            num_pk_cols: schema.primary_key_columns.len(),
-            default_val,
-        })
-    }
-}
-
-pub(super) struct JsonbContainsPredicate<'a> {
-    nonpk_idx: usize,
-    literal: std::sync::Arc<[u8]>,
-    expr: &'a Expr,
-}
-
-impl JsonbContainsPredicate<'_> {
-    /// None requests ordinary row materialization; it is not SQL NULL.
-    pub(super) fn matches_raw(
-        &self,
-        value: &[u8],
-        cancel: Option<&CancelToken>,
-    ) -> Result<Option<bool>> {
-        match decode_stored_column_raw(value, self.nonpk_idx)? {
-            Some(RawColumn::Jsonb(bytes)) => {
-                crate::json::jsonb_contains_bytes_with_cancel(bytes, &self.literal, cancel)
-                    .map(Some)
-            }
-            Some(RawColumn::Null) => Ok(Some(false)),
-            _ => Ok(None),
-        }
-    }
-}
-
-pub(super) fn try_jsonb_contains_predicate<'a>(
-    expr: &'a Expr,
-    schema: &TableSchema,
-) -> Option<JsonbContainsPredicate<'a>> {
-    let (col_name, lit_expr) = match expr {
-        Expr::BinaryOp {
-            left,
-            op: BinOp::JsonContains,
-            right,
-        } => match left.as_ref() {
-            Expr::Column(name) => (name.as_str(), right.as_ref()),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let col_idx = schema.column_index(col_name)?;
-    if schema.columns[col_idx].data_type != DataType::Jsonb {
-        return None;
-    }
-    if matches!(
-        schema.columns[col_idx].generated_kind,
-        Some(crate::parser::GeneratedKind::Virtual)
-    ) {
-        return None;
-    }
-    let nonpk_order = schema.non_pk_indices().iter().position(|&i| i == col_idx)?;
-    let nonpk_idx = schema.encoding_positions()[nonpk_order] as usize;
-    // Successful evaluation without a row alone does not prove that an
-    // expression may be evaluated once. Reuse the planner's shared proof.
-    if !crate::eval::is_statement_constant(lit_expr) {
-        return None;
-    }
-    let literal = eval_const_expr(lit_expr).ok()?;
-    let Value::Jsonb(literal) = literal.beside(DataType::Jsonb)?.into_owned() else {
-        return None;
-    };
-    Some(JsonbContainsPredicate {
-        nonpk_idx,
-        literal,
-        expr,
-    })
-}
-
-pub(super) fn flip_cmp_op(op: BinOp) -> Option<BinOp> {
-    match op {
-        BinOp::Eq => Some(BinOp::Eq),
-        BinOp::NotEq => Some(BinOp::NotEq),
-        BinOp::Lt => Some(BinOp::Gt),
-        BinOp::Gt => Some(BinOp::Lt),
-        BinOp::LtEq => Some(BinOp::GtEq),
-        BinOp::GtEq => Some(BinOp::LtEq),
-        _ => None,
-    }
-}
-
-fn raw_comparison_supported(column_type: DataType, literal: &Value) -> bool {
-    if literal.is_null() || matches!(column_type, DataType::Interval | DataType::Vector { .. }) {
-        return false;
-    }
-    let literal_type = literal.data_type();
-    column_type == literal_type
-        || (matches!(column_type, DataType::Integer | DataType::Real)
-            && matches!(literal_type, DataType::Integer | DataType::Real))
-}
-
-pub(super) fn raw_matches_op(raw: &RawColumn, op: BinOp, literal: &Value) -> Result<bool> {
-    if matches!(raw, RawColumn::Null) || literal.is_null() {
-        return Ok(false);
-    }
-    Ok(match op {
-        BinOp::Eq => raw.eq_value(literal)?,
-        BinOp::NotEq => !raw.eq_value(literal)?,
-        BinOp::Lt => raw.cmp_value(literal)? == Some(std::cmp::Ordering::Less),
-        BinOp::Gt => raw.cmp_value(literal)? == Some(std::cmp::Ordering::Greater),
-        BinOp::LtEq => raw
-            .cmp_value(literal)?
-            .is_some_and(|o| o != std::cmp::Ordering::Greater),
-        BinOp::GtEq => raw
-            .cmp_value(literal)?
-            .is_some_and(|o| o != std::cmp::Ordering::Less),
-        _ => false,
-    })
-}
-
-pub(super) fn raw_matches_op_value(val: &Value, op: BinOp, literal: &Value) -> bool {
-    !val.is_null() && !literal.is_null() && comparison_holds(val, op, literal)
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ use crate::error::Result;
 use crate::eval::resolve_scoped_param;
 use crate::parser::{BinOp, Expr};
 use crate::planner::{flatten_and, key_bound, KeyBound};
-use crate::types::{TableSchema, Value};
+use crate::types::{DataType, TableSchema, Value};
 
 /// The key of the one row that a condition can hold for.
 pub(super) struct KeySource {
@@ -101,8 +101,16 @@ impl KeySource {
         key.clear();
         for (part, &column) in self.parts.iter().zip(table.pk_indices()) {
             let data_type = table.columns[column].data_type;
-            let KeyBound::Key(_, value) = key_bound(data_type, BinOp::Eq, &part.value()?) else {
-                return Ok(false);
+            let input = part.value()?;
+            // An integer or string already in its column's type identifies
+            // one binary key. Other comparisons may require a conversion,
+            // a range (e.g. the two real zeros), or an empty scan.
+            let value = match (data_type, &input) {
+                (DataType::Integer, Value::Integer(_)) | (DataType::Text, Value::Text(_)) => input,
+                _ => match key_bound(data_type, BinOp::Eq, &input) {
+                    KeyBound::Key(_, converted) => converted,
+                    _ => return Ok(false),
+                },
             };
             encode_key_value_into(&value, key);
         }

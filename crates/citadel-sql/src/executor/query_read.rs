@@ -14,7 +14,7 @@ pub(super) trait QueryRead: TableRead + AnnScan {
     fn change<T>(&mut self, change: impl FnOnce(&mut WriteTxn<'_>) -> Result<T>) -> Result<T>;
 
     /// The aggregates of `plan` over every row of `table`.
-    fn fold_table(&mut self, plan: &StreamAggPlan, table: &[u8]) -> Result<Vec<AggState>>;
+    fn fold_table(&mut self, plan: &StreamAggPlan<'_>, table: &[u8]) -> Result<Vec<AggState>>;
 }
 
 impl QueryRead for ReadView<'_, '_> {
@@ -24,7 +24,7 @@ impl QueryRead for ReadView<'_, '_> {
         ))
     }
 
-    fn fold_table(&mut self, plan: &StreamAggPlan, table: &[u8]) -> Result<Vec<AggState>> {
+    fn fold_table(&mut self, plan: &StreamAggPlan<'_>, table: &[u8]) -> Result<Vec<AggState>> {
         plan.fold_leaves(self, table)
     }
 }
@@ -34,7 +34,7 @@ impl QueryRead for WriteTxn<'_> {
         change(self)
     }
 
-    fn fold_table(&mut self, plan: &StreamAggPlan, table: &[u8]) -> Result<Vec<AggState>> {
+    fn fold_table(&mut self, plan: &StreamAggPlan<'_>, table: &[u8]) -> Result<Vec<AggState>> {
         plan.fold_rows(self, table)
     }
 }

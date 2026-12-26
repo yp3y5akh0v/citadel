@@ -5,8 +5,9 @@ use std::sync::{Arc, OnceLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::collated_eq;
+use super::{collated_eq, operand_collation, resolve_literal, ColumnMap};
 use crate::error::Result;
+use crate::parser::Expr;
 use crate::types::{Collation, DataType, Value};
 
 /// Non-null members and the presence of NULL are needed separately for IN.
@@ -147,6 +148,91 @@ impl ConversionFamilies {
         } else {
             any_equal(probe, values, collation)
         }
+    }
+}
+
+/// The values that `IN` compares an operand with: the constants of a list, or what a subquery
+/// gave.
+pub(crate) struct ValueSet<'e> {
+    values: Cow<'e, FxHashSet<Value>>,
+    families: Cow<'e, ConversionFamilies>,
+    holds_null: bool,
+    /// The one that all of these comparisons are made under.
+    collation: Option<Collation>,
+}
+
+impl<'e> ValueSet<'e> {
+    /// The operand of an `IN` or `NOT IN`, its values and whether it is a `NOT IN`. `None` for a
+    /// list with an item that is no constant or has a collation of its own.
+    pub(crate) fn of(expr: &'e Expr, columns: &ColumnMap) -> Option<(&'e Expr, Self, bool)> {
+        match expr {
+            Expr::InList {
+                expr: operand,
+                list,
+                negated,
+            } => Some((operand, Self::of_list(operand, list, columns)?, *negated)),
+            Expr::InSet {
+                expr: operand,
+                values,
+                families,
+                has_null,
+                negated,
+                collation,
+            } => {
+                let set =
+                    Self::of_subquery(operand, values, families, *has_null, *collation, columns);
+                Some((operand, set, *negated))
+            }
+            _ => None,
+        }
+    }
+
+    fn of_list(operand: &Expr, items: &[Expr], columns: &ColumnMap) -> Option<Self> {
+        let Members { values, has_null } =
+            items.iter().map(resolve_literal).collect::<Option<_>>()?;
+        Some(Self {
+            families: Cow::Owned(ConversionFamilies::of(&values)),
+            values: Cow::Owned(values),
+            holds_null: has_null,
+            collation: operand_collation(operand, columns).filter(|own| own.folds_text()),
+        })
+    }
+
+    /// `x IN (SELECT y)` collates as `x = y`, which takes it from either operand, left first.
+    /// `collation` is that of `y`.
+    pub(super) fn of_subquery(
+        operand: &Expr,
+        values: &'e FxHashSet<Value>,
+        families: &'e ConversionFamilies,
+        holds_null: bool,
+        collation: Collation,
+        columns: &ColumnMap,
+    ) -> Self {
+        let collation = operand_collation(operand, columns).unwrap_or(collation);
+        Self {
+            values: Cow::Borrowed(values),
+            families: Cow::Borrowed(families),
+            holds_null,
+            collation: collation.folds_text().then_some(collation),
+        }
+    }
+
+    /// The value of `value IN` these, or of `value NOT IN` them.
+    pub(crate) fn test(&self, value: &Value, negated: bool) -> Result<Value> {
+        if self.values.is_empty() && !self.holds_null {
+            return Ok(Value::Boolean(negated));
+        }
+        if value.is_null() {
+            return Ok(Value::Null);
+        }
+        if self.families.contain(&self.values, value, self.collation)? {
+            return Ok(Value::Boolean(!negated));
+        }
+        Ok(if self.holds_null {
+            Value::Null
+        } else {
+            Value::Boolean(negated)
+        })
     }
 }
 

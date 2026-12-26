@@ -20,9 +20,9 @@ use crate::encoding::{
     encode_key_value_collated_into,
 };
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, holds, ColumnMap, EvalCtx};
+use crate::eval::{eval_expr, holds, resolve_literal, ColumnMap, EvalCtx};
 use crate::parser::*;
-use crate::planner::{conjunction, index_key_bound, resolve_literal, KeyBound};
+use crate::planner::{conjunction, index_key_bound, KeyBound};
 use crate::schema::SchemaManager;
 use crate::types::*;
 

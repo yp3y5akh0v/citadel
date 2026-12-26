@@ -17,7 +17,7 @@ mod volatility;
 use date_functions::DateFunction;
 #[doc(hidden)]
 pub use in_set::ConversionFamilies;
-pub(crate) use in_set::{Members, ValueKinds};
+pub(crate) use in_set::{Members, ValueKinds, ValueSet};
 pub(crate) use volatility::{applies_json_path, Volatility};
 
 /// The places of a row's columns by their names.
@@ -325,6 +325,30 @@ pub fn resolve_scoped_param(n: usize) -> Result<Value> {
     })
 }
 
+/// The value of an expression that is one value for the whole statement and compares as
+/// that value alone would.
+pub(crate) fn resolve_literal(expr: &Expr) -> Option<Value> {
+    match expr {
+        Expr::Literal(value) => Some(value.clone()),
+        Expr::Parameter(n) => resolve_scoped_param(*n).ok(),
+        computed => constant_value(computed),
+    }
+}
+
+/// What a constant expression evaluates to. An expression that names a collation has no
+/// such value, and neither has a text read from a column, which brings the column's
+/// collation: both compare differently from the bare value.
+fn constant_value(expr: &Expr) -> Option<Value> {
+    if !is_statement_constant(expr) || collation_of(expr).is_some() {
+        return None;
+    }
+    let no_columns = ColumnMap::new(&[]);
+    let value = eval_expr(expr, &EvalCtx::new(&no_columns, &[])).ok()?;
+    let collated = matches!(value, Value::Text(_)) && bound_column_operand(expr);
+    (!collated).then_some(value)
+}
+
+/// An expression made ready for one execution, which evaluates it on many rows.
 pub(crate) enum CompiledExpr<'a> {
     Const(Value),
     Slot(usize),
@@ -341,6 +365,11 @@ pub(crate) enum CompiledExpr<'a> {
     },
     IsNull(Box<CompiledExpr<'a>>),
     IsNotNull(Box<CompiledExpr<'a>>),
+    In {
+        operand: Box<CompiledExpr<'a>>,
+        set: ValueSet<'a>,
+        negated: bool,
+    },
     Dynamic(&'a Expr),
 }
 
@@ -349,9 +378,17 @@ impl<'a> CompiledExpr<'a> {
         match expr {
             Expr::Literal(v) | Expr::BoundColumn { value: v, .. } => CompiledExpr::Const(v.clone()),
             Expr::Parameter(n) => CompiledExpr::Param(*n),
-            Expr::Column(name) => match col_map.resolve(name) {
-                Ok(idx) => CompiledExpr::Slot(idx),
-                Err(_) => CompiledExpr::Dynamic(expr),
+            Expr::Column(_) | Expr::QualifiedColumn { .. } => match col_map.column(expr) {
+                Some(place) => CompiledExpr::Slot(place),
+                None => CompiledExpr::Dynamic(expr),
+            },
+            Expr::InList { .. } | Expr::InSet { .. } => match ValueSet::of(expr, col_map) {
+                Some((operand, set, negated)) => CompiledExpr::In {
+                    operand: Box::new(Self::compile(operand, col_map)),
+                    set,
+                    negated,
+                },
+                None => CompiledExpr::Dynamic(expr),
             },
             Expr::IsNull(e) => CompiledExpr::IsNull(Box::new(Self::compile(e, col_map))),
             Expr::IsNotNull(e) => CompiledExpr::IsNotNull(Box::new(Self::compile(e, col_map))),
@@ -369,34 +406,62 @@ impl<'a> CompiledExpr<'a> {
         }
     }
 
+    pub(crate) fn negated(self) -> Self {
+        CompiledExpr::UnaryOp {
+            op: UnaryOp::Not,
+            operand: Box::new(self),
+        }
+    }
+
+    /// `self AND right` or `self OR right`.
+    pub(crate) fn connected(self, op: BinOp, right: Self) -> Self {
+        CompiledExpr::BinaryOp {
+            left: Box::new(self),
+            op,
+            right: Box::new(right),
+            collation: None,
+        }
+    }
+
     pub(crate) fn eval(&self, ctx: &EvalCtx) -> Result<Value> {
+        self.eval_with_resolver(ctx, None)
+    }
+
+    pub(crate) fn eval_with_resolver(
+        &self,
+        ctx: &EvalCtx,
+        resolver: Option<&dyn InputResolver>,
+    ) -> Result<Value> {
+        let eval = |part: &Self| part.eval_with_resolver(ctx, resolver);
         match self {
             CompiledExpr::Const(v) => Ok(v.clone()),
             CompiledExpr::Slot(i) => Ok(ctx.row[*i].clone()),
             CompiledExpr::Param(n) => resolve_parameter(*n, ctx.params),
-            CompiledExpr::IsNull(e) => Ok(Value::Boolean(e.eval(ctx)?.is_null())),
-            CompiledExpr::IsNotNull(e) => Ok(Value::Boolean(!e.eval(ctx)?.is_null())),
-            CompiledExpr::UnaryOp { op, operand } => {
-                let val = operand.eval(ctx)?;
-                eval_unary_op(*op, &val)
-            }
+            CompiledExpr::IsNull(e) => Ok(Value::Boolean(eval(e)?.is_null())),
+            CompiledExpr::IsNotNull(e) => Ok(Value::Boolean(!eval(e)?.is_null())),
+            CompiledExpr::In {
+                operand,
+                set,
+                negated,
+            } => set.test(&eval(operand)?, *negated),
+            CompiledExpr::UnaryOp { op, operand } => eval_unary_op(*op, &eval(operand)?),
             CompiledExpr::BinaryOp {
                 left,
                 op: op @ (BinOp::And | BinOp::Or),
                 right,
                 ..
-            } => eval_connective(*op, &left.eval(ctx)?, || right.eval(ctx)),
+            } => eval_connective(*op, &eval(left)?, || eval(right)),
             CompiledExpr::BinaryOp {
                 left,
                 op,
                 right,
                 collation,
             } => {
-                let lval = left.eval(ctx)?;
-                let rval = right.eval(ctx)?;
+                let lval = eval(left)?;
+                let rval = eval(right)?;
                 collated_compare_with_cancel(&lval, *op, &rval, *collation, ctx.cancel)
             }
-            CompiledExpr::Dynamic(e) => eval_expr(e, ctx),
+            CompiledExpr::Dynamic(e) => eval_expr_with_resolver(e, ctx, resolver),
         }
     }
 }
@@ -639,12 +704,9 @@ fn eval_expr_inner(expr: &Expr, ctx: &EvalFrame<'_, '_>) -> Result<Value> {
             negated,
             collation,
         } => {
-            let lhs = eval_expr_scoped(e, ctx)?;
-            // `x IN (SELECT y)` collates as `x = y`, which takes it from either
-            // operand, left first.
-            let coll = operand_collation(e, ctx.col_map).unwrap_or(*collation);
-            let coll = coll.folds_text().then_some(coll);
-            eval_in_set(&lhs, values, families, *has_null, *negated, coll)
+            let set =
+                ValueSet::of_subquery(e, values, families, *has_null, *collation, ctx.col_map);
+            set.test(&eval_expr_scoped(e, ctx)?, *negated)
         }
 
         Expr::Between {
@@ -1635,30 +1697,6 @@ fn eval_in_values(
         } else if collated_eq(lhs, &rhs, compile_collation(lhs_expr, item, ctx.col_map))? {
             return Ok(Value::Boolean(!negated));
         }
-    }
-    if has_null {
-        Ok(Value::Null)
-    } else {
-        Ok(Value::Boolean(negated))
-    }
-}
-
-fn eval_in_set(
-    lhs: &Value,
-    values: &rustc_hash::FxHashSet<Value>,
-    families: &ConversionFamilies,
-    has_null: bool,
-    negated: bool,
-    coll: Option<Collation>,
-) -> Result<Value> {
-    if values.is_empty() && !has_null {
-        return Ok(Value::Boolean(negated));
-    }
-    if lhs.is_null() {
-        return Ok(Value::Null);
-    }
-    if families.contain(values, lhs, coll)? {
-        return Ok(Value::Boolean(!negated));
     }
     if has_null {
         Ok(Value::Null)

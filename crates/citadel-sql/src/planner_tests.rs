@@ -1,65 +1,5 @@
 use super::*;
-use crate::datetime::{
-    fixed_timezone, with_session_timezone, with_txn_clock, MICROS_PER_HOUR, MICROS_PER_SEC,
-};
 use crate::types::{Collation, ColumnDef, DataType, IndexKind};
-
-#[test]
-fn literal_resolution_takes_the_clock_and_the_zone_of_the_statement() {
-    let clock = 1_700_000_000 * MICROS_PER_SEC;
-    let zone = fixed_timezone(3_600).unwrap();
-    let resolve = |sql| resolve_literal(&crate::parser::parse_sql_expr(sql).unwrap());
-    with_session_timezone(zone, || {
-        with_txn_clock(Some(clock), || {
-            for (sql, expected) in [
-                ("NOW()", Value::Timestamp(clock)),
-                (
-                    "NOW() - INTERVAL '1 second'",
-                    Value::Timestamp(clock - MICROS_PER_SEC),
-                ),
-                ("UNIXEPOCH('now') + 1", Value::Integer(1_700_000_001)),
-                (
-                    "DATETIME(CAST('now' AS TEXT))",
-                    Value::Timestamp(clock + MICROS_PER_HOUR),
-                ),
-            ] {
-                assert_eq!(resolve(sql), Some(expected), "{sql}");
-            }
-        });
-    });
-}
-
-#[test]
-fn literal_resolution_does_not_evaluate_volatile_expressions() {
-    for expression in [
-        "RANDOM()",
-        "ABS(RANDOM())",
-        "CLOCK_TIMESTAMP()",
-        "TO_TSQUERY(CASE WHEN RANDOM() > 0 THEN 'cat' ELSE 'dog' END)",
-    ] {
-        let expression = crate::parser::parse_sql_expr(expression).unwrap();
-        assert!(resolve_literal(&expression).is_none(), "{expression:?}");
-    }
-    let query = crate::parser::parse_sql_expr("TO_TSQUERY('cat')").unwrap();
-    assert!(matches!(resolve_literal(&query), Some(Value::TsQuery(_))));
-    for expression in [
-        "CAST(1 + 2 AS INTEGER)",
-        "CAST(CASE WHEN 1 < 2 THEN 3 ELSE 4 END AS INTEGER)",
-        "CAST(COALESCE(NULL, 3) AS INTEGER)",
-    ] {
-        let expression = crate::parser::parse_sql_expr(expression).unwrap();
-        assert_eq!(resolve_literal(&expression), Some(Value::Integer(3)));
-    }
-    let quantified_path = Expr::Quantified {
-        left: Box::new(Expr::Literal(Value::Json("{}".into()))),
-        op: BinOp::JsonPathMatch,
-        quantifier: crate::parser::Quantifier::Any,
-        right: crate::parser::QuantifiedRhs::Array(Box::new(Expr::Literal(Value::Array(
-            vec![Value::Text("$.time_tz()".into())].into(),
-        )))),
-    };
-    assert!(!crate::eval::is_statement_constant(&quantified_path));
-}
 
 #[test]
 fn a_condition_splits_at_each_and_that_is_not_inside_another_operator() {
@@ -184,6 +124,24 @@ fn stored_values() -> Vec<(DataType, Vec<Value>)> {
         ),
     ]);
     stored
+}
+
+#[test]
+fn reversing_a_comparison_preserves_its_value() {
+    use crate::eval::eval_binary_op_public;
+
+    let mut values: Vec<_> = stored_values().into_iter().flat_map(|(_, vs)| vs).collect();
+    values.push(Value::Null);
+    for op in [BinOp::Eq, BinOp::NotEq].into_iter().chain(INEQUALITIES) {
+        assert_eq!(flip_op(flip_op(op)), op);
+        for left in &values {
+            for right in &values {
+                let direct = eval_binary_op_public(left, op, right).unwrap();
+                let reversed = eval_binary_op_public(right, flip_op(op), left).unwrap();
+                assert_eq!(direct, reversed, "{left:?} {op:?} {right:?}");
+            }
+        }
+    }
 }
 
 /// Whether the key of `value` stands in the comparison `op` to the key of `bound`.

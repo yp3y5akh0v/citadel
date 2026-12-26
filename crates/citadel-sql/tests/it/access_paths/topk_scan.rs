@@ -287,12 +287,12 @@ fn filtered_topk_does_not_cache_volatile_or_failing_defaults() {
                 else {
                     panic!("EXPLAIN did not return a query result");
                 };
-                assert!(
-                    !plan.rows.iter().flatten().any(
-                        |value| matches!(value, Value::Text(text) if text.contains("TOPK SCAN"))
-                    ),
-                    "unsafe predicate default: {sql}, {plan:?}"
-                );
+                let fused =
+                    plan.rows.iter().flatten().any(
+                        |value| matches!(value, Value::Text(text) if text.contains("TOPK SCAN")),
+                    );
+                // The condition and the result must read one random value.
+                assert_eq!(fused, table == "error_items", "{sql}, {plan:?}");
                 let check = |result: citadel_sql::Result<citadel_sql::QueryResult>| {
                     if table == "error_items" {
                         assert!(

@@ -13,7 +13,7 @@ pub(crate) use crate::parser::op_symbol;
 
 use crate::error::{Result, SqlError};
 use crate::eval::{
-    eval_expr, eval_expr_with_resolver, holds, operand_collation, ColumnMap, EvalCtx,
+    eval_expr, eval_expr_with_resolver, holds, operand_collation, ColumnMap, CompiledExpr, EvalCtx,
     InputResolver, Volatility,
 };
 use crate::parser::*;
@@ -1286,13 +1286,11 @@ pub(super) fn filter_keyed_rows(
     let Some(where_expr) = where_clause else {
         return Ok(rows);
     };
+    let condition = CompiledExpr::compile(where_expr, col_map);
     let mut kept = Vec::with_capacity(rows.len());
     for row in rows {
-        let value = eval_expr(
-            where_expr,
-            &EvalCtx::new(col_map, &row.1).with_cancel(cancel),
-        )?;
-        if holds(&value)? {
+        let ctx = EvalCtx::new(col_map, &row.1).with_cancel(cancel);
+        if holds(&condition.eval(&ctx)?)? {
             kept.push(row);
         }
     }
@@ -2279,7 +2277,7 @@ pub(super) fn project_rows_with_resolver(
     let mut col_names = Vec::new();
     type Projector<'a> = Box<dyn Fn(&[Value], Option<&citadel::CancelToken>) -> Result<Value> + 'a>;
     let mut projectors: Vec<Projector> = Vec::new();
-    let col_map = Arc::new(ColumnMap::new(columns));
+    let col_map = std::sync::Arc::new(ColumnMap::new(columns));
 
     for sel_col in select_cols {
         match sel_col {

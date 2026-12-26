@@ -1046,6 +1046,7 @@ fn copy_cell_to_v2(
     Ok(next)
 }
 
+#[inline]
 fn parse_row_header(data: &[u8]) -> Result<(RowVersion, usize, &[u8], usize)> {
     if data.len() < 2 {
         return Err(SqlError::InvalidValue("row data too short".into()));
@@ -1761,6 +1762,7 @@ impl RowLayout {
 }
 
 /// `None` identifies a missing physical column; a stored NULL is `Some(Null)`.
+#[inline]
 pub(crate) fn decode_stored_column_raw(
     data: &[u8],
     target: usize,
@@ -1773,29 +1775,24 @@ pub fn decode_column_with_offset(data: &[u8], target: usize) -> Result<(RawColum
     Ok(read_column_with_offset(data, target)?.unwrap_or((RawColumn::Null, usize::MAX)))
 }
 
+#[inline]
 fn read_column_with_offset(data: &[u8], target: usize) -> Result<Option<(RawColumn<'_>, usize)>> {
     let (version, col_count, bitmap, mut pos) = parse_row_header(data)?;
     if target >= col_count {
         return Ok(None);
     }
 
-    for col in 0..=target {
-        let is_null = bitmap[col / 8] & (1 << (col % 8)) != 0;
-
-        if col == target {
-            if is_null {
-                return Ok(Some((RawColumn::Null, usize::MAX)));
-            }
-            let tag_offset = pos;
-            let (type_tag, body, _) = read_cell(data, pos, version)?;
-            let raw = decode_value_raw(type_tag, body)?;
-            return Ok(Some((raw, tag_offset)));
-        } else if !is_null {
+    for col in 0..target {
+        if bitmap[col / 8] & (1 << (col % 8)) == 0 {
             pos = skip_cell(data, pos, version)?;
         }
     }
+    if bitmap[target / 8] & (1 << (target % 8)) != 0 {
+        return Ok(Some((RawColumn::Null, usize::MAX)));
+    }
 
-    unreachable!()
+    let (type_tag, body, _) = read_cell(data, pos, version)?;
+    Ok(Some((decode_value_raw(type_tag, body)?, pos)))
 }
 
 /// A stored row read column by column. Asking for columns in rising order, or for the same
