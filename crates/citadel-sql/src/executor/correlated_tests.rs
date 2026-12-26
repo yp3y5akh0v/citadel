@@ -325,7 +325,7 @@ fn shared_in_tuple_indexes_match_rowwise_coercion_collation_and_null_semantics()
         outer_keys: &[Vec<Value>],
         operands: &[Value],
     ) {
-        let distinct: FxHashSet<_> = source.iter().cloned().map(InTupleKey).collect();
+        let distinct: FxHashSet<_> = source.iter().cloned().map(ExactKey).collect();
         let rows = InRows::from_distinct_tuples(
             distinct.into_iter().map(|tuple| tuple.0).collect(),
             collations,

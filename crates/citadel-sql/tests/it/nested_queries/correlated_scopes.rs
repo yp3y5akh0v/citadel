@@ -47,6 +47,110 @@ fn with_setup(check: impl FnOnce(&Connection<'_>)) {
 }
 
 #[test]
+fn correlated_aggregates_keep_the_comparisons_collation() {
+    with_setup(|connection| {
+        for (collation, other) in [("NOCASE", "A"), ("RTRIM", "a ")] {
+            connection
+                .execute("CREATE TABLE words (id INTEGER PRIMARY KEY, k TEXT)")
+                .unwrap();
+            connection.execute(&format!("CREATE TABLE tags (id INTEGER PRIMARY KEY, k TEXT COLLATE {collation}, n INTEGER)")).unwrap();
+            connection
+                .execute(&format!(
+                    "INSERT INTO words VALUES (1, 'a'), (2, '{other}'), (3, 'b')"
+                ))
+                .unwrap();
+            connection
+                .execute(&format!(
+                    "INSERT INTO tags VALUES (1, 'a', 3), (2, '{other}', 5), (3, 'a', 7)"
+                ))
+                .unwrap();
+            for index in ["", "CREATE INDEX by_tag ON tags(k)"] {
+                if !index.is_empty() {
+                    connection.execute(index).unwrap();
+                }
+                // The left column supplies the collation. Only the second comparison
+                // treats the two spellings as the same key.
+                let sql = "SELECT w.id, (SELECT SUM(t.n) FROM tags t WHERE w.k = t.k), \
+                             (SELECT SUM(t.n) FROM tags t WHERE t.k = w.k), \
+                             (SELECT COUNT(*) FROM tags t WHERE w.k = t.k) \
+                           FROM words w ORDER BY w.id";
+                let expected = vec![
+                    vec![
+                        Value::Integer(1),
+                        Value::Integer(10),
+                        Value::Integer(15),
+                        Value::Integer(2),
+                    ],
+                    vec![
+                        Value::Integer(2),
+                        Value::Integer(5),
+                        Value::Integer(15),
+                        Value::Integer(1),
+                    ],
+                    vec![
+                        Value::Integer(3),
+                        Value::Null,
+                        Value::Null,
+                        Value::Integer(0),
+                    ],
+                ];
+                assert_eq!(rows(connection, sql), expected, "{collation} {index}");
+                assert_eq!(
+                    connection
+                        .prepare(sql)
+                        .unwrap()
+                        .query_collect(&[])
+                        .unwrap()
+                        .rows,
+                    expected
+                );
+            }
+            connection.execute("DROP TABLE tags").unwrap();
+            connection.execute("DROP TABLE words").unwrap();
+        }
+    });
+}
+
+#[test]
+fn correlated_results_keep_the_exact_value_of_each_outer_row() {
+    with_setup(|connection| {
+        connection
+            .execute("CREATE TABLE zeros (id INTEGER PRIMARY KEY, n REAL)")
+            .unwrap();
+        for (id, value) in [(1, 0.0), (2, -0.0), (3, 0.0)] {
+            connection
+                .execute_params(
+                    "INSERT INTO zeros VALUES ($1, $2)",
+                    &[Value::Integer(id), Value::Real(value)],
+                )
+                .unwrap();
+        }
+        let result = rows(
+            connection,
+            "SELECT z.n, (SELECT z.n) FROM zeros z ORDER BY z.id",
+        );
+        assert_eq!(result.len(), 3);
+        for (row, value) in result.iter().zip([0.0_f64, -0.0, 0.0]) {
+            let [Value::Real(source), Value::Real(captured)] = row.as_slice() else {
+                panic!("expected two reals, got {row:?}");
+            };
+            assert_eq!(source.to_bits(), value.to_bits());
+            assert_eq!(captured.to_bits(), value.to_bits());
+        }
+
+        // A computed column can have different types in different rows.
+        let result = rows(
+            connection,
+            "SELECT (SELECT o.n) FROM \
+             (SELECT id, CASE WHEN id = 1 THEN 0 ELSE CAST(0 AS REAL) END AS n FROM t1) AS o \
+             ORDER BY o.id",
+        );
+        assert!(matches!(result[0][0], Value::Integer(0)), "{result:?}");
+        assert!(matches!(result[1][0], Value::Real(_)), "{result:?}");
+    });
+}
+
+#[test]
 fn non_equality_correlation_reads_the_outer_row() {
     with_setup(|connection| {
         // b <= NULL matches nothing, so only the NULL row has no smaller b.
