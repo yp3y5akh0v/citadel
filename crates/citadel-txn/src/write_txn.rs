@@ -340,6 +340,9 @@ pub struct WriteTxn<'a> {
 /// have a mark, and what changes afterwards is kept as it was then.
 #[derive(Clone)]
 pub struct WriteTxnSnapshot {
+    manager_id: u64,
+    txn_id: TxnId,
+    depth: usize,
     number: u64,
     tree: BTree,
     alloc_checkpoint: AllocCheckpoint,
@@ -2298,12 +2301,16 @@ impl<'db> WriteTxn<'db> {
 
     /// SAVEPOINT: what is there now can be restored until the savepoint is released.
     pub fn begin_savepoint(&mut self) -> Result<WriteTxnSnapshot> {
+        let depth = self.savepoints.len();
         self.savepoints_begun += 1;
         self.savepoints.push(self.savepoints_begun);
         self.pages.mark();
         self.named_trees.mark();
         self.loaded_tree_meta.mark();
         Ok(WriteTxnSnapshot {
+            manager_id: self.manager_id(),
+            txn_id: self.txn_id,
+            depth,
             number: self.savepoints_begun,
             tree: self.tree.clone(),
             alloc_checkpoint: self.alloc.checkpoint(),
@@ -2315,11 +2322,21 @@ impl<'db> WriteTxn<'db> {
         })
     }
 
+    // Savepoints are numbered per writer. Transaction ids are unique only
+    // within one manager, including when a writer aborts.
+    fn savepoint_index(&self, snap: &WriteTxnSnapshot) -> Option<usize> {
+        if snap.manager_id != self.manager_id() || snap.txn_id != self.txn_id {
+            return None;
+        }
+        // A release or rollback can reuse a depth, never its original number.
+        (self.savepoints.get(snap.depth) == Some(&snap.number)).then_some(snap.depth)
+    }
+
     /// ROLLBACK TO SAVEPOINT: takes back everything since the savepoint, which can be restored
-    /// again. The ones that began after it are gone. To restore one that is gone is a failure
-    /// that the transaction can only be rolled back from.
+    /// again. Later savepoints are gone. Restoring a discarded savepoint or one from
+    /// another writer fails the transaction until it is rolled back.
     pub fn restore_snapshot(&mut self, snap: WriteTxnSnapshot) -> Result<()> {
-        let Ok(mark) = self.savepoints.binary_search(&snap.number) else {
+        let Some(mark) = self.savepoint_index(&snap) else {
             return self.fail(Error::TransactionFailed);
         };
         self.savepoints.truncate(mark + 1);
@@ -2339,9 +2356,10 @@ impl<'db> WriteTxn<'db> {
     }
 
     /// RELEASE SAVEPOINT: forgets the savepoint and the ones that began after it. What changed
-    /// stays, and an earlier savepoint can still take it back.
+    /// stays, and an earlier savepoint can still take it back. An inactive savepoint or
+    /// one from another writer has no effect.
     pub fn release_savepoint(&mut self, snap: WriteTxnSnapshot) {
-        if let Ok(mark) = self.savepoints.binary_search(&snap.number) {
+        if let Some(mark) = self.savepoint_index(&snap) {
             self.release_savepoints_from(mark);
         }
     }

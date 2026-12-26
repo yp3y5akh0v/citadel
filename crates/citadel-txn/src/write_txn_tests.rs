@@ -495,6 +495,53 @@ fn nested_savepoints_rollback_inner() {
 }
 
 #[test]
+fn a_savepoint_from_an_earlier_writer_cannot_replace_the_current_one() {
+    let manager = create_test_manager();
+    let stale = {
+        let mut first = manager.begin_write().unwrap();
+        first.begin_savepoint().unwrap()
+    };
+
+    let mut writer = manager.begin_write().unwrap();
+    writer.insert(b"key", b"kept").unwrap();
+    let current = writer.begin_savepoint().unwrap();
+    writer.insert(b"key", b"later").unwrap();
+    assert!(matches!(
+        writer.restore_snapshot(stale),
+        Err(Error::TransactionFailed)
+    ));
+    assert!(writer.is_poisoned());
+
+    writer.restore_snapshot(current).unwrap();
+    writer.commit().unwrap();
+    assert_eq!(
+        manager.begin_read().get(b"key").unwrap(),
+        Some(b"kept".to_vec())
+    );
+}
+
+#[test]
+fn a_savepoint_from_another_database_cannot_release_local_marks() {
+    let other = create_test_manager();
+    let mut foreign = other.begin_write().unwrap();
+    let wrong = foreign.begin_savepoint().unwrap();
+
+    let manager = create_test_manager();
+    let mut writer = manager.begin_write().unwrap();
+    let outer = writer.begin_savepoint().unwrap();
+    writer.insert(b"key", b"kept").unwrap();
+    let inner = writer.begin_savepoint().unwrap();
+    writer.delete(b"key").unwrap();
+    writer.release_savepoint(wrong.clone());
+
+    writer.restore_snapshot(inner).unwrap();
+    assert_eq!(writer.get(b"key").unwrap(), Some(b"kept".to_vec()));
+    writer.restore_snapshot(outer).unwrap();
+    assert_eq!(writer.get(b"key").unwrap(), None);
+    foreign.restore_snapshot(wrong).unwrap();
+}
+
+#[test]
 fn a_savepoint_that_is_gone_is_not_restored() {
     for is_released in [false, true] {
         let manager = create_test_manager();
