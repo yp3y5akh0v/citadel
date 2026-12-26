@@ -308,3 +308,77 @@ fn a_page_that_cannot_be_loaded_ends_the_batch() {
     });
     assert!(matches!(outcome, Err(Error::PageOutOfBounds(PageId(9)))));
 }
+
+#[test]
+fn decreasing_keys_revisit_an_earlier_leaf_after_appending() {
+    let mut pages = Pages::default();
+    let mut alloc = PageAllocator::new(0);
+    let mut tree = BTree::new(&mut pages, &mut alloc, TxnId(1)).unwrap();
+    let mut writer = SortedWriter::new(&mut tree, &mut pages, &mut alloc, TxnId(1), walk(8));
+    for n in 0..300_u32 {
+        writer
+            .put(&n.to_be_bytes(), ValueType::Inline, &[7; 120])
+            .unwrap();
+    }
+    // The cached leaf came from a split. Going back must replace the
+    // first entry, not create an unreachable second copy of it.
+    let first = 0u32.to_be_bytes();
+    assert!(writer
+        .put(&first, ValueType::Inline, b"changed")
+        .unwrap()
+        .is_some());
+    let (entries, _) = contents(&tree, &pages);
+    assert_eq!(entries.len(), 300);
+    assert_eq!(entries[first.as_slice()].1, b"changed");
+
+    // Reaching a leaf by an ordinary walk must establish the same bounds.
+    let mut writer = SortedWriter::new(&mut tree, &mut pages, &mut alloc, TxnId(2), walk(8));
+    assert!(!writer
+        .insert(&299u32.to_be_bytes(), ValueType::Inline, b"x")
+        .unwrap());
+    assert!(!writer.insert(&first, ValueType::Inline, b"x").unwrap());
+    assert!(writer.delete(&299u32.to_be_bytes()).unwrap().is_some());
+    assert!(writer.delete(&first).unwrap().is_some());
+    let (entries, _) = contents(&tree, &pages);
+    assert_eq!(entries.len(), 298);
+}
+
+#[test]
+fn decreasing_keys_in_mixed_batches_preserve_the_old_tree() {
+    for seed in 0..8 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut fixture = Fixture::new(&mut rng, 600, 1_000);
+        let initial = fixture.tree.clone();
+        let held = fixture.model.clone();
+        let mut writer = SortedWriter::new(
+            &mut fixture.tree,
+            &mut fixture.pages,
+            &mut fixture.alloc,
+            TxnId(2),
+            walk(8),
+        );
+        for _ in 0..2_000 {
+            let key = key(&mut rng, 1_000);
+            match rng.gen_range(0..3) {
+                0 => {
+                    let removed = fixture.model.remove(&key);
+                    assert_eq!(writer.delete(&key).unwrap(), first_page(removed.as_ref()));
+                }
+                1 => {
+                    let (kind, bytes) = value(&mut rng);
+                    let inserted = writer.insert(&key, kind, &bytes).unwrap();
+                    assert_eq!(inserted, !fixture.model.contains_key(&key));
+                    fixture.model.entry(key).or_insert((kind, bytes));
+                }
+                _ => {
+                    let (kind, bytes) = value(&mut rng);
+                    let old = writer.put(&key, kind, &bytes).unwrap();
+                    let replaced = fixture.model.insert(key, (kind, bytes));
+                    assert_eq!(old, first_page(replaced.as_ref()));
+                }
+            }
+        }
+        fixture.check("mixed writes");
+        assert_eq!(contents(&initial, &fixture.pages).0, held);
+    }
+}

@@ -23,6 +23,9 @@ pub struct OldValue {
     pub overflow: Option<PageId>,
 }
 
+/// A key's position, or the position where it would be inserted.
+type Slot = std::result::Result<u16, u16>;
+
 struct ReachedLeaf {
     path: LeafPath,
     id: PageId,
@@ -51,20 +54,25 @@ impl ReachedLeaf {
         }
     }
 
-    fn covers(&self, key: &[u8]) -> bool {
+    fn before_end(&self, key: &[u8]) -> bool {
         self.end.as_deref().is_none_or(|end| key < end)
     }
 
-    /// Ok with the place of a key, or Err with the place where it belongs.
-    fn search(&self, page: &Page, key: &[u8]) -> std::result::Result<u16, u16> {
+    fn search(&self, page: &Page, key: &[u8]) -> Slot {
         leaf_node::search_with_hint(page, key, self.next)
+    }
+
+    /// An insertion before the first cell may belong to an earlier leaf.
+    /// A match or a gap after any cell rules that out.
+    fn accepts(&self, found: Slot) -> bool {
+        found != Err(0) || self.path.is_empty()
     }
 
     /// Stores a key at the place where a search found it, or found it missing.
     fn store(
         &mut self,
         page: &mut Page,
-        found: std::result::Result<u16, u16>,
+        found: Slot,
         key: &[u8],
         val_type: ValueType,
         value: &[u8],
@@ -97,7 +105,7 @@ struct Stored {
     appends: bool,
 }
 
-/// A tree under writes whose keys never go back. `load` walks from a root to the leaf for a key
+/// A writer optimized for sorted keys. `load` walks from the root to the leaf for a key
 /// and brings the pages on the way into the page map.
 pub struct SortedWriter<'t, P, L> {
     tree: &'t mut BTree,
@@ -137,24 +145,43 @@ where
         self
     }
 
+    /// Search a leaf we can already change, keeping its page for the write.
+    fn writable_slot(&mut self, key: &[u8]) -> Option<(&mut ReachedLeaf, &mut Page, Slot)> {
+        let leaf = self.leaf.as_mut()?;
+        if !leaf.is_own || !leaf.before_end(key) {
+            return None;
+        }
+        let page = self.pages.get_page_mut(&leaf.id).unwrap();
+        let found = leaf.search(page, key);
+        leaf.accepts(found).then_some((leaf, page, found))
+    }
+
     /// Removes a key and returns what it held.
     pub fn delete(&mut self, key: &[u8]) -> Result<Option<OldValue>> {
-        let mut leaf = self.reach(key)?;
-        let page = self.pages.get_page(&leaf.id).unwrap();
-        let Ok(position) = leaf.search(page, key) else {
-            self.leaf = Some(leaf);
-            return Ok(None);
+        let (leaf, page, position) = if let Some((leaf, page, found)) = self.writable_slot(key) {
+            let Ok(position) = found else {
+                return Ok(None);
+            };
+            (leaf, page, position)
+        } else {
+            let (mut leaf, found) = self.locate(key)?;
+            let Ok(position) = found else {
+                self.leaf = Some(leaf);
+                return Ok(None);
+            };
+            self.own(&mut leaf)?;
+            let page = self.pages.get_page_mut(&leaf.id).unwrap();
+            (self.leaf.insert(leaf), page, position)
         };
         let old = old_value(&leaf_node::read_cell(page, position));
-        self.own(&mut leaf)?;
-        let page = self.pages.get_page_mut(&leaf.id).unwrap();
         leaf_node::delete_at(page, position);
         leaf.next = position;
+        let remove_leaf = page.num_cells() == 0 && !leaf.path.is_empty();
         self.tree.count_delete()?;
-        if page.num_cells() > 0 || leaf.path.is_empty() {
-            self.leaf = Some(leaf);
+        if !remove_leaf {
             return Ok(Some(old));
         }
+        let mut leaf = self.leaf.take().unwrap();
         self.alloc.free(leaf.id);
         self.pages.remove_page(&leaf.id);
         self.tree.root = propagate_remove_up(
@@ -174,33 +201,46 @@ where
         val_type: ValueType,
         value: &[u8],
     ) -> Result<Option<OldValue>> {
-        let mut leaf = self.reach(key)?;
-        self.own(&mut leaf)?;
-        let page = self.pages.get_page_mut(&leaf.id).unwrap();
-        let found = leaf.search(page, key);
-        let stored = leaf.store(page, found, key, val_type, value);
-        self.settle(leaf, stored, key, val_type, value)
+        self.write(key, val_type, value, true)
     }
 
     /// Stores a key unless it is there already, and returns whether it did.
     pub fn insert(&mut self, key: &[u8], val_type: ValueType, value: &[u8]) -> Result<bool> {
-        let mut leaf = self.reach(key)?;
-        let found = leaf.search(self.pages.get_page(&leaf.id).unwrap(), key);
-        if found.is_ok() {
+        Ok(self.write(key, val_type, value, false)?.is_none())
+    }
+
+    /// A writable leaf needs just one page lookup. On a miss, check for
+    /// a duplicate before making a private copy of the leaf.
+    fn write(
+        &mut self,
+        key: &[u8],
+        val_type: ValueType,
+        value: &[u8],
+        replace: bool,
+    ) -> Result<Option<OldValue>> {
+        if let Some((leaf, page, found)) = self.writable_slot(key) {
+            if let (false, Ok(i)) = (replace, found) {
+                return Ok(Some(old_value(&leaf_node::read_cell(page, i))));
+            }
+            let stored = leaf.store(page, found, key, val_type, value);
+            return self.settle(stored, key, val_type, value);
+        }
+        let (mut leaf, found) = self.locate(key)?;
+        if let (false, Ok(i)) = (replace, found) {
+            let page = self.pages.get_page(&leaf.id).unwrap();
             self.leaf = Some(leaf);
-            return Ok(false);
+            return Ok(Some(old_value(&leaf_node::read_cell(page, i))));
         }
         self.own(&mut leaf)?;
         let page = self.pages.get_page_mut(&leaf.id).unwrap();
         let stored = leaf.store(page, found, key, val_type, value);
-        self.settle(leaf, stored, key, val_type, value)?;
-        Ok(true)
+        self.leaf = Some(leaf);
+        self.settle(stored, key, val_type, value)
     }
 
     /// Counts a key that was stored, and splits its leaf if that had no room for it.
     fn settle(
         &mut self,
-        mut leaf: ReachedLeaf,
         stored: Stored,
         key: &[u8],
         val_type: ValueType,
@@ -215,9 +255,9 @@ where
             self.tree.count_insert()?;
         }
         if has_room {
-            self.leaf = Some(leaf);
             return Ok(old);
         }
+        let mut leaf = self.leaf.take().unwrap();
         // A run of keys behind all others leaves full leaves instead of half empty ones.
         let (separator, right) = split_leaf_with_insert(
             self.pages,
@@ -247,13 +287,19 @@ where
         Ok(old)
     }
 
-    /// The leaf for a key: the one before, if the key still belongs to it.
-    fn reach(&mut self, key: &[u8]) -> Result<ReachedLeaf> {
-        if let Some(leaf) = self.leaf.take().filter(|leaf| leaf.covers(key)) {
-            return Ok(leaf);
+    /// Only a search before the first key can cross the lower boundary
+    /// of a cached leaf. Walk again then rather than copying separators.
+    fn locate(&mut self, key: &[u8]) -> Result<(ReachedLeaf, Slot)> {
+        if let Some(leaf) = self.leaf.take().filter(|leaf| leaf.before_end(key)) {
+            let found = leaf.search(self.pages.get_page(&leaf.id).unwrap(), key);
+            if leaf.accepts(found) {
+                return Ok((leaf, found));
+            }
         }
         let (path, id) = (self.load)(self.pages, self.tree.root, key)?;
-        Ok(ReachedLeaf::new(self.pages, path, id))
+        let leaf = ReachedLeaf::new(self.pages, path, id);
+        let found = leaf.search(self.pages.get_page(&id).unwrap(), key);
+        Ok((leaf, found))
     }
 
     /// Makes the leaf and the branches above it writable for this transaction.
