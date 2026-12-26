@@ -235,7 +235,36 @@ pub(super) fn filter_mutation_correlated_rows<T>(
     let Some(predicate) = predicate else {
         return Ok(None);
     };
+    if rows.is_empty() {
+        return Ok(None);
+    }
     let mut predicate = predicate.clone();
+    // Every surviving row needs the left operand. Resolve it once when
+    // independent of the row, so a subsequent EXISTS can still use one
+    // semijoin. UNKNOWN cannot settle either connective.
+    while let Expr::BinaryOp {
+        left,
+        op: op @ (BinOp::And | BinOp::Or),
+        right,
+    } = &mut predicate
+    {
+        materialize_closed_subqueries(wtx, schema, left, ctx)?;
+        if !crate::eval::is_statement_constant(left) {
+            break;
+        }
+        let columns = ColumnMap::new(&[]);
+        let input = EvalCtx::new(&columns, &[]).with_cancel(wtx.cancel_token());
+        let Some(value) = crate::eval::truth(&eval_expr(left, &input)?)? else {
+            break;
+        };
+        if value == (*op == BinOp::Or) {
+            if !value {
+                rows.clear();
+            }
+            return Ok(None);
+        }
+        predicate = std::mem::replace(right.as_mut(), Expr::Literal(Value::Null));
+    }
     materialize_closed_subqueries(wtx, schema, &mut predicate, ctx)?;
     if complete_exists_semijoin(&predicate, ctx, schema) {
         return exists_semijoin(wtx, schema, &predicate, ctx, rows, values);

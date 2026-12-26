@@ -234,6 +234,15 @@ pub(super) fn exec_select(
         if stmt.joins.is_empty() {
             let outer = OuterScope::single(stmt.source_name(), &table_schema.columns);
             if requires_subquery_runtime(schema, ctes, stmt, &outer, cancel)? {
+                if let Some(result) = super::ann_topk::AnnTopKPlan::try_deferred(
+                    txn,
+                    schema,
+                    stmt,
+                    table_schema,
+                    ctes,
+                )? {
+                    return Ok(result);
+                }
                 return exec_correlated_scan(txn, schema, stmt, ctes, table_schema, &outer);
             }
         } else if let Some(result) = exec_correlated_join(txn, schema, stmt, ctes)? {
@@ -382,20 +391,55 @@ fn exec_select_from_view(
     )
 }
 
-/// Separate complete AND conjuncts; conditional branches remain indivisible.
-fn split_outer_predicate(where_clause: Option<&Expr>) -> (Option<Expr>, Option<Expr>) {
-    let mut independent = Vec::new();
+/// Only a leading condition known to give TRUE or FALSE can filter a row
+/// before a subquery. NULL still needs the right operand of AND, and a
+/// later FALSE must not suppress an error in an earlier subquery.
+pub(super) fn split_outer_predicate(
+    predicate: Option<&Expr>,
+    table: &TableSchema,
+) -> (Option<Expr>, Option<Expr>) {
+    let Some(predicate) = predicate else {
+        return (None, None);
+    };
+    if !has_subquery(predicate) {
+        return (Some(predicate.clone()), None);
+    }
+
+    let known = |expr: &Expr| match expr {
+        Expr::Column(name) | Expr::QualifiedColumn { column: name, .. } => table
+            .column_index(name)
+            .is_some_and(|index| !table.columns[index].nullable),
+        _ => crate::planner::resolve_literal(expr).is_some_and(|value| !value.is_null()),
+    };
+    let two_valued = |term: &Expr| match term {
+        Expr::IsNull(_) | Expr::IsNotNull(_) => true,
+        Expr::BinaryOp { left, op, right } if op.is_comparison() => known(left) && known(right),
+        Expr::InList { expr, list, .. } => known(expr) && list.iter().all(known),
+        // A NOT NULL JSON column can hold JSON null. As a condition
+        // that is UNKNOWN, so AND still needs its next operand.
+        Expr::Column(name) | Expr::QualifiedColumn { column: name, .. } => {
+            table.column_index(name).is_some_and(|index| {
+                let column = &table.columns[index];
+                !column.nullable
+                    && !matches!(
+                        column.data_type,
+                        DataType::Json | DataType::Jsonb | DataType::Null
+                    )
+            })
+        }
+        _ => crate::planner::resolve_literal(term)
+            .is_some_and(|value| matches!(crate::eval::truth(&value), Ok(Some(_)))),
+    };
+    let mut early = Vec::new();
     let mut deferred = Vec::new();
-    if let Some(predicate) = where_clause {
-        for conjunct in flatten_and(predicate) {
-            if has_subquery(conjunct) {
-                deferred.push(conjunct.clone());
-            } else {
-                independent.push(conjunct.clone());
-            }
+    for term in flatten_and(predicate) {
+        if deferred.is_empty() && !has_subquery(term) && two_valued(term) {
+            early.push(term.clone());
+        } else {
+            deferred.push(term.clone());
         }
     }
-    (conjunction(independent), conjunction(deferred))
+    (conjunction(early), conjunction(deferred))
 }
 
 /// A single-table SELECT whose subqueries read its row. Hash decorrelation
@@ -421,12 +465,13 @@ fn exec_correlated_scan(
     } else {
         // Keep index bounds on the outer table. A whole conditional containing
         // a subquery stays deferred; the scan never evaluates one of its arms.
-        let (independent, deferred) = split_outer_predicate(stmt.where_clause.as_ref());
+        let (independent, deferred) =
+            split_outer_predicate(stmt.where_clause.as_ref(), table_schema);
         (collect_rows(txn, table_schema, &independent)?, deferred)
     };
     // Hash WHERE decorrelation can leave ordinary conjuncts behind. Apply them
     // before computing projected scalars, just as the storage scan does above.
-    let (independent, where_clause) = split_outer_predicate(where_clause.as_ref());
+    let (independent, where_clause) = split_outer_predicate(where_clause.as_ref(), table_schema);
     if let Some(predicate) = independent {
         let column_map = table_schema.column_map();
         let mut kept = Vec::with_capacity(rows.len());

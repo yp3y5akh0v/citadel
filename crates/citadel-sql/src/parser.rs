@@ -774,6 +774,16 @@ pub enum BinOp {
     VectorCosine,
 }
 
+impl BinOp {
+    /// Whether this is `=`, `<>`, `<`, `<=`, `>` or `>=`.
+    pub(crate) fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq | Self::NotEq | Self::Lt | Self::LtEq | Self::Gt | Self::GtEq
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg,

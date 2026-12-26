@@ -46,6 +46,62 @@ fn integer(value: i64) -> Vec<Value> {
 }
 
 #[test]
+fn boolean_guards_apply_to_scalar_subqueries() {
+    with_database(|connection| {
+        // The right side raises a cardinality error only when evaluated.
+        for (guard, operation, answer) in [("FALSE", "AND", false), ("TRUE", "OR", true)] {
+            let expression = format!("{guard} {operation} (SELECT id FROM t) > 0");
+            assert_rows(
+                connection,
+                &format!("SELECT {expression} FROM t WHERE id = 1"),
+                &[vec![Value::Boolean(answer)]],
+            );
+            let expected = if answer { vec![integer(1)] } else { vec![] };
+            assert_rows(
+                connection,
+                &format!("SELECT id FROM t WHERE id = 1 AND ({expression})"),
+                &expected,
+            );
+            connection
+                .execute(&format!("UPDATE t SET v = 0 WHERE {expression}"))
+                .unwrap();
+            let demanded = format!("SELECT NULL {operation} (SELECT id FROM t) > 0 FROM t");
+            assert!(
+                matches!(
+                    connection.query(&demanded),
+                    Err(SqlError::SubqueryMultipleRows)
+                ),
+                "{demanded}"
+            );
+        }
+    });
+}
+
+#[test]
+fn boolean_guards_preserve_unknown_and_operand_order() {
+    with_database(|connection| {
+        for filter in [
+            "NULL AND (SELECT id FROM t) > 0",
+            "id = 1 AND v > 0 AND (SELECT id FROM t) > 0",
+            "(SELECT id FROM t) > 0 AND FALSE",
+            "id = 1 AND (SELECT id FROM t) > 0 AND id = 2",
+        ] {
+            let sql = format!("SELECT id FROM t WHERE {filter}");
+            assert!(
+                matches!(connection.query(&sql), Err(SqlError::SubqueryMultipleRows)),
+                "{sql}"
+            );
+        }
+        // Neither a non-matching point lookup nor a known false first
+        // operand needs a value from the multi-row scalar.
+        for filter in ["id = 4", "v IS NOT NULL AND id = 1", "FALSE"] {
+            let sql = format!("SELECT id FROM t WHERE {filter} AND (SELECT id FROM t) > 0");
+            assert_rows(connection, &sql, &[]);
+        }
+    });
+}
+
+#[test]
 fn conditional_subqueries_skip_unchosen_correlated_branches() {
     with_database(|connection| {
         for begin in [None, Some("BEGIN READ ONLY"), Some("BEGIN")] {
@@ -457,5 +513,33 @@ fn conditional_set_snapshot_keeps_pending_vectors_out_of_committed_ann_cache() {
             "SELECT v FROM t ORDER BY id",
             &[vec![Value::Null], integer(20), integer(30)],
         );
+    });
+}
+
+#[test]
+fn boolean_guards_treat_json_null_as_unknown() {
+    with_database(|connection| {
+        connection
+            .execute(
+                "CREATE TABLE docs (id INTEGER PRIMARY KEY, j JSON NOT NULL, b JSONB NOT NULL)",
+            )
+            .unwrap();
+        connection.execute("INSERT INTO docs VALUES (1, CAST('null' AS JSON), CAST('null' AS JSONB)), (2, CAST('false' AS JSON), CAST('false' AS JSONB))").unwrap();
+        // SQL NOT NULL allows a document whose contents are JSON null.
+        // As a condition that value is UNKNOWN and AND needs its right side.
+        for guard in ["j", "b", "CAST('null' AS JSON)", "CAST('null' AS JSONB)"] {
+            let sql =
+                format!("SELECT id FROM docs WHERE id = 1 AND {guard} AND (SELECT id FROM t) > 0");
+            let result = connection.query(&sql);
+            assert!(
+                matches!(result, Err(SqlError::SubqueryMultipleRows)),
+                "{sql} gave {result:?}"
+            );
+        }
+        for guard in ["j", "b"] {
+            let sql =
+                format!("SELECT id FROM docs WHERE id = 2 AND {guard} AND (SELECT id FROM t) > 0");
+            assert_rows(connection, &sql, &[]);
+        }
     });
 }

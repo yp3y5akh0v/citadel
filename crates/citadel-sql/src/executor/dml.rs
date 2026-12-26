@@ -119,9 +119,15 @@ pub(super) fn stmt_has_subquery(stmt: &SelectStmt) -> bool {
 pub(super) fn has_conditional_subquery(expr: &Expr) -> bool {
     let mut found = false;
     crate::parser::visit_expr(expr, &mut |node| {
-        if matches!(node, Expr::Case { .. } | Expr::Coalesce(_)) && has_subquery(node) {
-            found = true;
-        }
+        found |= match node {
+            Expr::Case { .. } | Expr::Coalesce(_) => has_subquery(node),
+            Expr::BinaryOp {
+                op: BinOp::And | BinOp::Or,
+                right,
+                ..
+            } => has_subquery(right),
+            _ => false,
+        };
     });
     found
 }

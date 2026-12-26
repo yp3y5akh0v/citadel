@@ -28,11 +28,14 @@ use crate::types::*;
 
 use super::aggregate::is_grouped;
 use super::ann_persist;
+use super::correlated::{calls_volatile, OuterScope, RowExpressions};
 use super::helpers::{
     check_cancel, check_cancel_at, eval_row_count, project_rows_with_cancel, sort_vec_by,
     SelectRowDecoder,
 };
+use super::query_read::QueryRead;
 use super::window::has_any_window_function;
+use super::CteContext;
 
 type StorageResult<T> = std::result::Result<T, citadel_core::Error>;
 type ScanRow<'a> = dyn FnMut(&[u8], &[u8]) -> Result<bool> + 'a;
@@ -383,8 +386,106 @@ fn ann_scores_overlap(metric: AnnMetric, dim: u16, cutoff: f32, last: f32) -> bo
     gap <= allowance
 }
 
+/// A closed subquery can share its result across probes, but the first
+/// candidate that needs it must decide whether to execute it at all.
+struct DeferredFilter<'a> {
+    predicate: RowExpressions,
+    schema: &'a SchemaManager,
+    ctes: &'a CteContext,
+}
+
+impl DeferredFilter<'_> {
+    fn passes(&self, txn: &mut impl QueryRead, ctx: &EvalCtx<'_>) -> Result<bool> {
+        holds(
+            &self
+                .predicate
+                .eval(0, self.schema, self.ctes, ctx, &mut |sub| {
+                    super::dml::exec_subquery(txn, self.schema, sub, self.ctes)
+                })?,
+        )
+    }
+}
+
+struct CandidateRows<'a> {
+    decoder: SelectRowDecoder<'a>,
+    columns: ColumnMap,
+    deferred: Option<&'a DeferredFilter<'a>>,
+}
+
 impl AnnTopKPlan {
+    /// Push only the two-valued prefix. A later condition must not preempt
+    /// a subquery, and UNKNOWN still needs its right operand. Keep correlated
+    /// or volatile expressions on the ordinary row-by-row path.
+    pub(super) fn try_deferred(
+        txn: &mut impl QueryRead,
+        schema: &SchemaManager,
+        stmt: &SelectStmt,
+        table_schema: &TableSchema,
+        ctes: &CteContext,
+    ) -> Result<Option<ExecutionResult>> {
+        if !topk_shape_ok(stmt) || txn.cache_generation().is_none() {
+            return Ok(None);
+        }
+        let Some(predicate) = stmt.where_clause.as_ref() else {
+            return Ok(None);
+        };
+        let Expr::BinaryOp {
+            left,
+            op: BinOp::And,
+            right,
+        } = predicate
+        else {
+            return Ok(None);
+        };
+        if !matches!(
+            right.as_ref(),
+            Expr::InSubquery { .. } | Expr::Exists { .. }
+        ) || has_subquery(left)
+            || stmt.exprs().any(calls_volatile)
+            || stmt.exprs().filter(|expr| has_subquery(expr)).count() != 1
+        {
+            return Ok(None);
+        }
+        let (Some(guard), Some(rest)) =
+            super::select::split_outer_predicate(Some(predicate), table_schema)
+        else {
+            return Ok(None);
+        };
+        let Some(plan) = Self::for_predicate(stmt, table_schema, Some(&guard))? else {
+            return Ok(None);
+        };
+        // Require the whole prefix to be covered by the filter codes.
+        if plan.residual.is_some() {
+            return Ok(None);
+        }
+        let predicate = RowExpressions::new(
+            schema,
+            ctes,
+            vec![rest],
+            OuterScope::single(stmt.source_name(), &table_schema.columns),
+            table_schema.columns.len(),
+            txn.ann_cancel_token().as_ref(),
+        )?;
+        if predicate.captures_outer() {
+            return Ok(None);
+        }
+        let deferred = DeferredFilter {
+            predicate,
+            schema,
+            ctes,
+        };
+        plan.try_execute(txn, schema, stmt, table_schema, Some(&deferred))
+    }
+
     pub(super) fn try_new(stmt: &SelectStmt, table_schema: &TableSchema) -> Result<Option<Self>> {
+        Self::for_predicate(stmt, table_schema, stmt.where_clause.as_ref())
+    }
+
+    fn for_predicate(
+        stmt: &SelectStmt,
+        table_schema: &TableSchema,
+        predicate: Option<&Expr>,
+    ) -> Result<Option<Self>> {
         if !topk_shape_ok(stmt) {
             return Ok(None);
         }
@@ -465,7 +566,7 @@ impl AnnTopKPlan {
         // No pushable predicate = no index leverage; decline for the exact filtered scan.
         let mut pushable: Vec<(usize, Vec<Value>)> = Vec::new();
         let mut residual_leaves: Vec<Expr> = Vec::new();
-        if let Some(w) = &stmt.where_clause {
+        if let Some(w) = predicate {
             split_where(
                 w,
                 &filter_cols,
@@ -520,11 +621,26 @@ impl AnnTopKPlan {
 
     pub(super) fn execute(
         &self,
-        txn: &mut dyn AnnScan,
+        txn: &mut impl QueryRead,
         schema: &SchemaManager,
         stmt: &SelectStmt,
         table_schema: &TableSchema,
     ) -> Result<ExecutionResult> {
+        if let Some(result) = self.try_execute(txn, schema, stmt, table_schema, None)? {
+            return Ok(result);
+        }
+        VectorTopKPlan::from_stmt(stmt, self.k, self.offset).execute(txn, table_schema, stmt)
+    }
+
+    /// Missing index or NULL distances require the caller's exact executor.
+    fn try_execute(
+        &self,
+        txn: &mut impl QueryRead,
+        schema: &SchemaManager,
+        stmt: &SelectStmt,
+        table_schema: &TableSchema,
+        deferred: Option<&DeferredFilter<'_>>,
+    ) -> Result<Option<ExecutionResult>> {
         let cache_key = cache_key(&table_schema.name, self.col_idx, self.metric);
         // One rebuild at most; the rebuilt snapshot has an empty tail.
         let mut force_rebuild = false;
@@ -536,14 +652,10 @@ impl AnnTopKPlan {
             // The SQL scalar path preserves NULL placement, filters, limits and offsets.
             let cached = self.load_or_build_index(txn, schema, &cache_key, table_schema)?;
             let Some(cached) = cached.filter(|c| !c.has_null_distances) else {
-                return VectorTopKPlan::from_stmt(stmt, self.k, self.offset).execute(
-                    txn,
-                    table_schema,
-                    stmt,
-                );
+                return Ok(None);
             };
-            match self.run_query(txn, &cached, stmt, table_schema, !force_rebuild)? {
-                RunOutcome::Done(result) => return Ok(result),
+            match self.run_query(txn, &cached, stmt, table_schema, !force_rebuild, deferred)? {
+                RunOutcome::Done(result) => return Ok(Some(result)),
                 RunOutcome::Rebuild => force_rebuild = true,
             }
         }
@@ -552,16 +664,21 @@ impl AnnTopKPlan {
     /// Merge index hits with the brute-forced tail; `Rebuild` when the tail is too long.
     fn run_query(
         &self,
-        txn: &mut dyn AnnScan,
+        txn: &mut impl QueryRead,
         cached: &CachedAnnIndex,
         stmt: &SelectStmt,
         table_schema: &TableSchema,
         allow_rebuild: bool,
+        deferred: Option<&DeferredFilter<'_>>,
     ) -> Result<RunOutcome> {
         let cancel = txn.ann_cancel_token();
         let cancel = cancel.as_ref();
         check_cancel(cancel)?;
-        let decoder = SelectRowDecoder::new(table_schema, stmt, cancel)?;
+        let candidates = CandidateRows {
+            decoder: SelectRowDecoder::new(table_schema, stmt, cancel)?,
+            columns: ColumnMap::new(&table_schema.columns),
+            deferred,
+        };
         // A filter value absent from the dict matches no indexed row, but a fresh
         // tail row still might, so skip only the index search (not the tail).
         let mut constraints: Vec<(usize, Vec<u32>)> = Vec::with_capacity(self.pushable.len());
@@ -590,22 +707,37 @@ impl AnnTopKPlan {
             } else {
                 Filter::new(constraints)
             };
-            self.collect_survivors(txn, &cached.index, &filter, table_schema, &decoder, cancel)?
+            self.collect_survivors(
+                txn,
+                &cached.index,
+                &filter,
+                table_schema,
+                &candidates,
+                cancel,
+            )?
         };
 
         match self.collect_tail(
             txn,
             &cached.index,
             table_schema,
-            &decoder,
+            &candidates,
             allow_rebuild,
             cancel,
         )? {
-            Some(tail) if cancel.is_none() => merged.extend(tail),
+            Some(tail) if cancel.is_none() && deferred.is_none() => merged.extend(tail),
             Some(tail) => {
                 merged.reserve(tail.len());
                 for (tail_idx, row) in tail.into_iter().enumerate() {
                     check_cancel_at(cancel, tail_idx)?;
+                    // Subqueries need the same transaction. Wait until the
+                    // append-tail scan has released its cursor.
+                    if let Some(filter) = deferred {
+                        let ctx = EvalCtx::new(&candidates.columns, &row.2).with_cancel(cancel);
+                        if !filter.passes(txn, &ctx)? {
+                            continue;
+                        }
+                    }
                     merged.push(row);
                 }
             }
@@ -641,14 +773,13 @@ impl AnnTopKPlan {
     /// Rerank all returned candidates by the SQL distance on original vectors.
     fn collect_survivors(
         &self,
-        txn: &mut dyn AnnScan,
+        txn: &mut impl QueryRead,
         index: &AnnIndex,
         filter: &Filter,
         table_schema: &TableSchema,
-        decoder: &SelectRowDecoder<'_>,
+        candidates: &CandidateRows<'_>,
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<RankedRow>> {
-        let col_map = ColumnMap::new(&table_schema.columns);
         let want = self.k.saturating_add(self.offset).max(1);
         let max_target = index.indexed_len().max(1);
         let mut key_buf: Vec<u8> = Vec::with_capacity(10);
@@ -665,6 +796,7 @@ impl AnnTopKPlan {
             // known before reading rows. Widen once per probe, with no repeated
             // table lookups for a long run of tied index scores.
             if self.residual.is_none()
+                && candidates.deferred.is_none()
                 && !exhausted
                 && ann_scores_overlap(self.metric, self.dim, hits[want - 1].1, hits[target - 1].1)
             {
@@ -679,13 +811,14 @@ impl AnnTopKPlan {
                 let Some(row_bytes) = txn.ann_get(table_schema.name.as_bytes(), &key_buf)? else {
                     continue;
                 };
-                let row = decoder.decode(&key_buf, &row_bytes, cancel)?;
-                let keep = match &self.residual {
-                    None => true,
-                    Some(expr) => {
-                        let ctx = EvalCtx::new(&col_map, &row).with_cancel(cancel);
-                        holds(&eval_expr(expr, &ctx)?)?
-                    }
+                let row = candidates.decoder.decode(&key_buf, &row_bytes, cancel)?;
+                let ctx = EvalCtx::new(&candidates.columns, &row).with_cancel(cancel);
+                let keep = if let Some(filter) = candidates.deferred {
+                    filter.passes(txn, &ctx)?
+                } else if let Some(expr) = &self.residual {
+                    holds(&eval_expr(expr, &ctx)?)?
+                } else {
+                    true
                 };
                 if keep {
                     let dist = self.row_distance(&row, cancel, &mut distance_work)?;
@@ -741,7 +874,7 @@ impl AnnTopKPlan {
         txn: &mut dyn AnnScan,
         index: &AnnIndex,
         table_schema: &TableSchema,
-        decoder: &SelectRowDecoder<'_>,
+        candidates: &CandidateRows<'_>,
         allow_rebuild: bool,
         cancel: Option<&CancelToken>,
     ) -> Result<Option<Vec<RankedRow>>> {
@@ -755,7 +888,6 @@ impl AnnTopKPlan {
         let mut start_key: Vec<u8> = Vec::with_capacity(10);
         encode_int_key_into(first_tail_pk, &mut start_key);
 
-        let col_map = ColumnMap::new(&table_schema.columns);
         let mut out: Vec<RankedRow> = Vec::new();
         let mut seen: u64 = 0;
         let mut needs_rebuild = false;
@@ -771,12 +903,12 @@ impl AnnTopKPlan {
                     needs_rebuild = true;
                     return Ok(false);
                 }
-                let row = decoder.decode(key, value, cancel)?;
+                let row = candidates.decoder.decode(key, value, cancel)?;
                 if !self.tail_passes_pushable(&row, table_schema) {
                     return Ok(true);
                 }
                 if let Some(expr) = &self.residual {
-                    let ctx = EvalCtx::new(&col_map, &row).with_cancel(cancel);
+                    let ctx = EvalCtx::new(&candidates.columns, &row).with_cancel(cancel);
                     if !holds(&eval_expr(expr, &ctx)?)? {
                         return Ok(true);
                     }

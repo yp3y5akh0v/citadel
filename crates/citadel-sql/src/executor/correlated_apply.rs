@@ -2,19 +2,70 @@ use super::super::output_columns::body_output_collations;
 use super::super::CteRows;
 use super::binding::{bind_outer, OuterScope};
 use super::*;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::sync::Arc;
 
 type Memo = RefCell<FxHashMap<ExactKey<Vec<Value>>, Arc<Expr>>>;
 
+/// A closed subquery has just one result. It needs neither a hash key
+/// nor a second pass over the query to bind an outer row.
+enum Inputs {
+    Closed(OnceCell<Box<Expr>>),
+    Outer {
+        positions: Vec<usize>,
+        memo: Option<Memo>,
+    },
+}
+
 /// A deferred subquery addressed by an unnamed execution slot.
 struct Capture {
     node: Expr,
+    inputs: Inputs,
     array_result: bool,
     cache_row_value: bool,
-    positions: Vec<usize>,
-    memo: Option<Memo>,
     row_values: RefCell<Vec<Option<Value>>>,
+}
+
+impl Capture {
+    fn new(node: Expr, positions: Vec<usize>, array_result: bool) -> Self {
+        let volatile_operand = match &node {
+            Expr::InSubquery { expr, .. } => calls_volatile(expr),
+            Expr::Quantified { left, .. } => calls_volatile(left),
+            _ => false,
+        };
+        let volatile_query = !positions.is_empty() && calls_volatile(&node);
+        let inputs = if positions.is_empty() {
+            Inputs::Closed(OnceCell::new())
+        } else {
+            Inputs::Outer {
+                positions,
+                memo: (!volatile_query).then(|| RefCell::new(FxHashMap::default())),
+            }
+        };
+        Self {
+            node,
+            inputs,
+            array_result,
+            cache_row_value: volatile_operand || volatile_query,
+            row_values: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn materialize(
+        &self,
+        bound: &mut Expr,
+        exec: &mut dyn FnMut(&SelectStmt) -> Result<CteRows>,
+    ) -> Result<()> {
+        if self.array_result {
+            let Expr::ScalarSubquery(query) = bound else {
+                return Err(SqlError::Plan("array capture has no query".into()));
+            };
+            *bound = exec(query)?.into_array()?;
+            Ok(())
+        } else {
+            super::super::dml::materialize_expr(bound, exec)
+        }
+    }
 }
 
 struct Extractor<'a> {
@@ -81,21 +132,7 @@ impl Extractor<'_> {
                 collation: None,
             };
             let node = std::mem::replace(expr, replacement);
-            let volatile_operand = match &node {
-                Expr::InSubquery { expr, .. } => calls_volatile(expr),
-                Expr::Quantified { left, .. } => calls_volatile(left),
-                _ => false,
-            };
-            let volatile = calls_volatile(&node);
-            self.captures.push(Capture {
-                cache_row_value: volatile_operand || (!positions.is_empty() && volatile),
-                memo: (positions.is_empty() || !volatile)
-                    .then(|| RefCell::new(FxHashMap::default())),
-                row_values: RefCell::new(Vec::new()),
-                array_result: false,
-                node,
-                positions,
-            });
+            self.captures.push(Capture::new(node, positions, false));
         }
         Ok(())
     }
@@ -128,25 +165,11 @@ impl Extractor<'_> {
         let collation =
             body_output_collations(self.schema, self.ctes, &QueryBody::Select(query_shape), 1)[0];
         let index = self.first + self.captures.len();
-        self.captures.push(Capture {
-            cache_row_value: !positions.is_empty() && calls_volatile(&node),
-            memo: (positions.is_empty() || !calls_volatile(&node))
-                .then(|| RefCell::new(FxHashMap::default())),
-            row_values: RefCell::new(Vec::new()),
-            array_result: true,
-            node,
-            positions,
-        });
+        self.captures.push(Capture::new(node, positions, true));
         Ok(Expr::InputRef {
             index,
             collation: Some(collation),
         })
-    }
-
-    fn captured_by(&mut self, expr: &mut Expr) -> Result<bool> {
-        let before = self.captures.len();
-        self.expr(expr)?;
-        Ok(self.captures.len() > before)
     }
 }
 
@@ -165,6 +188,58 @@ struct SubqueryRuntime<'a, 'e> {
     outer: &'a OuterScope,
     cancel: Option<&'a citadel::CancelToken>,
     exec_sub: RefCell<SubqueryExecutor<'e>>,
+}
+
+impl SubqueryRuntime<'_, '_> {
+    fn evaluate(&self, capture: &Capture, ctx: &EvalCtx<'_>) -> Result<Value> {
+        let (positions, memo) = match &capture.inputs {
+            Inputs::Closed(slot) => {
+                let expr = if let Some(expr) = slot.get() {
+                    expr
+                } else {
+                    let mut expr = Box::new(capture.node.clone());
+                    capture.materialize(&mut expr, &mut **self.exec_sub.borrow_mut())?;
+                    slot.get_or_init(|| expr)
+                };
+                // IN and ANY can still have a different left operand on every row.
+                return eval_expr_with_resolver(expr, ctx, Some(self));
+            }
+            Inputs::Outer { positions, memo } => (positions, memo),
+        };
+        let values = positions
+            .iter()
+            .map(|&position| {
+                ctx.row.get(position).cloned().ok_or_else(|| {
+                    SqlError::Plan(format!("captured input slot {position} is outside the row"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let key = ExactKey(values);
+        let cached = memo
+            .as_ref()
+            .and_then(|memo| memo.borrow().get(&key).cloned());
+        let materialized = match cached {
+            Some(expr) => expr,
+            None => {
+                let mut bound = capture.node.clone();
+                bind_outer(
+                    self.schema,
+                    self.ctes,
+                    &mut bound,
+                    self.outer,
+                    Some(ctx.row),
+                    self.cancel,
+                )?;
+                capture.materialize(&mut bound, &mut **self.exec_sub.borrow_mut())?;
+                let expr = Arc::new(bound);
+                if let Some(memo) = memo {
+                    memo.borrow_mut().insert(key, Arc::clone(&expr));
+                }
+                expr
+            }
+        };
+        eval_expr_with_resolver(&materialized, ctx, Some(self))
+    }
 }
 
 impl InputResolver for SubqueryRuntime<'_, '_> {
@@ -203,51 +278,7 @@ impl InputResolver for SubqueryRuntime<'_, '_> {
                 return Ok(Some(value.clone()));
             }
         }
-        let values = capture
-            .positions
-            .iter()
-            .map(|&position| {
-                ctx.row.get(position).cloned().ok_or_else(|| {
-                    SqlError::Plan(format!("captured input slot {position} is outside the row"))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let key = ExactKey(values);
-        let cached = capture
-            .memo
-            .as_ref()
-            .and_then(|memo| memo.borrow().get(&key).cloned());
-        let materialized = match cached {
-            Some(expr) => expr,
-            None => {
-                let mut bound = capture.node.clone();
-                bind_outer(
-                    self.schema,
-                    self.ctes,
-                    &mut bound,
-                    self.outer,
-                    Some(ctx.row),
-                    self.cancel,
-                )?;
-                {
-                    let mut exec = self.exec_sub.borrow_mut();
-                    if capture.array_result {
-                        let Expr::ScalarSubquery(query) = &bound else {
-                            return Err(SqlError::Plan("array capture has no query".into()));
-                        };
-                        bound = exec(query)?.into_array()?;
-                    } else {
-                        super::super::dml::materialize_expr(&mut bound, &mut **exec)?;
-                    }
-                }
-                let expr = Arc::new(bound);
-                if let Some(memo) = &capture.memo {
-                    memo.borrow_mut().insert(key, Arc::clone(&expr));
-                }
-                expr
-            }
-        };
-        let value = eval_expr_with_resolver(&materialized, ctx, Some(self))?;
+        let value = self.evaluate(capture, ctx)?;
         if let Some(row_id) = row_id {
             capture.row_values.borrow_mut()[row_id] = Some(value.clone());
         }
@@ -269,7 +300,7 @@ impl RowExpressions {
     pub(in crate::executor) fn captures_outer(&self) -> bool {
         self.captures
             .iter()
-            .any(|capture| !capture.positions.is_empty())
+            .any(|capture| matches!(capture.inputs, Inputs::Outer { .. }))
     }
 
     pub(in crate::executor) fn new(
@@ -358,19 +389,11 @@ pub(in crate::executor) fn finish_subqueries(
         first,
         captures: Vec::new(),
     };
-    let mut prefilter = Vec::new();
-    let mut deferred = Vec::new();
-    if let Some(predicate) = stmt.where_clause.take() {
-        for conjunct in flatten_and(&predicate) {
-            let mut expr = conjunct.clone();
-            if extractor.captured_by(&mut expr)? {
-                deferred.push(expr);
-            } else {
-                prefilter.push(expr);
-            }
-        }
+    // A deferred predicate still has to short-circuit in its original
+    // order. The ordinary filter in process_select can resolve its inputs.
+    if let Some(predicate) = &mut stmt.where_clause {
+        extractor.expr(predicate)?;
     }
-    stmt.where_clause = conjunction(deferred);
     for column in &mut stmt.columns {
         column.try_rewrite(|expr| extractor.expr(expr))?;
     }
@@ -381,20 +404,6 @@ pub(in crate::executor) fn finish_subqueries(
         extractor.expr(&mut item.expr)?;
     }
     let captures = extractor.captures;
-    if let Some(filter) = conjunction(prefilter) {
-        let col_map = ColumnMap::new(&columns);
-        let mut kept = Vec::with_capacity(rows.len());
-        for (index, row) in rows.into_iter().enumerate() {
-            check_cancel_at(cancel, index)?;
-            if holds(&eval_expr(
-                &filter,
-                &EvalCtx::new(&col_map, &row).with_cancel(cancel),
-            )?)? {
-                kept.push(row);
-            }
-        }
-        rows = kept;
-    }
     if captures.is_empty() {
         return super::super::process_select(
             rows,
