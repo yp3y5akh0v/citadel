@@ -1059,11 +1059,17 @@ impl BTree {
 
         let mut count: u64 = 0;
         let mut hint: u16 = 0;
-        let mut need_walk = false;
+        let mut split_key = None;
 
         for (pair_idx, &(key, val_type, value)) in pairs.iter().enumerate() {
             check()?;
-            let past_leaf = need_walk || {
+            // Normally the hint moves past a successful update. A split
+            // resets it, so skip repeats before walking to the next key.
+            if split_key == Some(key) {
+                skipped.push(pair_idx);
+                continue;
+            }
+            let past_leaf = split_key.take().is_some() || {
                 let page = pages.get_page(&cow_leaf).unwrap();
                 let n = page.num_cells();
                 n == 0 || key > leaf_node::read_cell(page, n - 1).key
@@ -1078,7 +1084,6 @@ impl BTree {
                     self.root = propagate_cow_up(pages, alloc, txn_id, &mut path, cow_leaf)?;
                 }
                 hint = 0;
-                need_walk = false;
             }
 
             let page = pages.get_page(&cow_leaf).unwrap();
@@ -1126,8 +1131,7 @@ impl BTree {
                         &mut self.depth,
                         false,
                     )?;
-                    // Leaf contents and `path` are stale after the split.
-                    need_walk = true;
+                    split_key = Some(key);
                 }
                 count += 1;
             } else {

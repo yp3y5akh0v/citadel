@@ -1386,6 +1386,37 @@ fn update_sorted_shrink_frees_replaced_overflow_chain() {
 }
 
 #[test]
+fn update_sorted_skips_overflow_duplicates_after_a_split() {
+    let mgr = create_test_manager();
+    let mut wtx = mgr.begin_write().unwrap();
+    wtx.create_table(b"t").unwrap();
+    for id in 0..60 {
+        wtx.table_insert(b"t", format!("k{id:02}").as_bytes(), &[b'a'; 120])
+            .unwrap();
+    }
+    assert_eq!(wtx.named_trees[b"t".as_slice()].depth, 1);
+
+    let grown = vec![b'g'; MAX_INLINE_VALUE_SIZE];
+    let overflow = vec![b'x'; MAX_INLINE_VALUE_SIZE * 5];
+    let before = wtx.pending_free_count();
+    let pairs: &[(&[u8], &[u8])] = &[
+        (b"k05", &grown),
+        (b"k05", &overflow),
+        (b"k05", b"duplicate"),
+        (b"k50", b"last"),
+    ];
+    let count = wtx.table_update_sorted(b"t", pairs).unwrap();
+    assert_eq!(wtx.named_trees[b"t".as_slice()].depth, 2);
+    assert_eq!(count, 2);
+    assert!(wtx.pending_free_count() > before);
+    wtx.commit().unwrap();
+
+    let mut rtx = mgr.begin_read();
+    assert_eq!(rtx.table_get(b"t", b"k05").unwrap(), Some(grown));
+    assert_eq!(rtx.table_get(b"t", b"k50").unwrap(), Some(b"last".to_vec()));
+}
+
+#[test]
 fn update_sorted_absent_key_frees_staged_chain() {
     let mgr = create_test_manager();
     let big = vec![0xCD; MAX_INLINE_VALUE_SIZE * 3 + 9];
