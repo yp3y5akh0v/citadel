@@ -55,6 +55,24 @@ impl<V: AsRef<[u8]>> BatchWrite<V> {
     }
 }
 
+/// All-inline batches borrow their values directly from the input.
+enum BatchValues<'v> {
+    Inline,
+    Staged(Vec<StagedValue<'v>>),
+}
+
+impl BatchValues<'_> {
+    fn payload<'a>(&'a self, index: usize, value: &'a [u8]) -> (ValueType, &'a [u8]) {
+        match self {
+            Self::Inline => (ValueType::Inline, value),
+            Self::Staged(values) => {
+                let (kind, bytes) = &values[index];
+                (*kind, bytes)
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct BatchOutcome {
     changed: bool,
@@ -64,25 +82,26 @@ struct BatchOutcome {
     orphans: Vec<PageId>,
 }
 
-fn write_batch<K: AsRef<[u8]>, V>(
+fn write_batch<K: AsRef<[u8]>, V: AsRef<[u8]>>(
     writer: &mut SortedWriter<
         '_,
         OwnedPages,
         impl FnMut(&mut OwnedPages, PageId, &[u8]) -> Result<(LeafPath, PageId)>,
     >,
     writes: &[(K, BatchWrite<V>)],
-    staged: &[StagedValue<'_>],
+    staged: &BatchValues<'_>,
     cancel: Option<&CancelToken>,
 ) -> Result<BatchOutcome> {
     let mut outcome = BatchOutcome::default();
-    for (at, ((key, write), (val_type, value))) in writes.iter().zip(staged).enumerate() {
+    for (at, (key, write)) in writes.iter().enumerate() {
         cancel.map_or(Ok(()), CancelToken::check)?;
         let key = key.as_ref();
+        let (val_type, value) = staged.payload(at, write.value());
         let old = match write {
             BatchWrite::Delete => writer.delete(key)?,
-            BatchWrite::Put(_) => writer.put(key, *val_type, value)?,
+            BatchWrite::Put(_) => writer.put(key, val_type, value)?,
             BatchWrite::Insert(_) => {
-                if !writer.insert(key, *val_type, value)? {
+                if !writer.insert(key, val_type, value)? {
                     outcome.taken = Some(at);
                     break;
                 }
@@ -92,8 +111,11 @@ fn write_batch<K: AsRef<[u8]>, V>(
         outcome.changed |= old.is_some() || !matches!(write, BatchWrite::Delete);
         outcome.orphans.extend(old.and_then(|old| old.overflow));
     }
-    let unused = outcome.taken.map_or(&[][..], |at| &staged[at..]);
-    outcome.orphans.extend(unused.iter().filter_map(chain_of));
+    if let (Some(at), BatchValues::Staged(values)) = (outcome.taken, staged) {
+        outcome
+            .orphans
+            .extend(values[at..].iter().filter_map(chain_of));
+    }
     Ok(outcome)
 }
 
@@ -1673,6 +1695,7 @@ impl<'db> WriteTxn<'db> {
 
     /// Batch-update existing keys in sorted order. Only the first value
     /// for each key is used. Returns the number of distinct keys found.
+    /// A batch with keys out of order is rejected before any writes.
     pub fn table_update_sorted(&mut self, table: &[u8], pairs: &[(&[u8], &[u8])]) -> Result<u64> {
         self.check_cancel()?;
         if pairs.is_empty() {
@@ -1694,15 +1717,12 @@ impl<'db> WriteTxn<'db> {
             let last_key = {
                 let page = self.pages.get_page(&leaf_id).unwrap();
                 let cell_count = page.num_cells();
-                (cell_count > 0).then(|| {
-                    citadel_page::leaf_node::read_cell(page, cell_count - 1)
-                        .key
-                        .to_vec()
-                })
+                (cell_count > 0)
+                    .then(|| citadel_page::leaf_node::read_cell(page, cell_count - 1).key)
             };
             pair_index += 1;
             if let Some(last_key) = last_key {
-                while pair_index < pairs.len() && pairs[pair_index].0 <= last_key.as_slice() {
+                while pair_index < pairs.len() && pairs[pair_index].0 <= last_key {
                     pair_index += 1;
                 }
             }
@@ -1712,8 +1732,11 @@ impl<'db> WriteTxn<'db> {
         let staged = self.stage_pairs(pairs.iter().copied())?;
         let staged_pairs: Vec<(&[u8], ValueType, &[u8])> = pairs
             .iter()
-            .zip(staged.iter())
-            .map(|(&(key, _), (val_type, payload))| (key, *val_type, payload.as_ref()))
+            .enumerate()
+            .map(|(i, &(key, value))| {
+                let (val_type, payload) = staged.payload(i, value);
+                (key, val_type, payload)
+            })
             .collect();
 
         let Self {
@@ -1753,15 +1776,17 @@ impl<'db> WriteTxn<'db> {
         }
         // Chains staged for pairs update_sorted did not apply (absent or
         // duplicate key) would otherwise orphan their pages.
-        for chain in skipped.into_iter().filter_map(|i| chain_of(&staged[i])) {
-            let mut view = WritePages { pages, manager };
-            Self::free_overflow_chain_with_parts(
-                &mut view,
-                alloc,
-                chain,
-                cancel.as_ref(),
-                failure,
-            )?;
+        if let BatchValues::Staged(values) = &staged {
+            for chain in skipped.into_iter().filter_map(|i| chain_of(&values[i])) {
+                let mut view = WritePages { pages, manager };
+                Self::free_overflow_chain_with_parts(
+                    &mut view,
+                    alloc,
+                    chain,
+                    cancel.as_ref(),
+                    failure,
+                )?;
+            }
         }
         if let Some(token) = &cancel {
             if let Err(err) = token.check() {
@@ -1780,6 +1805,7 @@ impl<'db> WriteTxn<'db> {
     /// Makes writes in the order of their keys, which must be sorted, and visits each page on
     /// the way once. Ends at the first insert whose key is there already and returns its
     /// position. Neither that insert nor any write behind it is made.
+    /// A batch with keys out of order is rejected before any writes.
     pub fn table_write_sorted<K: AsRef<[u8]>, V: AsRef<[u8]>>(
         &mut self,
         table: &[u8],
@@ -1788,7 +1814,6 @@ impl<'db> WriteTxn<'db> {
         let Some((first, _)) = writes.first() else {
             return Ok(None);
         };
-        debug_assert!(writes.is_sorted_by_key(|(key, _)| key.as_ref()));
         self.check_cancel()?;
         self.invalidate_fk_cache_for(table);
         self.ensure_table(table)?;
@@ -1832,21 +1857,37 @@ impl<'db> WriteTxn<'db> {
         self.finish_mutation(outcome.taken, outcome.changed)
     }
 
-    /// Stages the values of a batch: anything above the inline threshold goes to an overflow
-    /// chain, so each leaf cell stays page-sized.
+    /// Check order and sizes before allocating overflow pages. Only a
+    /// batch with an oversized value needs a table of staged payloads.
     fn stage_pairs<'k, 'v>(
         &mut self,
-        pairs: impl ExactSizeIterator<Item = (&'k [u8], &'v [u8])>,
-    ) -> Result<Vec<StagedValue<'v>>> {
-        let cancel = self.cancel.clone();
+        pairs: impl ExactSizeIterator<Item = (&'k [u8], &'v [u8])> + Clone,
+    ) -> Result<BatchValues<'v>> {
+        let mut previous: &[u8] = &[];
+        let mut has_overflow = false;
+        for (key, value) in pairs.clone() {
+            if let Some(cancel) = &self.cancel {
+                cancel.check()?;
+            }
+            if key < previous {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "batch keys must be in nondecreasing order",
+                )
+                .into());
+            }
+            Self::validate_key_value(key, value)?;
+            previous = key;
+            has_overflow |= value.len() > MAX_INLINE_VALUE_SIZE;
+        }
+        if !has_overflow {
+            return Ok(BatchValues::Inline);
+        }
+
         let allocated = self.alloc.allocated_this_txn().len();
         let mut staged = Vec::with_capacity(pairs.len());
-        for (key, value) in pairs {
-            let next = cancel
-                .as_ref()
-                .map_or(Ok(()), CancelToken::check)
-                .and_then(|()| Self::validate_key_value(key, value))
-                .and_then(|()| self.stage_value(value));
+        for (_, value) in pairs {
+            let next = self.check_cancel().and_then(|()| self.stage_value(value));
             match next {
                 Ok(value) => staged.push(value),
                 // A prior value may already have allocated an overflow chain. Refuse a later
@@ -1857,7 +1898,7 @@ impl<'db> WriteTxn<'db> {
                 Err(err) => return Err(err),
             }
         }
-        Ok(staged)
+        Ok(BatchValues::Staged(staged))
     }
 
     /// Fused scan + in-place patch from `start_key`. Callback:
