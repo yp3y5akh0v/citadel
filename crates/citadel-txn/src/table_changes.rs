@@ -1,6 +1,5 @@
-//! What changed in a table between two snapshots. Both trees are walked side by side in key
-//! order. A committed page never changes, so a page that both trees reach holds the same rows
-//! and is passed over with everything below it: the cost follows the change, not the table.
+//! Compare snapshots by walking both trees in key order. Within a database
+//! a committed page never changes, so the walk skips shared subtrees.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -25,9 +24,10 @@ pub struct ChangedRow<'a> {
 }
 
 impl ReadTxn<'_> {
-    /// Calls `visit` for each row of a table that this snapshot holds differently from another
-    /// one of the same database, in key order, until it returns false. A table that only one of
-    /// them knows has all of its rows added or removed.
+    /// Calls `visit` in key order for each row that differs between the snapshots,
+    /// stopping when it returns false. If the table exists in just one snapshot,
+    /// all its rows count as added or removed. Snapshots of the same database
+    /// skip shared subtrees. Comparing different databases reads both tables in full.
     pub fn table_changes_since<F>(
         &mut self,
         older: &mut ReadTxn<'_>,
@@ -43,13 +43,18 @@ impl ReadTxn<'_> {
                 String::from_utf8_lossy(table).into_owned(),
             ));
         }
+        // Page numbers, including the start of an overflow chain, identify
+        // shared data only within one manager.
+        let same_database = std::ptr::eq(self.manager, older.manager);
         let measurements = self.captured_scan_measurements();
         let mut count = ScanCount::with_measurements(self.manager, measurements);
         let (mut old, mut new) = (Walk::new(older, roots.0), Walk::new(self, roots.1));
         loop {
             let turn = match (&old.next, &new.next) {
                 (None, None) => return Ok(()),
-                (Some(Next::Subtree(a)), Some(Next::Subtree(b))) if a.root == b.root => {
+                (Some(Next::Subtree(a)), Some(Next::Subtree(b)))
+                    if same_database && a.root == b.root =>
+                {
                     old.pass();
                     new.pass();
                     continue;
@@ -64,7 +69,7 @@ impl ReadTxn<'_> {
             let Some(cell) = old_cell.as_ref().or(new_cell.as_ref()) else {
                 continue;
             };
-            if holds_the_same(old_cell.as_ref(), new_cell.as_ref()) {
+            if same_database && holds_the_same(old_cell.as_ref(), new_cell.as_ref()) {
                 continue;
             }
             let old_value = old.value(old_cell.as_ref())?;
