@@ -482,3 +482,78 @@ fn a_filter_selects_the_rows_that_the_comparison_selects() {
         assert_eq!(found, expected, "{condition}");
     }
 }
+
+#[test]
+fn a_guarded_membership_filter_applies_to_index_and_tail_before_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, category INTEGER NOT NULL, v VECTOR(8))")
+        .unwrap();
+    conn.execute("CREATE TABLE blocked (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO blocked VALUES (1), (2), (3), (4), (5), (6), (101)")
+        .unwrap();
+    let insert = |id, distance: f32| {
+        conn.execute(&format!(
+            "INSERT INTO t VALUES ({id}, 7, {})",
+            vec_literal(&[distance; DIM])
+        ))
+        .unwrap();
+    };
+    for id in 1..=100 {
+        insert(id, id as f32);
+    }
+    conn.execute("CREATE INDEX ix ON t USING ann (v) WITH (metric = 'l2', filters = 'category')")
+        .unwrap();
+    let sql = format!(
+        "SELECT id FROM t WHERE category IN (7, 8) AND id NOT IN (SELECT id FROM blocked) \
+                       ORDER BY v <-> {} LIMIT 3",
+        vec_literal(&[0.0; DIM])
+    );
+    assert_eq!(query_ids(&conn, &sql), [7, 8, 9]);
+    assert!(conn.ann_cache_status("t", "v").unwrap().is_some());
+
+    insert(101, 0.5);
+    insert(102, 0.75);
+    assert_eq!(query_ids(&conn, &sql), [102, 7, 8]);
+    assert_eq!(query_ids(&conn, &format!("{sql} OFFSET 1")), [7, 8, 9]);
+    conn.execute("DELETE FROM blocked WHERE id = 1").unwrap();
+    assert_eq!(query_ids(&conn, &sql), [102, 1, 7]);
+    conn.execute("INSERT INTO t VALUES (103, 7, NULL)").unwrap();
+    assert_eq!(query_ids(&conn, &sql), [103, 102, 1]);
+}
+
+#[test]
+fn a_guarded_membership_filter_runs_only_when_needed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, category INTEGER NOT NULL, v VECTOR(8))")
+        .unwrap();
+    let v = vec_literal(&[1.0; DIM]);
+    conn.execute(&format!("INSERT INTO t VALUES (1,7,{v})"))
+        .unwrap();
+    conn.execute("CREATE INDEX ix ON t USING ann (v) WITH (metric = 'l2', filters = 'category')")
+        .unwrap();
+    let sql = |guard| {
+        format!(
+        "SELECT id FROM t WHERE {guard} AND id IN (SELECT 1 / (id-1) FROM t) ORDER BY v <-> {v} LIMIT 1"
+    )
+    };
+    assert!(query_ids(&conn, &sql("category = 8")).is_empty());
+    assert!(conn.ann_cache_status("t", "v").unwrap().is_some());
+    for guard in [
+        "category = 7",
+        "category IN (8, NULL)",
+        "category = 7 AND NULL",
+    ] {
+        assert!(
+            matches!(
+                conn.execute(&sql(guard)),
+                Err(citadel_sql::SqlError::DivisionByZero)
+            ),
+            "{guard}"
+        );
+    }
+}
