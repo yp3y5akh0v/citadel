@@ -17,7 +17,7 @@ mod volatility;
 use date_functions::DateFunction;
 #[doc(hidden)]
 pub use in_set::ConversionFamilies;
-pub(crate) use in_set::ValueKinds;
+pub(crate) use in_set::{Members, ValueKinds};
 pub(crate) use volatility::{applies_json_path, Volatility};
 
 /// The places of a row's columns by their names.

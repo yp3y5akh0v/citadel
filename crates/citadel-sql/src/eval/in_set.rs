@@ -9,6 +9,33 @@ use super::collated_eq;
 use crate::error::Result;
 use crate::types::{Collation, DataType, Value};
 
+/// Non-null members and the presence of NULL are needed separately for IN.
+#[derive(Default)]
+pub(crate) struct Members {
+    pub(crate) values: FxHashSet<Value>,
+    pub(crate) has_null: bool,
+}
+
+impl FromIterator<Value> for Members {
+    fn from_iter<I: IntoIterator<Item = Value>>(items: I) -> Self {
+        let mut members = Self::default();
+        for value in items {
+            match value {
+                Value::Null => members.has_null = true,
+                // An integer and the same real share a hash entry. Only the
+                // integer can also match a date, time, timestamp or interval.
+                Value::Integer(_) => {
+                    members.values.replace(value);
+                }
+                _ => {
+                    members.values.insert(value);
+                }
+            }
+        }
+        members
+    }
+}
+
 /// The kinds of value in a set that `=` converts between, as `Value::beside`
 /// does.
 #[derive(Clone, Copy, Debug, Default)]
