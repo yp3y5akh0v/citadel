@@ -235,6 +235,34 @@ fn filled(rows: u32) -> TxnManager {
 }
 
 #[test]
+fn matching_page_numbers_in_different_databases_do_not_hide_changes() {
+    fn sample(byte: u8) -> (TxnManager, Rows) {
+        let manager = table();
+        let mut writer = manager.begin_write().unwrap();
+        let mut rows = Rows::new();
+        let large = MAX_INLINE_VALUE_SIZE + 100;
+        put(&mut writer, &mut rows, b"a".to_vec(), vec![byte; 8]);
+        put(&mut writer, &mut rows, b"b".to_vec(), vec![byte; large]);
+        put(&mut writer, &mut rows, b"c".to_vec(), vec![7; large]);
+        writer.commit().unwrap();
+        (manager, rows)
+    }
+
+    let (left, before) = sample(1);
+    let (right, after) = sample(2);
+    let mut old = left.begin_read();
+    let mut new = right.begin_read();
+    assert_eq!(old.root_of(b"t").unwrap(), new.root_of(b"t").unwrap());
+    let changes = collect(&mut new, &mut old, b"t").0;
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes, full_comparison(&before, &after));
+    assert_eq!(
+        collect(&mut old, &mut new, b"t").0,
+        full_comparison(&after, &before)
+    );
+}
+
+#[test]
 fn a_small_change_of_a_large_table_reads_few_rows() {
     let manager = filled(10_000);
     let mut then = manager.begin_read();
