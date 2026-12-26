@@ -197,6 +197,65 @@ fn batches_over_the_same_rows_use_the_same_pages_again() {
 }
 
 #[test]
+fn decreasing_keys_are_rejected_before_sorted_writes() {
+    let manager = create_test_manager();
+    let mut writer = manager.begin_write().unwrap();
+    writer.create_table(b"t").unwrap();
+    let large = vec![b'v'; MAX_INLINE_VALUE_SIZE + 1];
+    let writes = [
+        (b"z", BatchWrite::Put(large.as_slice())),
+        (b"a", BatchWrite::Put(b"last")),
+    ];
+    let before = writer.alloc.allocated_this_txn().len();
+    let result = writer.table_write_sorted(b"t", &writes);
+    assert!(matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
+    assert_eq!(writer.alloc.allocated_this_txn().len(), before);
+    assert_eq!(writer.table_entry_count(b"t").unwrap(), 0);
+    assert_eq!(writer.table_write_sorted(b"t", &writes[..1]).unwrap(), None);
+    writer.commit().unwrap();
+}
+
+#[test]
+fn decreasing_keys_are_rejected_before_sorted_updates() {
+    let manager = create_test_manager();
+    let mut writer = manager.begin_write().unwrap();
+    writer.create_table(b"t").unwrap();
+    writer.table_insert(b"t", b"a", b"first").unwrap();
+    writer.table_insert(b"t", b"z", b"last").unwrap();
+
+    let updates: &[(&[u8], &[u8])] = &[(b"z", b"1"), (b"a", b"2")];
+    let result = writer.table_update_sorted(b"t", updates);
+    assert!(matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
+    assert_eq!(writer.table_get(b"t", b"z").unwrap().unwrap(), b"last");
+    assert_eq!(writer.table_get(b"t", b"a").unwrap().unwrap(), b"first");
+    assert_eq!(writer.table_update_sorted(b"t", &updates[..1]).unwrap(), 1);
+    writer.commit().unwrap();
+}
+
+#[test]
+fn an_invalid_key_after_an_overflow_value_never_stages_a_chain() {
+    let manager = create_test_manager();
+    let mut writer = manager.begin_write().unwrap();
+    writer.create_table(b"t").unwrap();
+    let large = vec![b'v'; MAX_INLINE_VALUE_SIZE + 1];
+    let invalid = vec![b'z'; MAX_KEY_SIZE + 1];
+    let batch: &[(&[u8], BatchWrite<&[u8]>)] = &[
+        (b"a", BatchWrite::Put(&large)),
+        (&invalid, BatchWrite::Delete),
+    ];
+    let before = writer.alloc.allocated_this_txn().len();
+    assert!(matches!(
+        writer.table_write_sorted(b"t", batch),
+        Err(Error::KeyTooLarge { .. })
+    ));
+    assert_eq!(writer.alloc.allocated_this_txn().len(), before);
+    assert!(!writer.is_poisoned());
+    assert_eq!(writer.table_write_sorted(b"t", &batch[..1]).unwrap(), None);
+    writer.commit().unwrap();
+    assert_eq!(stored(&manager)[b"a".as_slice()], large);
+}
+
+#[test]
 fn a_batch_refused_at_the_door_leaves_the_writer_usable() {
     let manager = create_test_manager();
     let mut writer = manager.begin_write().unwrap();
