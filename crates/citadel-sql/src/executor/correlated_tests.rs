@@ -430,3 +430,32 @@ fn shared_in_tuple_indexes_match_rowwise_coercion_collation_and_null_semantics()
         &values.iter().cloned().chain([i(42)]).collect::<Vec<_>>(),
     );
 }
+
+#[test]
+fn outer_scan_stops_at_the_first_fallible_condition() {
+    let mut columns = cols(&[("id", DataType::Integer), ("d", DataType::Integer)]);
+    columns[0].nullable = false;
+    let table = schema("t", columns, vec![0]);
+    let predicate = parse_sql_expr(
+        "id >= 1 AND (4 / d) IS NOT NULL AND id = 3 \
+         AND EXISTS (SELECT 1 FROM items i WHERE i.owner = t.id)",
+    )
+    .unwrap();
+    // Keep the safe bound. The later equality must stay with the subquery
+    // even when the current planner would independently reject that lookup.
+    let (scan, deferred) = split_outer_predicate(Some(&predicate), &table);
+    assert!(matches!(
+        flatten_and(&scan.unwrap()).as_slice(),
+        [
+            Expr::BinaryOp {
+                op: BinOp::GtEq,
+                ..
+            },
+            Expr::IsNotNull(_)
+        ]
+    ));
+    assert!(matches!(
+        flatten_and(&deferred.unwrap()).as_slice(),
+        [Expr::BinaryOp { op: BinOp::Eq, .. }, Expr::Exists { .. }]
+    ));
+}

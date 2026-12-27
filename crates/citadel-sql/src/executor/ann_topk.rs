@@ -454,7 +454,7 @@ impl AnnTopKPlan {
             return Ok(None);
         }
         let (Some(guard), Some(rest)) =
-            super::select::split_outer_predicate(Some(predicate), table_schema)
+            super::correlated::split_outer_predicate(Some(predicate), table_schema)
         else {
             return Ok(None);
         };

@@ -5,7 +5,7 @@ use crate::eval::{
     eval_expr, eval_expr_with_resolver, holds, ColumnMap, EvalCtx, InputResolver, Volatility,
 };
 use crate::parser::*;
-use crate::planner::{conjunction, flatten_and};
+use crate::planner::{conjunction, flatten_and, plan_select, ScanPlan};
 use crate::schema::SchemaManager;
 use crate::types::*;
 
@@ -17,7 +17,8 @@ use super::helpers::{
 };
 use super::join::{KeyedRowIndex, KeyedRows};
 use super::query_read::QueryRead;
-use super::scan::{collect_rows, collect_table, TableRead};
+use super::row_mutation::KeyedRow;
+use super::scan::{collect_keyed_rows_write, collect_rows, collect_table, TableRead};
 use super::select::exec_select;
 use super::view::view_rows;
 use super::window::has_any_window_function;
@@ -32,33 +33,91 @@ mod apply;
 pub(super) use apply::RowExpressions;
 pub(super) use binding::{bind_outer_query, OuterScope};
 
-/// Unlike the conjunct-only decorrelator, mutation predicates may contain a
-/// correlated query under OR, CASE, or another expression.
-pub(super) fn mutation_has_correlated_where(
-    wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    predicate: &Option<Expr>,
-    ctx: &CorrelationCtx<'_>,
-    schema: &SchemaManager,
-) -> Result<bool> {
+/// Only a leading condition known to give TRUE or FALSE can filter a row
+/// before a subquery. NULL still needs the right operand of AND, and a
+/// later FALSE must not suppress an error in an earlier subquery.
+pub(super) fn split_outer_predicate(
+    predicate: Option<&Expr>,
+    table: &TableSchema,
+) -> (Option<Expr>, Option<Expr>) {
     let Some(predicate) = predicate else {
-        return Ok(false);
+        return (None, None);
     };
-    mutation_has_correlated_expr(wtx, predicate, ctx, schema)
+    if !has_subquery(predicate) {
+        return (Some(predicate.clone()), None);
+    }
+
+    let known = |expr: &Expr| match expr {
+        Expr::Column(name) | Expr::QualifiedColumn { column: name, .. } => table
+            .column_index(name)
+            .is_some_and(|index| !table.columns[index].nullable),
+        _ => crate::eval::resolve_literal(expr).is_some_and(|value| !value.is_null()),
+    };
+    let two_valued = |term: &Expr| match term {
+        Expr::IsNull(_) | Expr::IsNotNull(_) => true,
+        Expr::BinaryOp { left, op, right } if op.is_comparison() => known(left) && known(right),
+        Expr::InList { expr, list, .. } => known(expr) && list.iter().all(known),
+        // A NOT NULL JSON column can hold JSON null. As a condition
+        // that is UNKNOWN, so AND still needs its next operand.
+        Expr::Column(name) | Expr::QualifiedColumn { column: name, .. } => {
+            table.column_index(name).is_some_and(|index| {
+                let column = &table.columns[index];
+                !column.nullable
+                    && !matches!(
+                        column.data_type,
+                        DataType::Json | DataType::Jsonb | DataType::Null
+                    )
+            })
+        }
+        _ => crate::eval::resolve_literal(term)
+            .is_some_and(|value| matches!(crate::eval::truth(&value), Ok(Some(_)))),
+    };
+    let mut terms = flatten_and(predicate).into_iter().peekable();
+    let mut early = Vec::new();
+    while let Some(term) = terms.next_if(|term| !has_subquery(term) && two_valued(term)) {
+        early.push(term.clone());
+        // Keep a fallible condition last in the scan. A later index lookup
+        // could otherwise skip a row on which this condition must fail.
+        if !crate::planner::infallible_filter(table, term) {
+            break;
+        }
+    }
+    (conjunction(early), conjunction(terms.cloned()))
 }
 
-/// Resolve nested names against their local scopes before identifying a capture
-/// of the row being mutated. SET and WHERE must use the same binding rules.
-pub(super) fn mutation_has_correlated_expr(
+/// Rows selected for a mutation, with their physical keys and any
+/// condition left to evaluate after a semijoin.
+pub(super) struct MutationSelection {
+    pub(super) rows: Vec<KeyedRow>,
+    pub(super) remaining: Option<Expr>,
+}
+
+/// UPDATE and DELETE use the same binding rules and scan bounds. A
+/// conditional subquery must stay lazy even if it captures no columns.
+pub(super) fn select_mutation_rows(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
-    expr: &Expr,
-    ctx: &CorrelationCtx<'_>,
     schema: &SchemaManager,
-) -> Result<bool> {
-    if !has_subquery(expr) {
-        return Ok(false);
+    ctx: &CorrelationCtx<'_>,
+    predicate: Option<&Expr>,
+) -> Result<Option<MutationSelection>> {
+    let Some(predicate) = predicate.filter(|expr| has_subquery(expr)) else {
+        return Ok(None);
+    };
+    if !super::dml::has_conditional_subquery(predicate)
+        && !binding::bind_predicate(wtx, schema, &mut predicate.clone(), ctx, None)?
+    {
+        return Ok(None);
     }
-    Ok(super::dml::has_conditional_subquery(expr)
-        || binding::bind_predicate(wtx, schema, &mut expr.clone(), ctx, None)?)
+
+    let (independent, deferred) = split_outer_predicate(Some(predicate), ctx.outer_schema);
+    let mut rows = collect_keyed_rows_write(wtx, ctx.outer_schema, &independent)?;
+    let remaining = match deferred {
+        Some(condition) if !rows.is_empty() => {
+            filter_mutation_rows(wtx, schema, ctx, condition, &mut rows)?
+        }
+        _ => None,
+    };
+    Ok(Some(MutationSelection { rows, remaining }))
 }
 
 /// Whether every subquery in `predicate` is an EXISTS conjunct over one table
@@ -221,24 +280,15 @@ pub(super) fn calls_volatile(expr: &Expr) -> bool {
     Volatility::of(expr) == Volatility::Volatile
 }
 
-/// Keep physical row locators attached while filtering. Only a complete simple
-/// EXISTS equijoin may use a semijoin; other predicates bind each outer row in
-/// its lexical query scopes and execute against this same writer.
-pub(super) fn filter_mutation_correlated_rows<T>(
+/// Only a complete EXISTS equijoin can use a semijoin. Other predicates
+/// bind each outer row and run against the same writer.
+fn filter_mutation_rows(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     schema: &SchemaManager,
-    predicate: &Option<Expr>,
     ctx: &CorrelationCtx<'_>,
-    rows: &mut Vec<T>,
-    values: impl Fn(&T) -> &[Value],
+    mut predicate: Expr,
+    rows: &mut Vec<KeyedRow>,
 ) -> Result<Option<Expr>> {
-    let Some(predicate) = predicate else {
-        return Ok(None);
-    };
-    if rows.is_empty() {
-        return Ok(None);
-    }
-    let mut predicate = predicate.clone();
     // Every surviving row needs the left operand. Resolve it once when
     // independent of the row, so a subsequent EXISTS can still use one
     // semijoin. UNKNOWN cannot settle either connective.
@@ -267,7 +317,26 @@ pub(super) fn filter_mutation_correlated_rows<T>(
     }
     materialize_closed_subqueries(wtx, schema, &mut predicate, ctx)?;
     if complete_exists_semijoin(&predicate, ctx, schema) {
-        return exists_semijoin(wtx, schema, &predicate, ctx, rows, values);
+        let mut probes = false;
+        for query in flatten_and(&predicate)
+            .into_iter()
+            .filter_map(Expr::subquery)
+        {
+            if prefer_probes(
+                wtx,
+                schema,
+                ctx,
+                query,
+                rows.len(),
+                rows.first().map(|(_, row)| row.as_slice()),
+            )? {
+                probes = true;
+                break;
+            }
+        }
+        if !probes {
+            return exists_semijoin(wtx, schema, &predicate, ctx, rows);
+        }
     }
     let cancel = wtx.cancel_token().cloned();
     let columns = ctx.outer_schema.column_map();
@@ -279,8 +348,8 @@ pub(super) fn filter_mutation_correlated_rows<T>(
         ctx.outer_schema.columns.len(),
         cancel.as_ref(),
     )?;
-    retain_cancellable(rows, cancel.as_ref(), |item| {
-        let row = EvalCtx::new(columns, values(item)).with_cancel(cancel.as_ref());
+    retain_cancellable(rows, cancel.as_ref(), |(_, values)| {
+        let row = EvalCtx::new(columns, values).with_cancel(cancel.as_ref());
         holds(&expressions.eval(0, schema, ctx.ctes, &row, &mut |query| {
             exec_subquery(wtx, schema, query, ctx.ctes)
         })?)
@@ -574,6 +643,81 @@ pub(super) fn handle_correlated_select(
     Ok(stmt)
 }
 
+/// The setup for one indexed run in units of rows read by a full scan.
+const PROBE_COST: u64 = 32;
+
+/// For one row there is nothing to share. For several, use point probes only
+/// when there is an index to probe and their setup costs less than reading
+/// the inner table once. This is a choice of plan: the executor still binds
+/// each row separately and always checks the subquery's complete predicate.
+fn prefer_probes(
+    txn: &mut impl QueryRead,
+    schema: &SchemaManager,
+    ctx: &CorrelationCtx<'_>,
+    query: &SelectStmt,
+    count: usize,
+    first: Option<&[Value]>,
+) -> Result<bool> {
+    if count <= 1 {
+        return Ok(true);
+    }
+    let Some(inner) = schema.get(&query.from) else {
+        return Ok(false);
+    };
+    if !hashable_shape(query)
+        || ctx.ctes.contains_key(&query.from.to_ascii_lowercase())
+        || (count as u64).saturating_mul(PROBE_COST) > txn.row_count(inner.name.as_bytes())?
+    {
+        return Ok(false);
+    }
+    let mut bound = Expr::ScalarSubquery(Box::new(query.clone()));
+    let captured = binding::bind_outer(
+        schema,
+        ctx.ctes,
+        &mut bound,
+        &ctx.outer_scope(),
+        first,
+        txn.operation_token().as_ref(),
+    )?;
+    let Expr::ScalarSubquery(bound) = bound else {
+        unreachable!()
+    };
+    if captured.is_none() {
+        return Ok(false);
+    }
+    // A unique lookup always reads at most one match. A nonunique
+    // prefix is useful here only when it includes a correlation key.
+    // A prefix fixed by an inner constant alone would reread the same
+    // group for every outer row.
+    let plan = plan_select(inner, &bound.where_clause);
+    let prefix = match &plan {
+        ScanPlan::PkLookup { .. } => return Ok(true),
+        ScanPlan::PkPrefixScan { prefix_values, .. } => {
+            inner.primary_key_columns.get(..prefix_values.len())
+        }
+        ScanPlan::IndexScan {
+            num_prefix_cols,
+            index_columns,
+            is_unique,
+            ..
+        } => {
+            if *is_unique && *num_prefix_cols > 0 && *num_prefix_cols == index_columns.len() {
+                return Ok(true);
+            }
+            index_columns.get(..*num_prefix_cols)
+        }
+        _ => None,
+    };
+    let Some(prefix) = prefix.filter(|keys| !keys.is_empty()) else {
+        return Ok(false);
+    };
+    Ok(correlation_pairs(query, ctx, inner).iter().any(|pair| {
+        inner
+            .column_index(&pair.inner_col_name)
+            .is_some_and(|column| prefix.contains(&(column as u16)))
+    }))
+}
+
 /// The value of a correlated scalar subquery for each of `rows`. None unless one run of it
 /// serves them all.
 fn scalar_for_all_rows(
@@ -595,6 +739,16 @@ fn scalar_for_all_rows(
     };
     let corr_pairs = correlation_pairs(subquery, ctx, inner);
     if corr_pairs.is_empty() || has_residual_correlation(subquery, ctx, inner) {
+        return Ok(None);
+    }
+    if prefer_probes(
+        txn,
+        schema,
+        ctx,
+        subquery,
+        rows.len(),
+        rows.first().map(Vec::as_slice),
+    )? {
         return Ok(None);
     }
     let by_key = decorrelate_scalar(txn, schema, subquery, &corr_pairs, ctx, &shape)?;
@@ -1331,13 +1485,12 @@ fn decorrelate_scalar(
 /// The semijoin for a predicate `complete_exists_semijoin` accepts: each
 /// EXISTS conjunct filters `rows` by its hashed correlation keys, and the
 /// conjuncts without a subquery are returned for the caller to evaluate.
-fn exists_semijoin<T>(
+fn exists_semijoin(
     txn: &mut impl QueryRead,
     schema: &SchemaManager,
     predicate: &Expr,
     ctx: &CorrelationCtx,
-    rows: &mut Vec<T>,
-    row_values: impl Fn(&T) -> &[Value],
+    rows: &mut Vec<KeyedRow>,
 ) -> Result<Option<Expr>> {
     let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
@@ -1354,8 +1507,8 @@ fn exists_semijoin<T>(
         let corr_pairs = correlation_pairs(subquery, ctx, inner_schema);
         let exists = decorrelate_exists(txn, schema, subquery, &corr_pairs, ctx)?;
         let outer_columns: Vec<usize> = corr_pairs.iter().map(|pair| pair.outer_col_idx).collect();
-        retain_cancellable(rows, cancel, |item| {
-            let key = values_at(row_values(item), &outer_columns);
+        retain_cancellable(rows, cancel, |(_, row)| {
+            let key = values_at(row, &outer_columns);
             Ok(exists.rows.contains(&key, cancel)? != *negated)
         })?;
     }
@@ -1490,7 +1643,8 @@ pub(super) fn build_and_scan_correlated(
     // If no optimizable filters, fall back to generic path
     if exists_filters.is_empty() && in_filters.is_empty() {
         let mut rows = collect_table(txn, outer_schema, None)?;
-        let remaining = handle_correlated_where(txn, schema, stmt, ctx, &mut rows)?;
+        let remaining =
+            handle_correlated_where(txn, schema, stmt.where_clause.as_ref(), ctx, &mut rows)?;
         return Ok((rows, remaining));
     }
 
@@ -1669,14 +1823,14 @@ struct InFilter {
 pub(super) fn handle_correlated_where(
     txn: &mut impl QueryRead,
     schema: &SchemaManager,
-    stmt: &SelectStmt,
+    predicate: Option<&Expr>,
     ctx: &CorrelationCtx,
     rows: &mut Vec<Vec<Value>>,
 ) -> Result<Option<Expr>> {
     let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     check_cancel(cancel)?;
-    let where_clause = match &stmt.where_clause {
+    let where_clause = match predicate {
         Some(w) => w,
         None => return Ok(None),
     };
@@ -1685,6 +1839,22 @@ pub(super) fn handle_correlated_where(
     let mut remaining_conjuncts: Vec<Expr> = Vec::new();
 
     for conj in conjuncts {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        if let Some(query) = conj.subquery() {
+            if prefer_probes(
+                txn,
+                schema,
+                ctx,
+                query,
+                rows.len(),
+                rows.first().map(Vec::as_slice),
+            )? {
+                remaining_conjuncts.push(conj.clone());
+                continue;
+            }
+        }
         match conj {
             Expr::Exists { subquery, negated } => {
                 if hashable_exists(subquery) && is_correlated_subquery(subquery, ctx, schema) {
@@ -1750,68 +1920,32 @@ pub(super) fn handle_correlated_where(
                     remaining_conjuncts.push(conj.clone());
                 }
             }
-            _ => {
-                // Check for scalar subquery comparisons: col > (SELECT ...)
-                let mut handled = false;
-                if let Expr::BinaryOp { left, op, right } = conj {
-                    if let Expr::ScalarSubquery(sub) = right.as_ref() {
-                        let inner_schema =
-                            schema.get(&sub.from.to_ascii_lowercase()).filter(|_| {
-                                !has_subquery(left) && is_correlated_subquery(sub, ctx, schema)
-                            });
-                        if let Some(inner_schema) = inner_schema {
-                            let corr_pairs = correlation_pairs(sub, ctx, inner_schema);
-                            let shape = hashable_scalar(sub, inner_schema).filter(|_| {
-                                !corr_pairs.is_empty()
-                                    && !has_residual_correlation(sub, ctx, inner_schema)
-                            });
-                            let values = match shape {
-                                Some(shape) => {
-                                    let by_key = decorrelate_scalar(
-                                        txn,
-                                        schema,
-                                        sub,
-                                        &corr_pairs,
-                                        ctx,
-                                        &shape,
-                                    )?;
-                                    hashed_scalar_values(
-                                        &by_key,
-                                        rows,
-                                        &corr_pairs,
-                                        &shape,
-                                        cancel,
-                                    )?
-                                }
-                                None => None,
-                            };
-                            if let Some(values) = values {
-                                let col_map = ColumnMap::new(&ctx.outer_schema.columns);
-                                // One value for each row, in the order `rows` holds them.
-                                let mut position = 0;
-                                retain_cancellable(rows, cancel, |row| {
-                                    let value = values[position].clone();
-                                    position += 1;
-                                    // The left operand keeps its column collation.
-                                    let cmp_expr = Expr::BinaryOp {
-                                        left: left.clone(),
-                                        op: *op,
-                                        right: Box::new(Expr::Literal(value)),
-                                    };
-                                    holds(&eval_expr(
-                                        &cmp_expr,
-                                        &EvalCtx::new(&col_map, row).with_cancel(cancel),
-                                    )?)
-                                })?;
-                                handled = true;
-                            }
-                        }
-                    }
-                }
-                if !handled {
+            Expr::BinaryOp { left, op, right } if op.is_comparison() && !has_subquery(left) => {
+                let Expr::ScalarSubquery(sub) = right.as_ref() else {
                     remaining_conjuncts.push(conj.clone());
-                }
+                    continue;
+                };
+                let Some(values) = scalar_for_all_rows(txn, schema, sub, ctx, rows, cancel)? else {
+                    remaining_conjuncts.push(conj.clone());
+                    continue;
+                };
+                let col_map = ctx.outer_schema.column_map();
+                let mut values = values.into_iter();
+                retain_cancellable(rows, cancel, |row| {
+                    let value = values.next().expect("one scalar for each row");
+                    // The left operand keeps its column collation.
+                    let comparison = Expr::BinaryOp {
+                        left: left.clone(),
+                        op: *op,
+                        right: Box::new(Expr::Literal(value)),
+                    };
+                    holds(&eval_expr(
+                        &comparison,
+                        &EvalCtx::new(col_map, row).with_cancel(cancel),
+                    )?)
+                })?;
             }
+            _ => remaining_conjuncts.push(conj.clone()),
         }
     }
 

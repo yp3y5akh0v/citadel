@@ -909,12 +909,20 @@ fn collect_planned_rows(
     let reader = ScanReader::new(schema, filter, projection, cancel.as_ref())?;
     let order = limit.map_or(ReadOrder::Forward, |limit| limit.order);
     let limit = limit.map(|limit| limit.rows);
+    // When the keys settle the predicate and the whole row is needed,
+    // there is no cell cursor or residual expression to set up per row.
+    let whole_rows = filter.is_none() && projection.is_none();
     let mut rows = Vec::new();
     visit_planned_rows(txn, schema, plan, filter, order, limit, |key, value| {
-        let row = reader.read(key, value)?;
-        let kept = row.is_some();
-        rows.extend(row);
-        Ok(kept)
+        let row = if whole_rows {
+            decode_full_row_with_cancel(schema, key, value, cancel.as_ref())?
+        } else if let Some(row) = reader.read(key, value)? {
+            row
+        } else {
+            return Ok(false);
+        };
+        rows.push(row);
+        Ok(true)
     })?;
     Ok(rows)
 }

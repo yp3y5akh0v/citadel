@@ -61,10 +61,23 @@ impl Capture {
                 return Err(SqlError::Plan("array capture has no query".into()));
             };
             *bound = exec(query)?.into_array()?;
-            Ok(())
-        } else {
-            super::super::dml::materialize_expr(bound, exec)
+            return Ok(());
         }
+        super::super::dml::materialize_expr(bound, exec)?;
+        // Match InRows::passes. An empty correlation group settles IN
+        // before its left operand is needed, even for a single index probe.
+        if let Expr::InSet {
+            values,
+            has_null,
+            negated,
+            ..
+        } = bound
+        {
+            if values.is_empty() && !*has_null && matches!(self.inputs, Inputs::Outer { .. }) {
+                *bound = Expr::Literal(Value::Boolean(*negated));
+            }
+        }
+        Ok(())
     }
 }
 

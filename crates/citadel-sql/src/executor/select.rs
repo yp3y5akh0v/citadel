@@ -232,7 +232,8 @@ pub(super) fn exec_select(
 
     // A subquery that reads the row must see each row, so it cannot be
     // materialized once with the closed subqueries below.
-    if stmt_has_subquery(stmt) {
+    let materialized;
+    let stmt = if stmt_has_subquery(stmt) {
         if stmt.joins.is_empty() {
             let outer = OuterScope::single(stmt.source_name(), &table_schema.columns);
             if requires_subquery_runtime(schema, ctes, stmt, &outer, cancel)? {
@@ -250,10 +251,6 @@ pub(super) fn exec_select(
         } else if let Some(result) = exec_correlated_join(txn, schema, stmt, ctes)? {
             return Ok(result);
         }
-    }
-
-    let materialized;
-    let stmt = if stmt_has_subquery(stmt) {
         materialized = materialize_stmt(stmt, &mut |sub| exec_subquery(txn, schema, sub, ctes))?;
         &materialized
     } else {
@@ -375,7 +372,13 @@ fn exec_select_from_view(
         ctes,
     };
     let mut rows = super::clone_cte_rows_with_cancel(&view_qr.result.rows, cancel)?;
-    let where_clause = handle_correlated_where(txn, schema, stmt, &view_ctx, &mut rows)?;
+    let where_clause = handle_correlated_where(
+        txn,
+        schema,
+        stmt.where_clause.as_ref(),
+        &view_ctx,
+        &mut rows,
+    )?;
     let partial = SelectStmt {
         where_clause,
         ..stmt.clone()
@@ -391,57 +394,6 @@ fn exec_select_from_view(
         cancel,
         &mut |sub| exec_subquery(txn, schema, sub, ctes),
     )
-}
-
-/// Only a leading condition known to give TRUE or FALSE can filter a row
-/// before a subquery. NULL still needs the right operand of AND, and a
-/// later FALSE must not suppress an error in an earlier subquery.
-pub(super) fn split_outer_predicate(
-    predicate: Option<&Expr>,
-    table: &TableSchema,
-) -> (Option<Expr>, Option<Expr>) {
-    let Some(predicate) = predicate else {
-        return (None, None);
-    };
-    if !has_subquery(predicate) {
-        return (Some(predicate.clone()), None);
-    }
-
-    let known = |expr: &Expr| match expr {
-        Expr::Column(name) | Expr::QualifiedColumn { column: name, .. } => table
-            .column_index(name)
-            .is_some_and(|index| !table.columns[index].nullable),
-        _ => crate::eval::resolve_literal(expr).is_some_and(|value| !value.is_null()),
-    };
-    let two_valued = |term: &Expr| match term {
-        Expr::IsNull(_) | Expr::IsNotNull(_) => true,
-        Expr::BinaryOp { left, op, right } if op.is_comparison() => known(left) && known(right),
-        Expr::InList { expr, list, .. } => known(expr) && list.iter().all(known),
-        // A NOT NULL JSON column can hold JSON null. As a condition
-        // that is UNKNOWN, so AND still needs its next operand.
-        Expr::Column(name) | Expr::QualifiedColumn { column: name, .. } => {
-            table.column_index(name).is_some_and(|index| {
-                let column = &table.columns[index];
-                !column.nullable
-                    && !matches!(
-                        column.data_type,
-                        DataType::Json | DataType::Jsonb | DataType::Null
-                    )
-            })
-        }
-        _ => crate::eval::resolve_literal(term)
-            .is_some_and(|value| matches!(crate::eval::truth(&value), Ok(Some(_)))),
-    };
-    let mut early = Vec::new();
-    let mut deferred = Vec::new();
-    for term in flatten_and(predicate) {
-        if deferred.is_empty() && !has_subquery(term) && two_valued(term) {
-            early.push(term.clone());
-        } else {
-            deferred.push(term.clone());
-        }
-    }
-    (conjunction(early), conjunction(deferred))
 }
 
 /// A single-table SELECT whose subqueries read its row. Hash decorrelation
@@ -462,32 +414,30 @@ fn exec_correlated_scan(
         outer_name: stmt.source_name(),
         ctes,
     };
-    let (mut rows, where_clause) = if has_correlated_where(&stmt.where_clause, &corr_ctx, schema) {
+    let (independent, deferred) = split_outer_predicate(stmt.where_clause.as_ref(), table_schema);
+    let correlated = has_correlated_where(&deferred, &corr_ctx, schema);
+    // With no filter for the outer scan, test correlation keys directly
+    // on the stored rows. Keep that lazy decoding for computed columns as
+    // well: a rejecting subquery may avoid evaluating a default or a
+    // virtual column altogether.
+    let lazy = correlated
+        && (independent.is_none()
+            || table_schema.has_virtual_columns()
+            || table_schema
+                .columns
+                .iter()
+                .any(|column| column.default_expr.is_some()));
+    let (mut rows, where_clause) = if lazy {
         build_and_scan_correlated(txn, schema, stmt, table_schema, &corr_ctx)?
     } else {
-        // Keep index bounds on the outer table. A whole conditional containing
-        // a subquery stays deferred; the scan never evaluates one of its arms.
-        let (independent, deferred) =
-            split_outer_predicate(stmt.where_clause.as_ref(), table_schema);
-        (collect_rows(txn, table_schema, &independent)?, deferred)
+        let mut rows = collect_rows(txn, table_schema, &independent)?;
+        let remaining = if correlated {
+            handle_correlated_where(txn, schema, deferred.as_ref(), &corr_ctx, &mut rows)?
+        } else {
+            deferred
+        };
+        (rows, remaining)
     };
-    // Hash WHERE decorrelation can leave ordinary conjuncts behind. Apply them
-    // before computing projected scalars, just as the storage scan does above.
-    let (independent, where_clause) = split_outer_predicate(where_clause.as_ref(), table_schema);
-    if let Some(predicate) = independent {
-        let column_map = table_schema.column_map();
-        let mut kept = Vec::with_capacity(rows.len());
-        for (index, row) in rows.into_iter().enumerate() {
-            check_cancel_at(cancel, index)?;
-            if holds(&eval_expr(
-                &predicate,
-                &EvalCtx::new(column_map, &row).with_cancel(cancel),
-            )?)? {
-                kept.push(row);
-            }
-        }
-        rows = kept;
-    }
     let columns = table_schema.columns.clone();
     let mut row_width = columns.len();
     let partial = SelectStmt {

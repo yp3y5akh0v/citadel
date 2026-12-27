@@ -26,7 +26,7 @@ use super::triggers::{self, FireEvent, FiredTriggers};
 use references::{ChildReference, ReferenceCheck};
 use store::KeyMoves;
 
-type KeyedRow = (Vec<u8>, Vec<Value>);
+pub(super) type KeyedRow = (Vec<u8>, Vec<Value>);
 
 struct RowChange {
     /// The key under which the row is stored, so the old one until the row changes.
