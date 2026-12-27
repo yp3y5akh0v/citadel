@@ -215,3 +215,52 @@ fn correlated_scalars_only_report_errors_for_matching_keys() {
         connection.execute("ROLLBACK").unwrap();
     }
 }
+
+#[test]
+fn exists_keeps_errors_before_a_miss_or_after_a_null_key() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE owners (id INTEGER PRIMARY KEY, g INTEGER, seen INTEGER)")
+        .unwrap();
+    conn.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, g INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO owners VALUES (1,10,0),(2,20,0)")
+        .unwrap();
+    conn.execute("INSERT INTO events VALUES (1,99),(2,NULL)")
+        .unwrap();
+
+    for predicate in [
+        "12/(e.id-owners.id)>0 AND e.g=owners.g",
+        "e.g=owners.g AND 12/(e.id-owners.id)>0",
+        "12/(e.id-owners.id)>0 AND e.g=owners.g AND e.id<0",
+    ] {
+        let filter = format!("WHERE EXISTS (SELECT 1 FROM events e WHERE {predicate})");
+        let query = format!("SELECT id FROM owners {filter}");
+        assert!(
+            matches!(conn.query(&query), Err(SqlError::DivisionByZero)),
+            "{query}"
+        );
+        for op in ["UPDATE owners SET seen=7", "DELETE FROM owners"] {
+            let stmt = format!("{op} {filter}");
+            assert!(
+                matches!(conn.execute(&stmt), Err(SqlError::DivisionByZero)),
+                "{stmt}"
+            );
+        }
+    }
+
+    // A real miss still ends the AND before the division.
+    conn.execute("DELETE FROM events WHERE g IS NULL").unwrap();
+    let rows = conn
+        .query(
+            "SELECT id FROM owners WHERE EXISTS (SELECT 1 FROM events e
+              WHERE e.g=owners.g AND 12/(e.id-owners.id)>0)",
+        )
+        .unwrap()
+        .rows;
+    assert!(rows.is_empty());
+    assert_eq!(
+        conn.query("SELECT seen FROM owners").unwrap().rows,
+        [vec![Value::Integer(0)], vec![Value::Integer(0)]]
+    );
+}
