@@ -1,5 +1,6 @@
 //! Schema manager: in-memory cache of table schemas.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -16,7 +17,7 @@ use crate::system_tables::{self, VirtualTable};
 use crate::types::{ForeignKeySchemaEntry, MatviewDef, TableSchema, TriggerDef, ViewDef};
 
 /// Reverse FK index (parent -> [(child table, fk idx)]), tagged with its generation.
-type FkChildrenCache = std::cell::RefCell<Option<(u64, FxHashMap<String, Vec<(String, usize)>>)>>;
+type FkChildrenCache = Option<(u64, FxHashMap<String, Vec<(String, usize)>>)>;
 
 /// What stored SQL stands for in a schema generation, by its text. A new generation drops all
 /// entries: the query of a view depends on the definitions of what it reads.
@@ -157,12 +158,7 @@ fn schema_read(db: &Database, cancellable: Cancellable) -> citadel_txn::read_txn
     rtx
 }
 
-thread_local! {
-    /// Stack of `(alias → storage_name)` frames pushed by FOR EACH STATEMENT trigger
-    /// firings so `REFERENCING NEW TABLE AS new_t` resolves while the body runs.
-    static TRANSITION_TABLES: std::cell::RefCell<Vec<FxHashMap<String, String>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
+mod transitions;
 
 /// Borrow already-lowercase names (the common hot-path case), allocate otherwise.
 fn lower_cow(name: &str) -> std::borrow::Cow<'_, str> {
@@ -170,32 +166,6 @@ fn lower_cow(name: &str) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Owned(name.to_ascii_lowercase())
     } else {
         std::borrow::Cow::Borrowed(name)
-    }
-}
-
-fn transition_table_lookup(name_lower: &str) -> Option<String> {
-    TRANSITION_TABLES.with(|cell| {
-        let stack = cell.borrow();
-        for frame in stack.iter().rev() {
-            if let Some(storage) = frame.get(name_lower) {
-                return Some(storage.clone());
-            }
-        }
-        None
-    })
-}
-
-pub(crate) fn push_transition_tables(aliases: FxHashMap<String, String>) -> TransitionGuard {
-    TRANSITION_TABLES.with(|cell| cell.borrow_mut().push(aliases));
-    TransitionGuard
-}
-
-pub(crate) struct TransitionGuard;
-impl Drop for TransitionGuard {
-    fn drop(&mut self) {
-        TRANSITION_TABLES.with(|cell| {
-            cell.borrow_mut().pop();
-        });
     }
 }
 
@@ -217,10 +187,10 @@ struct Catalogs {
 pub struct SchemaManager {
     /// Shared with the snapshots taken since the last change.
     catalogs: Arc<Catalogs>,
-    virtual_tables: FxHashMap<String, VirtualTableEntry>,
-    /// Each entry is leaked once via `Box::leak` so `get()` can hand out a `&TableSchema`
-    /// from inside `&self` methods. Bounded by `(active triggers × transition aliases)`.
-    transition_schemas: std::cell::RefCell<FxHashMap<String, &'static TableSchema>>,
+    virtual_tables: Arc<FxHashMap<String, VirtualTableEntry>>,
+    /// Pending definitions are consumed into the trigger's immutable bindings.
+    transition_schemas: RefCell<FxHashMap<String, Arc<TableSchema>>>,
+    transition_aliases: FxHashMap<String, Arc<TableSchema>>,
     generation: u64,
     /// Persisted catalogs admitted from one exact storage snapshot. Local DDL
     /// invalidates the generation shortcut until the next admission.
@@ -239,20 +209,19 @@ pub struct SchemaManager {
     /// when the Connection opens; all Connections to the same DB share entries.
     /// Tests created via `empty()` get their own isolated cache.
     pub sql_caches: SqlCacheHandle,
-    /// Tables mutated (UPDATE/DELETE/upsert/DDL) since the last commit; their
-    /// shared caches are hard-invalidated on commit.
-    dml_dirty_tables: std::cell::RefCell<FxHashSet<String>>,
-    /// Tables touched only by pure appends, mapped to the min inserted pk; an
-    /// append above the index snapshot tail-merges instead of hard-invalidating.
-    dml_append_tables: std::cell::RefCell<FxHashMap<String, i64>>,
-    /// Reverse FK index, rebuilt lazily whenever the schema generation changes.
+    statement: RefCell<StatementState>,
+}
+
+/// Writes and caches belong to the whole statement, including its nested triggers.
+/// Lend them as a unit so that a scope can always return them together.
+#[derive(Default)]
+struct StatementState {
+    writes: DmlSnapshot,
+    /// Reverse FK index, rebuilt lazily when the schema generation changes.
     fk_children_cache: FkChildrenCache,
-    /// The WHEN conditions of the triggers that fired, as parsed.
-    trigger_conditions: std::cell::RefCell<ParseMemo<Expr>>,
-    /// The bodies of the triggers that fired, as parsed.
-    trigger_bodies: std::cell::RefCell<ParseMemo<Vec<Statement>>>,
-    /// The queries of the views that were read, as parsed.
-    view_queries: std::cell::RefCell<ParseMemo<SelectQuery>>,
+    trigger_conditions: ParseMemo<Expr>,
+    trigger_bodies: ParseMemo<Vec<Statement>>,
+    view_queries: ParseMemo<SelectQuery>,
 }
 
 #[derive(Clone)]
@@ -270,8 +239,7 @@ pub struct DmlDirty {
 #[derive(Clone)]
 pub struct SchemaSnapshot {
     catalogs: Arc<Catalogs>,
-    dml_dirty_tables: FxHashSet<String>,
-    dml_append_tables: FxHashMap<String, i64>,
+    writes: DmlSnapshot,
     generation: u64,
     sql_caches: SqlCacheHandle,
     catalog_origin: Option<u64>,
@@ -279,8 +247,12 @@ pub struct SchemaSnapshot {
     catalog_binding: Option<CatalogBinding>,
 }
 
+#[derive(Clone, Default)]
 pub(crate) struct DmlSnapshot {
+    /// Mutations require hard invalidation of shared caches at commit.
     dirty_tables: FxHashSet<String>,
+    /// For pure appends, the smallest inserted key determines whether an
+    /// index snapshot can merge its tail instead.
     append_tables: FxHashMap<String, i64>,
 }
 
@@ -288,8 +260,9 @@ impl SchemaManager {
     pub fn empty() -> Self {
         Self {
             catalogs: Arc::default(),
-            virtual_tables: FxHashMap::default(),
-            transition_schemas: std::cell::RefCell::new(FxHashMap::default()),
+            virtual_tables: Arc::default(),
+            transition_schemas: Default::default(),
+            transition_aliases: FxHashMap::default(),
             generation: 0,
             catalog_origin: None,
             catalog_stamps: None,
@@ -299,59 +272,58 @@ impl SchemaManager {
             missing_foreign_key_index: None,
             has_legacy_unique_keys: false,
             sql_caches: Arc::new(Mutex::new(FxHashMap::default())),
-            dml_dirty_tables: std::cell::RefCell::new(FxHashSet::default()),
-            dml_append_tables: std::cell::RefCell::new(FxHashMap::default()),
-            fk_children_cache: std::cell::RefCell::new(None),
-            trigger_conditions: std::cell::RefCell::default(),
-            trigger_bodies: std::cell::RefCell::default(),
-            view_queries: std::cell::RefCell::default(),
+            statement: RefCell::default(),
         }
     }
 
     /// Mark a table mutated (UPDATE/DELETE/upsert/DDL); supersedes a pending append.
     pub fn mark_dml(&self, table_name: &str) {
         let key = lower_cow(table_name);
+        let writes = &mut self.statement.borrow_mut().writes;
         // Dirty implies no pending append (mark_dml_append checks dirty first;
         // this fn removes the append entry before inserting dirty).
-        if self.dml_dirty_tables.borrow().contains(key.as_ref()) {
+        if writes.dirty_tables.contains(key.as_ref()) {
             return;
         }
-        self.dml_append_tables.borrow_mut().remove(key.as_ref());
-        self.dml_dirty_tables.borrow_mut().insert(key.into_owned());
+        writes.append_tables.remove(key.as_ref());
+        writes.dirty_tables.insert(key.into_owned());
     }
 
     /// Mark a pure append with the smallest inserted pk; no-op if already mutating.
     pub fn mark_dml_append(&self, table_name: &str, min_pk: i64) {
         let key = lower_cow(table_name);
-        if self.dml_dirty_tables.borrow().contains(key.as_ref()) {
+        let writes = &mut self.statement.borrow_mut().writes;
+        if writes.dirty_tables.contains(key.as_ref()) {
             return;
         }
-        let mut appends = self.dml_append_tables.borrow_mut();
-        match appends.get_mut(key.as_ref()) {
+        match writes.append_tables.get_mut(key.as_ref()) {
             Some(m) => *m = (*m).min(min_pk),
             None => {
-                appends.insert(key.into_owned(), min_pk);
+                writes.append_tables.insert(key.into_owned(), min_pk);
             }
         }
     }
 
     /// Take the touched tables, classified into mutating vs pure-append.
     pub fn drain_dml_dirty(&self) -> DmlDirty {
+        let writes = &mut self.statement.borrow_mut().writes;
         DmlDirty {
-            mutating: self.dml_dirty_tables.borrow_mut().drain().collect(),
-            appends: self.dml_append_tables.borrow_mut().drain().collect(),
+            mutating: writes.dirty_tables.drain().collect(),
+            appends: writes.append_tables.drain().collect(),
         }
     }
 
     pub fn has_dml_dirty(&self) -> bool {
-        !self.dml_dirty_tables.borrow().is_empty() || !self.dml_append_tables.borrow().is_empty()
+        let writes = &self.statement.borrow().writes;
+        !writes.dirty_tables.is_empty() || !writes.append_tables.is_empty()
     }
 
     /// Forget pending DML markers without invalidating downstream caches.
     /// Used on rollback (uncommitted writes leave no caches stale).
     pub fn clear_dml_dirty(&self) {
-        self.dml_dirty_tables.borrow_mut().clear();
-        self.dml_append_tables.borrow_mut().clear();
+        let writes = &mut self.statement.borrow_mut().writes;
+        writes.dirty_tables.clear();
+        writes.append_tables.clear();
     }
 
     /// The definitions to change. Those that a snapshot still shares are copied first.
@@ -547,7 +519,7 @@ impl SchemaManager {
             if self.catalog_origin == Some(txn.manager_id()) {
                 fresh.adopt_temp_aliases(self);
                 fresh.restore_dml_snapshot(self.save_dml_snapshot());
-                fresh.virtual_tables.extend(
+                Arc::make_mut(&mut fresh.virtual_tables).extend(
                     self.virtual_tables
                         .iter()
                         .map(|(name, table)| (name.clone(), table.clone())),
@@ -556,7 +528,7 @@ impl SchemaManager {
                 // User virtual tables registered before first admission have
                 // no prior database provenance. Persisted/local dirty state
                 // is never carried from a different manager.
-                fresh.virtual_tables.extend(
+                Arc::make_mut(&mut fresh.virtual_tables).extend(
                     self.virtual_tables
                         .iter()
                         .map(|(name, table)| (name.clone(), table.clone())),
@@ -603,7 +575,7 @@ impl SchemaManager {
         if self.catalog_origin.is_none() || self.catalog_records()? != fresh.catalog_records()? {
             fresh.bump_generation_past(self.generation);
             fresh.adopt_temp_aliases(self);
-            fresh.virtual_tables.extend(
+            Arc::make_mut(&mut fresh.virtual_tables).extend(
                 self.virtual_tables
                     .iter()
                     .map(|(name, table)| (name.clone(), table.clone())),
@@ -711,7 +683,7 @@ impl SchemaManager {
 
     pub fn register_virtual(&mut self, vt: Arc<dyn VirtualTable>) {
         let name = vt.name().to_ascii_lowercase();
-        self.virtual_tables.insert(
+        Arc::make_mut(&mut self.virtual_tables).insert(
             name,
             VirtualTableEntry {
                 table: vt,
@@ -726,7 +698,7 @@ impl SchemaManager {
         columns: &'static [&'static str],
     ) {
         let name = vt.name().to_ascii_lowercase();
-        self.virtual_tables.insert(
+        Arc::make_mut(&mut self.virtual_tables).insert(
             name,
             VirtualTableEntry {
                 table: vt,
@@ -765,13 +737,8 @@ impl SchemaManager {
             temp_aliases,
             ..
         } = self.catalogs.as_ref();
-        if let Some(prefixed) = transition_table_lookup(lower) {
-            if let Some(s) = tables.get(&prefixed) {
-                return Some(s);
-            }
-            if let Some(&leaked) = self.transition_schemas.borrow().get(&prefixed) {
-                return Some(leaked);
-            }
+        if let Some(transition) = self.transition_aliases.get(lower) {
+            return Some(transition);
         }
         if !matviews.is_empty() {
             if let Some(mv) = matviews.get(lower) {
@@ -785,17 +752,6 @@ impl SchemaManager {
         }
         // Table keys are registered lowercase; one canonical probe suffices.
         tables.get(lower)
-    }
-
-    pub fn register_transition_schema(&self, storage_name: String, schema: TableSchema) {
-        let leaked: &'static TableSchema = Box::leak(Box::new(schema));
-        self.transition_schemas
-            .borrow_mut()
-            .insert(storage_name, leaked);
-    }
-
-    pub fn unregister_transition_schema(&self, storage_name: &str) {
-        self.transition_schemas.borrow_mut().remove(storage_name);
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -813,7 +769,7 @@ impl SchemaManager {
             temp_aliases,
             ..
         } = self.catalogs.as_ref();
-        transition_table_lookup(lower).is_some()
+        self.transition_aliases.contains_key(lower)
             || (!matviews.is_empty() && matviews.contains_key(lower))
             || (!temp_aliases.is_empty() && temp_aliases.contains_key(lower))
             || tables.contains_key(lower)
@@ -905,8 +861,11 @@ impl SchemaManager {
 
     /// The query that defines a view, made ready from its stored SQL once in a schema generation.
     pub(crate) fn view_query(&self, view: &ViewDef) -> Result<Arc<SelectQuery>> {
-        let queries = &self.view_queries;
-        let known = queries.borrow_mut().known(self.generation, &view.sql);
+        let known = self
+            .statement
+            .borrow_mut()
+            .view_queries
+            .known(self.generation, &view.sql);
         if let Some(query) = known {
             return Ok(query);
         }
@@ -914,9 +873,16 @@ impl SchemaManager {
             return Err(SqlError::InvalidValue("view body is not a SELECT".into()));
         };
         // Views that read each other in a circle ask for this query again and find it as written.
-        queries.borrow_mut().keep(&view.sql, (*query).clone());
+        self.statement
+            .borrow_mut()
+            .view_queries
+            .keep(&view.sql, (*query).clone());
         normalize_query(self, &mut query);
-        Ok(queries.borrow_mut().keep(&view.sql, *query))
+        Ok(self
+            .statement
+            .borrow_mut()
+            .view_queries
+            .keep(&view.sql, *query))
     }
 
     pub fn register_view(&mut self, view: ViewDef) {
@@ -954,15 +920,19 @@ impl SchemaManager {
 
     /// A trigger's WHEN condition, parsed from its stored SQL once in a schema generation.
     pub(crate) fn trigger_condition(&self, sql: &str) -> Result<Arc<Expr>> {
-        let mut conditions = self.trigger_conditions.borrow_mut();
-        conditions.get(self.generation, sql, parse_sql_expr)
+        self.statement
+            .borrow_mut()
+            .trigger_conditions
+            .get(self.generation, sql, parse_sql_expr)
     }
 
     /// A trigger's body, parsed from its stored SQL once in a schema generation. Its
     /// qualified columns are as written: each firing resolves a copy.
     pub(crate) fn trigger_body(&self, sql: &str) -> Result<Arc<Vec<Statement>>> {
-        let mut bodies = self.trigger_bodies.borrow_mut();
-        bodies.get(self.generation, sql, parse_unresolved_multi)
+        self.statement
+            .borrow_mut()
+            .trigger_bodies
+            .get(self.generation, sql, parse_unresolved_multi)
     }
 
     pub fn register_trigger(&mut self, trig: TriggerDef) {
@@ -1158,8 +1128,8 @@ impl SchemaManager {
 
     pub fn child_fks_for(&self, parent: &str) -> Vec<(&str, &ForeignKeySchemaEntry)> {
         self.ensure_fk_children_cache();
-        let cache = self.fk_children_cache.borrow();
-        let Some((_, map)) = cache.as_ref() else {
+        let state = self.statement.borrow();
+        let Some((_, map)) = &state.fk_children_cache else {
             return Vec::new();
         };
         let Some(children) = map.get(parent) else {
@@ -1176,8 +1146,8 @@ impl SchemaManager {
 
     /// Rebuild the reverse FK index iff it is stale for the current generation.
     fn ensure_fk_children_cache(&self) {
-        if matches!(self.fk_children_cache.borrow().as_ref(), Some((g, _)) if *g == self.generation)
-        {
+        let mut state = self.statement.borrow_mut();
+        if matches!(&state.fk_children_cache, Some((g, _)) if *g == self.generation) {
             return;
         }
         let mut map: FxHashMap<String, Vec<(String, usize)>> = FxHashMap::default();
@@ -1188,7 +1158,7 @@ impl SchemaManager {
                     .push((child_name.clone(), fk_idx));
             }
         }
-        *self.fk_children_cache.borrow_mut() = Some((self.generation, map));
+        state.fk_children_cache = Some((self.generation, map));
     }
 
     pub fn save_schema(
@@ -1222,8 +1192,7 @@ impl SchemaManager {
     pub fn save_snapshot(&self) -> SchemaSnapshot {
         SchemaSnapshot {
             catalogs: Arc::clone(&self.catalogs),
-            dml_dirty_tables: self.dml_dirty_tables.borrow().clone(),
-            dml_append_tables: self.dml_append_tables.borrow().clone(),
+            writes: self.save_dml_snapshot(),
             generation: self.generation,
             sql_caches: self.sql_caches.clone(),
             catalog_origin: self.catalog_origin,
@@ -1233,15 +1202,11 @@ impl SchemaManager {
     }
 
     pub(crate) fn save_dml_snapshot(&self) -> DmlSnapshot {
-        DmlSnapshot {
-            dirty_tables: self.dml_dirty_tables.borrow().clone(),
-            append_tables: self.dml_append_tables.borrow().clone(),
-        }
+        self.statement.borrow().writes.clone()
     }
 
     pub(crate) fn restore_dml_snapshot(&self, snap: DmlSnapshot) {
-        *self.dml_dirty_tables.borrow_mut() = snap.dirty_tables;
-        *self.dml_append_tables.borrow_mut() = snap.append_tables;
+        self.statement.borrow_mut().writes = snap;
     }
 
     pub fn restore_snapshot(&mut self, snap: SchemaSnapshot) {
@@ -1260,8 +1225,7 @@ impl SchemaManager {
             self.catalogs = snap.catalogs;
             self.refresh_table_invariants();
         }
-        *self.dml_dirty_tables.borrow_mut() = snap.dml_dirty_tables;
-        *self.dml_append_tables.borrow_mut() = snap.dml_append_tables;
+        self.statement.get_mut().writes = snap.writes;
     }
 
     /// Advance the generation strictly past `prior` so plans compiled against
