@@ -112,6 +112,14 @@ fn choose_strategy_with_cancel<'e>(
     if let Some(p) = StreamGroupByPlan::try_new(stmt, table_schema)? {
         return Ok(Strategy::StreamGroupBy(Box::new(p)));
     }
+    // Only EXPLAIN can reach this point with unresolved bounds. The
+    // remaining strategies need a page size that planning cannot know.
+    if dynamic_page(stmt) {
+        return Ok(Strategy::Scan {
+            limit: None,
+            order: None,
+        });
+    }
     if let Some(p) = super::ann_topk::AnnTopKPlan::try_new(stmt, table_schema)? {
         return Ok(Strategy::AnnTopK(Box::new(p)));
     }
@@ -132,6 +140,15 @@ fn choose_strategy_with_cancel<'e>(
     })
 }
 
+/// Planning and execution both use the page size. A volatile expression or
+/// a subquery needs one value per execution, independent of the scan strategy.
+fn dynamic_page(stmt: &SelectStmt) -> bool {
+    stmt.limit
+        .iter()
+        .chain(&stmt.offset)
+        .any(|expr| !crate::eval::is_statement_constant(expr))
+}
+
 /// Runs a SELECT on what `txn` sees. `ctes` are those of the statement it is a part of.
 pub(super) fn exec_select(
     txn: &mut impl QueryRead,
@@ -140,6 +157,14 @@ pub(super) fn exec_select(
     ctes: &CteContext,
 ) -> Result<ExecutionResult> {
     super::join::validate_join_sources(stmt)?;
+    let mut resolved;
+    let stmt = if dynamic_page(stmt) {
+        resolved = stmt.clone();
+        resolve_row_counts(txn, schema, ctes, &mut resolved.limit, &mut resolved.offset)?;
+        &resolved
+    } else {
+        stmt
+    };
     let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     if stmt.from.is_empty() && stmt.from_subquery.is_none() {
@@ -4840,7 +4865,7 @@ impl CompiledSelect {
         };
         // The compiled lanes evaluate clauses directly, so a subquery in any
         // clause, a join condition included, leaves them to the interpreter.
-        if has_any_window_function(sel) || stmt_has_subquery(sel) {
+        if has_any_window_function(sel) || stmt_has_subquery(sel) || dynamic_page(sel) {
             return cache_carrier(result_cache);
         }
 
