@@ -98,31 +98,36 @@ pub(crate) fn compare_texts(left: &str, right: &str) -> Ordering {
 /// building and decoding a second tree. Invalid JSON text has no SQL document.
 /// A JSON value that JSONB cannot represent compares by its original spelling.
 pub(crate) fn document_key(value: &Value) -> Option<Value> {
-    let compact = match value {
-        Value::Text(text) => compact_document(text)?,
-        Value::Json(text) => {
-            let Some(doc) = compact_document(text) else {
-                return Some(value.clone());
-            };
-            doc
-        }
-        Value::Jsonb(bytes) => {
-            // JSON text containing U+0000 cannot be cast to JSONB. Such
-            // a binary value has no matching JSON key, even if it renders
-            // as the spelling retained for an unconvertible document.
-            let doc = decode_to_serde(bytes).ok()?;
-            reject_null_bytes(&doc).ok()?;
-            serde_json::to_string(&doc).ok()?
-        }
-        _ => return None,
-    };
-    Some(Value::Json(compact.into()))
+    let compact = canonical_document(value).and_then(|doc| serde_json::to_string(&doc).ok());
+    match compact {
+        Some(text) => Some(Value::Json(text.into())),
+        None if matches!(value, Value::Json(_)) => Some(value.clone()),
+        None => None,
+    }
 }
 
-fn compact_document(text: &str) -> Option<String> {
-    let mut doc = parse_document(text).ok()?;
-    normalize_key(&mut doc)?;
-    serde_json::to_string(&doc).ok()
+/// Write the same compact bytes directly into a composite index key.
+/// The caller restores the original encoding if there is no document.
+pub(crate) fn write_document_key(value: &Value, out: &mut Vec<u8>) -> Option<()> {
+    serde_json::to_writer(out, &canonical_document(value)?).ok()
+}
+
+fn canonical_document(value: &Value) -> Option<serde_json::Value> {
+    match value {
+        Value::Text(text) | Value::Json(text) => {
+            let mut doc = parse_document(text).ok()?;
+            normalize_key(&mut doc)?;
+            Some(doc)
+        }
+        Value::Jsonb(bytes) => {
+            // A binary value with U+0000 must not match JSON text that
+            // retained its spelling because it could not be cast to JSONB.
+            let doc = decode_to_serde(bytes).ok()?;
+            reject_null_bytes(&doc).ok()?;
+            Some(doc)
+        }
+        _ => None,
+    }
 }
 
 fn normalize_key(value: &mut serde_json::Value) -> Option<()> {
@@ -131,10 +136,12 @@ fn normalize_key(value: &mut serde_json::Value) -> Option<()> {
         Number(n) => {
             // The binary format stores a signed integer when possible,
             // otherwise a finite double, including for large unsigned integers.
-            *n = match n.as_i64() {
-                Some(integer) => integer.into(),
-                None => serde_json::Number::from_f64(n.as_f64()?)?,
-            };
+            match n.as_i64() {
+                // Only zero admits two JSON integer spellings, 0 and -0.
+                Some(0) => *n = 0.into(),
+                Some(_) => {}
+                None => *n = serde_json::Number::from_f64(n.as_f64()?)?,
+            }
         }
         Array(items) => items.iter_mut().try_for_each(normalize_key)?,
         Object(map) => {

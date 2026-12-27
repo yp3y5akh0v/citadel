@@ -1109,3 +1109,91 @@ fn typed_json_parameters_reject_excessive_binary_nesting() {
         }
     }
 }
+
+#[test]
+fn json_validation_checks_every_key_and_value() {
+    let token = CancelToken::new();
+    let check = |text: &str, valid: bool| {
+        assert_eq!(parse_text(text).is_ok(), valid, "{text}");
+        for result in [
+            validate_text(text),
+            validate_text_with_cancel(text, Some(&token)),
+        ] {
+            if valid {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(SqlError::InvalidValue(_))), "{text}");
+            }
+        }
+    };
+    for text in [
+        r#"{"\ud800\udc00":["\udbff\udfff", true, null, -42]}"#,
+        r#"{"$serde_json::private::Number":[1.0,0,1e400]}"#,
+        r#"{"a":"\u0000","a":1}"#,
+    ] {
+        check(text, true);
+    }
+    for text in [
+        r#"{"a":1,"\ud800":2}"#,
+        r#"["\udc00"]"#,
+        r#"{"a":"\ud800","a":1}"#,
+        r#"["\u0000", bad]"#,
+        "[1e400,]",
+        "1e400 null",
+    ] {
+        check(text, false);
+    }
+    for depth in [127, 128] {
+        let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        check(&nested, depth == 127);
+    }
+}
+
+#[test]
+fn json_validation_can_stop_inside_a_string_and_retry() {
+    let text = format!(r#""{}""#, "x".repeat(4 * JSON_READ_CHUNK));
+    let token = CancelToken::new();
+    let _guard = cancel_json_after(token.clone(), 3);
+    assert_interrupted(validate_text_with_cancel(&text, Some(&token)));
+    assert!(token.is_cancelled());
+    validate_text_with_cancel(&text, Some(&CancelToken::new())).unwrap();
+}
+
+#[test]
+fn document_key_components_match_the_binary_codec() {
+    use crate::encoding::{encode_index_key_component, encode_key_value_into};
+    use crate::types::KeyEncoding;
+
+    let check = |input: &Value, expected: &Value| {
+        let mut actual_key = crate::encoding::encode_key_value(&Value::Integer(17));
+        let mut expected_key = actual_key.clone();
+        encode_index_key_component(input, KeyEncoding::ByValue, &mut actual_key);
+        encode_key_value_into(expected, &mut expected_key);
+        assert_eq!(actual_key, expected_key, "{input:?}");
+    };
+    for text in [
+        r#"{"b":2, "a":[-0,1.0,1e0,-0.0,9007199254740993,9223372036854775808]}"#,
+        r#"{"a":"\u0000","a":1}"#,
+        r#"{"a":1e400,"\u0061":1}"#,
+        r#"{"\u0024serde_json::private::Number":"1"}"#,
+        r#"["\ud83d\ude80","\n","\\","\""]"#,
+    ] {
+        let binary = text_to_jsonb(text).unwrap();
+        let Value::Jsonb(bytes) = &binary else {
+            panic!("expected JSONB")
+        };
+        let expected = Value::Json(decode_to_text(bytes).unwrap().into());
+        check(&Value::Json(text.into()), &expected);
+        check(&binary, &expected);
+    }
+
+    // A document outside the JSONB domain retains its original encoding.
+    for text in [r#"{"x": "\u0000"}"#, r#"{"\u0000":1}"#, " 1e400 "] {
+        let original = Value::Json(text.into());
+        check(&original, &original);
+    }
+    let mut bytes = Vec::new();
+    encode_canonical(&serde_json::Value::String("\0".into()), &mut bytes).unwrap();
+    let original = Value::Jsonb(bytes.into());
+    check(&original, &original);
+}
