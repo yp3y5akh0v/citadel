@@ -119,7 +119,7 @@ impl UpdatePlan {
         table: &TableSchema,
         stmt: &UpdateStmt,
     ) -> Result<Option<Self>> {
-        if update_has_subquery(stmt) {
+        if update_has_subquery(stmt) || schema.needs_key_upgrade(table) {
             return Ok(None);
         }
         let assignments = resolve_assignments(table, &stmt.assignments)?;

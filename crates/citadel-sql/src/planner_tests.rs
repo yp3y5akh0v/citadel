@@ -210,7 +210,25 @@ fn an_inequality_with_any_number_bounds_numeric_keys() {
 #[test]
 fn an_inequality_bounds_no_keys_that_sort_in_another_order_than_their_values() {
     let vector = Value::Vector(vec![1.0].into());
-    let array = Value::Array(vec![Value::Integer(1)].into());
+    // Only an element without an equal value under a different tag has a
+    // single physical key. A value key can match either numeric tag.
+    let array = Value::Array(vec![Value::Text("one".into())].into());
+    for number in [Value::Integer(1), Value::Real(1.0), Value::Real(-0.0)] {
+        let probe = Value::Array(vec![number].into());
+        assert_eq!(
+            key_bound(DataType::Array, BinOp::Eq, &probe),
+            KeyBound::Unknown
+        );
+        let KeyBound::Key(BinOp::Eq, key) =
+            encoded_key_bound(DataType::Array, KeyEncoding::ByValue, BinOp::Eq, &probe)
+        else {
+            panic!("no equality key for {probe:?}")
+        };
+        assert_eq!(
+            crate::encoding::encode_key_value(&key),
+            crate::encoding::encode_key_value(&probe.array_key())
+        );
+    }
     for (data_type, bound) in [
         (DataType::Vector { dim: 1 }, &vector),
         (DataType::Array, &array),

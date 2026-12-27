@@ -962,3 +962,33 @@ fn scalar_text_shared_decoder_preserves_malformed_errors_and_trailing_scalar_beh
     assert_eq!(read_scalar_text_cow(&bytes).unwrap().as_deref(), Some("x"));
     assert_eq!(read_scalar_text(&bytes).unwrap().as_deref(), Some("x"));
 }
+
+#[test]
+fn document_keys_render_the_binary_number_and_object_order() {
+    for text in [
+        "-0",
+        "0",
+        "-0.0",
+        "0.0",
+        "1.0",
+        "1.00",
+        "12e-2",
+        "1.0000000000000002",
+        "9223372036854775807",
+        "9223372036854775808",
+        "18446744073709551615",
+        r#"{"z":1, "a":[{"y":0,"x":1.0},null,"α"]}"#,
+        r#"{"a":2,"a":1}"#,
+        r#""\u03b1""#,
+    ] {
+        let binary = text_to_jsonb(text).unwrap();
+        let expected = document_key(&binary).unwrap();
+        for value in [Value::Json(text.into()), Value::Text(text.into())] {
+            assert_eq!(document_key(&value).unwrap(), expected, "{text}");
+        }
+    }
+    let escaped = r#""\u0000""#;
+    let held = Value::Json(escaped.into());
+    assert_eq!(document_key(&held), Some(held));
+    assert!(document_key(&Value::Text(escaped.into())).is_none());
+}

@@ -66,6 +66,7 @@ impl<'a> CopyPlan<'a> {
         // With no destination triggers, another table cannot change the source
         // while this write transaction reads and writes successive batches.
         if source.name == destination.name
+            || schema.needs_key_upgrade(destination)
             || !destination.indices.is_empty()
             || !destination.foreign_keys.is_empty()
             || destination.has_checks()

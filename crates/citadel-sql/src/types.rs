@@ -1,3 +1,6 @@
+mod index_key;
+pub(crate) use index_key::KeyEncoding;
+
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
@@ -460,6 +463,40 @@ impl Value {
                 .find(|order| order.is_ne())
                 .unwrap_or_else(|| a.len().cmp(&b.len())),
             _ => self.cmp(other),
+        }
+    }
+
+    /// Array keys include an element tag for every number. SQL compares an
+    /// integer with its exact real representation, including both zeros.
+    /// A physical array key can therefore miss equal values at any depth.
+    pub(crate) fn multiple_key_encodings(&self) -> bool {
+        fn element(value: &Value) -> bool {
+            match value {
+                Value::Integer(_) => value.strict_coerce(DataType::Real).is_some(),
+                Value::Real(_) => value.strict_coerce(DataType::Integer).is_some(),
+                _ => value.multiple_key_encodings(),
+            }
+        }
+        match self {
+            Self::Array(items) => items.iter().any(element),
+            _ => self.has_other_forms(),
+        }
+    }
+
+    /// Within an array SQL compares like types without the scalar casts.
+    /// Keep JSON and JSONB distinct, but collapse alternate spellings of a
+    /// JSON element, equivalent intervals and exactly equal numeric pairs.
+    pub(crate) fn array_key(&self) -> Self {
+        match self {
+            Self::Array(items) => {
+                Self::Array(items.iter().map(Self::array_key).collect::<Vec<_>>().into())
+            }
+            Self::Json(_) => crate::json::document_key(self).unwrap_or_else(|| self.clone()),
+            Self::Real(_) => self
+                .strict_coerce(DataType::Integer)
+                .unwrap_or_else(|| self.clone()),
+            Self::Interval { .. } => Collation::IntervalLength.fold(self.clone()),
+            _ => self.clone(),
         }
     }
 
@@ -942,14 +979,7 @@ impl Collation {
         match value {
             Value::Interval { .. } => Self::IntervalLength.fold(value),
             Value::Json(text) => crate::json::text_to_jsonb(&text).unwrap_or(Value::Json(text)),
-            // Array elements compare as BINARY, whatever the column's collation.
-            Value::Array(elements) if elements.iter().any(Value::has_other_forms) => Value::Array(
-                elements
-                    .iter()
-                    .map(|element| Collation::Binary.group_key(element.clone()))
-                    .collect::<Vec<_>>()
-                    .into(),
-            ),
+            array @ Value::Array(_) if array.has_other_forms() => array.array_key(),
             other => self.fold(other),
         }
     }
@@ -1640,6 +1670,7 @@ pub struct TableSchema {
     encoding_positions_cache: Vec<u16>,
     has_virtual_columns_cache: bool,
     has_volatile_defaults_cache: bool,
+    legacy_keys: index_key::LegacyKeys,
     column_map_cache: std::sync::OnceLock<Arc<ColumnMap>>,
 }
 
@@ -1660,6 +1691,7 @@ impl Clone for TableSchema {
             encoding_positions_cache: self.encoding_positions_cache.clone(),
             has_virtual_columns_cache: self.has_virtual_columns_cache,
             has_volatile_defaults_cache: self.has_volatile_defaults_cache,
+            legacy_keys: self.legacy_keys.clone(),
             column_map_cache: std::sync::OnceLock::new(),
         }
     }
@@ -1887,6 +1919,7 @@ impl TableSchema {
             encoding_positions_cache,
             has_virtual_columns_cache,
             has_volatile_defaults_cache,
+            legacy_keys: Default::default(),
             column_map_cache: std::sync::OnceLock::new(),
         })
     }
@@ -1982,6 +2015,7 @@ impl TableSchema {
             drops,
         );
         rebuilt.flags = self.flags;
+        rebuilt.inherit_key_formats(self.legacy_keys);
         rebuilt
     }
 
@@ -2147,11 +2181,13 @@ impl TableSchema {
             new_dropped,
         );
         reduced.flags = self.flags;
+        reduced.inherit_key_formats(self.legacy_keys.clone());
         reduced
     }
 }
 
-const SCHEMA_VERSION: u8 = 14;
+const SCHEMA_VERSION: u8 = 15;
+const SCHEMA_BEFORE_VALUE_KEYS: u8 = 14;
 pub const TABLE_FLAG_STRICT: u8 = 0b0000_0001;
 
 impl TableSchema {
@@ -2201,7 +2237,12 @@ impl TableSchema {
         }
         self.validate_storage_layout()?;
         let mut buf = Vec::new();
-        buf.push(SCHEMA_VERSION);
+        let value_keys = self.uses_value_keys();
+        buf.push(if value_keys {
+            SCHEMA_VERSION
+        } else {
+            SCHEMA_BEFORE_VALUE_KEYS
+        });
 
         let name_bytes = self.name.as_bytes();
         buf.extend_from_slice(&wire_u16_len(name_bytes.len())?.to_le_bytes());
@@ -2399,16 +2440,15 @@ impl TableSchema {
             }
         }
 
+        if value_keys {
+            self.write_key_formats(&mut buf);
+        }
+
         Ok(buf)
     }
 
     pub fn deserialize(data: &[u8]) -> crate::error::Result<Self> {
-        if data.is_empty()
-            || !matches!(
-                data[0],
-                1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | SCHEMA_VERSION
-            )
-        {
+        if !matches!(data.first().copied(), Some(1..=SCHEMA_VERSION)) {
             return Err(crate::error::SqlError::InvalidValue(
                 "invalid schema version".into(),
             ));
@@ -2761,6 +2801,7 @@ impl TableSchema {
             dropped_non_pk_slots,
         )?;
         schema.validate_storage_layout()?;
+        schema.read_key_formats(version, &mut reader)?;
         schema.flags = flags;
         Ok(schema)
     }
@@ -2779,12 +2820,19 @@ impl TableSchema {
         &self.pk_idx_cache
     }
 
+    pub(crate) fn key_upgrade_error(&self) -> crate::error::SqlError {
+        crate::error::SqlError::Unsupported(format!(
+            "legacy JSON or array keys on '{}': run REINDEX TABLE \"{}\" before writing; resolve duplicates one row at a time",
+            self.name, self.name.replace('"', "\"\"")
+        ))
+    }
+
     /// Physical primary keys store values verbatim, so only a key whose equality is
     /// byte equality can be answered by seeking that key directly.
     pub(crate) fn primary_key_has_binary_collation(&self) -> bool {
         self.primary_key_columns
             .iter()
-            .all(|&column| self.columns[column as usize].key_collation() == Collation::Binary)
+            .all(|&column| self.column_encoding(column) == KeyEncoding::BINARY)
     }
 
     /// A collated primary key's logical identity requires exactly its declared
@@ -2798,11 +2846,7 @@ impl TableSchema {
                 .iter()
                 .enumerate()
                 .all(|(position, &column)| {
-                    let definition = &self.columns[column as usize];
-                    index
-                        .collation_at(position)
-                        .for_keys_of(definition.data_type)
-                        == definition.key_collation()
+                    self.index_encoding(index, position) == self.column_encoding(column)
                 })
     }
 

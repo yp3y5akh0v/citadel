@@ -1330,7 +1330,7 @@ struct FkCheckSpec {
 #[derive(Clone)]
 struct IndexInsertSpec {
     table: Vec<u8>,
-    key_params: Vec<(u8, Collation)>,
+    key_params: Vec<(u8, crate::types::KeyEncoding)>,
 }
 
 #[derive(Clone)]
@@ -1731,7 +1731,7 @@ fn build_trivial_fast_program(
             };
             key_params.push((
                 col_to_param.get(&(*col_idx as usize)).copied()?,
-                idx.collation_at(i),
+                ts.index_encoding(idx, i),
             ));
         }
         index_inserts.push(IndexInsertSpec {
@@ -2415,10 +2415,10 @@ fn exec_insert_trivial_fast(
 
     for idx in &prog.index_inserts {
         bufs.fk_key_buf.clear();
-        for &(p, coll) in &idx.key_params {
-            crate::encoding::encode_key_value_collated_into(
+        for &(p, encoding) in &idx.key_params {
+            crate::encoding::encode_index_key_component(
                 &params[p as usize],
-                coll,
+                encoding,
                 &mut bufs.fk_key_buf,
             );
         }
@@ -2486,6 +2486,9 @@ impl CompiledInsert {
         let cached = if schema.get_matview(&lower).is_some() {
             None
         } else if let Some(ts) = schema.get(&lower) {
+            if schema.needs_key_upgrade(ts) {
+                return None;
+            }
             // Direct storage access must use the resolved TEMP/table identity.
             lower.clone_from(&ts.name);
             let insert_columns: Vec<&str> = if stmt.columns.is_empty() {

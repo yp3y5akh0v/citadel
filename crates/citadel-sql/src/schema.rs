@@ -234,6 +234,7 @@ pub struct SchemaManager {
     /// Derived catalog invariant; sound writes do not rescan table metadata.
     missing_primary_key_index: Option<String>,
     missing_foreign_key_index: Option<String>,
+    has_legacy_unique_keys: bool,
     /// Per-Database shared cache (e.g. ANN indexes). Cloned from the Database
     /// when the Connection opens; all Connections to the same DB share entries.
     /// Tests created via `empty()` get their own isolated cache.
@@ -296,6 +297,7 @@ impl SchemaManager {
             legacy_volatile_definition: None,
             missing_primary_key_index: None,
             missing_foreign_key_index: None,
+            has_legacy_unique_keys: false,
             sql_caches: Arc::new(Mutex::new(FxHashMap::default())),
             dml_dirty_tables: std::cell::RefCell::new(FxHashSet::default()),
             dml_append_tables: std::cell::RefCell::new(FxHashMap::default()),
@@ -836,11 +838,25 @@ impl SchemaManager {
         self.legacy_volatile_definition.as_deref()
     }
 
+    /// Several legacy keys can identify one value under SQL equality.
+    /// Check only the target table and keep ordinary catalogs on a single branch.
+    pub(crate) fn needs_key_upgrade(&self, table: &TableSchema) -> bool {
+        self.has_legacy_unique_keys && table.has_legacy_unique_key()
+    }
+
+    pub(crate) fn require_current_keys(&self, table: &TableSchema) -> Result<()> {
+        if self.needs_key_upgrade(table) {
+            return Err(table.key_upgrade_error());
+        }
+        Ok(())
+    }
+
     fn refresh_table_invariants(&mut self) {
         let tables = &self.catalogs.tables;
         self.legacy_volatile_definition = tables
             .values()
             .find_map(TableSchema::volatile_persisted_expression);
+        self.has_legacy_unique_keys = tables.values().any(|table| table.has_legacy_unique_key());
         self.missing_primary_key_index = tables
             .values()
             .find(|table| {

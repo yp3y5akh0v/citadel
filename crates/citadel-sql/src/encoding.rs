@@ -1,6 +1,7 @@
 //! Order-preserving key encoding and row encoding for non-PK column storage.
 
 use crate::error::{Result, SqlError};
+use crate::types::KeyEncoding;
 use crate::types::{integer_real_cmp, real_cmp, Collation, CompactString, DataType, Value};
 
 /// Type tags for order-preserving key encoding.
@@ -53,6 +54,24 @@ pub fn encode_composite_key_from_indices(indices: &[u16], row: &[Value], buf: &m
 pub fn encode_int_key_into(val: i64, buf: &mut Vec<u8>) {
     buf.clear();
     encode_signed_varint(TAG_INTEGER, val, buf);
+}
+
+/// The encoder for a stored index component. The physical row key always
+/// uses the original value, including its JSON spelling or array type tags.
+#[inline]
+pub(crate) fn encode_index_key_component(value: &Value, format: KeyEncoding, buf: &mut Vec<u8>) {
+    match format {
+        KeyEncoding::BINARY => encode_key_value_into(value, buf),
+        KeyEncoding::Collated(coll) => encode_key_value_collated_into(value, coll, buf),
+        KeyEncoding::ByValue => match value {
+            Value::Array(_) => encode_key_value_into(&value.array_key(), buf),
+            Value::Json(_) | Value::Jsonb(_) => {
+                let key = crate::json::document_key(value);
+                encode_key_value_into(key.as_ref().unwrap_or(value), buf);
+            }
+            _ => encode_key_value_into(value, buf),
+        },
+    }
 }
 
 pub(crate) fn encode_key_value_collated_into(value: &Value, coll: Collation, buf: &mut Vec<u8>) {

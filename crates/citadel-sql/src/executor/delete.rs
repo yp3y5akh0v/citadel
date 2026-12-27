@@ -95,6 +95,7 @@ impl DeletePlan {
         // Without a condition the table can be emptied as a whole. A vector index is stored for
         // the table as a whole and outlives no change of a row.
         if stmt.where_clause.is_none()
+            || schema.needs_key_upgrade(table)
             || delete_has_subquery(stmt)
             || table.has_ann_index()
             || !schema.child_fks_for(&table.name).is_empty()
@@ -225,6 +226,7 @@ fn try_truncate(
     stmt: &DeleteStmt,
 ) -> Result<Option<ExecutionResult>> {
     if stmt.where_clause.is_some()
+        || schema.needs_key_upgrade(table)
         || !schema.child_fks_for(&table.name).is_empty()
         || (requested_name != table.name && !schema.child_fks_for(requested_name).is_empty())
         || triggers::has_delete_triggers(schema, &table.name)
@@ -327,6 +329,9 @@ pub(super) fn exec_delete_in_txn(
             collect_keyed_rows_write(wtx, table, &stmt.where_clause)?
         }
     };
+    if rows.len() > 1 {
+        schema.require_current_keys(table)?;
+    }
     row_mutation::delete_rows(wtx, schema, table, stmt.returning.clone(), rows)
 }
 

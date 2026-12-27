@@ -2,10 +2,12 @@
 
 use citadel_txn::write_txn::{DeferredFkCheck, WriteTxn};
 
-use crate::encoding::{encode_composite_key_from_indices, encode_key_value_collated_into};
+use crate::encoding::{encode_composite_key_from_indices, encode_index_key_component};
 use crate::error::{Result, SqlError};
 use crate::schema::SchemaManager;
-use crate::types::{Collation, ForeignKeySchemaEntry, IndexDef, IndexKind, TableSchema, Value};
+use crate::types::{
+    Collation, ForeignKeySchemaEntry, IndexDef, IndexKind, KeyEncoding, TableSchema, Value,
+};
 
 use super::helpers::decode_full_row_with_cancel;
 
@@ -13,7 +15,7 @@ use super::helpers::decode_full_row_with_cancel;
 /// This descriptor never changes physical row identities or deferred locators.
 pub(super) struct ReferenceKey {
     pub(super) columns: Vec<u16>,
-    collations: Vec<Collation>,
+    encodings: Vec<KeyEncoding>,
 }
 
 impl ReferenceKey {
@@ -33,58 +35,56 @@ impl ReferenceKey {
                 "foreign key column count mismatch".into(),
             ));
         }
-        let collations = columns
-            .iter()
-            .map(|&i| parent.columns[i as usize].key_collation())
-            .collect();
-        Ok(Self {
-            columns,
-            collations,
-        })
+        let encodings = columns.iter().map(|&i| parent.column_encoding(i)).collect();
+        Ok(Self { columns, encodings })
     }
 
     /// A probe must contain every parent-equal value. A Binary comparison may
     /// use a broader text index, followed by a parent-semantic residual check.
-    pub(super) fn covered_by(&self, index: &IndexDef, columns: &[u16]) -> bool {
-        self.collations.len() == columns.len()
+    pub(super) fn covered_by(
+        &self,
+        table: &TableSchema,
+        index: &IndexDef,
+        columns: &[u16],
+    ) -> bool {
+        self.encodings.len() == columns.len()
             && index.is_full_column_btree(columns)
-            && self
-                .collations
-                .iter()
-                .enumerate()
-                .all(|(i, &parent)| parent == Collation::Binary || parent == index.collation_at(i))
+            && self.encodings.iter().enumerate().all(|(i, &parent)| {
+                parent == KeyEncoding::BINARY || parent == table.index_encoding(index, i)
+            })
     }
 
-    pub(super) fn exact_index_equality(&self, index: &IndexDef) -> bool {
-        self.collations
+    pub(super) fn exact_index_equality(&self, table: &TableSchema, index: &IndexDef) -> bool {
+        self.encodings
             .iter()
             .enumerate()
-            .all(|(i, &c)| c == index.collation_at(i))
-    }
-
-    pub(super) fn collations(&self) -> &[Collation] {
-        &self.collations
+            .all(|(i, &c)| c == table.index_encoding(index, i))
     }
 
     pub(super) fn encode_row(&self, columns: &[u16], row: &[Value], out: &mut Vec<u8>) {
         out.clear();
-        for (&column, &collation) in columns.iter().zip(&self.collations) {
-            encode_key_value_collated_into(&row[column as usize], collation, out);
+        for (&column, &encoding) in columns.iter().zip(&self.encodings) {
+            encode_index_key_component(&row[column as usize], encoding, out);
         }
     }
 
     pub(super) fn encode_values(&self, values: &[Value], out: &mut Vec<u8>) {
         out.clear();
-        for (value, &collation) in values.iter().zip(&self.collations) {
-            encode_key_value_collated_into(value, collation, out);
+        for (value, &encoding) in values.iter().zip(&self.encodings) {
+            encode_index_key_component(value, encoding, out);
         }
     }
 
     pub(super) fn value_equal(&self, position: usize, a: &Value, b: &Value) -> bool {
         match (a, b) {
-            (Value::Text(a), Value::Text(b)) => self.collations[position].eq_text(a, b),
+            (Value::Text(a), Value::Text(b)) => self.encodings[position].collation().eq_text(a, b),
+            (Value::Json(_), Value::Json(_))
+                if self.encodings[position] == KeyEncoding::ByValue =>
+            {
+                a.sql_cmp(b).is_eq()
+            }
             (Value::Interval { .. }, Value::Interval { .. })
-                if self.collations[position] == Collation::IntervalLength =>
+                if self.encodings[position].collation() == Collation::IntervalLength =>
             {
                 a.sql_cmp(b).is_eq()
             }
@@ -134,7 +134,7 @@ fn parent_index<'a>(parent: &'a TableSchema, key: &ReferenceKey) -> Result<Optio
     parent
         .indices
         .iter()
-        .find(|index| index.unique && key.covered_by(index, &key.columns))
+        .find(|index| index.unique && key.covered_by(parent, index, &key.columns))
         .map(Some)
         .ok_or_else(|| {
             SqlError::ForeignKeyViolation(format!(
@@ -169,7 +169,7 @@ pub(super) fn has_complete_foreign_key_indexes(
                 table
                     .indices
                     .iter()
-                    .any(|index| reference.covered_by(index, &fk.columns))
+                    .any(|index| reference.covered_by(table, index, &fk.columns))
             })
     })
 }
@@ -195,7 +195,7 @@ pub(super) fn child_indexes_to_add(
             .indices
             .iter()
             .chain(&pending)
-            .any(|index| reference.covered_by(index, &fk.columns))
+            .any(|index| reference.covered_by(table, index, &fk.columns))
         {
             continue;
         }
@@ -221,7 +221,7 @@ pub(super) fn child_indexes_to_add(
         pending.push(IndexDef::from_column_lists(
             name,
             fk.columns.clone(),
-            reference.collations().to_vec(),
+            reference.encodings.iter().map(|e| e.collation()).collect(),
             false,
             None,
             None,
@@ -451,14 +451,14 @@ fn parent_is_stored(
     };
     key_buf.clear();
     for (position, &column) in fk.columns.iter().enumerate() {
-        encode_key_value_collated_into(
+        encode_index_key_component(
             &row[column as usize],
-            index.collation_at(position),
+            parent.index_encoding(index, position),
             key_buf,
         );
     }
     let storage_table = TableSchema::index_table_name(&parent.name, &index.name);
-    let recheck = if reference.exact_index_equality(index) {
+    let recheck = if reference.exact_index_equality(parent, index) {
         None
     } else {
         let mut expected_key = Vec::new();
