@@ -9,7 +9,7 @@ use crate::encoding::{decode_key_component, decode_stored_column_raw, RawColumn,
 use crate::error::Result;
 use crate::eval::{
     comparison_holds, compile_collation, eval_binary_op_with_cancel, ordering_satisfies,
-    resolve_literal, truth, CompiledExpr, EvalCtx, ValueSet,
+    resolve_literal, truth, CompiledExpr, EvalCtx, LikePattern, ValueSet,
 };
 use crate::executor::helpers::{
     decode_full_row_with_cancel, try_cached_column_default, PartialDecodeCtx,
@@ -338,6 +338,10 @@ pub(in crate::executor) enum ColumnTest<'e> {
         set: ValueSet<'e>,
         negated: bool,
     },
+    Like {
+        pattern: LikePattern,
+        negated: bool,
+    },
     IsNull {
         negated: bool,
     },
@@ -371,6 +375,9 @@ impl ColumnTest<'_> {
             Self::Compare(comparison) => comparison.holds(cell).map(Some),
             Self::Between { low, high, negated } => {
                 Ok(Some((low.holds(cell)? && high.holds(cell)?) != *negated))
+            }
+            Self::Like { pattern, negated } => {
+                Ok(cell.text().map(|text| pattern.matches(text) != *negated))
             }
             Self::Shifted {
                 shift,
@@ -577,6 +584,22 @@ impl ConditionCompiler<'_> {
                     negated: outside != negated,
                 };
                 (self.column(operand)?, test)
+            }
+            Expr::Like {
+                expr: operand,
+                pattern,
+                escape,
+                negated: outside,
+            } => {
+                let column = self.column(operand)?;
+                if self.schema.columns[column].data_type != DataType::Text {
+                    return None;
+                }
+                let test = ColumnTest::Like {
+                    pattern: LikePattern::of_constants(pattern, escape.as_deref())?,
+                    negated: *outside != negated,
+                };
+                (column, test)
             }
             Expr::IsNull(operand) => (self.column(operand)?, ColumnTest::IsNull { negated }),
             Expr::IsNotNull(operand) => {

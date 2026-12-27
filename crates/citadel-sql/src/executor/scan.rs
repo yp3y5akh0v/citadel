@@ -14,10 +14,12 @@ use super::helpers::*;
 
 mod bounds;
 mod condition;
+mod either_case;
 mod index;
 pub(super) use bounds::KeyRanges;
 use condition::Expression;
 pub(super) use condition::{Condition, RowRead};
+use either_case::EitherCase;
 use index::IndexKeyBatch;
 pub(super) use index::{covered_index_components, covered_index_rows, IndexEntries};
 
@@ -593,7 +595,17 @@ pub(super) fn visit_planned_rows(
             }
         }
         (ScanPlan::PkRangeScan { range_conds, .. }, order) => {
-            rows.offer_range(txn, table, &KeyRanges::new(&[], range_conds), order)?;
+            let ranges = KeyRanges::new(&[], range_conds);
+            let text = condition.and_then(|condition| EitherCase::of(schema, plan, condition));
+            let Some(text) = text else {
+                return rows.offer_range(txn, table, &ranges, order);
+            };
+            for range in ranges.iter(order) {
+                let bounds = (range.first.as_slice(), range.end.as_deref());
+                text.scan(txn, table, bounds, order, |key, value| {
+                    rows.offer(key, value)
+                })?;
+            }
         }
         (ScanPlan::IndexScan { .. }, order) => {
             let mut entries = IndexEntries::new(schema, plan, condition);

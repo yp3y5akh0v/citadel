@@ -80,6 +80,9 @@ WHERE region = 7 AND id > 100 ORDER BY id LIMIT 20;
   do not duplicate rows.
   Exact matches can supply `COUNT(*)` directly. Additional conditions may
   require reading and filtering rows.
+- A text index with `BINARY` or `NOCASE` collation can narrow the search for
+  `LIKE 'abc%'`. ASCII letters match in either case. A leading wildcard such
+  as `'%abc'` gives the planner no prefix to look up.
 - Partial indexes use `CREATE INDEX ... WHERE`. Expression indexes can use
   keys such as `LOWER(email)`. `CREATE INDEX CONCURRENTLY` scans a read
   snapshot and rescans at commit if the generation changed.
