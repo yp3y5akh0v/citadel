@@ -1363,6 +1363,20 @@ fn empty_parameter_scope_restores_outer_after_unwind() {
 }
 
 #[test]
+fn texts_read_from_a_column_are_no_literals() {
+    let bound = |value| Expr::BoundColumn {
+        value,
+        collation: Collation::NoCase,
+    };
+    let text = || Value::Text("a".into());
+    for value in [text(), Value::Array(vec![text()].into())] {
+        assert_eq!(resolve_literal(&bound(value.clone())), None, "{value:?}");
+    }
+    let number = Value::Integer(1);
+    assert_eq!(resolve_literal(&bound(number.clone())), Some(number));
+}
+
+#[test]
 fn bound_columns_preserve_implicit_collation_without_promoting_it() {
     let columns = vec![col("inner", DataType::Text, false, 0)];
     let map = ColumnMap::new(&columns);

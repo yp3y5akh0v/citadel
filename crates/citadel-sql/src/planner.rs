@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 use crate::encoding::{encode_composite_key, keys_sort_in_sql_order};
-use crate::eval::{collation_of, compile_collation, resolve_literal, truth};
+use crate::eval::{collation_of, compile_collation, resolve_literal, truth, Listed};
 use crate::parser::{BinOp, Expr};
 use crate::types::{
     Collation, ColumnDef, DataType, IndexDef, IndexKey, IndexKind, InvertedKind, TableSchema, Value,
@@ -263,6 +263,95 @@ pub(crate) fn operands(op: BinOp, expr: &Expr) -> Vec<&Expr> {
     operands
 }
 
+/// Reading a virtual or missing column may evaluate a fallible expression.
+fn can_skip_column(column: &ColumnDef) -> bool {
+    !column.is_virtual() && column.default_expr.is_none()
+}
+
+/// Rows an equality probe must retain to preserve short-circuit evaluation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeRows {
+    Matches,
+    MatchesOrNull,
+}
+
+/// A probe skips earlier tests on every row it discards. A NULL result
+/// would also run later tests, even though the row cannot pass.
+pub(crate) fn probe_rows(
+    schema: &TableSchema,
+    terms: &[&Expr],
+    index: usize,
+    column: usize,
+    nullable_rhs: bool,
+) -> Option<ProbeRows> {
+    let def = &schema.columns[column];
+    let safe = |expr: &&Expr| infallible_filter(schema, expr);
+    if !can_skip_column(def) || !terms[..index].iter().all(safe) {
+        return None;
+    }
+    if (!def.nullable && !nullable_rhs) || terms[index + 1..].iter().all(safe) {
+        Some(ProbeRows::Matches)
+    } else if nullable_rhs {
+        // Even a non-null value outside this list can give UNKNOWN.
+        None
+    } else {
+        Some(ProbeRows::MatchesOrNull)
+    }
+}
+
+fn can_prune(
+    schema: &TableSchema,
+    terms: &[&Expr],
+    index: usize,
+    column: usize,
+    nullable_rhs: bool,
+) -> bool {
+    probe_rows(schema, terms, index, column, nullable_rhs) == Some(ProbeRows::Matches)
+}
+
+/// Division and remainder by a fixed integer are total except at zero
+/// and at MIN / -1 (MIN % -1 also overflows with checked arithmetic).
+fn infallible_integer(schema: &TableSchema, expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Value::Integer(_)) => true,
+        Expr::BinaryOp {
+            left,
+            op: BinOp::Div | BinOp::Mod,
+            right,
+        } if matches!(right.as_ref(), Expr::Literal(Value::Integer(n)) if *n != 0 && *n != -1) => {
+            infallible_integer(schema, left)
+        }
+        _ => resolve_column_name(expr)
+            .and_then(|name| schema.column_index(name))
+            .is_some_and(|index| {
+                let column = &schema.columns[index];
+                column.data_type == DataType::Integer && can_skip_column(column)
+            }),
+    }
+}
+
+fn infallible_filter(schema: &TableSchema, expr: &Expr) -> bool {
+    if let Some(simple) = extract_simple_predicate(expr, schema) {
+        return can_skip_column(&schema.columns[simple.col_idx]);
+    }
+    let operand = match expr {
+        Expr::BinaryOp { left, op, right } if op.is_comparison() => {
+            return infallible_integer(schema, left) && infallible_integer(schema, right);
+        }
+        Expr::IsNull(operand) | Expr::IsNotNull(operand) => operand.as_ref(),
+        Expr::Between {
+            expr, low, high, ..
+        } if resolve_literal(low).is_some() && resolve_literal(high).is_some() => expr.as_ref(),
+        _ => match Listed::of(expr) {
+            Some(list) if list.values(usize::MAX).is_some() => list.operand,
+            _ => return resolve_literal(expr).is_some_and(|value| truth(&value).is_ok()),
+        },
+    };
+    resolve_column_name(operand)
+        .and_then(|name| schema.column_index(name))
+        .is_some_and(|column| can_skip_column(&schema.columns[column]))
+}
+
 /// Can we skip the scan without hiding an error? FALSE ends the test
 /// immediately. NULL still requires the operands on its right.
 fn rejects_every_row(
@@ -274,7 +363,7 @@ fn rejects_every_row(
     for (expr, comparison) in predicates.iter().zip(simple) {
         if let Some(comparison) = comparison {
             let column = &schema.columns[comparison.col_idx];
-            if column.is_virtual() || column.default_expr.is_some() {
+            if !can_skip_column(column) {
                 return false;
             }
             impossible |= comparison.keys == KeyBound::Nothing;
@@ -302,13 +391,6 @@ pub(crate) fn conjunction(conditions: impl IntoIterator<Item = Expr>) -> Option<
     })
 }
 
-fn is_comparison(op: BinOp) -> bool {
-    matches!(
-        op,
-        BinOp::Eq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq
-    )
-}
-
 fn is_range_op(op: BinOp) -> bool {
     matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq)
 }
@@ -334,7 +416,7 @@ fn resolve_column_name(expr: &Expr) -> Option<&str> {
 
 fn extract_simple_predicate(expr: &Expr, schema: &TableSchema) -> Option<SimplePredicate> {
     match expr {
-        Expr::BinaryOp { left, op, right } if is_comparison(*op) => {
+        Expr::BinaryOp { left, op, right } if *op == BinOp::Eq || is_range_op(*op) => {
             if let (Some(name), Some(val)) = (resolve_column_name(left), resolve_literal(right)) {
                 let col_idx = schema.column_index(name)?;
                 return Some(SimplePredicate::new(schema, col_idx, *op, val));
@@ -455,13 +537,27 @@ fn plan_terms(
 
     // The endpoints of an IN list are only a prefilter. Unlike BETWEEN,
     // the list must still be checked, even if the reader can seek each key.
-    let intervals: Vec<SimplePredicate> = predicates
-        .iter()
-        .filter_map(|conjunct| {
-            between_bounds(conjunct, schema).or_else(|| lists::bounds(conjunct, schema))
-        })
-        .flatten()
-        .collect();
+    let mut intervals = Vec::new();
+    for (index, term) in predicates.iter().enumerate() {
+        if let Some(bounds) = between_bounds(term, schema) {
+            intervals.extend(bounds);
+        } else if let Some((column, mut keys)) = lists::column_keys(schema, predicates, index) {
+            let Some(high) = keys.pop() else {
+                // With no possible match this filter can only be FALSE or
+                // NULL. NULL must still evaluate the other conjuncts.
+                if predicates.len() == 1 {
+                    return ScanPlan::PkInList {
+                        keys,
+                        residual: None,
+                    };
+                }
+                continue;
+            };
+            let low = keys.into_iter().next().unwrap_or_else(|| high.clone());
+            intervals.push(SimplePredicate::new(schema, column, BinOp::GtEq, low));
+            intervals.push(SimplePredicate::new(schema, column, BinOp::LtEq, high));
+        }
+    }
     let range_preds: Vec<&SimplePredicate> = simple
         .iter()
         .flatten()
@@ -928,7 +1024,7 @@ fn try_pk_lookup(schema: &TableSchema, predicates: &[Option<SimplePredicate>]) -
     }
 }
 
-/// `pk IN (constants)` on a single-column primary key. An item no key stands for leaves
+/// A list of constants on a single-column primary key. An item no key stands for leaves
 /// the list to the scan, so no comparison rule is restated here.
 fn try_pk_in_list(schema: &TableSchema, predicates: &[&Expr]) -> Option<ScanPlan> {
     let [pk_col] = schema.primary_key_columns[..] else {
@@ -938,20 +1034,18 @@ fn try_pk_in_list(schema: &TableSchema, predicates: &[&Expr]) -> Option<ScanPlan
         return None;
     }
     let pk_col = pk_col as usize;
-    let data_type = schema.columns[pk_col].data_type;
     for (index, predicate) in predicates.iter().enumerate() {
-        let Expr::InList {
-            expr,
-            list,
-            negated: false,
-        } = predicate
-        else {
+        let Some(listed) = Listed::of(predicate).filter(|listed| !listed.negated) else {
             continue;
         };
-        if resolve_column_name(expr).and_then(|name| schema.column_index(name)) != Some(pk_col) {
+        let column = resolve_column_name(listed.operand);
+        if column.and_then(|name| schema.column_index(name)) != Some(pk_col) {
             continue;
         }
-        let Some(keys) = in_list_keys(data_type, list) else {
+        let Some(values) = listed.values(usize::MAX) else {
+            continue;
+        };
+        let Some(keys) = lists::probe_values(schema, predicates, index, pk_col, values) else {
             continue;
         };
         // The list holds for every row its keys find, so only the other conjuncts remain.
@@ -966,15 +1060,6 @@ fn try_pk_in_list(schema: &TableSchema, predicates: &[&Expr]) -> Option<ScanPlan
         });
     }
     None
-}
-
-/// The distinct keys a list names, in key order.
-fn in_list_keys(data_type: DataType, list: &[Expr]) -> Option<Vec<Value>> {
-    let values = list
-        .iter()
-        .map(resolve_literal)
-        .collect::<Option<Vec<_>>>()?;
-    lookup_keys(data_type, values)
 }
 
 /// The distinct keys that equal one of `values`, in key order, or `None` when the keys do
@@ -1015,7 +1100,7 @@ fn try_best_index(
 ) -> Option<ScanPlan> {
     let mut best: Option<(IndexScore, ScanPlan)> = None;
     for idx in &schema.indices {
-        if !partial_predicate_implied(idx, where_expr, conjuncts) {
+        if !partial_predicate_implied(schema, idx, where_expr, conjuncts) {
             continue;
         }
         let candidate = if idx.is_pure_column_index() {
@@ -1060,7 +1145,7 @@ fn try_narrower_pk_index(
     };
     let mut best = None;
     for index in &schema.indices {
-        if !partial_predicate_implied(index, where_expr, conjuncts) {
+        if !partial_predicate_implied(schema, index, where_expr, conjuncts) {
             continue;
         }
         let Some((mut score, mut plan)) = try_index_scan(schema, index, predicates, range_preds)
@@ -1318,7 +1403,12 @@ fn try_expr_index_scan(
     ))
 }
 
-fn partial_predicate_implied(idx: &IndexDef, where_expr: &Expr, conjuncts: &[&Expr]) -> bool {
+fn partial_predicate_implied(
+    schema: &TableSchema,
+    idx: &IndexDef,
+    where_expr: &Expr,
+    conjuncts: &[&Expr],
+) -> bool {
     let Some(pred) = idx.predicate_expr.as_ref() else {
         return true;
     };
@@ -1327,6 +1417,11 @@ fn partial_predicate_implied(idx: &IndexDef, where_expr: &Expr, conjuncts: &[&Ex
     }
     if conjuncts.iter().any(|c| expr_structurally_eq(pred, c)) {
         return true;
+    }
+    // An implicit proof says which rows can pass. It does not prove that
+    // evaluating the condition on an omitted row would succeed.
+    if conjuncts.len() > 1 && !conjuncts.iter().all(|term| infallible_filter(schema, term)) {
+        return false;
     }
     if let Expr::IsNotNull(target) = pred {
         if let Expr::Column(col) = target.as_ref() {
@@ -1343,13 +1438,14 @@ fn expr_structurally_eq(a: &Expr, b: &Expr) -> bool {
 fn conjunct_proves_not_null(expr: &Expr, col: &str) -> bool {
     let mentions = |e: &Expr| matches!(e, Expr::Column(n) if n.eq_ignore_ascii_case(col));
     match expr {
-        Expr::BinaryOp {
-            left,
-            op: BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq,
-            right,
-        } => mentions(left) || mentions(right),
+        Expr::BinaryOp { left, op, right } if op.is_comparison() => {
+            mentions(left) || mentions(right)
+        }
         Expr::IsNotNull(inner) | Expr::Between { expr: inner, .. } => mentions(inner),
-        _ => false,
+        _ => {
+            let listed = Listed::of(expr).filter(|listed| !listed.negated);
+            listed.is_some_and(|listed| mentions(listed.operand))
+        }
     }
 }
 

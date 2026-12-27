@@ -6,7 +6,7 @@ use std::panic::RefUnwindSafe;
 use rustc_hash::FxHashMap;
 
 use crate::error::{Result, SqlError};
-use crate::parser::{BinOp, Expr, Part, QuantifiedRhs, UnaryOp};
+use crate::parser::{BinOp, Expr, Part, QuantifiedRhs, Quantifier, UnaryOp};
 use crate::types::{boolean_in, number_in, Collation, ColumnDef, CompactString, DataType, Value};
 
 mod date_functions;
@@ -17,7 +17,7 @@ mod volatility;
 use date_functions::DateFunction;
 #[doc(hidden)]
 pub use in_set::ConversionFamilies;
-pub(crate) use in_set::{Members, ValueKinds, ValueSet};
+pub(crate) use in_set::{Listed, Members, ValueKinds, ValueSet};
 pub(crate) use volatility::{applies_json_path, Volatility};
 
 /// The places of a row's columns by their names.
@@ -336,7 +336,7 @@ pub(crate) fn resolve_literal(expr: &Expr) -> Option<Value> {
 }
 
 /// What a constant expression evaluates to. An expression that names a collation has no
-/// such value, and neither has a text read from a column, which brings the column's
+/// such value, and neither have texts read from a column, which bring the column's
 /// collation: both compare differently from the bare value.
 fn constant_value(expr: &Expr) -> Option<Value> {
     if !is_statement_constant(expr) || collation_of(expr).is_some() {
@@ -344,7 +344,8 @@ fn constant_value(expr: &Expr) -> Option<Value> {
     }
     let no_columns = ColumnMap::new(&[]);
     let value = eval_expr(expr, &EvalCtx::new(&no_columns, &[])).ok()?;
-    let collated = matches!(value, Value::Text(_)) && bound_column_operand(expr);
+    let holds_text = matches!(value, Value::Text(_) | Value::Array(_));
+    let collated = holds_text && bound_column_operand(expr);
     (!collated).then_some(value)
 }
 
@@ -382,14 +383,16 @@ impl<'a> CompiledExpr<'a> {
                 Some(place) => CompiledExpr::Slot(place),
                 None => CompiledExpr::Dynamic(expr),
             },
-            Expr::InList { .. } | Expr::InSet { .. } => match ValueSet::of(expr, col_map) {
-                Some((operand, set, negated)) => CompiledExpr::In {
-                    operand: Box::new(Self::compile(operand, col_map)),
-                    set,
-                    negated,
-                },
-                None => CompiledExpr::Dynamic(expr),
-            },
+            Expr::InList { .. } | Expr::InSet { .. } | Expr::Quantified { .. } => {
+                match ValueSet::of(expr, col_map) {
+                    Some((operand, set, negated)) => CompiledExpr::In {
+                        operand: Box::new(Self::compile(operand, col_map)),
+                        set,
+                        negated,
+                    },
+                    None => CompiledExpr::Dynamic(expr),
+                }
+            }
             Expr::IsNull(e) => CompiledExpr::IsNull(Box::new(Self::compile(e, col_map))),
             Expr::IsNotNull(e) => CompiledExpr::IsNotNull(Box::new(Self::compile(e, col_map))),
             Expr::UnaryOp { op, expr: e } => CompiledExpr::UnaryOp {
@@ -816,16 +819,12 @@ fn eval_expr_inner(expr: &Expr, ctx: &EvalFrame<'_, '_>) -> Result<Value> {
 
 fn eval_quantified(
     left: &Expr,
-    op: crate::parser::BinOp,
-    quantifier: crate::parser::Quantifier,
-    right: &crate::parser::QuantifiedRhs,
+    op: BinOp,
+    quantifier: Quantifier,
+    right: &QuantifiedRhs,
     ctx: &EvalFrame<'_, '_>,
 ) -> Result<Value> {
-    use crate::parser::{BinOp, QuantifiedRhs, Quantifier};
-    if !matches!(
-        op,
-        BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq
-    ) {
+    if !op.is_comparison() {
         return Err(SqlError::Unsupported(format!(
             "ANY/ALL comparison op {op:?}"
         )));
@@ -2261,10 +2260,7 @@ pub(crate) fn is_statement_constant(expr: &Expr) -> bool {
         Expr::Function { .. } => Volatility::of_part(expr) != Volatility::Volatile,
         // The operator sees each array element, not the ARRAY value, so
         // the array's type cannot prove an overloaded operator safe.
-        Expr::Quantified { op, .. } => matches!(
-            op,
-            BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq
-        ),
+        Expr::Quantified { op, .. } => op.is_comparison(),
         _ => false,
     };
     is_constant

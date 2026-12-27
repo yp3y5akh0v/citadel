@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{collated_eq, operand_collation, resolve_literal, ColumnMap};
 use crate::error::Result;
-use crate::parser::Expr;
+use crate::parser::{BinOp, Expr, QuantifiedRhs, Quantifier};
 use crate::types::{Collation, DataType, Value};
 
 /// Non-null members and the presence of NULL are needed separately for IN.
@@ -151,8 +151,78 @@ impl ConversionFamilies {
     }
 }
 
-/// The values that `IN` compares an operand with: the constants of a list, or what a subquery
-/// gave.
+/// What `x IN (a, b)` or `x = ANY (array)` compares `x` with.
+pub(crate) struct Listed<'e> {
+    pub(crate) operand: &'e Expr,
+    items: Items<'e>,
+    /// For `NOT IN` and `<> ALL`.
+    pub(crate) negated: bool,
+}
+
+enum Items<'e> {
+    List(&'e [Expr]),
+    Array(&'e Expr),
+}
+
+impl<'e> Listed<'e> {
+    pub(crate) fn of(expr: &'e Expr) -> Option<Self> {
+        match expr {
+            Expr::InList {
+                expr: operand,
+                list,
+                negated,
+            } => Some(Self {
+                operand,
+                items: Items::List(list),
+                negated: *negated,
+            }),
+            Expr::Quantified {
+                left: operand,
+                op,
+                quantifier,
+                right: QuantifiedRhs::Array(array),
+            } => {
+                let negated = match (op, quantifier) {
+                    (BinOp::Eq, Quantifier::Any) => false,
+                    (BinOp::NotEq, Quantifier::All) => true,
+                    _ => return None,
+                };
+                Some(Self {
+                    operand,
+                    items: Items::Array(array),
+                    negated,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve at most `most` constant items for an index probe.
+    pub(crate) fn values(&self, most: usize) -> Option<Vec<Value>> {
+        self.collect(most)
+    }
+
+    // Build either the probe list or the hash set without an intermediate vector.
+    fn collect<C: FromIterator<Value>>(&self, most: usize) -> Option<C> {
+        match self.items {
+            Items::List(items) if items.len() > most => None,
+            Items::List(items) => items.iter().map(resolve_literal).collect(),
+            Items::Array(array) => match resolve_literal(array)? {
+                Value::Array(items) if items.len() <= most => {
+                    // Nested arrays compare elements by their total order,
+                    // which can equate NaNs that a hash lookup would miss.
+                    if items.iter().any(|item| matches!(item, Value::Array(_))) {
+                        return None;
+                    }
+                    Some(items.iter().cloned().collect())
+                }
+                _ => None,
+            },
+        }
+    }
+}
+
+/// Values for a membership test against a constant list, an array or a subquery.
 pub(crate) struct ValueSet<'e> {
     values: Cow<'e, FxHashSet<Value>>,
     families: Cow<'e, ConversionFamilies>,
@@ -162,15 +232,10 @@ pub(crate) struct ValueSet<'e> {
 }
 
 impl<'e> ValueSet<'e> {
-    /// The operand of an `IN` or `NOT IN`, its values and whether it is a `NOT IN`. `None` for a
-    /// list with an item that is no constant or has a collation of its own.
+    /// Return the operand, its set and whether to negate the result.
+    /// Leave dynamic or individually collated items to scalar comparison.
     pub(crate) fn of(expr: &'e Expr, columns: &ColumnMap) -> Option<(&'e Expr, Self, bool)> {
         match expr {
-            Expr::InList {
-                expr: operand,
-                list,
-                negated,
-            } => Some((operand, Self::of_list(operand, list, columns)?, *negated)),
             Expr::InSet {
                 expr: operand,
                 values,
@@ -183,18 +248,21 @@ impl<'e> ValueSet<'e> {
                     Self::of_subquery(operand, values, families, *has_null, *collation, columns);
                 Some((operand, set, *negated))
             }
-            _ => None,
+            _ => {
+                let listed = Listed::of(expr)?;
+                let set = Self::of_list(&listed, columns)?;
+                Some((listed.operand, set, listed.negated))
+            }
         }
     }
 
-    fn of_list(operand: &Expr, items: &[Expr], columns: &ColumnMap) -> Option<Self> {
-        let Members { values, has_null } =
-            items.iter().map(resolve_literal).collect::<Option<_>>()?;
+    fn of_list(listed: &Listed<'_>, columns: &ColumnMap) -> Option<Self> {
+        let Members { values, has_null } = listed.collect(usize::MAX)?;
         Some(Self {
             families: Cow::Owned(ConversionFamilies::of(&values)),
             values: Cow::Owned(values),
             holds_null: has_null,
-            collation: operand_collation(operand, columns).filter(|own| own.folds_text()),
+            collation: operand_collation(listed.operand, columns).filter(|own| own.folds_text()),
         })
     }
 
@@ -217,22 +285,26 @@ impl<'e> ValueSet<'e> {
         }
     }
 
-    /// The value of `value IN` these, or of `value NOT IN` them.
+    /// Evaluate membership as a SQL expression.
     pub(crate) fn test(&self, value: &Value, negated: bool) -> Result<Value> {
+        Ok(self
+            .test_truth(value, negated)?
+            .map_or(Value::Null, Value::Boolean))
+    }
+
+    /// A row filter can use the three-valued result directly.
+    pub(crate) fn test_truth(&self, value: &Value, negated: bool) -> Result<Option<bool>> {
+        // Even NULL is outside the empty set.
         if self.values.is_empty() && !self.holds_null {
-            return Ok(Value::Boolean(negated));
+            return Ok(Some(negated));
         }
         if value.is_null() {
-            return Ok(Value::Null);
+            return Ok(None);
         }
         if self.families.contain(&self.values, value, self.collation)? {
-            return Ok(Value::Boolean(!negated));
+            return Ok(Some(!negated));
         }
-        Ok(if self.holds_null {
-            Value::Null
-        } else {
-            Value::Boolean(negated)
-        })
+        Ok((!self.holds_null).then_some(negated))
     }
 }
 

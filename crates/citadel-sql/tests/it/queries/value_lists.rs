@@ -1,5 +1,5 @@
-//! `x IN (a, b)` answers as `x = a OR x = b`, in every clause and in every run of a prepared
-//! statement.
+//! `x IN (a, b)` and `x = ANY (ARRAY[a, b])` answer as `x = a OR x = b`, in every clause and in
+//! every run of a prepared statement.
 
 use citadel_sql::{Connection, Value};
 
@@ -39,6 +39,34 @@ fn setup(conn: &Connection<'_>) {
     }
 }
 
+/// Conditions on `column` with a list of `items`, each beside the comparisons it stands for.
+fn conditions(column: &str, items: &[&str]) -> Vec<(String, String)> {
+    let compared = |op: &str, connective: &str| {
+        let items = items.iter().map(|item| format!("{column} {op} {item}"));
+        format!("({})", items.collect::<Vec<_>>().join(connective))
+    };
+    let list = items.join(", ");
+    let mut conditions = vec![
+        (format!("{column} IN ({list})"), compared("=", " OR ")),
+        (format!("{column} NOT IN ({list})"), compared("<>", " AND ")),
+    ];
+    // An array has one collation, a list one for each item.
+    if !list.contains("COLLATE") {
+        for (op, quantifier, connective) in [
+            ("=", "ANY", " OR "),
+            ("<>", "ALL", " AND "),
+            ("=", "ALL", " AND "),
+            ("<>", "ANY", " OR "),
+        ] {
+            conditions.push((
+                format!("{column} {op} {quantifier} (ARRAY[{list}])"),
+                compared(op, connective),
+            ));
+        }
+    }
+    conditions
+}
+
 #[test]
 fn a_list_answers_as_comparisons_with_its_items() {
     let db = database();
@@ -46,18 +74,7 @@ fn a_list_answers_as_comparisons_with_its_items() {
     setup(&conn);
     for column in COLUMNS {
         for items in LISTS {
-            let equal: Vec<String> = items
-                .iter()
-                .map(|item| format!("{column} = {item}"))
-                .collect();
-            let (list, equal) = (items.join(", "), equal.join(" OR "));
-            for (condition, spelled) in [
-                (format!("{column} IN ({list})"), format!("({equal})")),
-                (
-                    format!("{column} NOT IN ({list})"),
-                    format!("NOT ({equal})"),
-                ),
-            ] {
+            for (condition, spelled) in conditions(column, items) {
                 for template in [
                     "SELECT id FROM t WHERE # ORDER BY id".to_owned(),
                     "SELECT id FROM t WHERE # ORDER BY r DESC LIMIT 2".to_owned(),
@@ -78,6 +95,29 @@ fn a_list_answers_as_comparisons_with_its_items() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_computed_operand_keeps_the_truth_of_its_membership_test() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    for items in [["2", "4"], ["2", "NULL"]] {
+        for (condition, compared) in conditions("i * 2", &items) {
+            let count = |test| shown(&conn, &format!("SELECT COUNT(*) FROM t WHERE {test}"));
+            assert_eq!(count(&condition), count(&compared), "{condition}");
+        }
+    }
+
+    // On the first row a miss is UNKNOWN, so evaluation must reach the division.
+    for test in ["IN (2, NULL)", "= ANY (ARRAY[2, NULL])"] {
+        let sql =
+            format!("SELECT COUNT(*) FROM t WHERE i * 2 {test} AND id IS NOT NULL AND 4/i > 0");
+        assert!(
+            matches!(conn.query(&sql), Err(citadel_sql::SqlError::DivisionByZero)),
+            "{sql}"
+        );
     }
 }
 
