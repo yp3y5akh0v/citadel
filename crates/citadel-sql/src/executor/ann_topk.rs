@@ -20,9 +20,9 @@ use crate::encoding::{
     encode_key_value_collated_into,
 };
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, holds, resolve_literal, ColumnMap, EvalCtx};
+use crate::eval::{eval_expr, holds, resolve_literal, ColumnMap, CompiledExpr, EvalCtx, Listed};
 use crate::parser::*;
-use crate::planner::{conjunction, index_key_bound, KeyBound};
+use crate::planner::{conjunction, flatten_and, index_key_bound, probe_rows, KeyBound, ProbeRows};
 use crate::schema::SchemaManager;
 use crate::types::*;
 
@@ -214,6 +214,13 @@ struct AnnCacheIdentity {
     prism_config_hash: [u8; 32],
 }
 
+/// An indexed attribute and the encoded keys that satisfy its comparison.
+struct AttributeFilter {
+    dim: usize,
+    keys: FxHashSet<Vec<u8>>,
+    rows: ProbeRows,
+}
+
 pub(super) struct AnnTopKPlan {
     col_idx: usize,
     dim: u16,
@@ -224,9 +231,8 @@ pub(super) struct AnnTopKPlan {
     nulls_first: bool,
     /// Schema column indices declared filterable on the index, in attr-dim order.
     filter_cols: Vec<u16>,
-    /// Pushable conjuncts: `(attr_dim, canonical_allowed_values)` from `col = v` /
-    /// `col IN (...)`. Canonicalizing once keeps tail checks O(1) per conjunct.
-    pushable: Vec<(usize, FxHashSet<Vec<u8>>)>,
+    /// Keys are encoded once for both the index and the unindexed tail.
+    pushable: Vec<AttributeFilter>,
     /// Remaining WHERE predicate evaluated as a recheck on decoded candidates.
     residual: Option<Expr>,
 }
@@ -389,26 +395,27 @@ fn ann_scores_overlap(metric: AnnMetric, dim: u16, cutoff: f32, last: f32) -> bo
 /// A closed subquery can share its result across probes, but the first
 /// candidate that needs it must decide whether to execute it at all.
 struct DeferredFilter<'a> {
-    predicate: RowExpressions,
+    inputs: &'a RowExpressions,
+    predicate: CompiledExpr<'a>,
     schema: &'a SchemaManager,
     ctes: &'a CteContext,
 }
 
 impl DeferredFilter<'_> {
     fn passes(&self, txn: &mut impl QueryRead, ctx: &EvalCtx<'_>) -> Result<bool> {
-        holds(
-            &self
-                .predicate
-                .eval(0, self.schema, self.ctes, ctx, &mut |sub| {
-                    super::dml::exec_subquery(txn, self.schema, sub, self.ctes)
-                })?,
+        self.inputs.with_resolver(
+            self.schema,
+            self.ctes,
+            ctx.cancel,
+            &mut |sub| super::dml::exec_subquery(txn, self.schema, sub, self.ctes),
+            |resolver| holds(&self.predicate.eval_with_resolver(ctx, Some(resolver))?),
         )
     }
 }
 
 struct CandidateRows<'a> {
     decoder: SelectRowDecoder<'a>,
-    columns: ColumnMap,
+    columns: &'a ColumnMap,
     deferred: Option<&'a DeferredFilter<'a>>,
 }
 
@@ -458,7 +465,7 @@ impl AnnTopKPlan {
         if plan.residual.is_some() {
             return Ok(None);
         }
-        let predicate = RowExpressions::new(
+        let inputs = RowExpressions::new(
             schema,
             ctes,
             vec![rest],
@@ -466,11 +473,14 @@ impl AnnTopKPlan {
             table_schema.columns.len(),
             txn.ann_cancel_token().as_ref(),
         )?;
-        if predicate.captures_outer() {
+        if inputs.captures_outer() {
             return Ok(None);
         }
+        // Compile the column tests once. Subqueries remain lazy input slots
+        // shared by all index candidates and the unindexed tail.
         let deferred = DeferredFilter {
-            predicate,
+            inputs: &inputs,
+            predicate: CompiledExpr::compile(&inputs.expressions[0], table_schema.column_map()),
             schema,
             ctes,
         };
@@ -499,24 +509,16 @@ impl AnnTopKPlan {
                     BinOp::VectorCosine => AnnMetric::Cosine,
                     _ => return Ok(None),
                 };
-                let col_name = match left.as_ref() {
-                    Expr::Column(name) => name.to_ascii_lowercase(),
-                    _ => return Ok(None),
+                let Expr::Column(name) = left.as_ref() else {
+                    return Ok(None);
                 };
-                let (col_idx, dim) = match table_schema
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .find(|(_, c)| c.name.to_ascii_lowercase() == col_name)
-                {
-                    Some((i, c)) => match c.data_type {
-                        DataType::Vector { dim } => (i, dim),
-                        _ => return Ok(None),
-                    },
-                    None => return Ok(None),
+                let Some(col_idx) = table_schema.column_index(name) else {
+                    return Ok(None);
                 };
-                let col_map = ColumnMap::new(&table_schema.columns);
-                let ctx = EvalCtx::new(&col_map, &[]);
+                let DataType::Vector { dim } = table_schema.columns[col_idx].data_type else {
+                    return Ok(None);
+                };
+                let ctx = EvalCtx::new(table_schema.column_map(), &[]);
                 let v = match eval_expr(right, &ctx) {
                     Ok(Value::Vector(v)) => v,
                     _ => return Ok(None),
@@ -563,36 +565,25 @@ impl AnnTopKPlan {
             return Ok(None);
         }
 
-        // No pushable predicate = no index leverage; decline for the exact filtered scan.
-        let mut pushable: Vec<(usize, Vec<Value>)> = Vec::new();
-        let mut residual_leaves: Vec<Expr> = Vec::new();
-        if let Some(w) = predicate {
-            split_where(
-                w,
-                &filter_cols,
-                table_schema,
-                &mut pushable,
-                &mut residual_leaves,
-            );
+        let mut pushable = Vec::new();
+        let mut residual_leaves = Vec::new();
+        if let Some(predicate) = predicate {
+            let terms = flatten_and(predicate);
+            for (index, &term) in terms.iter().enumerate() {
+                if let Some(filter) = classify_leaf(&terms, index, &filter_cols, table_schema) {
+                    let covered = filter.rows == ProbeRows::Matches;
+                    pushable.push(filter);
+                    if covered {
+                        continue;
+                    }
+                }
+                residual_leaves.push(term.clone());
+            }
             if pushable.is_empty() {
                 return Ok(None);
             }
         }
         let residual = conjunction(residual_leaves);
-        let pushable = pushable
-            .into_iter()
-            .map(|(dim, values)| {
-                let column = filter_cols[dim] as usize;
-                let collation = table_schema.columns[column].collation;
-                let mut canonical = FxHashSet::default();
-                for value in values {
-                    let mut encoded = Vec::with_capacity(16);
-                    encode_key_value_collated_into(&value, collation, &mut encoded);
-                    canonical.insert(encoded);
-                }
-                (dim, canonical)
-            })
-            .collect();
 
         let k_limit = eval_row_count(stmt.limit.as_ref().unwrap())?;
         let offset = stmt
@@ -654,6 +645,15 @@ impl AnnTopKPlan {
             let Some(cached) = cached.filter(|c| !c.has_null_distances) else {
                 return Ok(None);
             };
+            // A NULL outside the matching keys can still raise an error
+            // in a later condition. If the index has one, use the exact
+            // scan. Tail rows are checked individually below.
+            if self.pushable.iter().any(|filter| {
+                filter.rows == ProbeRows::MatchesOrNull
+                    && cached.dicts[filter.dim].contains_key(&encode_key_value(&Value::Null))
+            }) {
+                return Ok(None);
+            }
             match self.run_query(txn, &cached, stmt, table_schema, !force_rebuild, deferred)? {
                 RunOutcome::Done(result) => return Ok(Some(result)),
                 RunOutcome::Rebuild => force_rebuild = true,
@@ -676,17 +676,17 @@ impl AnnTopKPlan {
         check_cancel(cancel)?;
         let candidates = CandidateRows {
             decoder: SelectRowDecoder::new(table_schema, stmt, cancel)?,
-            columns: ColumnMap::new(&table_schema.columns),
+            columns: table_schema.column_map(),
             deferred,
         };
         // A filter value absent from the dict matches no indexed row, but a fresh
         // tail row still might, so skip only the index search (not the tail).
         let mut constraints: Vec<(usize, Vec<u32>)> = Vec::with_capacity(self.pushable.len());
         let mut index_unsat = false;
-        for (dim, values) in &self.pushable {
-            let dict = &cached.dicts[*dim];
-            let mut codes = Vec::with_capacity(values.len());
-            for value in values {
+        for filter in &self.pushable {
+            let dict = &cached.dicts[filter.dim];
+            let mut codes = Vec::with_capacity(filter.keys.len());
+            for value in &filter.keys {
                 if let Some(&code) = dict.get(value.as_slice()) {
                     codes.push(code);
                 }
@@ -695,8 +695,9 @@ impl AnnTopKPlan {
             codes.dedup();
             if codes.is_empty() {
                 index_unsat = true;
+                break;
             }
-            constraints.push((*dim, codes));
+            constraints.push((filter.dim, codes));
         }
 
         let mut merged: Vec<RankedRow> = if index_unsat {
@@ -733,7 +734,7 @@ impl AnnTopKPlan {
                     // Subqueries need the same transaction. Wait until the
                     // append-tail scan has released its cursor.
                     if let Some(filter) = deferred {
-                        let ctx = EvalCtx::new(&candidates.columns, &row.2).with_cancel(cancel);
+                        let ctx = EvalCtx::new(candidates.columns, &row.2).with_cancel(cancel);
                         if !filter.passes(txn, &ctx)? {
                             continue;
                         }
@@ -812,7 +813,7 @@ impl AnnTopKPlan {
                     continue;
                 };
                 let row = candidates.decoder.decode(&key_buf, &row_bytes, cancel)?;
-                let ctx = EvalCtx::new(&candidates.columns, &row).with_cancel(cancel);
+                let ctx = EvalCtx::new(candidates.columns, &row).with_cancel(cancel);
                 let keep = if let Some(filter) = candidates.deferred {
                     filter.passes(txn, &ctx)?
                 } else if let Some(expr) = &self.residual {
@@ -908,7 +909,7 @@ impl AnnTopKPlan {
                     return Ok(true);
                 }
                 if let Some(expr) = &self.residual {
-                    let ctx = EvalCtx::new(&candidates.columns, &row).with_cancel(cancel);
+                    let ctx = EvalCtx::new(candidates.columns, &row).with_cancel(cancel);
                     if !holds(&eval_expr(expr, &ctx)?)? {
                         return Ok(true);
                     }
@@ -933,12 +934,16 @@ impl AnnTopKPlan {
 
     /// Pushable conjuncts checked on decoded tail values (the tail has no PRISM codes).
     fn tail_passes_pushable(&self, row: &[Value], table_schema: &TableSchema) -> bool {
-        for (dim, values) in &self.pushable {
-            let col = self.filter_cols[*dim] as usize;
+        for filter in &self.pushable {
+            let col = self.filter_cols[filter.dim] as usize;
+            if filter.rows == ProbeRows::MatchesOrNull && row[col].is_null() {
+                // The residual includes this comparison in its original position.
+                continue;
+            }
             let coll = table_schema.columns[col].collation;
             let mut canon_row = Vec::with_capacity(16);
             encode_key_value_collated_into(&row[col], coll, &mut canon_row);
-            if !values.contains(canon_row.as_slice()) {
+            if !filter.keys.contains(canon_row.as_slice()) {
                 return false;
             }
         }
@@ -1703,80 +1708,65 @@ fn extract_plan(
     Ok(Extract::NonPk(enc_pos[order] as usize))
 }
 
-/// Walk the AND-tree, sorting each leaf into a pushable attribute predicate or
-/// the recheck residual.
-fn split_where(
-    expr: &Expr,
-    filter_cols: &[u16],
-    table_schema: &TableSchema,
-    pushable: &mut Vec<(usize, Vec<Value>)>,
-    residual: &mut Vec<Expr>,
-) {
-    if let Expr::BinaryOp {
-        left,
-        op: BinOp::And,
-        right,
-    } = expr
-    {
-        split_where(left, filter_cols, table_schema, pushable, residual);
-        split_where(right, filter_cols, table_schema, pushable, residual);
-        return;
-    }
-    match classify_leaf(expr, filter_cols, table_schema) {
-        Some(constraint) => pushable.push(constraint),
-        None => residual.push(expr.clone()),
-    }
-}
-
-/// A leaf is pushable if it is `col = literal` or `col IN (literal, ...)` on a
-/// declared filter column and the column's keys tell which rows pass it. An
-/// empty value list means the leaf is provably unsatisfiable (the caller
-/// short-circuits to an empty result).
+/// A filter can restrict the search if its keys identify all matches
+/// and discarding other rows preserves evaluation of the remaining terms.
 fn classify_leaf(
-    leaf: &Expr,
+    terms: &[&Expr],
+    index: usize,
     filter_cols: &[u16],
     table_schema: &TableSchema,
-) -> Option<(usize, Vec<Value>)> {
-    let (col_expr, rhs): (&Expr, Vec<&Expr>) = match leaf {
+) -> Option<AttributeFilter> {
+    let leaf = terms[index];
+    let (dim, literals) = match leaf {
         Expr::BinaryOp {
             left,
             op: BinOp::Eq,
             right,
-        } => (left, vec![right.as_ref()]),
-        Expr::InList {
-            expr,
-            list,
-            negated: false,
-        } => (expr, list.iter().collect()),
-        _ => return None,
+        } => {
+            let dim = filter_dim(left, filter_cols, table_schema)?;
+            (dim, vec![resolve_literal(right)?])
+        }
+        _ => {
+            let listed = Listed::of(leaf).filter(|listed| !listed.negated)?;
+            let dim = filter_dim(listed.operand, filter_cols, table_schema)?;
+            (dim, listed.values(usize::MAX)?)
+        }
     };
-    let dim = filter_dim(col_expr, filter_cols, table_schema)?;
-    let column = &table_schema.columns[filter_cols[dim] as usize];
-    let mut vals = Vec::with_capacity(rhs.len());
-    for e in rhs {
-        let literal = resolve_literal(e)?;
-        match index_key_bound(column.data_type, column.collation, BinOp::Eq, &literal) {
-            KeyBound::Key(_, key) => vals.push(key),
+    let column = filter_cols[dim] as usize;
+    let rows = probe_rows(
+        table_schema,
+        terms,
+        index,
+        column,
+        literals.iter().any(Value::is_null),
+    )?;
+    let column = &table_schema.columns[column];
+    let mut keys = FxHashSet::default();
+    for literal in &literals {
+        match index_key_bound(column.data_type, column.collation, BinOp::Eq, literal) {
+            KeyBound::Key(_, key) => {
+                let mut encoded = Vec::with_capacity(16);
+                encode_key_value_collated_into(&key, column.collation, &mut encoded);
+                keys.insert(encoded);
+            }
             KeyBound::Nothing => {}
             KeyBound::Unknown => return None,
         }
     }
-    Some((dim, vals))
+    Some(AttributeFilter { dim, keys, rows })
 }
 
 /// Resolve a column expression to its attribute-dim index (position in
 /// `filter_cols`), or `None` if it is not a declared filter column.
 fn filter_dim(expr: &Expr, filter_cols: &[u16], table_schema: &TableSchema) -> Option<usize> {
     let name = match expr {
-        Expr::Column(c) => c.to_ascii_lowercase(),
-        Expr::QualifiedColumn { column, .. } => column.to_ascii_lowercase(),
+        Expr::Column(name) | Expr::QualifiedColumn { column: name, .. } => name,
         _ => return None,
     };
-    let col_idx = table_schema
-        .columns
+    let index = table_schema.column_index(name)?;
+    filter_cols
         .iter()
-        .position(|c| c.name.to_ascii_lowercase() == name)? as u16;
-    filter_cols.iter().position(|&c| c == col_idx)
+        .position(|&column| usize::from(column) == index)
 }
 
 fn null_distance(nulls_first: bool) -> f64 {

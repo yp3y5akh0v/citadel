@@ -452,6 +452,9 @@ fn a_filter_selects_the_rows_that_the_comparison_selects() {
         "n = 2.5",
         "n = 'x'",
         "n IN (1, '3', NULL)",
+        "n = ANY (ARRAY[1, '3', NULL])",
+        "n <> ALL (ARRAY[1, '3'])",
+        "n = ALL (ARRAY[1, 1.0])",
         "r = 0",
         "r = '1.5'",
         "b = 1",
@@ -518,6 +521,27 @@ fn a_guarded_membership_filter_applies_to_index_and_tail_before_limit() {
     insert(102, 0.75);
     assert_eq!(query_ids(&conn, &sql), [102, 7, 8]);
     assert_eq!(query_ids(&conn, &format!("{sql} OFFSET 1")), [7, 8, 9]);
+    // The array changes between executions. Both the indexed rows and
+    // the tail must pass it and the deferred exclusion before ranking.
+    let filtered = format!(
+        "SELECT id FROM t WHERE category IN (7, 8) AND id = ANY ($1) \
+         AND id NOT IN (SELECT id FROM blocked) ORDER BY v <-> {} LIMIT 3",
+        vec_literal(&[0.0; DIM])
+    );
+    let statement = conn.prepare(&filtered).unwrap();
+    for (ids, expected) in [
+        (&[101, 102, 1, 8, 9][..], &[102, 8, 9][..]),
+        (&[2, 7, 11][..], &[7, 11][..]),
+    ] {
+        let mut values: Vec<_> = ids.iter().copied().map(Value::Integer).collect();
+        values.push(Value::Null);
+        let rows = statement
+            .query_collect(&[Value::Array(values.into())])
+            .unwrap()
+            .rows;
+        let expected: Vec<_> = expected.iter().map(|&id| [Value::Integer(id)]).collect();
+        assert_eq!(rows, expected);
+    }
     conn.execute("DELETE FROM blocked WHERE id = 1").unwrap();
     assert_eq!(query_ids(&conn, &sql), [102, 1, 7]);
     conn.execute("INSERT INTO t VALUES (103, 7, NULL)").unwrap();
@@ -554,6 +578,52 @@ fn a_guarded_membership_filter_runs_only_when_needed() {
                 Err(citadel_sql::SqlError::DivisionByZero)
             ),
             "{guard}"
+        );
+    }
+}
+
+#[test]
+fn a_vector_filter_preserves_errors_outside_the_matching_categories() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    seed(&conn, 60, 3);
+    let v = vec_literal(&vec_for(1));
+    for condition in [
+        "4/category > 0 AND category = ANY (ARRAY[1])",
+        "category = ANY (ARRAY[1, NULL]) AND 4/category > 0",
+        "4/category > 0 AND category IN (1, 2)",
+        "4/category > 0 AND category = 1",
+    ] {
+        let sql = format!("SELECT id FROM t WHERE {condition} ORDER BY v <-> {v} LIMIT 10");
+        assert!(
+            matches!(conn.query(&sql), Err(citadel_sql::SqlError::DivisionByZero)),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn a_null_filter_key_still_evaluates_the_residual_in_the_index_and_tail() {
+    for tail in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = create_db(dir.path());
+        let conn = Connection::open(&db).unwrap();
+        seed(&conn, 60, 3);
+        let v = vec_literal(&vec_for(1));
+        let sql = format!(
+            "SELECT id FROM t WHERE category = ANY (ARRAY[1]) AND 100/(61-id)>0 \
+             ORDER BY v <-> {v} LIMIT 2"
+        );
+        if tail {
+            assert_eq!(query_ids(&conn, &sql).len(), 2);
+            assert!(conn.ann_cache_status("t", "v").unwrap().is_some());
+        }
+        conn.execute(&format!("INSERT INTO t VALUES (61, NULL, 0.0, {v})"))
+            .unwrap();
+        assert!(
+            matches!(conn.query(&sql), Err(citadel_sql::SqlError::DivisionByZero)),
+            "tail={tail}"
         );
     }
 }

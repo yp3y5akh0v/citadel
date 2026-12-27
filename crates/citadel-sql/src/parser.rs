@@ -4132,10 +4132,7 @@ fn convert_quantified(
 ) -> Result<Expr> {
     let left = Box::new(convert_expr(left)?);
     let op = convert_bin_op(compare_op)?;
-    if !matches!(
-        op,
-        BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq
-    ) {
+    if !op.is_comparison() {
         return Err(SqlError::Unsupported(format!(
             "ANY/ALL only supports comparison operators, got {op:?}"
         )));

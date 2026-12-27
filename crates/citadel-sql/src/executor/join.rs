@@ -1204,6 +1204,29 @@ pub(super) fn from_table_filter(
     if !none_keeps_right_rows(&stmt.joins) || joined.iter().any(|(alias, _)| *alias == from.0) {
         return None;
     }
+    // A join evaluates ON before WHERE. Only move a standalone array
+    // comparison past joins of plain columns. In a conjunction even a NULL
+    // comparison can require a later expression to run.
+    if let Expr::Quantified {
+        left,
+        right: QuantifiedRhs::Array(array),
+        ..
+    } = where_clause
+    {
+        let column = |e: &Expr| matches!(e, Expr::Column(_) | Expr::QualifiedColumn { .. });
+        let simple = |join: &JoinClause| match &join.on_clause {
+            None => true,
+            Some(Expr::BinaryOp { left, op, right }) => {
+                op.is_comparison() && column(left) && column(right)
+            }
+            _ => false,
+        };
+        let array = resolve_literal(array);
+        return (from_column(left, from, joined).is_some()
+            && matches!(array, Some(Value::Array(_) | Value::Null))
+            && stmt.joins.iter().all(simple))
+        .then(|| where_clause.clone());
+    }
     let conjuncts = flatten_and(where_clause).into_iter();
     conjunction(
         conjuncts
@@ -1243,11 +1266,9 @@ fn applies_to_from_alone(
             expr,
         } => applies_to_from_alone(expr, from, joined),
         Expr::IsNull(inner) | Expr::IsNotNull(inner) => is_column(inner),
-        Expr::BinaryOp {
-            left,
-            op: BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq,
-            right,
-        } => (is_column(left) && is_constant(right)) || (is_constant(left) && is_column(right)),
+        Expr::BinaryOp { left, op, right } if op.is_comparison() => {
+            (is_column(left) && is_constant(right)) || (is_constant(left) && is_column(right))
+        }
         Expr::InList { expr, list, .. } => is_column(expr) && list.iter().all(is_constant),
         Expr::Between {
             expr, low, high, ..

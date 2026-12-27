@@ -1,5 +1,6 @@
 //! How a query reaches its rows: keys, indexes, their ranges and orders, and pages of them.
 
+mod array_lists;
 mod constant_bounds;
 mod covering_index;
 mod explain;

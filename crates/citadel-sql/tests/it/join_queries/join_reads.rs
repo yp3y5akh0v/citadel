@@ -394,6 +394,8 @@ fn conditions_on_the_first_table_answer_as_they_do_after_the_join() {
     let conditions = [
         "o.id = 40",
         "o.id IN (5, 40, 41, 9999)",
+        "o.id = ANY (ARRAY[5, 40, 41, 9999])",
+        "o.id <> ALL (ARRAY[5, NULL])",
         "o.id BETWEEN 30 AND 50",
         "o.total = 3",
         "total = 2 AND o.id > 500",
@@ -407,12 +409,15 @@ fn conditions_on_the_first_table_answer_as_they_do_after_the_join() {
         "o.id = '40'",
         "o.placed = DATE '2026-01-02' AND o.id < 9",
         "o.placed > '2026-01-01' AND o.id < 9",
+    ];
+    let fallible = [
+        "o.id = ANY (5)",
         "o.placed = 'soon'",
         "o.total / (o.id - 40) = 0",
     ];
     for (begin, prefix) in MODES {
         for join in joins {
-            for condition in conditions {
+            for condition in conditions.into_iter().chain(fallible) {
                 if let Some(begin) = begin {
                     conn.execute(begin).unwrap();
                 }
@@ -431,10 +436,9 @@ fn conditions_on_the_first_table_answer_as_they_do_after_the_join() {
                     conn.execute("ROLLBACK").unwrap();
                 }
                 assert_eq!(first, after, "{begin:?} {prefix}: {join} WHERE {condition}");
-                // Only the division and the text may be refused; an error everywhere would
-                // compare equal too.
+                // Equal errors on both paths would also pass the comparison.
                 assert!(
-                    first.is_ok() || condition.contains(['/', '\'']),
+                    first.is_ok() || fallible.contains(&condition),
                     "{join} WHERE {condition}: {first:?}"
                 );
             }
@@ -741,4 +745,40 @@ fn explain_shows_how_a_join_reads_its_tables() {
     );
     assert_eq!(plan(customers, "o.total = 3"), scanned);
     assert_eq!(plan(customers, "c.id = 6"), scanned);
+}
+
+#[test]
+fn an_array_can_restrict_a_join_only_when_it_preserves_errors() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    let sql = "SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id";
+    for (rows, scanned) in in_every_mode(
+        &db,
+        &conn,
+        &format!("{sql} WHERE o.id = ANY (ARRAY[5, 8, 5])"),
+    ) {
+        assert_eq!(rows, [vec![Value::Integer(5)]]);
+        assert_eq!(scanned, 0);
+    }
+    for tail in [
+        "WHERE 4/c.tier > 0 AND o.id = ANY (ARRAY[5])",
+        "WHERE o.id = ANY (ARRAY[5, NULL]) AND 4/c.tier > 0",
+        "AND 4/c.tier > 0 WHERE o.id = ANY (ARRAY[5])",
+    ] {
+        for prefix in ["", INTERPRETED] {
+            let stmt = format!("{prefix}{sql} {tail}");
+            assert!(
+                matches!(
+                    conn.query(&stmt),
+                    Err(citadel_sql::SqlError::DivisionByZero)
+                ),
+                "{stmt}"
+            );
+        }
+    }
+    // No order matches, so the invalid right operand is never evaluated.
+    conn.execute("DELETE FROM customers WHERE id <= 48")
+        .unwrap();
+    assert!(shown(&conn, &format!("{sql} WHERE o.id = ANY (5)")).is_empty());
 }

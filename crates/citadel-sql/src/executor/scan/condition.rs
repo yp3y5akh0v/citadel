@@ -151,7 +151,14 @@ impl<'e> Expression<'e> {
 
     fn test(&self, decoded: &[Value], row: &RowRead<'_>) -> Result<Option<bool>> {
         let ctx = EvalCtx::new(row.schema.column_map(), decoded).with_cancel(row.cancel);
-        truth(&self.compiled.eval(&ctx)?)
+        match &self.compiled {
+            CompiledExpr::In {
+                operand,
+                set,
+                negated,
+            } => set.test_truth(&operand.eval(&ctx)?, *negated),
+            expression => truth(&expression.eval(&ctx)?),
+        }
     }
 
     pub(super) fn evaluate(&self, row: &RowRead<'_>) -> Result<Option<bool>> {
@@ -356,10 +363,9 @@ impl ColumnTest<'_> {
     fn evaluate(&self, cell: &Cell<'_>, cancel: Option<&CancelToken>) -> Result<Option<bool>> {
         match self {
             Self::IsNull { negated } => Ok(Some(cell.is_null() != *negated)),
-            // Even a NULL probe is outside an empty set.
             Self::In { set, negated } => {
                 let value = cell.value()?;
-                truth(&set.test(&value, *negated)?)
+                set.test_truth(&value, *negated)
             }
             _ if cell.is_null() => Ok(None),
             Self::Compare(comparison) => comparison.holds(cell).map(Some),
@@ -564,7 +570,7 @@ impl ConditionCompiler<'_> {
                 };
                 (column, test)
             }
-            Expr::InList { .. } | Expr::InSet { .. } => {
+            Expr::InList { .. } | Expr::InSet { .. } | Expr::Quantified { .. } => {
                 let (operand, set, outside) = ValueSet::of(expr, columns)?;
                 let test = ColumnTest::In {
                     set,
