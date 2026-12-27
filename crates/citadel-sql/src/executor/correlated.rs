@@ -127,9 +127,14 @@ fn complete_exists_semijoin(
     ctx: &CorrelationCtx<'_>,
     schema: &SchemaManager,
 ) -> bool {
+    let mut deferred = false;
     flatten_and(predicate).into_iter().all(|conjunct| {
         if !has_subquery(conjunct) {
+            deferred = true;
             return true;
+        }
+        if deferred {
+            return false;
         }
         let Expr::Exists { subquery, .. } = conjunct else {
             return false;
@@ -335,7 +340,13 @@ fn filter_mutation_rows(
             }
         }
         if !probes {
-            return exists_semijoin(wtx, schema, &predicate, ctx, rows);
+            // Only leading deterministic EXISTS tests can have removed
+            // rows before a failed attempt. Retry the predicate on survivors.
+            if let Some(remaining) =
+                shared_result(exists_semijoin(wtx, schema, &predicate, ctx, rows))?
+            {
+                return Ok(remaining);
+            }
         }
     }
     let cancel = wtx.cancel_token().cloned();
@@ -523,34 +534,6 @@ fn distinct_keys(
     Ok(distinct.into_iter().collect())
 }
 
-fn in_subquery_value_collation(
-    subquery: &SelectStmt,
-    inner_schema: &TableSchema,
-) -> Result<Collation> {
-    let expr = match &subquery.columns[0] {
-        SelectColumn::Expr { expr, .. } => expr,
-        _ => return Err(SqlError::Unsupported("complex IN subquery column".into())),
-    };
-    let index = in_subquery_value_column_index(expr, inner_schema)?;
-    let col_map = inner_schema.column_map();
-    Ok(crate::eval::operand_collation(expr, col_map)
-        .unwrap_or(inner_schema.columns[index].collation))
-}
-
-fn in_subquery_value_column_index(expr: &Expr, inner_schema: &TableSchema) -> Result<usize> {
-    let name = match expr {
-        Expr::Column(name) => name,
-        Expr::QualifiedColumn { column, .. } => column,
-        Expr::Collate { expr, .. } => {
-            return in_subquery_value_column_index(expr, inner_schema);
-        }
-        _ => return Err(SqlError::Unsupported("complex IN subquery column".into())),
-    };
-    inner_schema
-        .column_index(name)
-        .ok_or_else(|| SqlError::ColumnNotFound(name.clone()))
-}
-
 fn retain_cancellable<T>(
     values: &mut Vec<T>,
     cancel: Option<&citadel::CancelToken>,
@@ -718,6 +701,24 @@ fn prefer_probes(
     }))
 }
 
+/// Hashing executes an inner query for keys no outer row may need.
+/// A value error on such a key is inconclusive. Retry in the original
+/// evaluation order. Never suppress storage failures or cancellation.
+fn shared_result<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error @ SqlError::Storage(_)) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+/// A false EXISTS settles an AND, but a NULL from IN or a scalar
+/// comparison still needs the next conjunct. A filter that discards NULL
+/// is therefore safe only at the end. Never skip over a deferred operand.
+fn can_filter_before_rest(expr: &Expr, last: bool, deferred: &[Expr]) -> bool {
+    deferred.is_empty() && (last || matches!(expr, Expr::Exists { .. }))
+}
+
 /// The value of a correlated scalar subquery for each of `rows`. None unless one run of it
 /// serves them all.
 fn scalar_for_all_rows(
@@ -751,22 +752,18 @@ fn scalar_for_all_rows(
     )? {
         return Ok(None);
     }
-    let by_key = decorrelate_scalar(txn, schema, subquery, &corr_pairs, ctx, &shape)?;
+    let Some(by_key) = shared_result(decorrelate_scalar(
+        txn,
+        schema,
+        subquery,
+        &corr_pairs,
+        ctx,
+        &shape,
+    ))?
+    else {
+        return Ok(None);
+    };
     hashed_scalar_values(&by_key, rows, &corr_pairs, &shape, cancel)
-}
-
-fn resolve_inner_schema(
-    txn: &mut impl QueryRead,
-    schema: &SchemaManager,
-    name: &str,
-) -> Result<TableSchema> {
-    if let Some(ts) = schema.get(name) {
-        return Ok(ts.clone());
-    }
-    if let Some(vd) = schema.get_view(name) {
-        return build_cte_schema(name, &view_rows(txn, schema, vd)?);
-    }
-    Err(SqlError::TableNotFound(name.to_string()))
 }
 
 /// What a subquery of a statement over one table sees of that statement.
@@ -927,15 +924,6 @@ fn hashable_exists(query: &SelectStmt) -> bool {
             SelectColumn::Expr { expr, .. } => crate::parser::is_aggregate_expr(expr),
             _ => false,
         })
-}
-
-/// The IN path hashes the values of one column of a base table.
-fn hashable_in(schema: &SchemaManager, query: &SelectStmt, inner_schema: &TableSchema) -> bool {
-    schema.get(&query.from.to_ascii_lowercase()).is_some()
-        && hashable_shape(query)
-        && query.columns.len() == 1
-        && matches!(&query.columns[0], SelectColumn::Expr { expr, .. }
-            if in_subquery_value_column_index(expr, inner_schema).is_ok())
 }
 
 /// How hash decorrelation answers a scalar subquery for one outer key.
@@ -1301,51 +1289,35 @@ impl ExistsRows {
 
 fn decorrelate_exists(
     txn: &mut impl QueryRead,
-    schema: &SchemaManager,
     subquery: &SelectStmt,
     corr_pairs: &[CorrEqPair],
     ctx: &CorrelationCtx,
+    inner_schema_owned: TableSchema,
+    view: Option<Vec<Vec<Value>>>,
 ) -> Result<ExistsRows> {
     let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     check_cancel(cancel)?;
-    let inner_name = subquery.from.to_ascii_lowercase();
-
-    let (inner_schema_owned, inner_rows) = if let Some(ts) = schema.get(&inner_name) {
-        let (inner_where, _) = strip_correlation_predicates(subquery, ctx, ts);
-        (ts.clone(), collect_rows(txn, ts, &inner_where)?)
-    } else if let Some(vd) = schema.get_view(&inner_name) {
-        let vqr = view_rows(txn, schema, vd)?;
-        let vs = build_cte_schema(&inner_name, &vqr)?;
-        let (inner_where, _) = strip_correlation_predicates(subquery, ctx, &vs);
-        let col_map = ColumnMap::new(&vs.columns);
-        let rows: Vec<Vec<Value>> = if let Some(ref w) = inner_where {
-            let mut filtered = Vec::new();
-            for (row_idx, row) in vqr.result.rows.into_iter().enumerate() {
-                check_cancel_at(cancel, row_idx)?;
-                if holds(&eval_expr(
-                    w,
-                    &EvalCtx::new(&col_map, &row).with_cancel(cancel),
-                )?)? {
-                    filtered.push(row);
-                }
-            }
-            filtered
-        } else {
-            vqr.result.rows
-        };
-        (vs, rows)
-    } else {
-        return Err(SqlError::TableNotFound(subquery.from.clone()));
-    };
     let inner_schema = &inner_schema_owned;
-
-    let (_, mut non_eq) = strip_correlation_predicates(subquery, ctx, inner_schema);
+    let (inner_where, mut non_eq) = strip_correlation_predicates(subquery, ctx, inner_schema);
     for predicate in &mut non_eq {
         bind_columns(predicate, inner_schema, subquery.source_name(), ctx);
     }
-
     let keys = inner_keys(corr_pairs, inner_schema)?;
+    let inner_rows = if let Some(mut rows) = view {
+        if let Some(ref filter) = inner_where {
+            let columns = inner_schema.column_map();
+            retain_cancellable(&mut rows, cancel, |row| {
+                holds(&eval_expr(
+                    filter,
+                    &EvalCtx::new(columns, row).with_cancel(cancel),
+                )?)
+            })?;
+        }
+        rows
+    } else {
+        collect_rows(txn, inner_schema, &inner_where)?
+    };
     let rows = if non_eq.is_empty() {
         let key_rows = distinct_keys(&inner_rows, &keys, cancel)?;
         KeyedRows::build(key_rows, &leading_keys(&keys), cancel)?
@@ -1356,7 +1328,7 @@ fn decorrelate_exists(
     Ok(ExistsRows {
         rows,
         non_eq_predicates: non_eq,
-        inner_schema: inner_schema.clone(),
+        inner_schema: inner_schema_owned,
     })
 }
 
@@ -1364,28 +1336,16 @@ fn decorrelate_exists(
 /// by the selected value, which compares under `value_collation`.
 fn decorrelate_in(
     txn: &mut impl TableRead,
-    schema: &SchemaManager,
-    subquery: &SelectStmt,
+    inner_schema: &TableSchema,
+    inner_where: &Option<Expr>,
     corr_pairs: &[CorrEqPair],
-    ctx: &CorrelationCtx,
+    in_col_idx: usize,
     value_collation: Collation,
 ) -> Result<InRows> {
     let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     check_cancel(cancel)?;
-    let inner_name = subquery.from.to_ascii_lowercase();
-    let inner_schema = schema
-        .get(&inner_name)
-        .ok_or_else(|| SqlError::TableNotFound(subquery.from.clone()))?;
-
-    let in_expr = match &subquery.columns[0] {
-        SelectColumn::Expr { expr, .. } => expr,
-        _ => return Err(SqlError::Unsupported("complex IN subquery column".into())),
-    };
-    let in_col_idx = in_subquery_value_column_index(in_expr, inner_schema)?;
-
-    let (inner_where, _) = strip_correlation_predicates(subquery, ctx, inner_schema);
-    let inner_rows = collect_rows(txn, inner_schema, &inner_where)?;
+    let inner_rows = collect_rows(txn, inner_schema, inner_where)?;
 
     let keys = inner_keys(corr_pairs, inner_schema)?;
     let key_columns: Vec<usize> = keys.iter().map(|&(column, _)| column).collect();
@@ -1505,7 +1465,8 @@ fn exists_semijoin(
             .get(&subquery.from)
             .ok_or_else(|| SqlError::TableNotFound(subquery.from.clone()))?;
         let corr_pairs = correlation_pairs(subquery, ctx, inner_schema);
-        let exists = decorrelate_exists(txn, schema, subquery, &corr_pairs, ctx)?;
+        let exists =
+            decorrelate_exists(txn, subquery, &corr_pairs, ctx, inner_schema.clone(), None)?;
         let outer_columns: Vec<usize> = corr_pairs.iter().map(|pair| pair.outer_col_idx).collect();
         retain_cancellable(rows, cancel, |(_, row)| {
             let key = values_at(row, &outer_columns);
@@ -1569,97 +1530,60 @@ pub(super) fn build_and_scan_correlated(
     };
 
     let conjuncts = flatten_and(where_clause);
-    let mut exists_filters: Vec<ExistsFilter> = Vec::new();
-    let mut in_filters: Vec<InFilter> = Vec::new();
-    let mut remaining_conjuncts: Vec<Expr> = Vec::new();
-    let outer_col_map = ColumnMap::new(&outer_schema.columns);
-
-    for conj in &conjuncts {
-        match conj {
-            Expr::Exists { subquery, negated }
-                if hashable_exists(subquery) && is_correlated_subquery(subquery, ctx, schema) =>
-            {
-                let inner_schema =
-                    resolve_inner_schema(txn, schema, &subquery.from.to_ascii_lowercase())?;
-                let corr_pairs = correlation_pairs(subquery, ctx, &inner_schema);
-                if corr_pairs.is_empty() {
-                    remaining_conjuncts.push((*conj).clone());
-                    continue;
-                }
-                let result = decorrelate_exists(txn, schema, subquery, &corr_pairs, ctx)?;
-                let outer_col_indices: Vec<usize> =
-                    corr_pairs.iter().map(|p| p.outer_col_idx).collect();
-                exists_filters.push(ExistsFilter {
-                    result,
-                    outer_col_indices,
-                    negated: *negated,
-                });
-            }
-            Expr::InSubquery {
-                expr,
-                subquery,
-                negated,
-            } if !has_subquery(expr) && is_correlated_subquery(subquery, ctx, schema) => {
-                let inner_schema =
-                    resolve_inner_schema(txn, schema, &subquery.from.to_ascii_lowercase())?;
-                let corr_pairs = correlation_pairs(subquery, ctx, &inner_schema);
-                if corr_pairs.is_empty()
-                    || !hashable_in(schema, subquery, &inner_schema)
-                    || has_residual_correlation(subquery, ctx, &inner_schema)
-                {
-                    remaining_conjuncts.push((*conj).clone());
-                    continue;
-                }
-                let selected_collation = in_subquery_value_collation(subquery, &inner_schema)?;
-                let value_collation = crate::eval::operand_collation(expr, &outer_col_map)
-                    .unwrap_or(selected_collation);
-                let rows =
-                    decorrelate_in(txn, schema, subquery, &corr_pairs, ctx, value_collation)?;
-                let outer_col_indices: Vec<usize> =
-                    corr_pairs.iter().map(|p| p.outer_col_idx).collect();
-                let operand_column = match expr.as_ref() {
-                    Expr::Column(name) => outer_col_map.resolve(name).ok(),
-                    Expr::QualifiedColumn { table, column } if ctx.matches_outer(table) => {
-                        outer_col_map.resolve_qualified(table, column).ok()
+    let mut exists_filters = Vec::new();
+    let mut in_filter = None;
+    let mut remaining_conjuncts = Vec::new();
+    let count = conjuncts.len();
+    for (index, conj) in conjuncts.into_iter().enumerate() {
+        if can_filter_before_rest(conj, index + 1 == count, &remaining_conjuncts) {
+            match conj {
+                Expr::Exists { subquery, negated } => {
+                    if let Some(filter) = ExistsFilter::build(txn, schema, ctx, subquery, *negated)?
+                    {
+                        exists_filters.push(filter);
+                        continue;
                     }
-                    _ => None,
                 }
-                .and_then(|column| {
-                    StoredColumnDecoder::try_new(outer_schema, column)
-                        .map(|decoder| (column, decoder))
-                });
-                in_filters.push(InFilter {
-                    rows,
-                    outer_col_indices,
-                    in_expr: (**expr).clone(),
-                    operand_column,
-                    negated: *negated,
-                });
+                Expr::InSubquery {
+                    expr,
+                    subquery,
+                    negated,
+                } => {
+                    in_filter = InFilter::build(txn, schema, ctx, expr, subquery, *negated)?;
+                    if in_filter.is_some() {
+                        continue;
+                    }
+                }
+                _ => {}
             }
-            _ => remaining_conjuncts.push((*conj).clone()),
         }
+        remaining_conjuncts.push(conj.clone());
     }
 
     // If no optimizable filters, fall back to generic path
-    if exists_filters.is_empty() && in_filters.is_empty() {
+    if exists_filters.is_empty() && in_filter.is_none() {
         let mut rows = collect_table(txn, outer_schema, None)?;
         let remaining =
             handle_correlated_where(txn, schema, stmt.where_clause.as_ref(), ctx, &mut rows)?;
         return Ok((rows, remaining));
     }
 
+    let outer_col_map = outer_schema.column_map();
+    let operand_column = in_filter.as_ref().and_then(|filter| {
+        let column = source_column(filter.operand, ctx.outer_name, outer_col_map)?;
+        Some((column, StoredColumnDecoder::try_new(outer_schema, column)?))
+    });
+    let key_columns = exists_filters
+        .iter()
+        .map(|filter| &filter.outer_col_indices)
+        .chain(in_filter.iter().map(|filter| &filter.outer_col_indices));
+    let mut key_capacity = 0;
     let mut needed_columns = Vec::new();
-    for ef in &exists_filters {
-        for &oci in &ef.outer_col_indices {
-            if !needed_columns.contains(&oci) {
-                needed_columns.push(oci);
-            }
-        }
-    }
-    for inf in &in_filters {
-        for &oci in &inf.outer_col_indices {
-            if !needed_columns.contains(&oci) {
-                needed_columns.push(oci);
+    for columns in key_columns {
+        key_capacity = key_capacity.max(columns.len());
+        for &column in columns {
+            if !needed_columns.contains(&column) {
+                needed_columns.push(column);
             }
         }
     }
@@ -1677,17 +1601,7 @@ pub(super) fn build_and_scan_correlated(
 
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut col_vals: Vec<(usize, Value)> = Vec::with_capacity(needed_columns.len());
-    let key_capacity = exists_filters
-        .iter()
-        .map(|filter| filter.outer_col_indices.len())
-        .chain(
-            in_filters
-                .iter()
-                .map(|filter| filter.outer_col_indices.len()),
-        )
-        .max()
-        .unwrap_or(0);
-    let mut corr_key = Vec::with_capacity(key_capacity + usize::from(!in_filters.is_empty()));
+    let mut corr_key = Vec::with_capacity(key_capacity + usize::from(in_filter.is_some()));
 
     txn.scan(outer_schema.name.as_bytes(), |key, value| {
         let mut decoded_row = CorrelatedRow::default();
@@ -1719,10 +1633,10 @@ pub(super) fn build_and_scan_correlated(
                 return Ok(true);
             }
         }
-        for inf in &in_filters {
+        if let Some(inf) = &in_filter {
             partial_values_into(&col_vals, &inf.outer_col_indices, &mut corr_key);
             let passes = inf.rows.passes(&mut corr_key, inf.negated, cancel, || {
-                if let Some((column, decoder)) = &inf.operand_column {
+                if let Some((column, decoder)) = &operand_column {
                     check_cancel(cancel)?;
                     if decoded_row.values.is_none() {
                         if let Some((_, value)) = col_vals.iter().find(|(index, _)| index == column)
@@ -1734,8 +1648,8 @@ pub(super) fn build_and_scan_correlated(
                 }
                 let row = decoded_row.complete(outer_schema, key, value, cancel)?;
                 eval_expr(
-                    &inf.in_expr,
-                    &EvalCtx::new(&outer_col_map, row).with_cancel(cancel),
+                    inf.operand,
+                    &EvalCtx::new(outer_col_map, row).with_cancel(cancel),
                 )
             })?;
             if !passes {
@@ -1812,12 +1726,108 @@ struct ExistsFilter {
     negated: bool,
 }
 
-struct InFilter {
+impl ExistsFilter {
+    /// Prepare the same key lookup for stored rows and rows already decoded.
+    /// Resolve a view from the rows that will actually be used to build it.
+    fn build(
+        txn: &mut impl QueryRead,
+        schema: &SchemaManager,
+        ctx: &CorrelationCtx,
+        query: &SelectStmt,
+        negated: bool,
+    ) -> Result<Option<Self>> {
+        if !hashable_exists(query) || !is_correlated_subquery(query, ctx, schema) {
+            return Ok(None);
+        }
+        let name = &query.from;
+        let (inner, view) = if let Some(table) = schema.get(name) {
+            (table.clone(), None)
+        } else if let Some(definition) = schema.get_view(name) {
+            let Some(data) = shared_result(view_rows(txn, schema, definition))? else {
+                return Ok(None);
+            };
+            (build_cte_schema(name, &data)?, Some(data.result.rows))
+        } else {
+            return Ok(None);
+        };
+        let pairs = correlation_pairs(query, ctx, &inner);
+        if pairs.is_empty() {
+            return Ok(None);
+        }
+        let Some(result) = shared_result(decorrelate_exists(txn, query, &pairs, ctx, inner, view))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            result,
+            outer_col_indices: pairs.iter().map(|pair| pair.outer_col_idx).collect(),
+            negated,
+        }))
+    }
+}
+
+struct InFilter<'a> {
     rows: InRows,
     outer_col_indices: Vec<usize>,
-    in_expr: Expr,
-    operand_column: Option<(usize, StoredColumnDecoder)>,
+    operand: &'a Expr,
     negated: bool,
+}
+
+impl<'a> InFilter<'a> {
+    fn build(
+        txn: &mut impl QueryRead,
+        schema: &SchemaManager,
+        ctx: &CorrelationCtx,
+        operand: &'a Expr,
+        query: &SelectStmt,
+        negated: bool,
+    ) -> Result<Option<Self>> {
+        if has_subquery(operand)
+            || !hashable_shape(query)
+            || !is_correlated_subquery(query, ctx, schema)
+        {
+            return Ok(None);
+        }
+        let Some(inner) = schema.get(&query.from) else {
+            return Ok(None);
+        };
+        let [SelectColumn::Expr { expr, .. }] = query.columns.as_slice() else {
+            return Ok(None);
+        };
+        let Some(column) = source_column(expr, query.source_name(), inner.column_map()) else {
+            return Ok(None);
+        };
+        let pairs = correlation_pairs(query, ctx, inner);
+        let (predicate, residual) = strip_correlation_predicates(query, ctx, inner);
+        if pairs.is_empty() || !residual.is_empty() {
+            return Ok(None);
+        }
+        let collation = crate::eval::operand_collation(operand, ctx.outer_schema.column_map())
+            .or_else(|| crate::eval::operand_collation(expr, inner.column_map()))
+            .unwrap_or(inner.columns[column].collation);
+        let Some(rows) = shared_result(decorrelate_in(
+            txn, inner, &predicate, &pairs, column, collation,
+        ))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            rows,
+            outer_col_indices: pairs.iter().map(|pair| pair.outer_col_idx).collect(),
+            operand,
+            negated,
+        }))
+    }
+}
+
+/// A projected outer column may share its name with an inner column.
+/// Check the qualifier before looking up the name in a single source.
+fn source_column(expr: &Expr, source: &str, columns: &ColumnMap) -> Option<usize> {
+    match expr {
+        Expr::Collate { expr, .. } => source_column(expr, source, columns),
+        Expr::QualifiedColumn { table, .. } if !table.eq_ignore_ascii_case(source) => None,
+        _ => columns.column(expr),
+    }
 }
 
 pub(super) fn handle_correlated_where(
@@ -1838,9 +1848,14 @@ pub(super) fn handle_correlated_where(
     let conjuncts = flatten_and(where_clause);
     let mut remaining_conjuncts: Vec<Expr> = Vec::new();
 
-    for conj in conjuncts {
+    let count = conjuncts.len();
+    for (index, conj) in conjuncts.into_iter().enumerate() {
         if rows.is_empty() {
             return Ok(None);
+        }
+        if !can_filter_before_rest(conj, index + 1 == count, &remaining_conjuncts) {
+            remaining_conjuncts.push(conj.clone());
+            continue;
         }
         if let Some(query) = conj.subquery() {
             if prefer_probes(
@@ -1857,68 +1872,50 @@ pub(super) fn handle_correlated_where(
         }
         match conj {
             Expr::Exists { subquery, negated } => {
-                if hashable_exists(subquery) && is_correlated_subquery(subquery, ctx, schema) {
-                    let inner_schema =
-                        resolve_inner_schema(txn, schema, &subquery.from.to_ascii_lowercase())?;
-                    let corr_pairs = correlation_pairs(subquery, ctx, &inner_schema);
-                    if corr_pairs.is_empty() {
-                        remaining_conjuncts.push(conj.clone());
-                        continue;
-                    }
-                    let exists = decorrelate_exists(txn, schema, subquery, &corr_pairs, ctx)?;
-                    let outer_col_indices: Vec<usize> =
-                        corr_pairs.iter().map(|p| p.outer_col_idx).collect();
-                    let is_negated = *negated;
-                    retain_cancellable(rows, cancel, |outer_row| {
-                        let key = values_at(outer_row, &outer_col_indices);
-                        let found = if exists.reads_outer_row() {
-                            let candidates = exists.rows.matching(&key, cancel)?;
-                            exists.satisfied_by(&candidates, outer_row, cancel)?
-                        } else {
-                            exists.rows.contains(&key, cancel)?
-                        };
-                        Ok(found != is_negated)
-                    })?;
-                } else {
+                let Some(filter) = ExistsFilter::build(txn, schema, ctx, subquery, *negated)?
+                else {
                     remaining_conjuncts.push(conj.clone());
-                }
+                    continue;
+                };
+                let exists = &filter.result;
+                retain_cancellable(rows, cancel, |outer_row| {
+                    let key = values_at(outer_row, &filter.outer_col_indices);
+                    let found = if exists.reads_outer_row() {
+                        let candidates = exists.rows.matching(&key, cancel)?;
+                        exists.satisfied_by(&candidates, outer_row, cancel)?
+                    } else {
+                        exists.rows.contains(&key, cancel)?
+                    };
+                    Ok(found != filter.negated)
+                })?;
             }
             Expr::InSubquery {
-                expr: in_expr,
+                expr,
                 subquery,
                 negated,
             } => {
-                if !has_subquery(in_expr) && is_correlated_subquery(subquery, ctx, schema) {
-                    let inner_schema =
-                        resolve_inner_schema(txn, schema, &subquery.from.to_ascii_lowercase())?;
-                    let corr_pairs = correlation_pairs(subquery, ctx, &inner_schema);
-                    if corr_pairs.is_empty()
-                        || !hashable_in(schema, subquery, &inner_schema)
-                        || has_residual_correlation(subquery, ctx, &inner_schema)
-                    {
-                        remaining_conjuncts.push(conj.clone());
-                        continue;
-                    }
-                    let col_map = ColumnMap::new(&ctx.outer_schema.columns);
-                    let selected_collation = in_subquery_value_collation(subquery, &inner_schema)?;
-                    let value_collation = crate::eval::operand_collation(in_expr, &col_map)
-                        .unwrap_or(selected_collation);
-                    let in_rows =
-                        decorrelate_in(txn, schema, subquery, &corr_pairs, ctx, value_collation)?;
-                    let outer_col_indices: Vec<usize> =
-                        corr_pairs.iter().map(|p| p.outer_col_idx).collect();
-                    let is_negated = *negated;
-                    let mut key = Vec::with_capacity(outer_col_indices.len() + 1);
-                    retain_cancellable(rows, cancel, |row| {
-                        key.clear();
-                        key.extend(outer_col_indices.iter().map(|&column| row[column].clone()));
-                        in_rows.passes(&mut key, is_negated, cancel, || {
-                            eval_expr(in_expr, &EvalCtx::new(&col_map, row).with_cancel(cancel))
-                        })
-                    })?;
-                } else {
+                let Some(filter) = InFilter::build(txn, schema, ctx, expr, subquery, *negated)?
+                else {
                     remaining_conjuncts.push(conj.clone());
-                }
+                    continue;
+                };
+                let columns = ctx.outer_schema.column_map();
+                let mut key = Vec::with_capacity(filter.outer_col_indices.len() + 1);
+                retain_cancellable(rows, cancel, |row| {
+                    key.clear();
+                    key.extend(
+                        filter
+                            .outer_col_indices
+                            .iter()
+                            .map(|&column| row[column].clone()),
+                    );
+                    filter.rows.passes(&mut key, filter.negated, cancel, || {
+                        eval_expr(
+                            filter.operand,
+                            &EvalCtx::new(columns, row).with_cancel(cancel),
+                        )
+                    })
+                })?;
             }
             Expr::BinaryOp { left, op, right } if op.is_comparison() && !has_subquery(left) => {
                 let Expr::ScalarSubquery(sub) = right.as_ref() else {
