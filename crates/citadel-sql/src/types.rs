@@ -2163,11 +2163,10 @@ impl TableSchema {
             .collect();
 
         // Filter out table-level CHECKs that reference the dropped column
-        let dropped_lower = dropped_name.to_ascii_lowercase();
         let check_constraints: Vec<TableCheckDef> = self
             .check_constraints
             .iter()
-            .filter(|c| !c.sql.to_ascii_lowercase().contains(&dropped_lower))
+            .filter(|check| !check.expr.references_column(dropped_name))
             .cloned()
             .collect();
 

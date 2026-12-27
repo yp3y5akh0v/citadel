@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 
 use crate::encoding::{encode_composite_key, keys_sort_in_sql_order};
 use crate::eval::{compile_collation, resolve_literal, truth, Listed};
-use crate::parser::{BinOp, Expr};
+use crate::parser::{resolve_column_name, BinOp, Expr};
 use crate::types::{
     Collation, ColumnDef, DataType, IndexDef, IndexKey, IndexKind, InvertedKind, TableSchema, Value,
 };
@@ -248,14 +248,6 @@ pub(crate) fn flip_op(op: BinOp) -> BinOp {
         BinOp::Gt => BinOp::Lt,
         BinOp::GtEq => BinOp::LtEq,
         other => other,
-    }
-}
-
-fn resolve_column_name(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::Column(name) => Some(name.as_str()),
-        Expr::QualifiedColumn { column, .. } => Some(column.as_str()),
-        _ => None,
     }
 }
 
