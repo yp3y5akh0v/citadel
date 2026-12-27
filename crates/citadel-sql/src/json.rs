@@ -7,6 +7,7 @@ use crate::error::{Result, SqlError};
 use crate::types::Value;
 
 mod order;
+mod parse;
 pub(crate) use order::{compare_documents, compare_texts, document_key, scalar};
 
 const CANCEL_CHECK_INTERVAL: usize = 256;
@@ -282,8 +283,12 @@ const SIZE_CLASS_U32: u8 = 14;
 const SIZE_CLASS_U64: u8 = 15;
 
 pub fn validate_text(s: &str) -> Result<()> {
-    serde_json::from_str::<serde_json::Value>(s)
-        .map(|_| ())
+    parse_text(s).map(|_| ())
+}
+
+fn parse_text(text: &str) -> Result<serde_json::Value> {
+    serde_json::from_str::<parse::Document>(text)
+        .map(|doc| doc.0)
         .map_err(|e| SqlError::InvalidValue(format!("invalid JSON: {e}")))
 }
 
@@ -297,8 +302,7 @@ pub(crate) fn validate_text_with_cancel(s: &str, cancel: Option<&CancelToken>) -
 }
 
 fn parse_document(s: &str) -> Result<serde_json::Value> {
-    let value = serde_json::from_str(s)
-        .map_err(|e| SqlError::InvalidValue(format!("invalid JSON: {e}")))?;
+    let value = parse_text(s)?;
     reject_null_bytes(&value)?;
     Ok(value)
 }
@@ -1211,8 +1215,7 @@ fn has_top_key_bytes_with_work(bytes: &[u8], key: &str, work: &mut JsonWork<'_>)
 
 fn parse_json_text_with_work(text: &str, work: &mut JsonWork<'_>) -> Result<serde_json::Value> {
     if work.cancel.is_none() {
-        return serde_json::from_str(text)
-            .map_err(|e| SqlError::InvalidValue(format!("invalid JSON: {e}")));
+        return parse_text(text);
     }
 
     let reader = CancellableJsonReader {
@@ -1222,7 +1225,7 @@ fn parse_json_text_with_work(text: &str, work: &mut JsonWork<'_>) -> Result<serd
         interrupted: false,
     };
     let mut reader = std::io::BufReader::with_capacity(JSON_READ_CHUNK, reader);
-    let value = serde_json::from_reader(&mut reader);
+    let value = serde_json::from_reader::<_, parse::Document>(&mut reader).map(|doc| doc.0);
     let interrupted = reader.get_ref().interrupted;
     drop(reader);
     if interrupted {
