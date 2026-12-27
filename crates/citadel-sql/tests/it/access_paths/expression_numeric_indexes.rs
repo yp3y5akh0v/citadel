@@ -563,3 +563,34 @@ fn text_expression_index_preserves_temporal_probe_conversion() {
         .unwrap();
     assert_eq!(conn.query(query).unwrap().rows, expected(&[1]));
 }
+
+#[test]
+fn expression_indexes_respect_short_circuit_order() {
+    use citadel_sql::SqlError;
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, d INTEGER NOT NULL)")
+        .unwrap();
+    conn.execute("INSERT INTO items VALUES (1,0), (2,4)")
+        .unwrap();
+
+    for (guard, op) in [("d<>0", "AND"), ("d=0", "OR")] {
+        let safe = format!("CAST(({guard} {op} 12/d>0) AS TEXT)");
+        let unsafe_order = format!("CAST((12/d>0 {op} {guard}) AS TEXT)");
+        let query = format!("SELECT id FROM items WHERE {unsafe_order} = 'unknown'");
+        assert!(
+            matches!(conn.query(&query), Err(SqlError::DivisionByZero)),
+            "{query}"
+        );
+        conn.execute(&format!("CREATE INDEX by_test ON items ({safe})"))
+            .unwrap();
+        let result = conn.query(&query);
+        assert!(
+            matches!(&result, Err(SqlError::DivisionByZero)),
+            "{query} got {result:?}"
+        );
+        let unchanged = format!("SELECT id FROM items WHERE {safe} = 'unknown'");
+        assert!(conn.query(&unchanged).unwrap().rows.is_empty());
+        conn.execute("DROP INDEX by_test").unwrap();
+    }
+}
