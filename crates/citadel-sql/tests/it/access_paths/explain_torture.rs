@@ -500,6 +500,13 @@ fn explain_with_like() {
     setup_full_schema(&conn);
 
     let lines = explain_lines(&conn, "EXPLAIN SELECT * FROM users WHERE name LIKE 'A%'");
+    assert!(lines[0].contains("SEARCH TABLE users"), "{lines:?}");
+    assert!(lines[0].contains("USING INDEX idx_name"), "{lines:?}");
+    assert!(lines[0].contains("name >= ?"), "{lines:?}");
+    assert!(lines[0].contains("name < ?"), "{lines:?}");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+
+    let lines = explain_lines(&conn, "EXPLAIN SELECT * FROM users WHERE name LIKE '%A'");
     assert!(lines[0].contains("SCAN TABLE users"));
     assert!(lines.contains(&"FILTER".to_string()));
 }

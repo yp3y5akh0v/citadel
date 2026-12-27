@@ -11,6 +11,7 @@ use crate::types::{boolean_in, number_in, Collation, ColumnDef, CompactString, D
 
 mod date_functions;
 mod in_set;
+mod like;
 mod text_search;
 mod volatility;
 
@@ -18,6 +19,7 @@ use date_functions::DateFunction;
 #[doc(hidden)]
 pub use in_set::ConversionFamilies;
 pub(crate) use in_set::{Listed, Members, ValueKinds, ValueSet};
+pub(crate) use like::LikePattern;
 pub(crate) use volatility::{applies_json_path, Volatility};
 
 /// The places of a row's columns by their names.
@@ -371,6 +373,11 @@ pub(crate) enum CompiledExpr<'a> {
         set: ValueSet<'a>,
         negated: bool,
     },
+    Like {
+        operand: Box<CompiledExpr<'a>>,
+        pattern: LikePattern,
+        negated: bool,
+    },
     Dynamic(&'a Expr),
 }
 
@@ -393,6 +400,19 @@ impl<'a> CompiledExpr<'a> {
                     None => CompiledExpr::Dynamic(expr),
                 }
             }
+            Expr::Like {
+                expr: operand,
+                pattern,
+                escape,
+                negated,
+            } => match LikePattern::of_constants(pattern, escape.as_deref()) {
+                Some(pattern) => CompiledExpr::Like {
+                    operand: Box::new(Self::compile(operand, col_map)),
+                    pattern,
+                    negated: *negated,
+                },
+                None => CompiledExpr::Dynamic(expr),
+            },
             Expr::IsNull(e) => CompiledExpr::IsNull(Box::new(Self::compile(e, col_map))),
             Expr::IsNotNull(e) => CompiledExpr::IsNotNull(Box::new(Self::compile(e, col_map))),
             Expr::UnaryOp { op, expr: e } => CompiledExpr::UnaryOp {
@@ -447,6 +467,17 @@ impl<'a> CompiledExpr<'a> {
                 set,
                 negated,
             } => set.test(&eval(operand)?, *negated),
+            CompiledExpr::Like {
+                operand,
+                pattern,
+                negated,
+            } => match eval(operand)? {
+                Value::Null => Ok(Value::Null),
+                value => {
+                    let matched = pattern.matches(like::text_of(&value)?);
+                    Ok(Value::Boolean(matched != *negated))
+                }
+            },
             CompiledExpr::UnaryOp { op, operand } => eval_unary_op(*op, &eval(operand)?),
             CompiledExpr::BinaryOp {
                 left,
@@ -743,7 +774,7 @@ fn eval_expr_inner(expr: &Expr, ctx: &EvalFrame<'_, '_>) -> Result<Value> {
                 .as_ref()
                 .map(|e| eval_expr_scoped(e, ctx))
                 .transpose()?;
-            eval_like(&val, &pat, esc.as_ref(), *negated)
+            like::evaluate(&val, &pat, esc.as_ref(), *negated)
         }
 
         Expr::IsDistinctFrom {
@@ -1840,134 +1871,6 @@ fn as_bool(v: &Value) -> Option<bool> {
         Value::Boolean(b) => Some(*b),
         _ => None,
     }
-}
-
-const MAX_LIKE_PATTERN_LEN: usize = 10_000;
-
-fn eval_like(val: &Value, pattern: &Value, escape: Option<&Value>, negated: bool) -> Result<Value> {
-    if val.is_null() || pattern.is_null() {
-        return Ok(Value::Null);
-    }
-    let text = match val {
-        Value::Text(s) => s.as_str(),
-        _ => {
-            return Err(SqlError::TypeMismatch {
-                expected: "TEXT".into(),
-                got: val.data_type().to_string(),
-            })
-        }
-    };
-    let pat = match pattern {
-        Value::Text(s) => s.as_str(),
-        _ => {
-            return Err(SqlError::TypeMismatch {
-                expected: "TEXT".into(),
-                got: pattern.data_type().to_string(),
-            })
-        }
-    };
-
-    if pat.len() > MAX_LIKE_PATTERN_LEN {
-        return Err(SqlError::InvalidValue(format!(
-            "LIKE pattern too long ({} chars, max {MAX_LIKE_PATTERN_LEN})",
-            pat.len()
-        )));
-    }
-
-    let esc_char = match escape {
-        Some(Value::Text(s)) => {
-            let mut chars = s.chars();
-            let c = chars.next().ok_or_else(|| {
-                SqlError::InvalidValue("ESCAPE must be a single character".into())
-            })?;
-            if chars.next().is_some() {
-                return Err(SqlError::InvalidValue(
-                    "ESCAPE must be a single character".into(),
-                ));
-            }
-            Some(c)
-        }
-        Some(Value::Null) => return Ok(Value::Null),
-        Some(_) => {
-            return Err(SqlError::TypeMismatch {
-                expected: "TEXT".into(),
-                got: "non-text".into(),
-            })
-        }
-        None => None,
-    };
-
-    let matched = like_match(text, pat, esc_char);
-    Ok(Value::Boolean(if negated { !matched } else { matched }))
-}
-
-fn like_match(text: &str, pattern: &str, escape: Option<char>) -> bool {
-    let t: Vec<char> = text.chars().collect();
-    let p: Vec<char> = pattern.chars().collect();
-    like_match_impl(&t, &p, 0, 0, escape)
-}
-
-fn like_match_impl(
-    t: &[char],
-    p: &[char],
-    mut ti: usize,
-    mut pi: usize,
-    esc: Option<char>,
-) -> bool {
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti: usize = 0;
-
-    while ti < t.len() {
-        if pi < p.len() {
-            if let Some(ec) = esc {
-                if p[pi] == ec && pi + 1 < p.len() {
-                    pi += 1;
-                    let pc_lower = p[pi].to_ascii_lowercase();
-                    let tc_lower = t[ti].to_ascii_lowercase();
-                    if pc_lower == tc_lower {
-                        pi += 1;
-                        ti += 1;
-                        continue;
-                    } else if let Some(sp) = star_pi {
-                        pi = sp + 1;
-                        star_ti += 1;
-                        ti = star_ti;
-                        continue;
-                    } else {
-                        return false;
-                    }
-                }
-            }
-            if p[pi] == '%' {
-                star_pi = Some(pi);
-                star_ti = ti;
-                pi += 1;
-                continue;
-            }
-            if p[pi] == '_' {
-                pi += 1;
-                ti += 1;
-                continue;
-            }
-            if p[pi].eq_ignore_ascii_case(&t[ti]) {
-                pi += 1;
-                ti += 1;
-                continue;
-            }
-        }
-        if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < p.len() && p[pi] == '%' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 fn eval_case(

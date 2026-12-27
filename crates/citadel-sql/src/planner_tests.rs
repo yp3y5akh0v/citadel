@@ -912,3 +912,28 @@ fn a_plan_gives_its_rows_in_the_order_of_the_columns_it_reads_along() {
         &[("age = 30", (&[&[age]], &[&[name], &[id], &[name, id]]))],
     );
 }
+
+#[test]
+fn only_the_pattern_that_set_a_range_can_skip_other_keys() {
+    let schema = test_schema();
+    let read = crate::parser::parse_sql_expr("name LIKE 'Ab%'").unwrap();
+    let plan = plan_select(&schema, &Some(read.clone()));
+    assert_eq!(
+        text_within_bounds(&schema, &plan, &read).as_deref(),
+        Some("Ab")
+    );
+    for other in ["email LIKE 'Ab%'", "name LIKE 'Ac%'"] {
+        let other = crate::parser::parse_sql_expr(other).unwrap();
+        assert!(text_within_bounds(&schema, &plan, &other).is_none());
+    }
+}
+
+#[test]
+fn no_prefix_bounds_on_a_column_that_trims_trailing_spaces() {
+    let mut schema = test_schema();
+    schema.columns[1].collation = Collation::Rtrim;
+    // The successor of U+001F is a space. Folding the upper bound would
+    // remove that space and exclude names beginning with the prefix.
+    let condition = crate::parser::parse_sql_expr("name LIKE 'a\u{1f}%'").unwrap();
+    assert!(patterns::bounds(&schema, &[&condition], 0).is_none());
+}

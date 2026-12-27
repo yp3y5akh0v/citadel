@@ -103,6 +103,14 @@ pub(crate) fn encode_key_value_into(value: &Value, buf: &mut Vec<u8>) {
     }
 }
 
+/// Encode a text prefix with its tag and escaped zeroes, without the terminator.
+pub(crate) fn text_key_start(text: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(text.len() + 2);
+    encode_bytes_into(TAG_TEXT, text.as_bytes(), &mut key);
+    key.pop();
+    key
+}
+
 /// A collation other than BINARY reorders text; interval keys hold fields rather than
 /// length, JSON keys hold documents as they are stored, array keys may hold either, and
 /// vector keys hold little-endian floats.

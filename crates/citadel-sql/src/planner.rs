@@ -10,7 +10,9 @@ use crate::types::{
 };
 
 mod lists;
+mod patterns;
 pub(crate) use lists::list_probe_keys;
+pub(crate) use patterns::text_within_bounds;
 
 /// What a comparison of a column with a value says about the column's keys.
 #[derive(Debug, PartialEq)]
@@ -535,11 +537,13 @@ fn plan_terms(
         return plan;
     }
 
-    // The endpoints of an IN list are only a prefilter. Unlike BETWEEN,
-    // the list must still be checked, even if the reader can seek each key.
+    // The endpoints of an IN list or of a pattern are only a prefilter. Unlike
+    // BETWEEN, both must still be checked, even if the reader can seek the keys.
     let mut intervals = Vec::new();
     for (index, term) in predicates.iter().enumerate() {
-        if let Some(bounds) = between_bounds(term, schema) {
+        if let Some(bounds) =
+            between_bounds(term, schema).or_else(|| patterns::bounds(schema, predicates, index))
+        {
             intervals.extend(bounds);
         } else if let Some((column, mut keys)) = lists::column_keys(schema, predicates, index) {
             let Some(high) = keys.pop() else {
@@ -1441,7 +1445,9 @@ fn conjunct_proves_not_null(expr: &Expr, col: &str) -> bool {
         Expr::BinaryOp { left, op, right } if op.is_comparison() => {
             mentions(left) || mentions(right)
         }
-        Expr::IsNotNull(inner) | Expr::Between { expr: inner, .. } => mentions(inner),
+        Expr::IsNotNull(inner)
+        | Expr::Between { expr: inner, .. }
+        | Expr::Like { expr: inner, .. } => mentions(inner),
         _ => {
             let listed = Listed::of(expr).filter(|listed| !listed.negated);
             listed.is_some_and(|listed| mentions(listed.operand))

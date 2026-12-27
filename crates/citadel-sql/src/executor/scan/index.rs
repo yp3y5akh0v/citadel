@@ -4,6 +4,7 @@
 
 use rustc_hash::FxHashMap;
 
+use super::either_case::EitherCase;
 use super::{KeyRanges, ReadOrder, ScanLimit, TableRead, INDEX_KEY_MIN_BATCH_SIZE};
 use crate::encoding::{decode_key_value, skip_key_value};
 use crate::error::Result;
@@ -17,6 +18,8 @@ pub(in crate::executor) struct IndexEntries<'a> {
     unique: bool,
     columns: usize,
     ranges: KeyRanges,
+    /// The text that the keys to read in these ranges hold after their equal components.
+    text: Option<EitherCase>,
     resume: Option<Vec<u8>>,
 }
 
@@ -32,11 +35,10 @@ fn index_def<'s>(schema: &'s TableSchema, plan: &ScanPlan) -> Option<&'s IndexDe
 
 impl<'a> IndexEntries<'a> {
     pub(super) fn new(schema: &TableSchema, plan: &'a ScanPlan, condition: Option<&Expr>) -> Self {
-        Self::with_probes(
-            schema,
-            plan,
-            planner::list_probe_keys(schema, plan, condition),
-        )
+        let probes = planner::list_probe_keys(schema, plan, condition);
+        let mut entries = Self::with_probes(schema, plan, probes);
+        entries.text = condition.and_then(|condition| EitherCase::of(schema, plan, condition));
+        entries
     }
 
     fn with_probes(schema: &TableSchema, plan: &'a ScanPlan, probes: Option<Vec<Vec<u8>>>) -> Self {
@@ -56,6 +58,7 @@ impl<'a> IndexEntries<'a> {
             unique: *is_unique,
             columns: index_def(schema, plan).map_or(index_columns.len(), |index| index.keys.len()),
             ranges: probes.map_or_else(|| KeyRanges::new(prefix, range_conds), KeyRanges::prefixes),
+            text: None,
             resume: None,
         }
     }
@@ -122,12 +125,13 @@ impl<'a> IndexEntries<'a> {
                 more = visit(key, value)?;
                 Ok(more)
             };
-            match order {
-                ReadOrder::Forward if end.is_none() => {
+            match (&self.text, order) {
+                (Some(text), _) => text.scan(txn, self.table, (start, end), order, step)?,
+                (None, ReadOrder::Forward) if end.is_none() => {
                     txn.scan_index_from(self.table, start, step)?
                 }
-                ReadOrder::Forward => txn.scan_range(self.table, start, end, step)?,
-                ReadOrder::Backward => txn.scan_back(self.table, start, end, step)?,
+                (None, ReadOrder::Forward) => txn.scan_range(self.table, start, end, step)?,
+                (None, ReadOrder::Backward) => txn.scan_back(self.table, start, end, step)?,
             }
             if !more {
                 break;

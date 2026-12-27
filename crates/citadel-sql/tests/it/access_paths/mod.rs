@@ -16,6 +16,7 @@ mod indexes_torture;
 mod inverted_comparisons;
 mod key_end_aggregates;
 mod key_selects;
+mod like_prefixes;
 mod literal_normalization;
 mod numeric_key_predicates;
 mod order_index_pages;
