@@ -992,3 +992,92 @@ fn document_keys_render_the_binary_number_and_object_order() {
     assert_eq!(document_key(&held), Some(held));
     assert!(document_key(&Value::Text(escaped.into())).is_none());
 }
+
+#[test]
+fn document_member_names_never_select_a_numeric_type() {
+    let cancel = CancelToken::new();
+    let key = "$serde_json::private::Number";
+    for (text, canonical) in [
+        (
+            r#"{"$serde_json::private::Number":"1"}"#,
+            r#"{"$serde_json::private::Number":"1"}"#,
+        ),
+        (
+            r#"{"\u0024serde_json::private::Number":true}"#,
+            r#"{"$serde_json::private::Number":true}"#,
+        ),
+        (
+            r#"{"$serde_json::private::Number":"abc","z":3}"#,
+            r#"{"$serde_json::private::Number":"abc","z":3}"#,
+        ),
+        (
+            r#"{"$serde_json::private::RawValue":"null"}"#,
+            r#"{"$serde_json::private::RawValue":"null"}"#,
+        ),
+        (
+            r#"[{"$serde_json::private::Number":"1.0"}]"#,
+            r#"[{"$serde_json::private::Number":"1.0"}]"#,
+        ),
+        (
+            r#"{"a":{"$serde_json::private::Number":1}}"#,
+            r#"{"a":{"$serde_json::private::Number":1}}"#,
+        ),
+        (
+            r#"{"$serde_json::private::Number":1,"$serde_json::private::Number":2}"#,
+            r#"{"$serde_json::private::Number":2}"#,
+        ),
+    ] {
+        validate_text(text).unwrap();
+        validate_text_with_cancel(text, Some(&cancel)).unwrap();
+        let doc = text_to_jsonb(text).unwrap();
+        assert_eq!(doc, text_to_jsonb_with_cancel(text, Some(&cancel)).unwrap());
+        let Value::Jsonb(bytes) = &doc else {
+            panic!("expected JSONB")
+        };
+        assert_eq!(decode_to_text(bytes).unwrap(), canonical);
+    }
+    let json = Value::Json(format!(r#"{{"{key}":"1"}}"#).into());
+    assert_eq!(
+        op_get(&json, &Value::Text(key.into())).unwrap(),
+        Value::Json(r#""1""#.into())
+    );
+    assert!(compare_texts(&format!(r#"{{"{key}":"1"}}"#), "1").is_gt());
+}
+
+#[test]
+fn document_numbers_keep_precision_and_invalid_json_still_fails() {
+    let cancel = CancelToken::new();
+    let text = "[null,true,false,-2,1,1.0,0.10652952532030622,9223372036854775808,1.25e+20]";
+    let doc = Value::Json(text.into());
+    let value = value_to_serde(&doc).unwrap();
+    assert_eq!(
+        value,
+        serde_json::from_str::<serde_json::Value>(text).unwrap()
+    );
+    let bytes = text_to_jsonb(text).unwrap();
+    assert_eq!(
+        bytes,
+        text_to_jsonb_with_cancel(text, Some(&cancel)).unwrap()
+    );
+    let Value::Jsonb(payload) = &bytes else {
+        panic!("expected JSONB")
+    };
+    assert_eq!(
+        text_to_jsonb(&decode_to_text(payload).unwrap()).unwrap(),
+        bytes
+    );
+    for invalid in [
+        "1 2",
+        "01",
+        "1.e5",
+        "[0,]",
+        r#"{"\ud800":1}"#,
+        r#"{"$serde_json::private::Number":1,}"#,
+    ] {
+        assert!(validate_text(invalid).is_err(), "{invalid}");
+        assert!(
+            validate_text_with_cancel(invalid, Some(&cancel)).is_err(),
+            "{invalid}"
+        );
+    }
+}

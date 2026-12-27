@@ -360,3 +360,35 @@ fn casts_choose_the_identity_used_by_an_expression_index() {
         ["2"]
     );
 }
+
+#[test]
+fn a_numeric_string_member_is_distinct_from_a_number_in_a_unique_key() {
+    let db = database();
+    let name = "$serde_json::private::Number";
+    let object = format!(r#"{{"{name}":"1.0"}}"#);
+    let escaped = r#"{"\u0024serde_json::private::Number":"1.0"}"#;
+    for kind in ["JSON", "JSONB"] {
+        let conn = Connection::open(&db).unwrap();
+        let table = format!("docs_{kind}");
+        conn.execute(&format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, v {kind} UNIQUE)"
+        ))
+        .unwrap();
+        conn.execute(&format!(
+            "INSERT INTO {table} VALUES (1,'1.0'), (2,'{object}')"
+        ))
+        .unwrap();
+        duplicate(
+            &conn,
+            &format!("INSERT INTO {table} VALUES (3,'{escaped}')"),
+        );
+        conn.execute(&format!("REINDEX TABLE {table}")).unwrap();
+        drop(conn);
+
+        let conn = Connection::open(&db).unwrap();
+        for (key, id) in [("1.0", 1), (&object, 2), (escaped, 2)] {
+            let query = format!("SELECT id FROM {table} WHERE v = '{key}'");
+            assert_eq!(conn.query(&query).unwrap().rows, [vec![Value::Integer(id)]]);
+        }
+    }
+}
