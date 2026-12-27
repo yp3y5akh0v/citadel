@@ -388,7 +388,7 @@ fn evaluate_when(
 }
 
 /// `REFERENCING NEW/OLD TABLE AS` is materialized as ephemeral real tables in `wtx`
-/// so any scan path resolves them; aliases live on a per-thread stack for the body's run.
+/// so any scan path resolves them. Only this body and its nested triggers see the aliases.
 pub(crate) fn fire_statement_triggers(
     wtx: &mut citadel_txn::write_txn::WriteTxn<'_>,
     schema: &SchemaManager,
@@ -414,9 +414,13 @@ pub(crate) fn fire_statement_triggers(
                 continue;
             }
         }
-        let mut storages: Vec<String> = Vec::new();
-        let mut aliases: rustc_hash::FxHashMap<String, String> = rustc_hash::FxHashMap::default();
-        if let Some(tt) = &td.referencing {
+        let Some(tt) = &td.referencing else {
+            execute_trigger_body(wtx, schema, &td.body_sql, None)?;
+            continue;
+        };
+        let mut scope = schema.trigger_scope();
+        let mut storages = Vec::with_capacity(2);
+        let mut result = (|| {
             for (alias, side, rows) in [
                 (&tt.new_table_alias, "new", new_rows),
                 (&tt.old_table_alias, "old", old_rows),
@@ -424,25 +428,24 @@ pub(crate) fn fire_statement_triggers(
                 let Some(alias) = alias else { continue };
                 let trigger = td.name.to_ascii_lowercase();
                 let storage = format!("__trans_{trigger}_{}_{side}", transition_seq());
-                provision_transition_table(wtx, schema, &storage, table, rows)?;
-                aliases.insert(alias.to_ascii_lowercase(), storage.clone());
-                storages.push(storage);
+                wtx.create_table(storage.as_bytes())
+                    .map_err(SqlError::Storage)?;
+                storages.push(storage.clone());
+                provision_transition_table(wtx, scope.schema(), &storage, table, rows)?;
+                scope.bind(alias, &storage)?;
             }
+            execute_trigger_body(wtx, scope.schema(), &td.body_sql, None)
+        })();
+        drop(scope);
+        for storage in storages {
+            // Clean up both sides even after a failed body. Preserve the first
+            // error and propagate a cleanup failure to the statement savepoint.
+            result = result.and(
+                wtx.drop_table(storage.as_bytes())
+                    .map_err(SqlError::Storage),
+            );
         }
-        let _trans_guard = if aliases.is_empty() {
-            None
-        } else {
-            Some(crate::schema::push_transition_tables(aliases.clone()))
-        };
-
-        let body_res = execute_trigger_body(wtx, schema, &td.body_sql, None);
-
-        drop(_trans_guard);
-        for storage in &storages {
-            schema.unregister_transition_schema(storage);
-            let _ = wtx.drop_table(storage.as_bytes());
-        }
-        body_res?;
+        result?;
     }
     Ok(())
 }
@@ -475,8 +478,6 @@ fn provision_transition_table(
     );
     // Transition rows encode every logical column, including the base PK.
     ts.validate_storage_layout()?;
-    wtx.create_table(storage_name.as_bytes())
-        .map_err(SqlError::Storage)?;
     schema.register_transition_schema(storage_name.to_string(), ts);
 
     // Bypass the regular INSERT path: no constraints, no triggers, row index = storage key.

@@ -1290,17 +1290,12 @@ fn statement_update_with_referencing_old_and_new() {
            INSERT INTO captured VALUES (1, (SELECT SUM(n.v) - SUM(o.v) FROM n, o)); END",
     )
     .unwrap();
-    // Cartesian sum: SUM(n.v) = 60, SUM(o.v) = 30 → but cartesian product makes counts multiply.
-    // For a clean assertion, use a simpler test below.
-    let _ = conn.execute("UPDATE t SET v = v + 5");
-    // Skip the assertion — this scenario exercises the cartesian join syntax. The trigger
-    // fired and inserted SOMETHING; we just confirm captured got a row.
-    let r = conn
-        .prepare("SELECT COUNT(*) FROM captured")
-        .unwrap()
-        .query_collect(&[])
-        .unwrap();
-    assert_eq!(r.rows[0][0], Value::Integer(1));
+    conn.execute("UPDATE t SET v = v + 5").unwrap();
+    // In the Cartesian product, each row on either side appears twice.
+    assert_eq!(
+        conn.query("SELECT delta FROM captured").unwrap().rows,
+        [vec![Value::Integer(20)]]
+    );
 }
 
 #[test]
@@ -2143,4 +2138,58 @@ fn after_update_trigger_fires_on_prepared_range_update() {
         .unwrap();
     assert_eq!(stmt.execute(&[]).unwrap(), 2);
     assert_eq!(audit_count(&conn), Value::Integer(2));
+}
+
+#[test]
+fn nested_transition_tables_shadow_only_during_their_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE incoming(id INTEGER PRIMARY KEY, v INTEGER)",
+        "CREATE TABLE relay(id INTEGER PRIMARY KEY, v INTEGER)",
+        "CREATE TABLE audit(id INTEGER PRIMARY KEY, v INTEGER)",
+        "CREATE TABLE entries(id INTEGER PRIMARY KEY, v INTEGER)",
+        "INSERT INTO entries VALUES (1, 777)",
+        "CREATE TRIGGER relay_rows AFTER INSERT ON relay REFERENCING NEW TABLE AS entries \
+         FOR EACH STATEMENT BEGIN \
+             INSERT INTO audit VALUES (2, (SELECT SUM(v) FROM entries)); \
+         END",
+        "CREATE TRIGGER receive_rows AFTER INSERT ON incoming REFERENCING NEW TABLE AS entries \
+         FOR EACH STATEMENT BEGIN \
+             INSERT INTO relay VALUES (1, 2 * (SELECT SUM(v) FROM entries)); \
+             INSERT INTO audit VALUES (1, (SELECT SUM(v) FROM entries)); \
+         END",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    conn.execute("BEGIN").unwrap();
+    conn.execute("SAVEPOINT test_body").unwrap();
+    // Fail in the inner trigger first, then in the outer one.
+    for id in [2, 1] {
+        conn.execute(&format!("INSERT INTO audit VALUES({id},1)"))
+            .unwrap();
+        assert!(matches!(
+            conn.execute("INSERT INTO incoming VALUES(1,5)"),
+            Err(SqlError::DuplicateKey)
+        ));
+        conn.execute("ROLLBACK TO test_body").unwrap();
+    }
+    conn.execute("INSERT INTO incoming VALUES(1,17),(2,30)")
+        .unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        conn.query("SELECT v FROM audit ORDER BY id").unwrap().rows,
+        [vec![Value::Integer(47)], vec![Value::Integer(94)]],
+    );
+    assert_eq!(
+        conn.query("SELECT v FROM entries").unwrap().rows,
+        [vec![Value::Integer(777)]],
+    );
+    assert!(db
+        .begin_read()
+        .list_tables()
+        .unwrap()
+        .iter()
+        .all(|(name, _)| !name.starts_with(b"__trans_")));
 }

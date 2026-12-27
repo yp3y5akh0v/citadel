@@ -206,9 +206,10 @@ fn a_new_generation_drops_the_stored_sql_parsed_before_it() {
     s.trigger_body("DELETE FROM other").unwrap();
     s.trigger_condition("new.id > 2").unwrap();
     s.view_query(&view("SELECT 2")).unwrap();
-    assert_eq!(s.trigger_bodies.borrow().parsed.len(), 1);
-    assert_eq!(s.trigger_conditions.borrow().parsed.len(), 1);
-    assert_eq!(s.view_queries.borrow().parsed.len(), 1);
+    let state = s.statement.borrow();
+    assert_eq!(state.trigger_bodies.parsed.len(), 1);
+    assert_eq!(state.trigger_conditions.parsed.len(), 1);
+    assert_eq!(state.view_queries.parsed.len(), 1);
 }
 
 #[test]
@@ -296,4 +297,92 @@ fn a_restored_snapshot_brings_back_which_index_is_missing() {
     assert_eq!(schema.missing_constraint_index(), Some("t"));
     schema.restore_snapshot(complete);
     assert_eq!(schema.missing_constraint_index(), None);
+}
+
+#[test]
+fn unregistering_a_transition_releases_its_schema() {
+    let schema = SchemaManager::empty();
+    let name = "new_rows";
+    let install = || {
+        let table = TableSchema::new(name.into(), vec![], vec![], vec![], vec![], vec![]);
+        let handle = Arc::downgrade(&table.shared_column_map());
+        schema.register_transition_schema(name.into(), table);
+        assert!(handle.upgrade().is_some());
+        handle
+    };
+    let first = install();
+    let second = install();
+    assert!(first.upgrade().is_none());
+    schema.unregister_transition_schema(name);
+    assert!(second.upgrade().is_none());
+}
+
+#[test]
+fn trigger_scopes_discard_their_aliases_and_keep_statement_state() {
+    let schema = SchemaManager::empty();
+    schema.mark_dml_append("before", 20);
+    let condition = schema.trigger_condition("new.id > 1").unwrap();
+    let stage = |scope: &mut super::transitions::TriggerScope<'_>, name: &str| {
+        let table = TableSchema::new(name.into(), vec![], vec![], vec![], vec![], vec![]);
+        let weak = Arc::downgrade(&table.shared_column_map());
+        scope
+            .schema()
+            .register_transition_schema(name.into(), table);
+        scope.bind("active", name).unwrap();
+        weak
+    };
+    let mut outer = schema.trigger_scope();
+    let old = stage(&mut outer, "outside");
+    assert_eq!(outer.schema().get("ACTIVE").unwrap().name, "outside");
+    assert!(!schema.contains("active"));
+    let mut inner = outer.schema().trigger_scope();
+    assert_eq!(inner.schema().get("active").unwrap().name, "outside");
+    let alias = stage(&mut inner, "inside");
+    assert_eq!(inner.schema().get("active").unwrap().name, "inside");
+    assert!(Arc::ptr_eq(
+        &condition,
+        &inner.schema().trigger_condition("new.id > 1").unwrap()
+    ));
+    inner.schema().mark_dml_append("before", 2);
+    inner.schema().mark_dml("after");
+    drop(inner);
+    assert!(alias.upgrade().is_none());
+    assert!(old.upgrade().is_some());
+    assert_eq!(outer.schema().get("active").unwrap().name, "outside");
+    drop(outer);
+    assert!(old.upgrade().is_none());
+    assert!(!schema.contains("active"));
+    assert!(Arc::ptr_eq(
+        &condition,
+        &schema.trigger_condition("new.id > 1").unwrap()
+    ));
+    let changes = schema.drain_dml_dirty();
+    assert_eq!(changes.appends, [("before".to_string(), 2)]);
+    assert_eq!(changes.mutating, ["after"]);
+}
+
+#[test]
+fn trigger_scopes_return_statement_state_on_unwind() {
+    let schema = SchemaManager::empty();
+    schema.mark_dml_append("before", 5);
+    let body = "DELETE FROM audit";
+    let query = view("SELECT 1");
+    let parsed = schema.trigger_body(body).unwrap();
+    let cached = schema.view_query(&query).unwrap();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let scope = schema.trigger_scope();
+        let inner = scope.schema();
+        assert!(schema.statement.try_borrow().is_err());
+        assert!(Arc::ptr_eq(&parsed, &inner.trigger_body(body).unwrap()));
+        assert!(Arc::ptr_eq(&cached, &inner.view_query(&query).unwrap()));
+        inner.mark_dml("during");
+        panic!("trigger body failed");
+    }));
+    let payload = outcome.unwrap_err();
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"trigger body failed"));
+    assert!(Arc::ptr_eq(&parsed, &schema.trigger_body(body).unwrap()));
+    assert!(Arc::ptr_eq(&cached, &schema.view_query(&query).unwrap()));
+    let writes = schema.drain_dml_dirty();
+    assert_eq!(writes.appends, [("before".to_string(), 5)]);
+    assert_eq!(writes.mutating, ["during"]);
 }
