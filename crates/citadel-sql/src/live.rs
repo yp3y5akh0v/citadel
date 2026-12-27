@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use citadel::Database;
+use citadel::{CancelToken, Database};
 use citadel_txn::read_txn::ReadTxn;
 
 use crate::error::{Result, SqlError};
@@ -41,7 +41,7 @@ impl<'a> LiveQuery<'a> {
         sql: &str,
         params: &[Value],
     ) -> Result<Self> {
-        let mut seen = latest(db);
+        let mut seen = db.begin_read();
         let mut schema = SchemaManager::load_with_read(db, &mut seen)?;
         schema.adopt_temp_aliases(session);
         let statement = parse_normalized(&schema, sql)?;
@@ -73,31 +73,48 @@ impl<'a> LiveQuery<'a> {
 
     /// Looks at what was committed since the last look. Returns the answer if it has changed.
     pub fn poll(&mut self) -> Result<Option<&QueryResult>> {
-        Ok(self.look()?.then_some(&self.answer))
+        Ok(self
+            .look(self.db.cancel_token().as_ref())?
+            .then_some(&self.answer))
     }
 
     /// Waits until the answer changes and returns it, or None after `timeout`.
     pub fn wait(&mut self, timeout: Duration) -> Result<Option<&QueryResult>> {
         let deadline = Instant::now().checked_add(timeout);
-        while !self.look()? {
+        let cancel = self.db.cancel_token();
+        while !self.look(cancel.as_ref())? {
             let left = deadline.map_or(Duration::MAX, |deadline| {
                 deadline.saturating_duration_since(Instant::now())
             });
             if left.is_zero() {
                 return Ok(None);
             }
+            // Cancellation does not notify the commit condition variable.
+            // Only interruptible waits need to wake and check the token.
+            let pause = if cancel.is_some() {
+                left.min(Duration::from_millis(25))
+            } else {
+                left
+            };
             let seen = self.seen.commit_generation();
-            self.db.manager().wait_for_commit(seen, left);
+            self.db.manager().wait_for_commit(seen, pause);
         }
         Ok(Some(&self.answer))
     }
 
     /// Returns whether the answer has changed.
-    fn look(&mut self) -> Result<bool> {
-        let mut now = latest(self.db);
-        if now.commit_generation() == self.seen.commit_generation() {
+    fn look(&mut self, cancel: Option<&CancelToken>) -> Result<bool> {
+        if let Some(token) = cancel {
+            token.check()?;
+        }
+        if self.db.manager().commit_generation() == self.seen.commit_generation() {
             return Ok(false);
         }
+        // A comparison reads both snapshots. The previous one can still
+        // carry the token of the call that opened or advanced this watch.
+        let mut now = self.db.manager().begin_read();
+        now.set_cancel(cancel.cloned());
+        self.seen.set_cancel(cancel.cloned());
         self.schema.admit_read(self.db, &mut now)?;
         let redefined = self.schema.generation() != self.prepared_for;
         if redefined {
@@ -134,12 +151,6 @@ impl<'a> LiveQuery<'a> {
         }
         Ok(concerned)
     }
-}
-
-fn latest(db: &Database) -> ReadTxn<'_> {
-    let mut snapshot = db.begin_read();
-    snapshot.set_cancel(db.cancel_token());
-    snapshot
 }
 
 fn tables(schema: &SchemaManager, statement: &Statement) -> Result<Vec<WatchedTable>> {

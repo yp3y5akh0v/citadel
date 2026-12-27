@@ -162,13 +162,16 @@ fn an_answer_follows_commits_and_not_open_transactions() {
     assert_eq!(changed(&mut query).as_deref(), Some("3"));
 }
 
+fn watch_balance<'db>(conn: &Connection<'db>) -> LiveQuery<'db> {
+    conn.watch("SELECT balance FROM accounts WHERE id = 1", &[])
+        .unwrap()
+}
+
 #[test]
 fn waiting_ends_with_the_change_or_with_the_time() {
     let db = database(&ACCOUNTS);
     let conn = Connection::open(&db).unwrap();
-    let mut query = conn
-        .watch("SELECT balance FROM accounts WHERE id = 1", &[])
-        .unwrap();
+    let mut query = watch_balance(&conn);
     assert!(query.wait(Duration::from_millis(5)).unwrap().is_none());
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -371,4 +374,69 @@ fn followed_queries_agree_with_asking_again_after_every_commit() {
         }
     }
     assert!((200..3_000).contains(&changes), "{changes} of 3,840");
+}
+
+fn assert_interrupted<T>(result: Result<T, SqlError>) {
+    assert!(matches!(
+        result,
+        Err(SqlError::Storage(citadel::Error::Interrupted))
+    ));
+}
+
+#[test]
+fn live_query_cancellation_ends_with_the_call_that_used_it() {
+    let db = database(&ACCOUNTS);
+    let conn = Connection::open(&db).unwrap();
+    let old = citadel::CancelToken::new();
+    let mut query = db.with_cancel_token(old.clone(), || watch_balance(&conn));
+    old.cancel();
+    run(&conn, "UPDATE accounts SET balance = 23 WHERE id = 1");
+    assert_eq!(changed(&mut query).as_deref(), Some("23"));
+
+    let next = citadel::CancelToken::new();
+    run(&conn, "UPDATE accounts SET balance = 31 WHERE id = 1");
+    db.with_cancel_token(next.clone(), || {
+        assert_eq!(changed(&mut query).as_deref(), Some("31"))
+    });
+    next.cancel();
+    run(&conn, "UPDATE accounts SET balance = 37 WHERE id = 1");
+    assert_eq!(changed(&mut query).as_deref(), Some("37"));
+}
+
+#[test]
+fn live_query_cancellation_keeps_the_last_answer_and_does_not_need_a_commit() {
+    let db = database(&ACCOUNTS);
+    let conn = Connection::open(&db).unwrap();
+    let mut query = watch_balance(&conn);
+    let before = show(&query.answer().rows);
+    let cancelled = citadel::CancelToken::new();
+    cancelled.cancel();
+    db.with_cancel_token(cancelled.clone(), || {
+        assert_interrupted(query.poll());
+        assert_interrupted(query.wait(Duration::ZERO));
+    });
+    run(&conn, "UPDATE accounts SET balance = 23 WHERE id = 1");
+    db.set_cancel(Some(cancelled));
+    assert_interrupted(query.poll());
+    db.set_cancel(None);
+    assert_eq!(show(&query.answer().rows), before);
+    assert_eq!(changed(&mut query).as_deref(), Some("23"));
+}
+
+#[test]
+fn live_query_cancellation_interrupts_an_idle_wait() {
+    let db = database(&ACCOUNTS);
+    let conn = Connection::open(&db).unwrap();
+    let mut query = watch_balance(&conn);
+    let token = citadel::CancelToken::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(10));
+            token.cancel();
+        });
+        db.with_cancel_token(token.clone(), || {
+            assert_interrupted(query.wait(Duration::from_secs(2)));
+        });
+    });
+    assert!(query.poll().unwrap().is_none());
 }
