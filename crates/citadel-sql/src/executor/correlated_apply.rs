@@ -5,7 +5,9 @@ use super::*;
 use std::cell::{OnceCell, RefCell};
 use std::sync::Arc;
 
-type Memo = RefCell<FxHashMap<ExactKey<Vec<Value>>, Arc<Expr>>>;
+#[path = "correlated_memo.rs"]
+mod memo;
+use memo::Memo;
 
 /// A closed subquery has just one result. It needs neither a hash key
 /// nor a second pass over the query to bind an outer row.
@@ -13,7 +15,7 @@ enum Inputs {
     Closed(OnceCell<Box<Expr>>),
     Outer {
         positions: Vec<usize>,
-        memo: Option<Memo>,
+        memo: Option<RefCell<Memo>>,
     },
 }
 
@@ -39,7 +41,7 @@ impl Capture {
         } else {
             Inputs::Outer {
                 positions,
-                memo: (!volatile_query).then(|| RefCell::new(FxHashMap::default())),
+                memo: (!volatile_query).then(|| RefCell::new(Memo::new())),
             }
         };
         Self {
@@ -228,9 +230,7 @@ impl SubqueryRuntime<'_, '_> {
             })
             .collect::<Result<Vec<_>>>()?;
         let key = ExactKey(values);
-        let cached = memo
-            .as_ref()
-            .and_then(|memo| memo.borrow().get(&key).cloned());
+        let cached = memo.as_ref().and_then(|memo| memo.borrow_mut().get(&key));
         let materialized = match cached {
             Some(expr) => expr,
             None => {
@@ -246,7 +246,7 @@ impl SubqueryRuntime<'_, '_> {
                 capture.materialize(&mut bound, &mut **self.exec_sub.borrow_mut())?;
                 let expr = Arc::new(bound);
                 if let Some(memo) = memo {
-                    memo.borrow_mut().insert(key, Arc::clone(&expr));
+                    memo.borrow_mut().insert(key, &expr);
                 }
                 expr
             }

@@ -123,7 +123,7 @@ fn within_cap(params: &[Value], result: &QueryResult) -> bool {
 }
 
 #[inline]
-fn charge(remaining: &mut usize, bytes: usize) -> bool {
+pub(super) fn charge(remaining: &mut usize, bytes: usize) -> bool {
     if bytes > *remaining {
         false
     } else {
@@ -135,7 +135,7 @@ fn charge(remaining: &mut usize, bytes: usize) -> bool {
 /// Charge a value's heap storage, stopping once the cache budget is exhausted. The
 /// explicit stack avoids recursive sizing, and charging array slots before pushing
 /// children bounds the walk.
-fn value_fits(root: &Value, remaining: &mut usize) -> bool {
+pub(super) fn value_fits(root: &Value, remaining: &mut usize) -> bool {
     // Scalar roots need no worklist allocation; only nested arrays add work.
     let mut first = Some(root);
     let mut pending = Vec::new();
