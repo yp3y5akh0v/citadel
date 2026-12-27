@@ -12,7 +12,7 @@ use crate::types::{
 mod guards;
 mod lists;
 mod patterns;
-use guards::{can_prune, can_skip_column, restrict_probes};
+use guards::{can_prune, can_skip_column, partial_guard, restrict_probes};
 pub(crate) use guards::{infallible_filter, probe_rows, ProbeRows};
 pub(crate) use lists::list_probe_keys;
 pub(crate) use patterns::text_within_bounds;
@@ -470,8 +470,17 @@ fn plan_terms(
     // BETWEEN, both must still be checked, even if the reader can seek the keys.
     let mut intervals = Vec::new();
     for (index, term) in predicates.iter().enumerate() {
-        if let Some(bounds) =
-            between_bounds(term, schema).or_else(|| patterns::bounds(schema, predicates, index))
+        if let Some(bounds) = between_bounds(term, schema)
+            .filter(|[lower, upper]| {
+                can_prune(
+                    schema,
+                    predicates,
+                    index,
+                    lower.col_idx,
+                    lower.value.is_null() || upper.value.is_null(),
+                )
+            })
+            .or_else(|| patterns::bounds(schema, predicates, index))
         {
             intervals.extend(bounds);
         } else if let Some((column, mut keys)) = lists::column_keys(schema, predicates, index) {
@@ -1275,7 +1284,7 @@ fn try_expr_index_scan(
     let canonical_key = canonicalize(key_expr);
 
     let mut matched: Option<Value> = None;
-    for conj in conjuncts {
+    for (index, &conj) in conjuncts.iter().enumerate() {
         if let Expr::BinaryOp {
             left,
             op: BinOp::Eq,
@@ -1307,6 +1316,14 @@ fn try_expr_index_scan(
                     if comparison != collation {
                         continue;
                     }
+                }
+                // A computed key can be NULL even on non-null columns.
+                if conjuncts
+                    .iter()
+                    .enumerate()
+                    .any(|(at, term)| at != index && !infallible_filter(schema, term))
+                {
+                    continue;
                 }
                 matched = Some(value);
                 break;
@@ -1348,11 +1365,13 @@ fn partial_predicate_implied(
     if expr_structurally_eq(pred, where_expr) {
         return true;
     }
-    if conjuncts.iter().any(|c| expr_structurally_eq(pred, c)) {
-        return true;
+    if let Some(position) = conjuncts
+        .iter()
+        .position(|term| expr_structurally_eq(pred, term))
+    {
+        return partial_guard(schema, conjuncts, position);
     }
-    // An implicit proof says which rows can pass. It does not prove that
-    // evaluating the condition on an omitted row would succeed.
+    // A proof of non-nullness need not be a guard in evaluation order.
     if conjuncts.len() > 1 && !conjuncts.iter().all(|term| infallible_filter(schema, term)) {
         return false;
     }

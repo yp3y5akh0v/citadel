@@ -4483,6 +4483,19 @@ fn create_partial_index_rejects_rows_before_evaluating_key_dependencies() {
              (1, 2, 1), (2, 9223372036854775807, 0), (3, 9223372036854775807, NULL)",
         )
         .unwrap();
+        // A NULL active flag does not short-circuit AND. A partial index
+        // must not hide the overflow that a scan reports for that row.
+        let unguarded = "SELECT id FROM t WHERE active = 1 AND CAST(g + 1 AS INTEGER) = 5";
+        let guarded = "SELECT id FROM t WHERE active IS NOT NULL AND active = 1 \
+            AND CAST(g + 1 AS INTEGER) = 5";
+        let check_overflow = || {
+            assert!(matches!(
+                conn.query(unguarded),
+                Err(SqlError::IntegerOverflow)
+            ));
+        };
+        check_overflow();
+        assert_eq!(conn.query(guarded).unwrap().rows, [vec![Value::Integer(1)]]);
         create_existing_row_index(
             conn,
             explicit,
@@ -4490,12 +4503,8 @@ fn create_partial_index_rejects_rows_before_evaluating_key_dependencies() {
                 "CREATE INDEX {concurrently}active_g ON t (CAST(g + 1 AS INTEGER)) WHERE active = 1"
             ),
         );
-        assert_indexed_ids(
-            conn,
-            "SELECT id FROM t WHERE active = 1 AND CAST(g + 1 AS INTEGER) = 5",
-            "active_g",
-            &[1],
-        );
+        check_overflow();
+        assert_indexed_ids(conn, guarded, "active_g", &[1]);
     });
 }
 
