@@ -1163,6 +1163,60 @@ pub(super) fn try_match_corr_pair(
     })
 }
 
+fn reads_outer(
+    c: &Expr,
+    ctx: &CorrelationCtx,
+    inner_schema: &TableSchema,
+    inner_name: &str,
+) -> bool {
+    let mut refs = Vec::new();
+    collect_column_names(c, &mut refs);
+    refs.iter().any(|name| match &name.table {
+        Some(table) => ctx.matches_outer(table) && !table.eq_ignore_ascii_case(inner_name),
+        None => {
+            !resolves_in(&name.column, inner_schema) && resolves_in(&name.column, ctx.outer_schema)
+        }
+    })
+}
+
+fn plain_operand(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal(_) | Expr::Column(_) | Expr::QualifiedColumn { .. }
+    )
+}
+
+fn plain_comparison(expr: &Expr) -> bool {
+    matches!(expr, Expr::BinaryOp { left, op, right }
+        if op.is_comparison() && plain_operand(left) && plain_operand(right))
+}
+
+/// A hash miss skips every predicate that needs the outer row. An expression
+/// that can fail may only be skipped when the original AND would have stopped
+/// first. A sequence of non-null equalities can do that, a NULL cannot.
+fn exists_keys(query: &SelectStmt, ctx: &CorrelationCtx, inner: &TableSchema) -> Vec<CorrEqPair> {
+    let name = query.source_name();
+    let mut keys = Vec::new();
+    let mut required_prefix = true;
+    let mut terms = query.where_clause.iter().flat_map(flatten_and).peekable();
+    while let Some(term) = terms.next() {
+        if let Some(pair) = try_extract_corr_eq(term, ctx, inner, name) {
+            required_prefix &= !ctx.outer_schema.columns[pair.outer_col_idx].nullable
+                && inner
+                    .column_index(&pair.inner_col_name)
+                    .is_some_and(|i| !inner.columns[i].nullable);
+            keys.push(pair);
+        } else {
+            let guarded = required_prefix && !keys.is_empty() && terms.peek().is_none();
+            if !guarded && !plain_comparison(term) && reads_outer(term, ctx, inner, name) {
+                return Vec::new();
+            }
+            required_prefix = false;
+        }
+    }
+    keys
+}
+
 /// Strip exact correlation equalities from the subquery's WHERE, preserving
 /// inner-only and outer-dependent residual predicates with their original scopes.
 fn strip_correlation_predicates(
@@ -1180,16 +1234,7 @@ fn strip_correlation_predicates(
             // hash keys. Equal column spellings do not establish correlation.
             continue;
         }
-        let mut refs = Vec::new();
-        collect_column_names(c, &mut refs);
-        let refs_outer = refs.iter().any(|name| match &name.table {
-            Some(table) => ctx.matches_outer(table) && !table.eq_ignore_ascii_case(inner_name),
-            None => {
-                !resolves_in(&name.column, inner_schema)
-                    && resolves_in(&name.column, ctx.outer_schema)
-            }
-        });
-        if refs_outer {
+        if reads_outer(c, ctx, inner_schema, inner_name) {
             non_eq_corr.push(c.clone());
         } else {
             inner_only.push(c.clone());
@@ -1750,7 +1795,7 @@ impl ExistsFilter {
         } else {
             return Ok(None);
         };
-        let pairs = correlation_pairs(query, ctx, &inner);
+        let pairs = exists_keys(query, ctx, &inner);
         if pairs.is_empty() {
             return Ok(None);
         }
