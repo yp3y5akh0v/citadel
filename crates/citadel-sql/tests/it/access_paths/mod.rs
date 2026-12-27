@@ -25,6 +25,7 @@ mod pk_in_list;
 mod pk_prefix;
 mod pk_range_bounds;
 mod planner;
+mod predicate_order;
 mod region_cursor;
 mod select_point;
 mod temporal_key_predicates;

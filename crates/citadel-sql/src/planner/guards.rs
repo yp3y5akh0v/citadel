@@ -1,7 +1,7 @@
 //! When a probe may skip a row without suppressing an evaluation error.
 use super::{
-    resolve_column_name, resolve_literal, truth, BinOp, ColumnDef, DataType, Expr, Listed,
-    SimplePredicate, TableSchema, Value,
+    extract_simple_predicate, resolve_column_name, resolve_literal, truth, BinOp, ColumnDef,
+    DataType, Expr, Listed, SimplePredicate, TableSchema, Value,
 };
 
 /// A missing cell with a literal of its declared type needs no conversion.
@@ -155,4 +155,41 @@ pub(super) fn restrict_probes(
             }
         }
     }
+}
+
+/// A partial index omits both FALSE and NULL. Only FALSE prevents a later
+/// operand of AND from running. With a fallible suffix, require a two-valued
+/// predicate or a preceding guard that has already excluded NULL.
+pub(super) fn partial_guard(schema: &TableSchema, terms: &[&Expr], position: usize) -> bool {
+    let safe = |term: &&Expr| infallible_filter(schema, term);
+    let before = &terms[..position];
+    if !before.iter().all(safe) {
+        return false;
+    }
+    let predicate = terms[position];
+    if terms[position + 1..].iter().all(safe)
+        || matches!(predicate, Expr::IsNull(_) | Expr::IsNotNull(_))
+    {
+        return true;
+    }
+    let Some(test) = extract_simple_predicate(predicate, schema) else {
+        return false;
+    };
+    let column = &schema.columns[test.col_idx];
+    if !can_skip_column(column)
+        || test.value.is_null()
+        || column.data_type != test.value.data_type()
+    {
+        return false;
+    }
+    if !column.nullable {
+        return true;
+    }
+    before.iter().any(|term| {
+        let Expr::IsNotNull(operand) = term else {
+            return false;
+        };
+        resolve_column_name(operand).and_then(|name| schema.column_index(name))
+            == Some(test.col_idx)
+    })
 }
