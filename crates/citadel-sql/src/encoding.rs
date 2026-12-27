@@ -66,8 +66,16 @@ pub(crate) fn encode_index_key_component(value: &Value, format: KeyEncoding, buf
         KeyEncoding::ByValue => match value {
             Value::Array(_) => encode_key_value_into(&value.array_key(), buf),
             Value::Json(_) | Value::Jsonb(_) => {
-                let key = crate::json::document_key(value);
-                encode_key_value_into(key.as_ref().unwrap_or(value), buf);
+                let start = buf.len();
+                buf.push(TAG_JSON);
+                if crate::json::write_document_key(value, buf).is_some() {
+                    // JSON escapes control characters, so the payload cannot
+                    // contain a raw zero byte that needs escaping.
+                    buf.push(0);
+                } else {
+                    buf.truncate(start);
+                    encode_key_value_into(value, buf);
+                }
             }
             _ => encode_key_value_into(value, buf),
         },
