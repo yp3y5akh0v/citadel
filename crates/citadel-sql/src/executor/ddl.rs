@@ -8,45 +8,11 @@ use crate::types::*;
 use super::index_build::IndexBuildPlan;
 
 pub(super) fn collect_column_refs(expr: &Expr, out: &mut Vec<String>) {
-    match expr {
-        Expr::Column(name) => out.push(name.to_ascii_lowercase()),
-        Expr::QualifiedColumn { column, .. } => out.push(column.to_ascii_lowercase()),
-        Expr::BinaryOp { left, right, .. } => {
-            collect_column_refs(left, out);
-            collect_column_refs(right, out);
+    expr.for_each(&mut |part| {
+        if let Some(name) = resolve_column_name(part) {
+            out.push(name.to_ascii_lowercase());
         }
-        Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } => collect_column_refs(expr, out),
-        Expr::Function { args, filter, .. } => {
-            for a in args {
-                collect_column_refs(a, out);
-            }
-            if let Some(filter) = filter {
-                collect_column_refs(filter, out);
-            }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            if let Some(o) = operand {
-                collect_column_refs(o, out);
-            }
-            for (c, r) in conditions {
-                collect_column_refs(c, out);
-                collect_column_refs(r, out);
-            }
-            if let Some(e) = else_result {
-                collect_column_refs(e, out);
-            }
-        }
-        Expr::Coalesce(items) => {
-            for i in items {
-                collect_column_refs(i, out);
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 pub(super) fn validate_no_chained_generated(columns: &[ColumnDef]) -> Result<()> {
@@ -1091,7 +1057,10 @@ pub(super) fn alter_drop_column(
     }
 
     for idx in &table_schema.indices {
-        if idx.column_positions_iter().any(|c| c == drop_pos_u16) {
+        if idx
+            .read_columns(table_schema.column_map())
+            .contains(&drop_pos)
+        {
             return Err(SqlError::Unsupported(format!(
                 "column '{}' is indexed by '{}'; drop the index first",
                 col_lower, idx.name
@@ -1121,7 +1090,7 @@ pub(super) fn alter_drop_column(
     }
 
     for tc in &table_schema.check_constraints {
-        if tc.sql.to_ascii_lowercase().contains(&col_lower) {
+        if tc.expr.references_column(&col_lower) {
             return Err(SqlError::Unsupported(format!(
                 "column '{}' is used in CHECK constraint '{}'",
                 col_lower,
@@ -1134,15 +1103,25 @@ pub(super) fn alter_drop_column(
         if col.position == drop_pos_u16 {
             continue;
         }
-        if let Some(expr) = &col.generated_expr {
-            let mut refs = Vec::new();
-            collect_column_refs(expr, &mut refs);
-            if refs.iter().any(|r| r == &col_lower) {
-                return Err(SqlError::Unsupported(format!(
-                    "column '{}' is referenced by generated column '{}'",
-                    col_lower, col.name
-                )));
-            }
+        if col
+            .check_expr
+            .as_ref()
+            .is_some_and(|expr| expr.references_column(&col_lower))
+        {
+            return Err(SqlError::Unsupported(format!(
+                "column '{}' is used in the CHECK constraint on '{}'",
+                col_lower, col.name
+            )));
+        }
+        if col
+            .generated_expr
+            .as_ref()
+            .is_some_and(|expr| expr.references_column(&col_lower))
+        {
+            return Err(SqlError::Unsupported(format!(
+                "column '{}' is referenced by generated column '{}'",
+                col_lower, col.name
+            )));
         }
     }
 
@@ -1151,6 +1130,31 @@ pub(super) fn alter_drop_column(
 
     SchemaManager::save_schema(wtx, &new_schema)?;
     schema.register(new_schema);
+    Ok(())
+}
+
+fn rename_column_references(table: &mut TableSchema, old: &str, new: &str) -> Result<()> {
+    let rename = |sql: &mut Option<String>, expr: &mut Option<Expr>| -> Result<()> {
+        if let (Some(sql), Some(expr)) = (sql, expr) {
+            rename_stored_column(sql, expr, old, new)?;
+        }
+        Ok(())
+    };
+    for col in &mut table.columns {
+        rename(&mut col.check_sql, &mut col.check_expr)?;
+        rename(&mut col.generated_sql, &mut col.generated_expr)?;
+    }
+    for check in &mut table.check_constraints {
+        rename_stored_column(&mut check.sql, &mut check.expr, old, new)?;
+    }
+    for index in &mut table.indices {
+        rename(&mut index.predicate_sql, &mut index.predicate_expr)?;
+        for key in &mut index.keys {
+            if let IndexKey::Expr { expr, original_sql } = key {
+                rename_stored_column(original_sql, expr, old, new)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1179,26 +1183,7 @@ pub(super) fn alter_rename_column(
     let mut new_schema = table_schema.clone();
     new_schema.columns[col_pos].name = new_lower.clone();
 
-    // Update CHECK constraint SQL text that references the old column name
-    for col in &mut new_schema.columns {
-        if let Some(ref sql) = col.check_sql {
-            if sql.to_ascii_lowercase().contains(&old_lower) {
-                let updated = sql.replace(&old_lower, &new_lower);
-                col.check_sql = Some(updated.clone());
-                if let Ok(parsed) = crate::parser::parse_sql_expr(&updated) {
-                    col.check_expr = Some(parsed);
-                }
-            }
-        }
-    }
-    for tc in &mut new_schema.check_constraints {
-        if tc.sql.to_ascii_lowercase().contains(&old_lower) {
-            tc.sql = tc.sql.replace(&old_lower, &new_lower);
-            if let Ok(parsed) = crate::parser::parse_sql_expr(&tc.sql) {
-                tc.expr = parsed;
-            }
-        }
-    }
+    rename_column_references(&mut new_schema, &old_lower, &new_lower)?;
 
     // Update self-referencing FK referred_columns.
     for fk in &mut new_schema.foreign_keys {
@@ -1206,18 +1191,6 @@ pub(super) fn alter_rename_column(
             for rc in &mut fk.referred_columns {
                 if *rc == old_lower {
                     *rc = new_lower.clone();
-                }
-            }
-        }
-    }
-
-    for col in &mut new_schema.columns {
-        if let Some(ref sql) = col.generated_sql {
-            if sql.to_ascii_lowercase().contains(&old_lower) {
-                let updated = sql.replace(&old_lower, &new_lower);
-                col.generated_sql = Some(updated.clone());
-                if let Ok(parsed) = crate::parser::parse_sql_expr(&updated) {
-                    col.generated_expr = Some(parsed);
                 }
             }
         }

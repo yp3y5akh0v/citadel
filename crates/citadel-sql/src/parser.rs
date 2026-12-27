@@ -19,7 +19,7 @@ pub(crate) use expr_name::op_symbol;
 pub(crate) use names::{resolve_columns, Relations};
 use names::{resolve_names, resolve_trigger_body, RowValues, Unresolved};
 use walk::visit_statement;
-pub(crate) use walk::{visit_expr, walk_body, Node, Part, PartMut};
+pub(crate) use walk::{resolve_column_name, visit_expr, walk_body, Node, Part, PartMut};
 
 #[derive(Debug, Clone)]
 pub enum Statement {
@@ -794,9 +794,54 @@ pub fn has_subquery(expr: &Expr) -> bool {
     expr.any(&mut |expr| expr.subquery().is_some())
 }
 
+fn stored_expression(sql: &str) -> Result<sp::Expr> {
+    crate::dialect::parse_expr(sql).map_err(|e| SqlError::Parse(e.to_string()))
+}
+
 pub fn parse_sql_expr(sql: &str) -> Result<Expr> {
-    let sp_expr = crate::dialect::parse_expr(sql).map_err(|e| SqlError::Parse(e.to_string()))?;
-    convert_expr(&sp_expr)
+    convert_expr(&stored_expression(sql)?)
+}
+
+/// Rename column identifiers in a single-table definition. A literal, a
+/// function or a qualifier can have the same spelling as the column.
+pub(crate) fn rename_stored_column(
+    sql: &mut String,
+    expr: &mut Expr,
+    old: &str,
+    new: &str,
+) -> Result<()> {
+    use std::ops::ControlFlow;
+
+    if !expr.references_column(old) {
+        return Ok(());
+    }
+
+    let mut tree = stored_expression(sql)?;
+    let _ = sp::visit_expressions_mut(&mut tree, |part| {
+        let column = match part {
+            sp::Expr::Identifier(name) => Some(name),
+            sp::Expr::CompoundIdentifier(names) => names.last_mut(),
+            _ => None,
+        };
+        if let Some(name) = column.filter(|name| name.value.eq_ignore_ascii_case(old)) {
+            *name = sp::Ident::with_quote('"', new);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+
+    // The catalog stores SQL. Verify that reopening it produces the same
+    // expression before replacing either representation.
+    let updated = tree.to_string();
+    let reopened = stored_expression(&updated)?;
+    let compiled = convert_expr(&reopened)?;
+    if reopened != tree || compiled.references_column(old) || !compiled.references_column(new) {
+        return Err(SqlError::Unsupported(format!(
+            "cannot preserve expression '{sql}' while renaming column '{old}'"
+        )));
+    }
+    *expr = compiled;
+    *sql = updated;
+    Ok(())
 }
 
 /// Parses stored SQL, such as a view or trigger body. A qualified column

@@ -107,7 +107,21 @@ macro_rules! try_for_each_part {
     };
 }
 
+/// The final identifier of a column reference in a single-table expression.
+pub(crate) fn resolve_column_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Column(name) | Expr::QualifiedColumn { column: name, .. } => Some(name),
+        _ => None,
+    }
+}
+
 impl Expr {
+    pub(crate) fn references_column(&self, name: &str) -> bool {
+        self.any(&mut |part| {
+            resolve_column_name(part).is_some_and(|column| column.eq_ignore_ascii_case(name))
+        })
+    }
+
     /// The subquery this expression holds directly.
     pub(crate) fn subquery(&self) -> Option<&SelectStmt> {
         match self {

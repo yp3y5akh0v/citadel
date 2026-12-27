@@ -2012,3 +2012,172 @@ fn projected_fastlane_fires_after_trailing_drop() {
     got.sort();
     assert_eq!(got, vec![(10, 20), (11, 21)]);
 }
+
+#[test]
+fn column_dependencies_preserve_literals_in_checks_and_generated_values() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = create_db(dir.path());
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, tag TEXT CHECK (tag <> 'tag'), label TEXT GENERATED ALWAYS AS ('tag:' || tag) STORED, CHECK(tag <> 'not-a-tag'))").unwrap();
+        conn.execute("ALTER TABLE t RENAME COLUMN tag TO title")
+            .unwrap();
+        conn.execute("INSERT INTO t (id, title) VALUES (1, 'blue')")
+            .unwrap();
+        let label = conn.query("SELECT label FROM t").unwrap();
+        assert_eq!(label.rows, [vec![Value::Text("tag:blue".into())]]);
+    }
+    let db = open_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    for word in ["tag", "not-a-tag"] {
+        let result = conn.execute_params(
+            "INSERT INTO t (id, title) VALUES (2, $1)",
+            &[Value::Text(word.into())],
+        );
+        assert!(
+            matches!(result, Err(SqlError::CheckViolation(_))),
+            "{result:?}"
+        );
+    }
+    conn.execute("INSERT INTO t(id,title) VALUES(2,'title')")
+        .unwrap();
+}
+
+#[test]
+fn column_dependencies_rename_only_the_identifier_in_an_expression() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, amount INTEGER, total INTEGER GENERATED ALWAYS AS (A + amount) VIRTUAL)").unwrap();
+    conn.execute("ALTER TABLE t RENAME COLUMN a TO \"unit cost\"")
+        .unwrap();
+    conn.execute("INSERT INTO t(id,\"unit cost\",amount) VALUES (1, 9, 4)")
+        .unwrap();
+    assert_eq!(
+        conn.query("SELECT total FROM t").unwrap().rows,
+        [vec![Value::Integer(13)]]
+    );
+}
+
+#[test]
+fn column_dependencies_follow_partial_and_document_expression_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = create_db(dir.path());
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT, flag TEXT)")
+            .unwrap();
+        conn.execute("CREATE UNIQUE INDEX jx ON t (CAST(body AS JSON)) WHERE flag='flag'")
+            .unwrap();
+        conn.execute(r#"INSERT INTO t VALUES(1,'{"a":1, "b":2}', 'flag')"#)
+            .unwrap();
+        conn.execute("ALTER TABLE t RENAME COLUMN body TO raw_body")
+            .unwrap();
+        conn.execute("ALTER TABLE t RENAME COLUMN flag TO kind")
+            .unwrap();
+        conn.execute("REINDEX TABLE t").unwrap();
+    }
+    let db = open_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    let result = conn.execute(r#"INSERT INTO t VALUES(2,'{"b":2,"a":1}', 'flag')"#);
+    assert!(
+        matches!(result, Err(SqlError::UniqueViolation(_))),
+        "{result:?}"
+    );
+    conn.execute(r#"INSERT INTO t VALUES(2,'{"b":2,"a":1}', 'kind')"#)
+        .unwrap();
+}
+
+#[test]
+fn column_dependencies_block_dangling_definitions_when_dropping_a_column() {
+    for (suffix, extra) in [
+        (", label TEXT CHECK(label <> flag)", ""),
+        ("", "CREATE INDEX x ON t(LOWER(flag))"),
+        ("", "CREATE INDEX x ON t(amount) WHERE flag IS NOT NULL"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = create_db(dir.path());
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(&format!(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, amount INTEGER, flag TEXT{suffix})"
+        ))
+        .unwrap();
+        if !extra.is_empty() {
+            conn.execute(extra).unwrap();
+        }
+        let result = conn.execute("ALTER TABLE t DROP COLUMN flag");
+        assert!(
+            matches!(result, Err(SqlError::Unsupported(_))),
+            "{suffix} {extra} {result:?}"
+        );
+        conn.execute("INSERT INTO t(id, amount, flag) VALUES (1,4,'ok')")
+            .unwrap();
+    }
+}
+
+#[test]
+fn column_dependencies_allow_drop_when_only_the_spelling_appears() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, tag TEXT, tag_count INTEGER, label TEXT, CHECK(tag_count >= 0 AND label <> 'tag'))").unwrap();
+    conn.execute("ALTER TABLE t DROP COLUMN tag").unwrap();
+    let rejected = conn.execute("INSERT INTO t(id,tag_count,label) VALUES(1,4,'tag')");
+    assert!(matches!(rejected, Err(SqlError::CheckViolation(_))));
+}
+
+#[test]
+fn column_dependencies_keep_functions_and_quote_the_new_name() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = create_db(dir.path());
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            r#"CREATE TABLE t(id INTEGER PRIMARY KEY, "lower" TEXT,
+               label TEXT GENERATED ALWAYS AS (LOWER("lower")) VIRTUAL)"#,
+        )
+        .unwrap();
+        conn.execute(r#"INSERT INTO t(id,"lower") VALUES(1,'Blue')"#)
+            .unwrap();
+        let rename = r#"ALTER TABLE t RENAME COLUMN "lower" TO "unit""name""#;
+        conn.execute("BEGIN").unwrap();
+        conn.execute(rename).unwrap();
+        conn.execute("ROLLBACK").unwrap();
+        assert_eq!(
+            conn.query(r#"SELECT "lower" FROM t"#).unwrap().rows,
+            [vec![Value::Text("Blue".into())]]
+        );
+        conn.execute(rename).unwrap();
+    }
+    let db = open_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(r#"UPDATE t SET "unit""name" = 'Green' WHERE id = 1"#)
+        .unwrap();
+    assert_eq!(
+        conn.query("SELECT label FROM t").unwrap().rows,
+        [vec![Value::Text("green".into())]]
+    );
+}
+
+#[test]
+fn column_dependencies_follow_nested_predicates_in_generated_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, flag TEXT,
+         missing BOOLEAN GENERATED ALWAYS AS (flag IS NULL) VIRTUAL)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO t(id,flag) VALUES (1,NULL)")
+        .unwrap();
+    let result = conn.execute("ALTER TABLE t DROP COLUMN flag");
+    assert!(
+        matches!(result, Err(SqlError::Unsupported(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        conn.query("SELECT missing FROM t").unwrap().rows,
+        [vec![Value::Boolean(true)]]
+    );
+}
