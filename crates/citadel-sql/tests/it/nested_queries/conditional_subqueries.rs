@@ -543,3 +543,95 @@ fn boolean_guards_treat_json_null_as_unknown() {
         }
     });
 }
+
+#[test]
+fn conditional_subqueries_keep_errors_before_a_key_lookup() {
+    use citadel_sql::ExecutionResult;
+
+    with_database(|conn| {
+        conn.execute("CREATE TABLE flags (id INTEGER PRIMARY KEY, flag TEXT NOT NULL)")
+            .unwrap();
+        conn.execute("INSERT INTO flags VALUES (1, 'true'), (2, 'invalid')")
+            .unwrap();
+        let exists = "EXISTS (SELECT 1 FROM t i WHERE i.id = o.id)";
+        for statement in [
+            "SELECT o.id FROM flags o",
+            "UPDATE flags AS o SET flag = 'false'",
+            "DELETE FROM flags AS o",
+        ] {
+            for guard in ["(4 / (o.id - 2)) IS NOT NULL", "o.flag"] {
+                // Row 2 must evaluate the guard before the key can reject it.
+                let sql = format!("{statement} WHERE {guard} AND o.id = 1 AND {exists}");
+                let error = conn.execute(&sql).unwrap_err();
+                let expected = match guard {
+                    "o.flag" => matches!(error, SqlError::TypeMismatch { .. }),
+                    _ => matches!(error, SqlError::DivisionByZero),
+                };
+                assert!(expected, "{sql}: {error}");
+
+                // Moving the same guard after the key makes it safe to skip.
+                let sql = format!("{statement} WHERE o.id = 1 AND {guard} AND {exists}");
+                conn.execute("BEGIN").unwrap();
+                match conn.execute(&sql).unwrap() {
+                    ExecutionResult::Query(result) => {
+                        assert_eq!(result.rows, [integer(1)], "{sql}")
+                    }
+                    ExecutionResult::RowsAffected(1) => {}
+                    other => panic!("{sql}: {other:?}"),
+                }
+                conn.execute("ROLLBACK").unwrap();
+            }
+        }
+    });
+}
+
+#[test]
+fn correlated_in_probes_skip_the_operand_only_for_empty_groups() {
+    with_database(|conn| {
+        for op in ["IN", "NOT IN"] {
+            let query = |condition: &str| {
+                format!(
+                    "SELECT o.id FROM t o WHERE o.id = 1 AND 12 / (o.id - 1) {op} \
+                     (SELECT i.v FROM t i WHERE i.id = o.id AND {condition})"
+                )
+            };
+            let expected = if op == "IN" { vec![] } else { vec![integer(1)] };
+            assert_rows(conn, &query("i.v IS NOT NULL"), &expected);
+
+            // A group containing only NULL still demands the left operand.
+            let sql = query("i.v IS NULL");
+            let error = conn.query(&sql).unwrap_err();
+            assert!(matches!(error, SqlError::DivisionByZero), "{sql}: {error}");
+        }
+    });
+}
+
+#[test]
+fn correlated_probes_preserve_error_order_inside_the_subquery() {
+    with_database(|conn| {
+        conn.execute("CREATE INDEX vals ON t(v)").unwrap();
+        for (condition, raises) in [
+            // Row 2 must divide before its key can reject it.
+            ("4 / (i.id - 2) > 0 AND i.id = o.id", true),
+            // Row 1 has a NULL key, so the comparison cannot settle AND.
+            ("i.v = o.v AND 4 / (i.id - 1) > 0", true),
+            ("i.v = o.v AND (i.id <> 1 OR 4 / (i.id - 1) > 0)", true),
+            ("i.id = o.id AND 4 / (i.id - 2) > 0", false),
+        ] {
+            let from = format!("FROM t i WHERE {condition}");
+            for predicate in [
+                format!("EXISTS (SELECT 1 {from})"),
+                format!("o.id IN (SELECT i.id {from})"),
+                format!("1 = (SELECT COUNT(*) {from})"),
+            ] {
+                let sql = format!("SELECT o.id FROM t o WHERE o.id = 3 AND {predicate}");
+                if raises {
+                    let error = conn.query(&sql).unwrap_err();
+                    assert!(matches!(error, SqlError::DivisionByZero), "{sql}: {error}");
+                } else {
+                    assert_rows(conn, &sql, &[integer(3)]);
+                }
+            }
+        }
+    });
+}

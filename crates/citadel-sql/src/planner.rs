@@ -9,8 +9,11 @@ use crate::types::{
     Collation, ColumnDef, DataType, IndexDef, IndexKey, IndexKind, InvertedKind, TableSchema, Value,
 };
 
+mod guards;
 mod lists;
 mod patterns;
+use guards::{can_prune, can_skip_column, restrict_probes};
+pub(crate) use guards::{infallible_filter, probe_rows, ProbeRows};
 pub(crate) use lists::list_probe_keys;
 pub(crate) use patterns::text_within_bounds;
 
@@ -265,95 +268,6 @@ pub(crate) fn operands(op: BinOp, expr: &Expr) -> Vec<&Expr> {
     operands
 }
 
-/// Reading a virtual or missing column may evaluate a fallible expression.
-fn can_skip_column(column: &ColumnDef) -> bool {
-    !column.is_virtual() && column.default_expr.is_none()
-}
-
-/// Rows an equality probe must retain to preserve short-circuit evaluation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProbeRows {
-    Matches,
-    MatchesOrNull,
-}
-
-/// A probe skips earlier tests on every row it discards. A NULL result
-/// would also run later tests, even though the row cannot pass.
-pub(crate) fn probe_rows(
-    schema: &TableSchema,
-    terms: &[&Expr],
-    index: usize,
-    column: usize,
-    nullable_rhs: bool,
-) -> Option<ProbeRows> {
-    let def = &schema.columns[column];
-    let safe = |expr: &&Expr| infallible_filter(schema, expr);
-    if !can_skip_column(def) || !terms[..index].iter().all(safe) {
-        return None;
-    }
-    if (!def.nullable && !nullable_rhs) || terms[index + 1..].iter().all(safe) {
-        Some(ProbeRows::Matches)
-    } else if nullable_rhs {
-        // Even a non-null value outside this list can give UNKNOWN.
-        None
-    } else {
-        Some(ProbeRows::MatchesOrNull)
-    }
-}
-
-fn can_prune(
-    schema: &TableSchema,
-    terms: &[&Expr],
-    index: usize,
-    column: usize,
-    nullable_rhs: bool,
-) -> bool {
-    probe_rows(schema, terms, index, column, nullable_rhs) == Some(ProbeRows::Matches)
-}
-
-/// Division and remainder by a fixed integer are total except at zero
-/// and at MIN / -1 (MIN % -1 also overflows with checked arithmetic).
-fn infallible_integer(schema: &TableSchema, expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(Value::Integer(_)) => true,
-        Expr::BinaryOp {
-            left,
-            op: BinOp::Div | BinOp::Mod,
-            right,
-        } if matches!(right.as_ref(), Expr::Literal(Value::Integer(n)) if *n != 0 && *n != -1) => {
-            infallible_integer(schema, left)
-        }
-        _ => resolve_column_name(expr)
-            .and_then(|name| schema.column_index(name))
-            .is_some_and(|index| {
-                let column = &schema.columns[index];
-                column.data_type == DataType::Integer && can_skip_column(column)
-            }),
-    }
-}
-
-fn infallible_filter(schema: &TableSchema, expr: &Expr) -> bool {
-    if let Some(simple) = extract_simple_predicate(expr, schema) {
-        return can_skip_column(&schema.columns[simple.col_idx]);
-    }
-    let operand = match expr {
-        Expr::BinaryOp { left, op, right } if op.is_comparison() => {
-            return infallible_integer(schema, left) && infallible_integer(schema, right);
-        }
-        Expr::IsNull(operand) | Expr::IsNotNull(operand) => operand.as_ref(),
-        Expr::Between {
-            expr, low, high, ..
-        } if resolve_literal(low).is_some() && resolve_literal(high).is_some() => expr.as_ref(),
-        _ => match Listed::of(expr) {
-            Some(list) if list.values(usize::MAX).is_some() => list.operand,
-            _ => return resolve_literal(expr).is_some_and(|value| truth(&value).is_ok()),
-        },
-    };
-    resolve_column_name(operand)
-        .and_then(|name| schema.column_index(name))
-        .is_some_and(|column| can_skip_column(&schema.columns[column]))
-}
-
 /// Can we skip the scan without hiding an error? FALSE ends the test
 /// immediately. NULL still requires the operands on its right.
 fn rejects_every_row(
@@ -417,20 +331,34 @@ fn resolve_column_name(expr: &Expr) -> Option<&str> {
 }
 
 fn extract_simple_predicate(expr: &Expr, schema: &TableSchema) -> Option<SimplePredicate> {
-    match expr {
-        Expr::BinaryOp { left, op, right } if *op == BinOp::Eq || is_range_op(*op) => {
-            if let (Some(name), Some(val)) = (resolve_column_name(left), resolve_literal(right)) {
-                let col_idx = schema.column_index(name)?;
-                return Some(SimplePredicate::new(schema, col_idx, *op, val));
-            }
-            if let (Some(val), Some(name)) = (resolve_literal(left), resolve_column_name(right)) {
-                let col_idx = schema.column_index(name)?;
-                return Some(SimplePredicate::new(schema, col_idx, flip_op(*op), val));
-            }
-            None
-        }
-        _ => None,
+    let Expr::BinaryOp { left, op, right } = expr else {
+        return None;
+    };
+    if *op != BinOp::Eq && !is_range_op(*op) {
+        return None;
     }
+    let (column, op, other, column_first) = match resolve_column_name(left) {
+        Some(column) => (column, *op, right.as_ref(), true),
+        None => (
+            resolve_column_name(right)?,
+            flip_op(*op),
+            left.as_ref(),
+            false,
+        ),
+    };
+    let index = schema.column_index(column)?;
+    let value = match other {
+        // An outer column brings its own implicit collation. The index
+        // implements this comparison only if the left operand agrees.
+        Expr::BoundColumn {
+            value: Value::Text(text),
+            collation,
+        } if column_first || *collation == schema.columns[index].collation => {
+            Value::Text(text.clone())
+        }
+        _ => resolve_literal(other)?,
+    };
+    Some(SimplePredicate::new(schema, index, op, value))
 }
 
 /// The two bounds a literal BETWEEN on a column stands for.
@@ -494,13 +422,13 @@ pub(crate) fn plan_select_ordered(
             schema,
             where_expr,
             &[where_expr],
-            &[test],
+            &mut [test],
             allow_inverted,
             order,
         );
     }
     let predicates = flatten_and(where_expr);
-    let simple: Vec<_> = predicates
+    let mut simple: Vec<_> = predicates
         .iter()
         .map(|p| extract_simple_predicate(p, schema))
         .collect();
@@ -508,7 +436,7 @@ pub(crate) fn plan_select_ordered(
         schema,
         where_expr,
         &predicates,
-        &simple,
+        &mut simple,
         allow_inverted,
         order,
     )
@@ -518,7 +446,7 @@ fn plan_terms(
     schema: &TableSchema,
     where_expr: &Expr,
     predicates: &[&Expr],
-    simple: &[Option<SimplePredicate>],
+    simple: &mut [Option<SimplePredicate>],
     allow_inverted: bool,
     order: &[u16],
 ) -> ScanPlan {
@@ -529,6 +457,7 @@ fn plan_terms(
         };
     }
 
+    restrict_probes(schema, predicates, simple);
     if let Some(plan) = try_pk_lookup(schema, simple) {
         return plan;
     }

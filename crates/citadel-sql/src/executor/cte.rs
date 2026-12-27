@@ -421,7 +421,8 @@ pub(super) fn exec_select_from_cte(
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<ExecutionResult> {
     let cte_schema = build_cte_schema(&stmt.from, cte)?;
-    if super::stmt_has_subquery(stmt) {
+    let actual_stmt;
+    let s = if super::stmt_has_subquery(stmt) {
         let outer = super::OuterScope::single(stmt.source_name(), &cte_schema.columns);
         if super::correlated::requires_subquery_runtime(schema, ctes, stmt, &outer, cancel)? {
             let rows = super::clone_cte_rows_with_cancel(&cte.result.rows, cancel)?;
@@ -438,9 +439,6 @@ pub(super) fn exec_select_from_cte(
                 exec_sub,
             );
         }
-    }
-    let actual_stmt;
-    let s = if super::stmt_has_subquery(stmt) {
         actual_stmt = super::materialize_stmt(stmt, exec_sub)?;
         &actual_stmt
     } else {

@@ -7,9 +7,7 @@ use citadel::CancelToken;
 use citadel_txn::write_txn::WriteTxn;
 
 use super::compile::{ActiveTxnRef, CompiledPlan};
-use super::correlated::{
-    filter_mutation_correlated_rows, mutation_has_correlated_where, CorrelationCtx,
-};
+use super::correlated::{select_mutation_rows, CorrelationCtx};
 use super::dml::{delete_has_subquery, exec_subquery, materialize_delete};
 use super::helpers::{
     filter_keyed_rows, project_returning, relation_to_change, truncate_index, PartialDecodeCtx,
@@ -291,20 +289,13 @@ pub(super) fn exec_delete_in_txn(
     };
     let mut correlated_rows = None;
     let rewritten;
-    let stmt = if mutation_has_correlated_where(wtx, &stmt.where_clause, &ctx, schema)? {
-        let mut rows = collect_keyed_rows_write(wtx, table, &None)?;
-        let remaining = filter_mutation_correlated_rows(
-            wtx,
-            schema,
-            &stmt.where_clause,
-            &ctx,
-            &mut rows,
-            |(_, row)| row,
-        )?;
-        correlated_rows = Some(rows);
+    let stmt = if let Some(selected) =
+        select_mutation_rows(wtx, schema, &ctx, stmt.where_clause.as_ref())?
+    {
+        correlated_rows = Some(selected.rows);
         rewritten = DeleteStmt {
             table: stmt.table.clone(),
-            where_clause: remaining,
+            where_clause: selected.remaining,
             returning: stmt.returning.clone(),
         };
         &rewritten
