@@ -46,12 +46,7 @@ impl<'a> LiveQuery<'a> {
         schema.adopt_temp_aliases(session);
         let statement = parse_normalized(&schema, sql)?;
         let expected = count_params(&statement);
-        if expected != params.len() {
-            return Err(SqlError::ParameterCountMismatch {
-                expected,
-                got: params.len(),
-            });
-        }
+        crate::connection::check_params(Some(db), expected, params)?;
         let answer = answer(&mut seen, &schema, &statement, params)?;
         Ok(Self {
             db,

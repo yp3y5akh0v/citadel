@@ -209,15 +209,37 @@ fn assert_malformed_text_update_is_atomic(valid: Value, malformed_values: Vec<Va
         db.set_cancel(cancellable.then(citadel::CancelToken::new));
         for malformed in &malformed_values {
             conn.execute("DELETE FROM invalid_jsonb_text").unwrap();
-            conn.execute_params(
-                "INSERT INTO invalid_jsonb_text VALUES (1, $1, 'before-1'), (2, $2, 'before-2')",
-                &[valid.clone(), malformed.clone()],
-            )
-            .unwrap();
+            // Bypass binding so malformed bytes from a legacy file reach the
+            // conversion. The id is the key. Only data and copied are in the row.
+            let mut tx = db.begin_write().unwrap();
+            for (id, value) in [(1, &valid), (2, malformed)] {
+                let key = crate::encoding::encode_composite_key(&[Value::Integer(id)]);
+                let row = crate::encoding::encode_row(&[
+                    value.clone(),
+                    Value::Text(format!("before-{id}").into()),
+                ]);
+                tx.table_insert(b"invalid_jsonb_text", &key, &row).unwrap();
+            }
+            tx.commit().unwrap();
             let before = conn
                 .query("SELECT id, data, copied FROM invalid_jsonb_text ORDER BY id")
                 .unwrap()
                 .rows;
+            assert_eq!(
+                before,
+                [
+                    vec![
+                        Value::Integer(1),
+                        valid.clone(),
+                        Value::Text("before-1".into())
+                    ],
+                    vec![
+                        Value::Integer(2),
+                        malformed.clone(),
+                        Value::Text("before-2".into())
+                    ],
+                ],
+            );
             for conversion in ["CAST(data AS TEXT)", "CAST(ARRAY[ARRAY[data]] AS TEXT)"] {
                 assert!(matches!(
                     conn.query(&format!(

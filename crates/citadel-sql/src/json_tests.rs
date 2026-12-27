@@ -1081,3 +1081,31 @@ fn document_numbers_keep_precision_and_invalid_json_still_fails() {
         );
     }
 }
+
+#[test]
+fn typed_json_parameters_allow_cancellation_during_binary_validation() {
+    let value = text_to_jsonb(&format!("[{}0]", "0,".repeat(4096))).unwrap();
+    let token = CancelToken::new();
+    let _guard = cancel_json_after(token.clone(), 32);
+    assert_interrupted(validate_parameters(
+        std::slice::from_ref(&value),
+        Some(&token),
+    ));
+    assert!(token.is_cancelled());
+    validate_parameters(&[value], None).unwrap();
+}
+
+#[test]
+fn typed_json_parameters_reject_excessive_binary_nesting() {
+    let mut data = vec![0];
+    for depth in 1..=128 {
+        let mut outer = Vec::new();
+        write_header_with_len(JsonbType::Array, data.len(), &mut outer);
+        outer.extend_from_slice(&data);
+        data = outer;
+        if depth >= 127 {
+            let result = validate_parameters(&[Value::Jsonb(data.clone().into())], None);
+            assert_eq!(result.is_ok(), depth == 127);
+        }
+    }
+}
