@@ -14,6 +14,9 @@ fn values() -> Vec<Value> {
         Value::Boolean(true),
         Value::Blob(b"7".to_vec()),
         array(Value::Integer(7)),
+        array(Value::Real(f64::NAN)),
+        array(Value::Real(-f64::NAN)),
+        array(array(Value::Real(f64::NAN))),
         array(interval("1 month")),
         array(interval("30 days")),
     ];

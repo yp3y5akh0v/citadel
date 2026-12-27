@@ -541,7 +541,9 @@ impl PartialEq for Value {
             (Value::Jsonb(a), Value::Jsonb(b)) => a == b,
             (Value::TsVector(a), Value::TsVector(b)) => a == b,
             (Value::TsQuery(a), Value::TsQuery(b)) => a == b,
-            (Value::Array(a), Value::Array(b)) => a == b,
+            // Arrays compare their elements in order. A NaN inside an
+            // array ties with the same NaN, unlike a scalar comparison.
+            (Value::Array(a), Value::Array(b)) => a.as_ref().cmp(b.as_ref()).is_eq(),
             // total_cmp rather than ==, so NaN and signed zero agree with Ord and Hash.
             (Value::Vector(a), Value::Vector(b)) => {
                 a.len() == b.len()
