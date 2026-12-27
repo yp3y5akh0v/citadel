@@ -517,6 +517,87 @@ fn conditional_set_snapshot_keeps_pending_vectors_out_of_committed_ann_cache() {
 }
 
 #[test]
+fn boolean_guards_cannot_move_a_later_exists_ahead_of_an_error() {
+    with_database(|connection| {
+        for first in [
+            "(SELECT id FROM t) > 0",
+            "(SELECT i.id FROM t i WHERE i.id >= o.id) > 0",
+        ] {
+            let sql = format!(
+                "SELECT o.id FROM t o WHERE {first} AND \
+                 EXISTS (SELECT 1 FROM t i WHERE i.id = o.id AND i.id = 99)"
+            );
+            assert!(
+                matches!(connection.query(&sql), Err(SqlError::SubqueryMultipleRows)),
+                "{sql}"
+            );
+        }
+    });
+}
+
+#[test]
+fn boolean_guards_keep_unknown_from_a_hashed_subquery_until_the_next_test() {
+    with_database(|connection| {
+        for first in [
+            "o.id IN (SELECT i.v FROM t i WHERE i.id = o.id)",
+            "o.id NOT IN (SELECT i.v FROM t i WHERE i.id = o.id)",
+            "0 < (SELECT i.v FROM t i WHERE i.id = o.id)",
+        ] {
+            let sql = format!(
+                "SELECT o.id FROM t o WHERE {first} AND \
+                 (SELECT j.id FROM t j WHERE j.id >= o.id AND o.id = 1) > 0"
+            );
+            assert!(
+                matches!(connection.query(&sql), Err(SqlError::SubqueryMultipleRows)),
+                "{sql}"
+            );
+        }
+    });
+}
+
+#[test]
+fn boolean_guards_skip_inner_expression_errors_for_unrequested_keys() {
+    with_database(|connection| {
+        for test in [
+            "EXISTS (SELECT 1 FROM t i WHERE i.id = o.id AND 2 / (i.id - 3) = -1)",
+            "o.id IN (SELECT i.id FROM t i WHERE i.id = o.id AND 2 / (i.id - 3) = -1)",
+        ] {
+            let sql = format!("SELECT o.id FROM t o WHERE o.id <= 2 AND {test} ORDER BY o.id");
+            // The denominators for keys 1 and 2 are -2 and -1.
+            assert_rows(connection, &sql, &[integer(1)]);
+            let requested = format!("SELECT o.id FROM t o WHERE {test}");
+            assert!(
+                matches!(connection.query(&requested), Err(SqlError::DivisionByZero)),
+                "{requested}"
+            );
+        }
+    });
+}
+
+#[test]
+fn boolean_guards_skip_inner_expression_errors_in_mutations() {
+    with_database(|connection| {
+        for action in ["UPDATE t AS o SET v = 6", "DELETE FROM t AS o"] {
+            connection.execute("BEGIN").unwrap();
+            let sql = format!(
+                "{action} WHERE o.id <= 2 AND \
+                 EXISTS (SELECT 1 FROM t i WHERE i.id = o.id AND 2 / (i.id - 3) = -1)"
+            );
+            connection
+                .execute(&sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let expected = if action.starts_with("UPDATE") {
+                vec![integer(6), integer(20), integer(30)]
+            } else {
+                vec![integer(20), integer(30)]
+            };
+            assert_rows(connection, "SELECT v FROM t ORDER BY id", &expected);
+            connection.execute("ROLLBACK").unwrap();
+        }
+    });
+}
+
+#[test]
 fn boolean_guards_treat_json_null_as_unknown() {
     with_database(|connection| {
         connection

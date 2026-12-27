@@ -61,22 +61,23 @@ fn correlated_scalar_projection_keeps_the_outer_index_range() {
     }
 }
 
+/// The tables share column names but have disjoint primary keys.
+fn related_rows(connection: &Connection<'_>) {
+    for sql in [
+        "CREATE TABLE outer_rows (id INTEGER PRIMARY KEY, label TEXT)",
+        "CREATE TABLE inner_rows (id INTEGER PRIMARY KEY, parent_id INTEGER, v INTEGER, label TEXT)",
+        "INSERT INTO outer_rows VALUES (1,'ABC'),(2,'XYZ')",
+        "INSERT INTO inner_rows VALUES (11,1,10,'abc'),(22,2,20,'a'),(33,2,30,'b')",
+    ] {
+        connection.execute(sql).unwrap();
+    }
+}
+
 #[test]
 fn correlated_scalar_cardinality_ignores_filtered_outer_rows() {
     let db = database();
     let connection = Connection::open(&db).unwrap();
-    connection
-        .execute("CREATE TABLE outer_rows (id INTEGER PRIMARY KEY)")
-        .unwrap();
-    connection
-        .execute("INSERT INTO outer_rows VALUES (1),(2)")
-        .unwrap();
-    connection
-        .execute("CREATE TABLE inner_rows (id INTEGER PRIMARY KEY, parent_id INTEGER, v INTEGER)")
-        .unwrap();
-    connection
-        .execute("INSERT INTO inner_rows VALUES (1,1,10),(2,2,20),(3,2,30)")
-        .unwrap();
+    related_rows(&connection);
     for mode in ["", "BEGIN READ ONLY", "BEGIN"] {
         if !mode.is_empty() {
             connection.execute(mode).unwrap();
@@ -107,18 +108,7 @@ fn correlated_scalar_cardinality_ignores_filtered_outer_rows() {
 fn correlated_scalar_projection_waits_for_deferred_where_predicates() {
     let db = database();
     let connection = Connection::open(&db).unwrap();
-    connection
-        .execute("CREATE TABLE outer_rows (id INTEGER PRIMARY KEY)")
-        .unwrap();
-    connection
-        .execute("INSERT INTO outer_rows VALUES (1),(2)")
-        .unwrap();
-    connection
-        .execute("CREATE TABLE inner_rows (id INTEGER PRIMARY KEY, parent_id INTEGER, v INTEGER)")
-        .unwrap();
-    connection
-        .execute("INSERT INTO inner_rows VALUES (1,1,10),(2,2,20),(3,2,30)")
-        .unwrap();
+    related_rows(&connection);
     for predicate in [
         // The whole CASE stays deferred; its unchosen scalar must stay silent.
         "o.id >= 1 AND CASE WHEN o.id = 1 THEN TRUE ELSE COALESCE(FALSE, (SELECT i.v FROM inner_rows i WHERE i.parent_id = o.id) = 20) END",
@@ -135,5 +125,93 @@ fn correlated_scalar_projection_waits_for_deferred_where_predicates() {
             vec![vec![Value::Integer(1), Value::Integer(10)]],
             "{sql}"
         );
+    }
+}
+
+#[test]
+fn correlated_in_distinguishes_outer_and_inner_projections() {
+    let db = database();
+    let connection = Connection::open(&db).unwrap();
+    related_rows(&connection);
+    for prefix in ["", "o.id >= 1 AND "] {
+        for (operand, projection, ids) in [
+            ("o.id", "o.id", &[1, 2][..]),
+            ("o.label", "o.label COLLATE NOCASE", &[1, 2]),
+            ("'ABC'", "i.label COLLATE NOCASE", &[1]),
+            ("o.id", "i.id", &[]),
+        ] {
+            let sql = format!(
+                "SELECT o.id FROM outer_rows o WHERE {prefix}{operand} IN \
+                 (SELECT {projection} FROM inner_rows i WHERE i.parent_id = o.id) ORDER BY o.id"
+            );
+            let rows = connection
+                .query(&sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .rows;
+            let expected: Vec<_> = ids.iter().map(|&id| vec![Value::Integer(id)]).collect();
+            assert_eq!(rows, expected, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn correlated_exists_only_requires_a_view_for_surviving_rows() {
+    let db = database();
+    let connection = Connection::open(&db).unwrap();
+    related_rows(&connection);
+    connection
+        .execute(
+            "CREATE VIEW divided AS SELECT parent_id, 10 / (parent_id - 1) AS n FROM inner_rows",
+        )
+        .unwrap();
+    let sql = "SELECT o.id FROM outer_rows o WHERE EXISTS \
+               (SELECT 1 FROM divided d WHERE d.parent_id = o.id AND d.n > 0)";
+    assert!(matches!(
+        connection.query(sql),
+        Err(SqlError::DivisionByZero)
+    ));
+    connection.execute("DELETE FROM outer_rows").unwrap();
+    assert!(connection.query(sql).unwrap().rows.is_empty());
+}
+
+#[test]
+fn correlated_scalars_only_report_errors_for_matching_keys() {
+    let db = database();
+    let connection = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, owner INTEGER, n INTEGER)",
+        "INSERT INTO accounts VALUES (1), (2)",
+        "INSERT INTO items VALUES (1, 1, 3), (2, 3, 0)",
+    ] {
+        connection.execute(sql).unwrap();
+    }
+    for value in ["12 / n", "SUM(12 / n)", "MAX(12 / n)"] {
+        let sql = format!(
+            "SELECT a.id, (SELECT {value} FROM items i WHERE i.owner = a.id) \
+             FROM accounts a ORDER BY a.id"
+        );
+        let rows = connection
+            .query(&sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"))
+            .rows;
+        assert_eq!(
+            rows,
+            [
+                vec![Value::Integer(1), Value::Integer(4)],
+                vec![Value::Integer(2), Value::Null],
+            ],
+            "{sql}"
+        );
+        // The same expression must fail once a row actually requests that key.
+        connection.execute("BEGIN").unwrap();
+        connection
+            .execute("INSERT INTO accounts VALUES (3)")
+            .unwrap();
+        assert!(
+            matches!(connection.query(&sql), Err(SqlError::DivisionByZero)),
+            "{sql}"
+        );
+        connection.execute("ROLLBACK").unwrap();
     }
 }
