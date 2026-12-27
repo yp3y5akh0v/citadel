@@ -108,3 +108,33 @@ fn in_subqueries_keep_integer_conversions_among_equal_numbers() {
         }
     }
 }
+
+#[test]
+fn in_subqueries_compare_nan_in_arrays_by_the_same_order_as_equality() {
+    use citadel_sql::Value;
+
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE readings (id INTEGER PRIMARY KEY, v REAL)")
+        .unwrap();
+    for (id, v) in [(1, f64::NAN), (2, f64::NAN), (3, -f64::NAN), (4, 1.0)] {
+        conn.execute_params(
+            "INSERT INTO readings VALUES ($1, $2)",
+            &[Value::Integer(id), Value::Real(v)],
+        )
+        .unwrap();
+    }
+    // An array compares its elements by their total order, even though a
+    // scalar NaN does not equal itself. The two signs occupy different places.
+    for op in ["=", "IN"] {
+        let sql = format!(
+            "SELECT id FROM readings WHERE ARRAY[v] {op} \
+             (SELECT ARRAY[v] FROM readings WHERE id = 1) ORDER BY id"
+        );
+        assert_eq!(shown(&conn, &sql), ["1", "2"], "{sql}");
+    }
+    let sql = "SELECT id FROM readings WHERE v IN (SELECT v FROM readings WHERE id = 1)";
+    assert!(shown(&conn, sql).is_empty());
+    let sql = "SELECT COUNT(DISTINCT ARRAY[v]) FROM readings";
+    assert_eq!(shown(&conn, sql), ["3"]);
+}
