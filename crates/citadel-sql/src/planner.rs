@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 use crate::encoding::{encode_composite_key, keys_sort_in_sql_order};
-use crate::eval::{collation_of, compile_collation, resolve_literal, truth, Listed};
+use crate::eval::{compile_collation, resolve_literal, truth, Listed};
 use crate::parser::{BinOp, Expr};
 use crate::types::{
     Collation, ColumnDef, DataType, IndexDef, IndexKey, IndexKind, InvertedKind, TableSchema, Value,
@@ -11,10 +11,12 @@ use crate::types::{
 
 mod guards;
 mod lists;
+mod matching;
 mod patterns;
 use guards::{can_prune, can_skip_column, partial_guard, restrict_probes};
 pub(crate) use guards::{infallible_filter, probe_rows, ProbeRows};
 pub(crate) use lists::list_probe_keys;
+use matching::same_expression;
 pub(crate) use patterns::text_within_bounds;
 
 /// What a comparison of a column with a value says about the column's keys.
@@ -92,80 +94,6 @@ pub(crate) fn key_bound(data_type: DataType, op: BinOp, value: &Value) -> KeyBou
         }
         _ => KeyBound::Unknown,
     }
-}
-
-/// Canonical form of an expression for symbolic-equivalence matching against expression indexes.
-/// Strips table qualifiers, lowercases identifiers and function names, sorts commutative operands.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CanonicalExpr {
-    Literal(String),
-    Column(String),
-    Function {
-        name: String,
-        args: Vec<CanonicalExpr>,
-    },
-    BinaryOp {
-        op: BinOp,
-        operands: Vec<CanonicalExpr>,
-    },
-    UnaryOp {
-        op: crate::parser::UnaryOp,
-        operand: Box<CanonicalExpr>,
-    },
-    Cast {
-        expr: Box<CanonicalExpr>,
-        data_type: crate::types::DataType,
-    },
-    Collate {
-        expr: Box<CanonicalExpr>,
-        collation: Collation,
-    },
-    Other(String),
-}
-
-fn canonicalize(expr: &Expr) -> CanonicalExpr {
-    match expr {
-        Expr::Literal(v) => CanonicalExpr::Literal(format!("{v:?}")),
-        Expr::Column(name) => CanonicalExpr::Column(name.to_ascii_lowercase()),
-        Expr::QualifiedColumn { column, .. } => CanonicalExpr::Column(column.to_ascii_lowercase()),
-        Expr::Function { name, args, .. } => {
-            let canon_args: Vec<CanonicalExpr> = args.iter().map(canonicalize).collect();
-            CanonicalExpr::Function {
-                name: name.to_ascii_lowercase(),
-                args: canon_args,
-            }
-        }
-        Expr::BinaryOp { left, op, right } => {
-            let mut operands = vec![canonicalize(left), canonicalize(right)];
-            if is_commutative(*op) {
-                operands.sort_by_key(|e| format!("{e:?}"));
-            }
-            CanonicalExpr::BinaryOp { op: *op, operands }
-        }
-        Expr::UnaryOp { op, expr: inner } => CanonicalExpr::UnaryOp {
-            op: *op,
-            operand: Box::new(canonicalize(inner)),
-        },
-        Expr::Cast {
-            expr: inner,
-            data_type,
-        } => CanonicalExpr::Cast {
-            expr: Box::new(canonicalize(inner)),
-            data_type: *data_type,
-        },
-        Expr::Collate {
-            expr: inner,
-            collation,
-        } => CanonicalExpr::Collate {
-            expr: Box::new(canonicalize(inner)),
-            collation: *collation,
-        },
-        other => CanonicalExpr::Other(format!("{other:?}")),
-    }
-}
-
-fn is_commutative(op: BinOp) -> bool {
-    matches!(op, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or)
 }
 
 #[derive(Debug, Clone)]
@@ -1279,10 +1207,6 @@ fn try_expr_index_scan(
         return None;
     }
     let key_type = expression_key_type(key_expr)?;
-    let structural_match =
-        matches!(key_type, DataType::Integer | DataType::Real) || collation_of(key_expr).is_some();
-    let canonical_key = canonicalize(key_expr);
-
     let mut matched: Option<Value> = None;
     for (index, &conj) in conjuncts.iter().enumerate() {
         if let Expr::BinaryOp {
@@ -1296,13 +1220,7 @@ fn try_expr_index_scan(
                 | (other, value @ (Expr::Literal(_) | Expr::Parameter(_))) => (other, value),
                 _ => continue,
             };
-            let matches_key = if structural_match || collation_of(expr_side).is_some() {
-                // Operand order can select the inherited collation.
-                expr_structurally_eq(expr_side, key_expr)
-            } else {
-                canonicalize(expr_side) == canonical_key
-            };
-            if matches_key {
+            if same_expression(expr_side, key_expr) {
                 let collation = idx.collation_at(0);
                 let literal = resolve_literal(value_side)?;
                 let KeyBound::Key(_, value) =
@@ -1362,12 +1280,12 @@ fn partial_predicate_implied(
     let Some(pred) = idx.predicate_expr.as_ref() else {
         return true;
     };
-    if expr_structurally_eq(pred, where_expr) {
+    if same_expression(pred, where_expr) {
         return true;
     }
     if let Some(position) = conjuncts
         .iter()
-        .position(|term| expr_structurally_eq(pred, term))
+        .position(|term| same_expression(pred, term))
     {
         return partial_guard(schema, conjuncts, position);
     }
@@ -1381,10 +1299,6 @@ fn partial_predicate_implied(
         }
     }
     false
-}
-
-fn expr_structurally_eq(a: &Expr, b: &Expr) -> bool {
-    format!("{a:?}") == format!("{b:?}")
 }
 
 fn conjunct_proves_not_null(expr: &Expr, col: &str) -> bool {
