@@ -173,13 +173,7 @@ impl<'c, 'db> PreparedStatement<'c, 'db> {
     }
 
     fn check_params(&self, params: &[Value]) -> Result<()> {
-        if params.len() != self.param_count {
-            return Err(SqlError::ParameterCountMismatch {
-                expected: self.param_count,
-                got: params.len(),
-            });
-        }
-        Ok(())
+        crate::connection::check_params(Some(self.conn.db), self.param_count, params)
     }
 
     fn read_rows(&self, params: &[Value]) -> Result<Rows<'db>> {

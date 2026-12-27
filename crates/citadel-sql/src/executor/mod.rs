@@ -541,6 +541,16 @@ pub fn execute(
     stmt: &Statement,
     params: &[Value],
 ) -> Result<ExecutionResult> {
+    crate::json::validate_parameters(params, db.cancel_token().as_ref())?;
+    execute_bound(db, schema, stmt, params)
+}
+
+pub(crate) fn execute_bound(
+    db: &Database,
+    schema: &mut SchemaManager,
+    stmt: &Statement,
+    params: &[Value],
+) -> Result<ExecutionResult> {
     check_cancelled(db.cancel_token().as_ref())?;
     if matches!(stmt, Statement::CreateIndex(index) if index.concurrently) {
         // The concurrent builder admits its own read and short write views.
@@ -591,6 +601,7 @@ pub fn execute_with_read(
     params: &[Value],
 ) -> Result<ExecutionResult> {
     check_cancelled(rtx.cancel_token())?;
+    crate::json::validate_parameters(params, rtx.cancel_token())?;
     schema.validate_read_catalog(rtx)?;
     execute_with_admitted_read(rtx, schema, stmt, params)
 }
@@ -670,6 +681,7 @@ pub fn exec_insert_in_txn(
 ) -> Result<ExecutionResult> {
     wtx.check_usable().map_err(SqlError::Storage)?;
     check_cancelled(wtx.cancel_token())?;
+    crate::json::validate_parameters(params, wtx.cancel_token())?;
     schema.validate_write_catalog(wtx)?;
     constraint_indexes::require_constraint_indexes(schema)?;
     dml::exec_insert_in_admitted_txn(wtx, schema, stmt, params)
@@ -686,6 +698,7 @@ pub fn execute_in_txn(
 ) -> Result<ExecutionResult> {
     wtx.check_usable().map_err(SqlError::Storage)?;
     check_cancelled(wtx.cancel_token())?;
+    crate::json::validate_parameters(params, wtx.cancel_token())?;
     schema.admit_owned_write(wtx)?;
     execute_in_admitted_txn(wtx, schema, stmt, params)
 }

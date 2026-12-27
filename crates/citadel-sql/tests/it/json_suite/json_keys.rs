@@ -392,3 +392,173 @@ fn a_numeric_string_member_is_distinct_from_a_number_in_a_unique_key() {
         }
     }
 }
+
+fn invalid_document_parameter(col: &str, value: Value) {
+    for (id_key, doc_key) in [
+        ("PRIMARY KEY", ""),
+        ("PRIMARY KEY", "UNIQUE"),
+        ("", "PRIMARY KEY"),
+    ] {
+        let db = database();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(&format!(
+            "CREATE TABLE docs (id INTEGER {id_key}, v {col} {doc_key})"
+        ))
+        .unwrap();
+        let params = std::slice::from_ref(&value);
+        let insert = "INSERT INTO docs VALUES (1, $1)";
+        assert!(matches!(
+            conn.execute_params(insert, params),
+            Err(SqlError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            conn.prepare(insert).unwrap().execute(params),
+            Err(SqlError::InvalidValue(_))
+        ));
+        assert!(conn.query("SELECT * FROM docs").unwrap().rows.is_empty());
+        conn.execute("INSERT INTO docs VALUES (1, '1')").unwrap();
+        let update = "UPDATE docs SET v = $1";
+        assert!(matches!(
+            conn.execute_params(update, params),
+            Err(SqlError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            conn.prepare(update).unwrap().execute(params),
+            Err(SqlError::InvalidValue(_))
+        ));
+        assert_eq!(
+            conn.query("SELECT CAST(v AS TEXT) FROM docs").unwrap().rows,
+            [vec![Value::Text("1".into())]]
+        );
+    }
+}
+
+#[test]
+fn typed_json_parameters_must_hold_valid_text() {
+    invalid_document_parameter("JSON", Value::Json("{".into()));
+}
+
+#[test]
+fn typed_json_parameters_must_hold_a_binary_header() {
+    invalid_document_parameter("JSONB", Value::Jsonb(Vec::new().into()));
+}
+
+#[test]
+fn typed_json_parameters_must_hold_exactly_one_document() {
+    let Value::Jsonb(document) = citadel_sql::json::text_to_jsonb(r#"{"a":1,"b":2}"#).unwrap()
+    else {
+        unreachable!()
+    };
+    let mut trailing = document.to_vec();
+    trailing.push(0);
+    invalid_document_parameter("JSONB", Value::Jsonb(trailing.into()));
+}
+
+#[test]
+fn typed_json_parameters_are_checked_at_each_sql_entry_point() {
+    use citadel_sql::{executor, parser, schema::SchemaManager, ReadBudget};
+
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, v JSONB)")
+        .unwrap();
+    let select = "SELECT v FROM docs WHERE v = $1";
+    let insert = "INSERT INTO docs VALUES (1, $1)";
+    let invalid = [Value::Jsonb(vec![0x00, 0x00].into())];
+    let valid = [citadel_sql::json::text_to_jsonb("{}").unwrap()];
+    assert!(matches!(
+        conn.watch(select, &invalid),
+        Err(SqlError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        conn.query_params_bounded(select, &invalid, &ReadBudget::new(128, 4096)),
+        Err(SqlError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        conn.prepare(select).unwrap().query(&invalid),
+        Err(SqlError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        conn.execute_params_batch_uncancelled_recovery(&[
+            (insert, &valid),
+            ("UPDATE docs SET v = $1", &invalid)
+        ]),
+        Err(SqlError::InvalidValue(_))
+    ));
+    let mut schema = SchemaManager::load(&db).unwrap();
+    let parsed = parser::parse_submitted(insert).unwrap();
+    let read = parser::parse_submitted(select).unwrap();
+    assert!(matches!(
+        executor::execute(&db, &mut schema, &parsed, &invalid),
+        Err(SqlError::InvalidValue(_))
+    ));
+    {
+        let mut txn = db.begin_read();
+        assert!(matches!(
+            executor::execute_with_read(&mut txn, &schema, &read, &invalid),
+            Err(SqlError::InvalidValue(_))
+        ));
+    }
+    {
+        let mut txn = db.begin_write().unwrap();
+        assert!(matches!(
+            executor::execute_in_txn(&mut txn, &mut schema, &parsed, &invalid),
+            Err(SqlError::InvalidValue(_))
+        ));
+        let parser::Statement::Insert(ins) = &parsed else {
+            unreachable!()
+        };
+        assert!(matches!(
+            executor::exec_insert_in_txn(&mut txn, &schema, ins, &invalid),
+            Err(SqlError::InvalidValue(_))
+        ));
+        txn.commit().unwrap();
+    }
+    assert!(conn.query("SELECT id FROM docs").unwrap().rows.is_empty());
+    conn.execute_params(insert, &valid).unwrap();
+    assert_eq!(
+        conn.query_params(select, &valid).unwrap().rows,
+        [valid.to_vec()]
+    );
+}
+
+#[test]
+fn typed_json_parameters_require_canonical_binary_keys() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    let bad = [
+        vec![0x01],          // null with a length
+        vec![0x5c, 1, b'a'], // overlong string header
+        vec![0x51, 0xff],
+        vec![0x61, 0x30],
+        vec![0x71, 0x00],
+        vec![0x72, 0x51, b'a'], // key without value
+        vec![0x76, 0x51, b'a', 0, 0x51, b'a', 0],
+        vec![0x76, 0x51, b'b', 0, 0x51, b'a', 0],
+        [&[0x40][..], &f64::NAN.to_le_bytes()].concat(),
+    ];
+    let stmt = conn.prepare("SELECT $1").unwrap();
+    for bytes in bad {
+        let value = Value::Jsonb(bytes.into());
+        for arg in [
+            value.clone(),
+            Value::Array(vec![Value::Array(vec![value].into())].into()),
+        ] {
+            assert!(matches!(
+                stmt.query_collect(&[arg]),
+                Err(SqlError::InvalidValue(_))
+            ));
+        }
+    }
+    for size in [0, 1, 11, 12, 255, 256, 65535, 65536] {
+        let text = format!(
+            r#"{{"a":[true,null,0,1.25],"b":"{}","ø":false}}"#,
+            "x".repeat(size)
+        );
+        let arg = citadel_sql::json::text_to_jsonb(&text).unwrap();
+        assert_eq!(
+            stmt.query_collect(std::slice::from_ref(&arg)).unwrap().rows,
+            [vec![arg]]
+        );
+    }
+}

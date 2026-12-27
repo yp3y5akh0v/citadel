@@ -616,6 +616,29 @@ pub struct Connection<'a> {
     pub(crate) inner: RefCell<ConnectionInner<'a>>,
 }
 
+/// The typed JSON variants are public, so a caller can construct one without
+/// going through the SQL casts. Validate at binding, once per execution even
+/// for a compiled multi-row write. Recovery has no cancellation token.
+#[inline]
+pub(crate) fn check_params(db: Option<&Database>, expected: usize, params: &[Value]) -> Result<()> {
+    if params.len() != expected {
+        return Err(SqlError::ParameterCountMismatch {
+            expected,
+            got: params.len(),
+        });
+    }
+    if let Some(first) = params
+        .iter()
+        .position(|v| matches!(v, Value::Json(_) | Value::Jsonb(_) | Value::Array(_)))
+    {
+        crate::json::validate_parameters(
+            &params[first..],
+            db.and_then(Database::cancel_token).as_ref(),
+        )?;
+    }
+    Ok(())
+}
+
 impl<'a> Connection<'a> {
     /// Open a SQL session and load its initial schema. Loading uses a read
     /// transaction, so an already-tripped token returns `Interrupted`; later
@@ -1235,12 +1258,7 @@ impl<'a> ConnectionInner<'a> {
                 let (stmt, count) = self.parse_ahead(db, sql)?;
                 (stmt, count, self.schema.generation(), None)
             };
-        if param_count != params.len() {
-            return Err(SqlError::ParameterCountMismatch {
-                expected: param_count,
-                got: params.len(),
-            });
-        }
+        check_params(Some(db), param_count, params)?;
         self.with_statement_txn(db, &stmt, |conn| {
             let fresh;
             let (stmt, cached_plan) = if cached_gen == conn.schema.generation() {
@@ -1272,12 +1290,7 @@ impl<'a> ConnectionInner<'a> {
     ) -> Result<QueryResult> {
         let result = self.execute_bounded_read(db, params, budget, |conn| {
             let (stmt, param_count) = conn.get_or_parse(sql)?;
-            if param_count != params.len() {
-                return Err(SqlError::ParameterCountMismatch {
-                    expected: param_count,
-                    got: params.len(),
-                });
-            }
+            check_params(Some(db), param_count, params)?;
             if !is_read(&stmt) {
                 return Err(SqlError::Unsupported(
                     "bounded queries accept read-only SELECT statements only".into(),
@@ -1365,12 +1378,7 @@ impl<'a> ConnectionInner<'a> {
         for &(sql, params) in statements {
             let stmt = parser::parse_submitted(sql)?;
             let expected = parser::count_params(&stmt);
-            if expected != params.len() {
-                return Err(SqlError::ParameterCountMismatch {
-                    expected,
-                    got: params.len(),
-                });
-            }
+            check_params(None, expected, params)?;
             if !matches!(
                 stmt,
                 Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
@@ -1888,7 +1896,7 @@ impl<'a> ConnectionInner<'a> {
                         params,
                     )?
                 } else {
-                    executor::execute(db, &mut self.schema, &stmt_concrete, params)?
+                    executor::execute_bound(db, &mut self.schema, &stmt_concrete, params)?
                 };
                 self.schema
                     .register_temp_alias(&user_name, prefixed.clone());
@@ -1916,7 +1924,7 @@ impl<'a> ConnectionInner<'a> {
                     ActiveTxn::Read(rtx) => {
                         executor::execute_with_admitted_read(rtx, &self.schema, stmt, params)?
                     }
-                    ActiveTxn::None => executor::execute(db, &mut self.schema, stmt, params)?,
+                    ActiveTxn::None => executor::execute_bound(db, &mut self.schema, stmt, params)?,
                 };
                 if let Statement::DropTable(dt) = stmt {
                     self.schema.unregister_temp_alias(&dt.name);

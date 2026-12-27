@@ -7,8 +7,10 @@ use crate::error::{Result, SqlError};
 use crate::types::Value;
 
 mod order;
+mod parameters;
 mod parse;
 pub(crate) use order::{compare_documents, compare_texts, document_key, scalar};
+pub(crate) use parameters::validate_parameters;
 
 const CANCEL_CHECK_INTERVAL: usize = 256;
 const JSON_READ_CHUNK: usize = 8 * 1024;
@@ -479,21 +481,29 @@ fn header_byte(ty: JsonbType, size_class: u8) -> u8 {
     (ty as u8) << 4 | (size_class & 0x0F)
 }
 
-fn write_header_with_len(ty: JsonbType, len: usize, out: &mut Vec<u8>) {
+fn size_class(len: usize) -> u8 {
     if len <= 11 {
-        out.push(header_byte(ty, len as u8));
+        len as u8
     } else if len <= u8::MAX as usize {
-        out.push(header_byte(ty, SIZE_CLASS_U8));
-        out.push(len as u8);
+        SIZE_CLASS_U8
     } else if len <= u16::MAX as usize {
-        out.push(header_byte(ty, SIZE_CLASS_U16));
-        out.extend_from_slice(&(len as u16).to_le_bytes());
+        SIZE_CLASS_U16
     } else if len <= u32::MAX as usize {
-        out.push(header_byte(ty, SIZE_CLASS_U32));
-        out.extend_from_slice(&(len as u32).to_le_bytes());
+        SIZE_CLASS_U32
     } else {
-        out.push(header_byte(ty, SIZE_CLASS_U64));
-        out.extend_from_slice(&(len as u64).to_le_bytes());
+        SIZE_CLASS_U64
+    }
+}
+
+fn write_header_with_len(ty: JsonbType, len: usize, out: &mut Vec<u8>) {
+    let class = size_class(len);
+    out.push(header_byte(ty, class));
+    match class {
+        SIZE_CLASS_U8 => out.push(len as u8),
+        SIZE_CLASS_U16 => out.extend_from_slice(&(len as u16).to_le_bytes()),
+        SIZE_CLASS_U32 => out.extend_from_slice(&(len as u32).to_le_bytes()),
+        SIZE_CLASS_U64 => out.extend_from_slice(&(len as u64).to_le_bytes()),
+        _ => {}
     }
 }
 
