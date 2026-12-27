@@ -11,7 +11,7 @@ use crate::error::Result;
 use crate::eval::{holds, CompiledExpr, EvalCtx};
 use crate::parser::Expr;
 use crate::planner::{self, ScanPlan};
-use crate::types::{Collation, IndexDef, IndexKey, IndexKind, TableSchema, Value};
+use crate::types::{IndexDef, IndexKey, IndexKind, KeyEncoding, TableSchema, Value};
 
 pub(in crate::executor) struct IndexEntries<'a> {
     table: &'a [u8],
@@ -226,8 +226,9 @@ pub(super) fn row_key<'a>(
     Ok(rest)
 }
 
-/// Map column positions to their components in the index entry. A folded
-/// value cannot recover the original column, but the primary key can.
+/// Only a lossless component can supply the stored column. A folded text
+/// or a normalized JSON or array key can answer equality probes, but the
+/// original value must come from the row or its physical primary key.
 pub(in crate::executor) fn covered_index_components(
     schema: &TableSchema,
     plan: &ScanPlan,
@@ -243,12 +244,11 @@ pub(in crate::executor) fn covered_index_components(
     }
     let mut components = FxHashMap::default();
     for (pos, key) in index.keys.iter().enumerate() {
-        if let IndexKey::Column {
-            idx,
-            collate: Collation::Binary,
-        } = key
-        {
-            components.insert(*idx as usize, pos);
+        let IndexKey::Column { idx, .. } = key else {
+            continue;
+        };
+        if schema.index_encoding(index, pos) == KeyEncoding::BINARY {
+            components.insert(usize::from(*idx), pos);
         }
     }
     for (pos, &col) in schema.primary_key_columns.iter().enumerate() {

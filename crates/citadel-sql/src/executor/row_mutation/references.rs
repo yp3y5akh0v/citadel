@@ -86,6 +86,7 @@ impl<'a> ChildReference<'a> {
         if let Some(target) = self.target.get() {
             return Ok(Rc::clone(target));
         }
+        schema.require_current_keys(self.child)?;
         let names = || self.names().map(String::from).collect();
         let target = Rc::new(Target::new(schema, self.child, (!deleted).then(names))?);
         Ok(Rc::clone(self.target.get_or_init(|| target)))

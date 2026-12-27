@@ -25,7 +25,8 @@ pub(super) fn exec_reindex_in_txn(
                 for table in &tables {
                     reindex_table(wtx, schema, table)?;
                 }
-                // Interval keys compared by length need the equality indexes collated keys use.
+                // A primary key may now need a separate equality index.
+                upgrade_child_lookups(wtx, schema)?;
                 reconcile_constraint_indexes_in_txn(wtx, schema)?;
             }
             Scope::Index { table, index } => {
@@ -75,8 +76,8 @@ fn resolve(schema: &SchemaManager, target: &ReindexTarget) -> Result<Scope> {
     }
 }
 
-/// A table's INTERVAL keys take the collation new INTERVAL columns have before its
-/// indexes are rebuilt, so REINDEX brings an older table's keys to length equality.
+/// Upgrade type-specific keys together. The statement savepoint rolls
+/// back the catalog and all new indexes if equal keys collide.
 fn reindex_table(wtx: &mut WriteTxn<'_>, schema: &mut SchemaManager, name: &str) -> Result<()> {
     let mut table = schema
         .get_by_storage_name(name)
@@ -94,11 +95,58 @@ fn reindex_table(wtx: &mut WriteTxn<'_>, schema: &mut SchemaManager, name: &str)
             }
         }
     }
+    table.upgrade_value_keys();
     for index in &table.indices {
         rebuild(wtx, &table, index)?;
     }
     SchemaManager::save_schema(wtx, &table)?;
     schema.register(table);
+    Ok(())
+}
+
+/// An older child lookup may differ from the required one only in how
+/// it spells JSON keys. Reuse it, preserving its name. A UNIQUE constraint
+/// changes only when its own table is explicitly reindexed.
+fn upgrade_child_lookups(wtx: &mut WriteTxn<'_>, schema: &mut SchemaManager) -> Result<()> {
+    if schema.missing_constraint_index().is_none() {
+        return Ok(());
+    }
+    let mut updated = Vec::new();
+    for child in schema.all_schemas().filter(|t| !t.foreign_keys.is_empty()) {
+        let mut table = None;
+        for lookup in super::fk::child_indexes_to_add(schema, child, |_| false)? {
+            let columns = lookup.columns_vec();
+            let reusable = |index: &IndexDef| {
+                !index.unique
+                    && index.is_full_column_btree(&columns)
+                    && index
+                        .keys
+                        .iter()
+                        .enumerate()
+                        .all(|(i, _)| index.collation_at(i) == lookup.collation_at(i))
+            };
+            let Some(slot) = table
+                .as_ref()
+                .unwrap_or(child)
+                .indices
+                .iter()
+                .position(reusable)
+            else {
+                continue;
+            };
+            let changed = table.get_or_insert_with(|| child.clone());
+            let name = changed.indices[slot].name.clone();
+            changed.forget_index_format(&name);
+            rebuild(wtx, changed, &changed.indices[slot])?;
+        }
+        if let Some(changed) = table {
+            SchemaManager::save_schema(wtx, &changed)?;
+            updated.push(changed);
+        }
+    }
+    for table in updated {
+        schema.register(table);
+    }
     Ok(())
 }
 

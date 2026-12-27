@@ -678,6 +678,7 @@ fn schema_roundtrip_keeps_every_collation() {
         (DataType::Text, Collation::NoCase),
         (DataType::Text, Collation::Rtrim),
         (DataType::Interval, Collation::IntervalLength),
+        (DataType::Json, Collation::Binary),
     ];
     let columns = keys
         .iter()
@@ -690,7 +691,7 @@ fn schema_roundtrip_keeps_every_collation() {
     let collations: Vec<_> = keys.iter().map(|&(_, collation)| collation).collect();
     let index = IndexDef::from_column_lists(
         "every_key".into(),
-        (0..4).collect(),
+        (0..keys.len() as u16).collect(),
         collations.clone(),
         false,
         None,
@@ -700,11 +701,33 @@ fn schema_roundtrip_keeps_every_collation() {
     let schema = TableSchema::new("t".into(), columns, vec![0], vec![index], vec![], vec![]);
     let restored = TableSchema::deserialize(&schema.serialize()).unwrap();
     let restored_columns: Vec<_> = restored.columns.iter().map(|c| c.collation).collect();
-    let restored_keys: Vec<_> = (0..4)
+    let restored_keys: Vec<_> = (0..keys.len())
         .map(|i| restored.indices[0].collation_at(i))
         .collect();
     assert_eq!(restored_columns, collations);
     assert_eq!(restored_keys, collations);
+    assert_eq!(
+        restored.index_encoding(&restored.indices[0], 4),
+        KeyEncoding::ByValue
+    );
+    assert_eq!(restored.column_encoding(4), KeyEncoding::ByValue);
+    assert_eq!(restored.rebuild().column_encoding(4), KeyEncoding::ByValue);
+
+    let mut bytes = schema.serialize();
+    assert_eq!(bytes[0], 15);
+    let n = bytes.len();
+    for pos in [n - 1, n - 2] {
+        assert!(TableSchema::deserialize(&bytes[..pos]).is_err());
+        let mut wrong = bytes.clone();
+        wrong[pos] = 2;
+        assert!(TableSchema::deserialize(&wrong).is_err());
+    }
+    bytes.truncate(n - 2);
+    bytes[0] = 14;
+    let old = TableSchema::deserialize(&bytes).unwrap().rebuild();
+    assert_eq!(old.column_encoding(4), KeyEncoding::BINARY);
+    assert_eq!(old.index_encoding(&old.indices[0], 4), KeyEncoding::BINARY);
+    assert_eq!(old.serialize(), bytes);
 }
 
 #[test]
@@ -1241,9 +1264,12 @@ fn schema_required_sections_follow_version_and_old_trailing_bytes_remain_compati
             bytes.extend_from_slice(&[0, 0]);
         }
         // Historical flags introduction is not encoded by a separate gate.
-        // Preserve omission for older records; current v14 always writes it.
+        // Preserve omission for older records; v14 and later always write it.
         if version >= 14 {
             bytes.push(0x81);
+        }
+        if version >= 15 {
+            bytes.push(1);
         }
         let schema = TableSchema::deserialize(&bytes).unwrap();
         assert_eq!(schema.flags, if version >= 14 { 0x81 } else { 0 });
@@ -1327,4 +1353,41 @@ fn metadata_fallible_serialization_checks_utf8_bytes_and_counts() {
     assert!(trigger.try_serialize().is_err());
     #[cfg(target_pointer_width = "64")]
     assert!(wire_u32_len(u32::MAX as usize + 1).is_err());
+}
+
+#[test]
+fn array_numeric_keys_only_fold_exact_integers() {
+    let array = |value| Value::Array(vec![value].into());
+    let limit = -(i64::MIN as f64);
+    for (integer, exact) in [
+        (i64::MIN, true),
+        (1_i64 << 53, true),
+        ((1_i64 << 53) + 1, false),
+        (i64::MAX, false),
+    ] {
+        assert_eq!(
+            array(Value::Integer(integer)).multiple_key_encodings(),
+            exact,
+            "{integer}"
+        );
+    }
+    for (real, integer) in [
+        (-0.0, Some(0)),
+        (-limit, Some(i64::MIN)),
+        (limit, None),
+        (0.5, None),
+        (f64::INFINITY, None),
+        (f64::NAN, None),
+    ] {
+        let value = array(Value::Real(real));
+        assert_eq!(value.multiple_key_encodings(), integer.is_some(), "{real}");
+        let Value::Array(key) = value.array_key() else {
+            panic!("expected an array")
+        };
+        match (&key[0], integer) {
+            (Value::Integer(got), Some(want)) => assert_eq!(*got, want),
+            (Value::Real(got), None) => assert_eq!(got.to_bits(), real.to_bits()),
+            _ => panic!("unexpected array key {key:?} for {real}"),
+        }
+    }
 }

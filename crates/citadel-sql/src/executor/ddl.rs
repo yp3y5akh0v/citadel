@@ -476,6 +476,9 @@ fn build_index_def_for_create(
                 column.name
             )));
         }
+        if stmt.unique && column.data_type == DataType::Json && table_schema.legacy_json_columns() {
+            return Err(table_schema.key_upgrade_error());
+        }
         let collate = match written {
             None => column.collation,
             written => Collation::for_type(column.data_type, written)?,
@@ -678,7 +681,7 @@ fn ensure_drop_index_keeps_constraints(
         if !remaining
             .indices
             .iter()
-            .any(|index| reference.covered_by(index, &fk.columns))
+            .any(|index| reference.covered_by(&remaining, index, &fk.columns))
         {
             return Err(SqlError::Unsupported(format!(
                 "cannot drop index '{}': required to enforce a foreign key on '{}'",
@@ -772,6 +775,7 @@ pub(super) fn exec_drop_index_in_txn(
     }
     let mut updated_schema = table_schema.clone();
     updated_schema.indices.retain(|i| i.name != lower_idx);
+    updated_schema.forget_index_format(&lower_idx);
     SchemaManager::save_schema(wtx, &updated_schema)?;
 
     schema.register(updated_schema);

@@ -1,5 +1,6 @@
 //! Query planner: chooses between seq scan, PK lookup, or index scan.
 
+use crate::types::KeyEncoding;
 use std::cmp::Ordering;
 
 use crate::encoding::{encode_composite_key, keys_sort_in_sql_order};
@@ -89,7 +90,7 @@ pub(crate) fn key_bound(data_type: DataType, op: BinOp, value: &Value) -> KeyBou
         // Keys hold the fields of a value, but SQL compares an interval by its length with
         // 30-day months ('1 month' = '30 days' < '31 days') and a JSON text by the document it
         // spells, so no key range holds exactly the rows such a comparison selects.
-        (_, read) if read.data_type() == data_type && !read.has_other_forms() => {
+        (_, read) if read.data_type() == data_type && !read.multiple_key_encodings() => {
             KeyBound::Key(op, read.clone())
         }
         _ => KeyBound::Unknown,
@@ -1166,9 +1167,11 @@ pub(crate) fn order_index_scans<'a>(
 fn expression_key_type(expr: &Expr) -> Option<DataType> {
     match expr {
         Expr::Cast {
-            data_type: data_type @ (DataType::Integer | DataType::Real | DataType::Text),
+            data_type:
+                data_type @ (DataType::Integer | DataType::Real | DataType::Text | DataType::Json),
             ..
         } => Some(*data_type),
+        Expr::ArrayLiteral(_) => Some(DataType::Array),
         Expr::Collate { expr, .. } => expression_key_type(expr),
         Expr::Function { name, .. }
             if matches!(
@@ -1198,10 +1201,8 @@ fn try_expr_index_scan(
     conjuncts: &[&Expr],
 ) -> Option<(IndexScore, ScanPlan)> {
     // Only equality on the first expression key supported (`WHERE LOWER(email) = ?`).
-    let first_key = idx.keys.first()?;
-    let key_expr = match first_key {
-        IndexKey::Expr { expr, .. } => expr,
-        IndexKey::Column { .. } => return None,
+    let IndexKey::Expr { expr: key_expr, .. } = idx.keys.first()? else {
+        return None;
     };
     if crate::parser::expr_uses_parameters(key_expr) {
         return None;
@@ -1221,10 +1222,11 @@ fn try_expr_index_scan(
                 _ => continue,
             };
             if same_expression(expr_side, key_expr) {
-                let collation = idx.collation_at(0);
+                let encoding = schema.index_encoding(idx, 0);
+                let collation = encoding.collation().for_keys_of(key_type);
                 let literal = resolve_literal(value_side)?;
                 let KeyBound::Key(_, value) =
-                    index_key_bound(key_type, collation, BinOp::Eq, &literal)
+                    encoded_key_bound(key_type, encoding, BinOp::Eq, &literal)
                 else {
                     return None;
                 };
@@ -1317,8 +1319,32 @@ fn conjunct_proves_not_null(expr: &Expr, col: &str) -> bool {
     }
 }
 
-/// Folded the way index keys are folded at write time (`encode_key_value_collated_into`),
-/// so probe bytes match stored key bytes.
+/// One data value can have several physical encodings. Restrict the
+/// search to a single key only when that key covers the comparison.
+fn encoded_key_bound(
+    data_type: DataType,
+    encoding: KeyEncoding,
+    op: BinOp,
+    value: &Value,
+) -> KeyBound {
+    match (encoding, data_type, op, value) {
+        (
+            KeyEncoding::ByValue,
+            DataType::Json,
+            BinOp::Eq,
+            Value::Text(_) | Value::Json(_) | Value::Jsonb(_),
+        ) => match crate::json::document_key(value) {
+            Some(key) => KeyBound::Key(op, key),
+            None => KeyBound::Nothing,
+        },
+        (KeyEncoding::ByValue, DataType::Array, BinOp::Eq, Value::Array(_)) => {
+            KeyBound::Key(op, value.array_key())
+        }
+        (KeyEncoding::ByValue, ..) => KeyBound::Unknown,
+        (KeyEncoding::Collated(coll), ..) => index_key_bound(data_type, coll, op, value),
+    }
+}
+
 pub(crate) fn index_key_bound(
     data_type: DataType,
     coll: Collation,
@@ -1355,12 +1381,14 @@ fn try_index_scan(
     }
     let idx_columns = idx.columns_vec();
     for (pos, &col_idx) in idx_columns.iter().enumerate() {
-        // Keys are stored folded by the component collation; usable only when
-        // it matches the column's comparison collation, probes fold to match.
+        // Probe using the index's encoding. A legacy key can still be
+        // used when index_key_bound can rule out alternative encodings.
+        let column = &schema.columns[col_idx as usize];
         let coll = idx.collation_at(pos);
-        if coll != schema.columns[col_idx as usize].collation {
+        if coll != column.collation {
             break;
         }
+        let encoding = schema.index_encoding(idx, pos);
         let mut found_eq = false;
         for (i, pred) in predicates.iter().enumerate() {
             if used.contains(&i) {
@@ -1368,12 +1396,9 @@ fn try_index_scan(
             }
             if let Some(sp) = pred {
                 if sp.col_idx == col_idx as usize && sp.op == BinOp::Eq {
-                    let KeyBound::Key(_, value) = index_key_bound(
-                        schema.columns[col_idx as usize].data_type,
-                        coll,
-                        sp.op,
-                        &sp.value,
-                    ) else {
+                    let KeyBound::Key(_, value) =
+                        encoded_key_bound(column.data_type, encoding, sp.op, &sp.value)
+                    else {
                         continue;
                     };
                     equality_values.push(value);
@@ -1387,7 +1412,7 @@ fn try_index_scan(
             for bound in range_preds.iter().filter(|p| p.col_idx == col_idx as usize) {
                 let data_type = schema.columns[col_idx as usize].data_type;
                 if let KeyBound::Key(op, value) =
-                    index_key_bound(data_type, coll, bound.op, &bound.value)
+                    encoded_key_bound(data_type, encoding, bound.op, &bound.value)
                 {
                     range_conds.push((op, value));
                 }

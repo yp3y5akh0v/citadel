@@ -9,11 +9,12 @@ use crate::parser::{
 };
 use crate::schema::SchemaManager;
 use crate::types::{
-    Collation, ColumnDef, DataType, ExecutionResult, MatviewDef, TableSchema, Value,
+    Collation, ColumnDef, DataType, ExecutionResult, MatviewDef, QueryResult, TableSchema, Value,
 };
 
 use super::normalize::normalize_query;
 use super::output_columns::query_output_collations;
+use super::query_read::QueryRead;
 use super::table_writes::TableWrites;
 
 pub(super) fn exec_create_matview_in_txn(
@@ -40,15 +41,10 @@ pub(super) fn exec_create_matview_in_txn(
     }
 
     let query = defining_query(schema, stmt.select_parsed.clone())?;
-    let qr = super::cte::exec_select_query(wtx, schema, &query)?;
-    let (column_names, rows) = match qr {
-        ExecutionResult::Query(q) => (q.columns, q.rows),
-        _ => {
-            return Err(SqlError::Unsupported(
-                "matview body did not return a result set".into(),
-            ));
-        }
-    };
+    let QueryResult {
+        columns: column_names,
+        rows,
+    } = run_view_query(wtx, schema, &query)?;
 
     let backing_table = MatviewDef::backing_table_name(&name_lower);
     let collations = query_output_collations(
@@ -57,8 +53,6 @@ pub(super) fn exec_create_matview_in_txn(
         &query,
         column_names.len(),
     );
-    TableSchema::validate_column_count(column_names.len())?;
-    crate::encoding::validate_row_column_count(column_names.len().saturating_sub(1))?;
     let columns = derive_columns(&column_names, &rows, &collations)?;
     if columns.is_empty() {
         return Err(SqlError::Unsupported(
@@ -107,6 +101,56 @@ pub(super) fn exec_create_matview_in_txn(
     })
 }
 
+fn run_view_query(
+    txn: &mut impl QueryRead,
+    schema: &SchemaManager,
+    query: &SelectQuery,
+) -> Result<QueryResult> {
+    let ExecutionResult::Query(result) = super::cte::exec_select_query(txn, schema, query)? else {
+        return Err(SqlError::Unsupported(
+            "matview body did not return a result set".into(),
+        ));
+    };
+    let width = result.columns.len();
+    TableSchema::validate_column_count(width)?;
+    crate::encoding::validate_row_column_count(width.saturating_sub(1))?;
+    Ok(result)
+}
+
+fn view_and_backing<'s>(
+    schema: &'s SchemaManager,
+    name: &str,
+) -> Result<(&'s MatviewDef, &'s TableSchema)> {
+    let view = schema
+        .get_matview(name)
+        .ok_or_else(|| SqlError::TableNotFound(name.into()))?;
+    let backing = schema
+        .get(&view.backing_table)
+        .ok_or_else(|| SqlError::TableNotFound(view.backing_table.clone()))?;
+    Ok((view, backing))
+}
+
+fn refresh_target<'s>(
+    schema: &'s SchemaManager,
+    stmt: &RefreshMatviewStmt,
+) -> Result<(&'s MatviewDef, &'s TableSchema)> {
+    let (view, backing) = view_and_backing(schema, &stmt.name)?;
+    if stmt.concurrently && !view.with_data {
+        return Err(SqlError::Unsupported(format!(
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY cannot be used when the materialized view '{}' is not populated",
+            stmt.name
+        )));
+    }
+    schema.require_current_keys(backing)?;
+    if stmt.concurrently && !backing.indices.iter().any(|idx| idx.unique) {
+        return Err(SqlError::Unsupported(format!(
+            "cannot refresh materialized view '{}' concurrently — it requires a UNIQUE index",
+            stmt.name
+        )));
+    }
+    Ok((view, backing))
+}
+
 pub(super) fn exec_refresh_matview(
     db: &Database,
     schema: &mut SchemaManager,
@@ -116,48 +160,11 @@ pub(super) fn exec_refresh_matview(
     let mut rtx = db.begin_read();
     schema.admit_read(db, &mut rtx)?;
     super::reject_legacy_volatile_schema(schema)?;
-    let name_lower = stmt.name.to_ascii_lowercase();
-
-    let mv_snapshot = {
-        let mv = schema
-            .get_matview(&name_lower)
-            .ok_or_else(|| SqlError::TableNotFound(stmt.name.clone()))?
-            .clone();
-        if !mv.with_data {
-            return Err(SqlError::Unsupported(format!(
-                "REFRESH MATERIALIZED VIEW CONCURRENTLY cannot be used when the materialized view '{}' is not populated",
-                stmt.name
-            )));
-        }
-        let backing = schema
-            .get(&mv.backing_table)
-            .ok_or_else(|| SqlError::TableNotFound(mv.backing_table.clone()))?;
-        if !backing.indices.iter().any(|idx| idx.unique) {
-            return Err(SqlError::Unsupported(format!(
-                "cannot refresh materialized view '{}' concurrently — it requires a UNIQUE index",
-                stmt.name
-            )));
-        }
-        mv
-    };
-
-    let source_mv = mv_snapshot.try_serialize()?;
-    let source_backing = schema
-        .get(&mv_snapshot.backing_table)
-        .ok_or_else(|| SqlError::TableNotFound(mv_snapshot.backing_table.clone()))?
-        .try_serialize()?;
-    let query = stored_query(schema, &mv_snapshot)?;
-    let rows = {
-        let qr = super::cte::exec_select_query(&mut rtx.view(), schema, &query)?;
-        match qr {
-            ExecutionResult::Query(q) => {
-                TableSchema::validate_column_count(q.columns.len())?;
-                crate::encoding::validate_row_column_count(q.columns.len().saturating_sub(1))?;
-                q.rows
-            }
-            _ => Vec::new(),
-        }
-    };
+    let (snapshot, backing) = refresh_target(schema, stmt)?;
+    let source_mv = snapshot.try_serialize()?;
+    let source_backing = backing.try_serialize()?;
+    let query = stored_query(schema, snapshot)?;
+    let rows = run_view_query(&mut rtx.view(), schema, &query)?.rows;
 
     drop(rtx);
     #[cfg(test)]
@@ -169,23 +176,13 @@ pub(super) fn exec_refresh_matview(
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         super::reject_legacy_volatile_schema(schema)?;
 
-        let mv = schema
-            .get_matview(&name_lower)
-            .ok_or_else(|| SqlError::TableNotFound(stmt.name.clone()))?
-            .clone();
-        let backing = schema
-            .get(&mv.backing_table)
-            .ok_or_else(|| SqlError::TableNotFound(mv.backing_table.clone()))?;
-        if mv.try_serialize()? != source_mv || backing.try_serialize()? != source_backing {
+        // Recheck both definitions under the writer lock. The serialized
+        // backing includes the unique indexes and their key formats.
+        let (view, backing) = view_and_backing(schema, &stmt.name)?;
+        if view.try_serialize()? != source_mv || backing.try_serialize()? != source_backing {
             return Err(SqlError::InvalidValue(
                 "materialized view definition changed during concurrent refresh".into(),
             ));
-        }
-        if !backing.indices.iter().any(|idx| idx.unique) {
-            return Err(SqlError::Unsupported(format!(
-                "cannot refresh materialized view '{}' concurrently — it requires a UNIQUE index",
-                stmt.name
-            )));
         }
 
         let backing = backing.clone();
@@ -215,46 +212,11 @@ pub(super) fn exec_refresh_matview_in_txn(
     schema: &mut SchemaManager,
     stmt: &RefreshMatviewStmt,
 ) -> Result<ExecutionResult> {
-    let name_lower = stmt.name.to_ascii_lowercase();
-    let mv = schema
-        .get_matview(&name_lower)
-        .ok_or_else(|| SqlError::TableNotFound(stmt.name.clone()))?
-        .clone();
-
-    if stmt.concurrently && !mv.with_data {
-        return Err(SqlError::Unsupported(format!(
-            "REFRESH MATERIALIZED VIEW CONCURRENTLY cannot be used when the materialized view '{}' is not populated",
-            stmt.name
-        )));
-    }
-
-    if stmt.concurrently {
-        let backing = schema
-            .get(&mv.backing_table)
-            .ok_or_else(|| SqlError::TableNotFound(mv.backing_table.clone()))?;
-        if !backing.indices.iter().any(|idx| idx.unique) {
-            return Err(SqlError::Unsupported(format!(
-                "cannot refresh materialized view '{}' concurrently — it requires a UNIQUE index",
-                stmt.name
-            )));
-        }
-    }
-
-    let query = stored_query(schema, &mv)?;
-    let qr = super::cte::exec_select_query(wtx, schema, &query)?;
-    let rows = match qr {
-        ExecutionResult::Query(q) => {
-            TableSchema::validate_column_count(q.columns.len())?;
-            crate::encoding::validate_row_column_count(q.columns.len().saturating_sub(1))?;
-            q.rows
-        }
-        _ => Vec::new(),
-    };
-
-    let backing = schema
-        .get(&mv.backing_table)
-        .ok_or_else(|| SqlError::TableNotFound(mv.backing_table.clone()))?
-        .clone();
+    let (view, backing) = refresh_target(schema, stmt)?;
+    let query = stored_query(schema, view)?;
+    let rows = run_view_query(wtx, schema, &query)?.rows;
+    let unpopulated = (!view.with_data).then(|| view.clone());
+    let backing = backing.clone();
     super::with_statement_savepoint(wtx, schema, |wtx, schema| {
         if stmt.concurrently {
             diff_merge_concurrent(wtx, schema, &backing, &rows)?;
@@ -278,8 +240,7 @@ pub(super) fn exec_refresh_matview_in_txn(
                 check_inbound_references(wtx, schema, &backing)?;
             }
         }
-        if !mv.with_data {
-            let mut updated = mv.clone();
+        if let Some(mut updated) = unpopulated {
             updated.with_data = true;
             SchemaManager::save_matview(wtx, &updated)?;
             schema.register_matview(updated);

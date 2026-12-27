@@ -7,7 +7,7 @@ use crate::error::{Result, SqlError};
 use crate::types::Value;
 
 mod order;
-pub(crate) use order::{compare_documents, compare_texts, scalar};
+pub(crate) use order::{compare_documents, compare_texts, document_key, scalar};
 
 const CANCEL_CHECK_INTERVAL: usize = 256;
 const JSON_READ_CHUNK: usize = 8 * 1024;
@@ -296,10 +296,15 @@ pub(crate) fn validate_text_with_cancel(s: &str, cancel: Option<&CancelToken>) -
     })
 }
 
-pub fn text_to_jsonb(s: &str) -> Result<Value> {
-    let v: serde_json::Value = serde_json::from_str(s)
+fn parse_document(s: &str) -> Result<serde_json::Value> {
+    let value = serde_json::from_str(s)
         .map_err(|e| SqlError::InvalidValue(format!("invalid JSON: {e}")))?;
-    reject_null_bytes(&v)?;
+    reject_null_bytes(&value)?;
+    Ok(value)
+}
+
+pub fn text_to_jsonb(s: &str) -> Result<Value> {
+    let v = parse_document(s)?;
     let mut buf = Vec::with_capacity(s.len());
     encode_canonical(&v, &mut buf)?;
     Ok(Value::Jsonb(Arc::from(buf)))

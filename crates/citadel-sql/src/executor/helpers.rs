@@ -1270,10 +1270,15 @@ pub(super) fn relation_to_change<'s>(
             "materialized view '{name}' is read-only — use REFRESH MATERIALIZED VIEW"
         )));
     }
-    schema
+    let table = schema
         .get(name)
-        .map(Relation::Table)
-        .ok_or_else(|| SqlError::TableNotFound(name.into()))
+        .ok_or_else(|| SqlError::TableNotFound(name.into()))?;
+    // A targeted DELETE is how the owner of a legacy table can resolve
+    // duplicate keys. The row count is checked before firing its triggers.
+    if !matches!(event, FireEvent::Delete) {
+        schema.require_current_keys(table)?;
+    }
+    Ok(Relation::Table(table))
 }
 
 /// The rows for which a condition holds, each with its key.
@@ -2510,7 +2515,7 @@ pub(super) fn encode_index_key_into_with_schema_and_cancel(
             };
             let value = &row[*col_idx as usize];
             any_null |= idx.unique && value.is_null();
-            encode_index_key_component(value, idx.collation_at(i), buf);
+            crate::encoding::encode_index_key_component(value, schema.index_encoding(idx, i), buf);
         }
         if !idx.unique || any_null {
             buf.extend_from_slice(row_key);
@@ -2520,21 +2525,12 @@ pub(super) fn encode_index_key_into_with_schema_and_cancel(
     let key_values = materialize_index_key_values_with_cancel(idx, row, schema, cancel)?;
     let any_null = idx.unique && key_values.iter().any(Value::is_null);
     for (i, value) in key_values.iter().enumerate() {
-        encode_index_key_component(value, idx.collation_at(i), buf);
+        crate::encoding::encode_index_key_component(value, schema.index_encoding(idx, i), buf);
     }
     if !idx.unique || any_null {
         buf.extend_from_slice(row_key);
     }
     Ok(any_null)
-}
-
-#[inline]
-fn encode_index_key_component(value: &Value, coll: Collation, buf: &mut Vec<u8>) {
-    if coll == Collation::Binary {
-        crate::encoding::encode_key_value_into(value, buf);
-    } else {
-        crate::encoding::encode_key_value_collated_into(value, coll, buf);
-    }
 }
 
 fn materialize_index_key_values_with_cancel(
@@ -3116,7 +3112,7 @@ pub(super) fn find_cascading_idx<'a>(
     child_schema
         .indices
         .iter()
-        .find(|idx| reference.covered_by(idx, &fk.columns))
+        .find(|idx| reference.covered_by(child_schema, idx, &fk.columns))
 }
 
 pub(super) fn scan_fk_index_keys(
@@ -3128,16 +3124,21 @@ pub(super) fn scan_fk_index_keys(
     out: &mut FkChildHits,
 ) -> Result<()> {
     let idx_table = TableSchema::index_table_name(&child_schema.name, &cascading_idx.name);
-    let folded =
-        (0..cascading_idx.keys.len()).any(|i| cascading_idx.collation_at(i) != Collation::Binary);
-    let residual = !reference.exact_index_equality(cascading_idx);
+    let folded = (0..cascading_idx.keys.len()).any(|i| {
+        child_schema.index_encoding(cascading_idx, i) != crate::types::KeyEncoding::BINARY
+    });
+    let residual = !reference.exact_index_equality(child_schema, cascading_idx);
     let values = (folded || residual)
         .then(|| decode_composite_key(parent_key, cascading_idx.keys.len()))
         .transpose()?;
     let mut prefix_buf = Vec::new();
     let prefix = if folded {
         for (i, value) in values.as_ref().unwrap().iter().enumerate() {
-            encode_index_key_component(value, cascading_idx.collation_at(i), &mut prefix_buf);
+            crate::encoding::encode_index_key_component(
+                value,
+                child_schema.index_encoding(cascading_idx, i),
+                &mut prefix_buf,
+            );
         }
         prefix_buf.as_slice()
     } else {

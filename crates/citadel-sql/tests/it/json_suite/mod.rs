@@ -3,6 +3,7 @@
 mod json;
 mod json_comparisons;
 mod json_gin;
+mod json_keys;
 mod json_path;
 mod json_path_tz_ops;
 mod json_path_tz_torture;

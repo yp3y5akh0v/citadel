@@ -10,12 +10,14 @@ use crate::parser::{BinOp, Expr, Part, QuantifiedRhs, Quantifier, UnaryOp};
 use crate::types::{boolean_in, number_in, Collation, ColumnDef, CompactString, DataType, Value};
 
 mod date_functions;
+mod document;
 mod in_set;
 mod like;
 mod text_search;
 mod volatility;
 
 use date_functions::DateFunction;
+pub(crate) use document::DocumentFunction;
 #[doc(hidden)]
 pub use in_set::ConversionFamilies;
 pub(crate) use in_set::{Listed, Members, ValueKinds, ValueSet};
@@ -1020,9 +1022,11 @@ fn column_collation(expr: &Expr, col_map: &ColumnMap) -> Option<Collation> {
             .column(expr)
             .map(|place| col_map.collation_at(place)),
         // A CAST-wrapped column still counts as a column for implicit collation;
-        // Neg/Not must not inherit it. Interval length stays with the interval type.
+        // Neg/Not must not inherit it. A type-specific key stays with its type.
         Expr::Cast { expr, data_type } => column_collation(expr, col_map).filter(|&collation| {
-            collation != Collation::IntervalLength || *data_type == DataType::Interval
+            collation.folds_text()
+                || collation == Collation::Binary
+                || data_type.fixed_collation() == Some(collation)
         }),
         _ => None,
     }
@@ -2943,22 +2947,6 @@ fn eval_scalar_function(name: &str, args: &[Expr], ctx: &EvalFrame<'_, '_>) -> R
             }
             crate::json::fn_object_length_with_cancel(&evaluated[0], ctx.cancel)
         }
-        "JSONB_EXTRACT_PATH" | "JSON_EXTRACT_PATH" => {
-            if evaluated.is_empty() {
-                return Err(SqlError::InvalidValue(format!(
-                    "{name} requires at least 1 argument"
-                )));
-            }
-            if evaluated[0].is_null() {
-                return Ok(Value::Null);
-            }
-            let target = if name.eq_ignore_ascii_case("JSONB_EXTRACT_PATH") {
-                crate::types::DataType::Jsonb
-            } else {
-                crate::types::DataType::Json
-            };
-            crate::json::fn_extract_path_with_cancel(&evaluated, target, false, ctx.cancel)
-        }
         "JSONB_EXTRACT_PATH_TEXT" | "JSON_EXTRACT_PATH_TEXT" => {
             if evaluated.is_empty() {
                 return Err(SqlError::InvalidValue(format!(
@@ -2989,18 +2977,6 @@ fn eval_scalar_function(name: &str, args: &[Expr], ctx: &EvalFrame<'_, '_>) -> R
             }
             crate::json::fn_valid_with_cancel(&evaluated[0], ctx.cancel)
         }
-        "JSONB_STRIP_NULLS" | "JSON_STRIP_NULLS" => {
-            check_args(name, &evaluated, 1)?;
-            if evaluated[0].is_null() {
-                return Ok(Value::Null);
-            }
-            let target = if name.eq_ignore_ascii_case("JSONB_STRIP_NULLS") {
-                crate::types::DataType::Jsonb
-            } else {
-                crate::types::DataType::Json
-            };
-            crate::json::fn_strip_nulls_with_cancel(&evaluated[0], target, ctx.cancel)
-        }
         "JSONB_PRETTY" | "JSON_PRETTY" => {
             check_args(name, &evaluated, 1)?;
             if evaluated[0].is_null() {
@@ -3008,99 +2984,6 @@ fn eval_scalar_function(name: &str, args: &[Expr], ctx: &EvalFrame<'_, '_>) -> R
             }
             crate::json::fn_pretty_with_cancel(&evaluated[0], ctx.cancel)
         }
-        "JSONB_BUILD_OBJECT" | "JSON_BUILD_OBJECT" => {
-            let target = if name.eq_ignore_ascii_case("JSONB_BUILD_OBJECT") {
-                crate::types::DataType::Jsonb
-            } else {
-                crate::types::DataType::Json
-            };
-            crate::json::fn_build_object_with_cancel(&evaluated, target, ctx.cancel)
-        }
-        "JSONB_BUILD_ARRAY" | "JSON_BUILD_ARRAY" => {
-            let target = if name.eq_ignore_ascii_case("JSONB_BUILD_ARRAY") {
-                crate::types::DataType::Jsonb
-            } else {
-                crate::types::DataType::Json
-            };
-            crate::json::fn_build_array_with_cancel(&evaluated, target, ctx.cancel)
-        }
-        "JSONB_SET" | "JSON_SET" => {
-            if !(3..=4).contains(&evaluated.len()) {
-                return Err(SqlError::InvalidValue(format!(
-                    "{name} requires 3 or 4 arguments"
-                )));
-            }
-            if evaluated[0].is_null() {
-                return Ok(Value::Null);
-            }
-            let target = if name.eq_ignore_ascii_case("JSONB_SET") {
-                crate::types::DataType::Jsonb
-            } else {
-                crate::types::DataType::Json
-            };
-            let create_missing = evaluated
-                .get(3)
-                .map(|v| matches!(v, Value::Boolean(true)))
-                .unwrap_or(true);
-            crate::json::fn_set_with_cancel(
-                &evaluated[0],
-                &evaluated[1],
-                &evaluated[2],
-                create_missing,
-                target,
-                ctx.cancel,
-            )
-        }
-        "JSONB_INSERT" | "JSON_INSERT" => {
-            if !(3..=4).contains(&evaluated.len()) {
-                return Err(SqlError::InvalidValue(format!(
-                    "{name} requires 3 or 4 arguments"
-                )));
-            }
-            if evaluated[0].is_null() {
-                return Ok(Value::Null);
-            }
-            let target = if name.eq_ignore_ascii_case("JSONB_INSERT") {
-                crate::types::DataType::Jsonb
-            } else {
-                crate::types::DataType::Json
-            };
-            let insert_after = evaluated
-                .get(3)
-                .map(|v| matches!(v, Value::Boolean(true)))
-                .unwrap_or(false);
-            crate::json::fn_insert_with_cancel(
-                &evaluated[0],
-                &evaluated[1],
-                &evaluated[2],
-                insert_after,
-                target,
-                ctx.cancel,
-            )
-        }
-        "TO_JSONB" | "TO_JSON" => {
-            check_args(name, &evaluated, 1)?;
-            // Strict, as in PostgreSQL: NULL is not the JSON null.
-            if evaluated[0].is_null() {
-                return Ok(Value::Null);
-            }
-            let target = if name.eq_ignore_ascii_case("TO_JSONB") {
-                crate::types::DataType::Jsonb
-            } else {
-                crate::types::DataType::Json
-            };
-            crate::json::fn_to_json_with_cancel(&evaluated[0], target, ctx.cancel)
-        }
-        "ROW_TO_JSON" | "ROW_TO_JSONB" => {
-            check_args(name, &evaluated, 1)?;
-            let target = if name.eq_ignore_ascii_case("ROW_TO_JSONB") {
-                crate::types::DataType::Jsonb
-            } else {
-                crate::types::DataType::Json
-            };
-            crate::json::fn_to_json_with_cancel(&evaluated[0], target, ctx.cancel)
-        }
-        "JSON_OBJECT" => crate::json::fn_json_object_with_cancel(&evaluated, ctx.cancel),
         "JSON_EXISTS" => {
             check_args(name, &evaluated, 2)?;
             if evaluated[0].is_null() || evaluated[1].is_null() {
@@ -3221,6 +3104,8 @@ fn eval_scalar_function(name: &str, args: &[Expr], ctx: &EvalFrame<'_, '_>) -> R
         _ => {
             if let Some(function) = DateFunction::from_name(name) {
                 function.evaluate(&evaluated)
+            } else if let Some(function) = DocumentFunction::from_name(name) {
+                function.evaluate(&evaluated, ctx.cancel)
             } else if let Some(constructor) = text_search::Constructor::from_name(name) {
                 constructor.evaluate(&evaluated, ctx.cancel)
             } else {

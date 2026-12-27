@@ -117,6 +117,11 @@ JSON values compare and sort by their content: null, strings, numbers by value,
 false, true, arrays, objects. Text beside a JSON value is read as JSON. A number,
 a boolean or a date compares with the one that the JSON value holds.
 
+JSON primary keys, unique indexes and foreign keys use the same equality as
+two JSON values in a query. For example, `{"a":1,"b":2}` and `{"b":2, "a":1}`
+identify the same key. The JSON numbers `1` and `1.0` are distinct. Reading
+a JSON column returns its original text.
+
 ```sql
 SELECT id FROM events
 WHERE data @> '{"kind": "call"}' AND data -> 'seconds' < 60
