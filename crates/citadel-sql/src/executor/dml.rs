@@ -285,6 +285,44 @@ pub(super) fn materialize_insert(
     Ok(stmt)
 }
 
+/// Page bounds have no input row. Use the same lazy subquery evaluator as
+/// projections so that CASE and COALESCE only execute their selected arms.
+pub(super) fn resolve_row_counts(
+    txn: &mut impl QueryRead,
+    schema: &SchemaManager,
+    ctes: &CteContext,
+    limit: &mut Option<Expr>,
+    offset: &mut Option<Expr>,
+) -> Result<()> {
+    let cancel = txn.operation_token();
+    let cancel = cancel.as_ref();
+    for expr in offset.iter_mut().chain(limit) {
+        if crate::eval::is_statement_constant(expr) {
+            continue;
+        }
+        let value = if has_subquery(expr) {
+            let bound = std::mem::replace(expr, Expr::Literal(Value::Null));
+            let inputs = RowExpressions::new(
+                schema,
+                ctes,
+                vec![bound],
+                super::OuterScope::single("", &[]),
+                0,
+                cancel,
+            )?;
+            let columns = ColumnMap::new(&[]);
+            let ctx = EvalCtx::new(&columns, &[]).with_cancel(cancel);
+            inputs.eval(0, schema, ctes, &ctx, &mut |sub| {
+                exec_subquery(txn, schema, sub, ctes)
+            })?
+        } else {
+            eval_const_expr_with_cancel(expr, cancel)?
+        };
+        *expr = Expr::Literal(value);
+    }
+    Ok(())
+}
+
 pub(super) fn exec_query_body(
     txn: &mut impl QueryRead,
     schema: &SchemaManager,
@@ -296,6 +334,16 @@ pub(super) fn exec_query_body(
         QueryBody::Compound(comp) => {
             let left = query_body_rows(txn, schema, &comp.left, ctes)?;
             let right = query_body_rows(txn, schema, &comp.right, ctes)?;
+            // Set operations already evaluate each count once, but a nested
+            // query needs access to the same snapshot and CTEs as the arms.
+            let mut resolved;
+            let comp = if comp.limit.iter().chain(&comp.offset).any(has_subquery) {
+                resolved = (**comp).clone();
+                resolve_row_counts(txn, schema, ctes, &mut resolved.limit, &mut resolved.offset)?;
+                &resolved
+            } else {
+                comp.as_ref()
+            };
             let cancel = txn.operation_token();
             apply_set_operation(schema, ctes, comp, left, right, cancel.as_ref())
         }

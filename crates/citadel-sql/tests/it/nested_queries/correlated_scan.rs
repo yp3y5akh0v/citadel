@@ -264,3 +264,85 @@ fn exists_keeps_errors_before_a_miss_or_after_a_null_key() {
         [vec![Value::Integer(0)], vec![Value::Integer(0)]]
     );
 }
+
+fn three_positions() -> Database {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("CREATE TABLE positions (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO positions VALUES (1), (2), (3)")
+        .unwrap();
+    drop(conn);
+    db
+}
+
+#[test]
+fn page_bounds_use_the_current_parameters_and_snapshot() {
+    let db = three_positions();
+    let conn = Connection::open(&db).unwrap();
+    let statement = conn.prepare(
+        "SELECT p.id, (SELECT q.id FROM positions q WHERE q.id = p.id) \
+         FROM positions p ORDER BY p.id LIMIT (SELECT $1) OFFSET (SELECT MAX(id) - $1 FROM positions)"
+    ).unwrap();
+    for (count, first) in [(1, 3), (2, 2), (0, 4), (1, 3)] {
+        let result = statement.query_collect(&[Value::Integer(count)]).unwrap();
+        let expected: Vec<_> = (first..=3).map(|id| vec![Value::Integer(id); 2]).collect();
+        assert_eq!(result.rows, expected);
+    }
+    conn.execute("INSERT INTO positions VALUES (4)").unwrap();
+    assert_eq!(
+        statement.query_collect(&[Value::Integer(1)]).unwrap().rows,
+        [vec![Value::Integer(4); 2]]
+    );
+}
+
+#[test]
+fn page_bounds_keep_subqueries_lazy_and_validate_the_result() {
+    let db = three_positions();
+    let conn = Connection::open(&db).unwrap();
+    let sql = "SELECT id FROM positions ORDER BY id \
+               LIMIT COALESCE(1, (SELECT id FROM positions)) \
+               OFFSET CASE WHEN 1 = 1 THEN (SELECT 1) ELSE (SELECT 1 / 0) END";
+    assert_eq!(conn.query(sql).unwrap().rows, [vec![Value::Integer(2)]]);
+    assert!(matches!(
+        conn.query("SELECT 1 LIMIT (SELECT id FROM positions)"),
+        Err(SqlError::SubqueryMultipleRows)
+    ));
+    assert!(matches!(
+        conn.query("SELECT 1 LIMIT (SELECT 'two')"),
+        Err(SqlError::TypeMismatch { .. })
+    ));
+    conn.query("EXPLAIN SELECT id FROM positions ORDER BY id LIMIT (SELECT 1 / 0)")
+        .unwrap();
+}
+
+#[test]
+fn page_bounds_use_the_ctes_of_a_compound_query() {
+    let db = three_positions();
+    let conn = Connection::open(&db).unwrap();
+    let sql = "WITH bounds AS (SELECT 1 AS n) \
+               SELECT id FROM positions WHERE id < 3 UNION ALL SELECT 3 \
+               ORDER BY id LIMIT (SELECT n FROM bounds) OFFSET (SELECT n FROM bounds)";
+    assert_eq!(conn.query(sql).unwrap().rows, [vec![Value::Integer(2)]]);
+}
+
+#[test]
+fn page_bounds_are_fixed_before_selecting_or_sorting_rows() {
+    let db = three_positions();
+    let conn = Connection::open(&db).unwrap();
+    for select in [
+        "SELECT p.id, (SELECT q.id FROM positions q WHERE q.id = p.id) FROM positions p ORDER BY p.id",
+        "SELECT p.id, q.id FROM positions p JOIN positions q ON p.id = q.id ORDER BY p.id",
+        "SELECT id, id FROM positions ORDER BY id DESC",
+    ] {
+        let sql = format!("{select} LIMIT 1 OFFSET ABS(RANDOM() % 3)");
+        let statement = conn.prepare(&sql).unwrap();
+        for _ in 0..64 {
+            let rows = statement.query_collect(&[]).unwrap().rows;
+            // Every possible offset leaves a row. Reading and skipping with
+            // different offsets can incorrectly leave the page empty.
+            assert_eq!(rows.len(), 1, "{sql}: {rows:?}");
+            assert_eq!(rows[0][0], rows[0][1]);
+        }
+    }
+}

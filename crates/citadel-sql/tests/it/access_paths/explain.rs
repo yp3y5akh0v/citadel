@@ -915,3 +915,28 @@ fn explain_subquery() {
         assert_eq!(shown, count, "{sql}: {lines:?}");
     }
 }
+
+#[test]
+fn page_bounds_in_explain_preserve_plans_and_ordinal_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    setup_schema(&conn);
+
+    // Explaining the statement must not run the query that supplies its limit.
+    let plan = explain_lines(
+        &conn,
+        "EXPLAIN SELECT COUNT(*) FROM users LIMIT (SELECT 1 / 0)",
+    );
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("COUNT(*) FROM CATALOG")),
+        "{plan:?}"
+    );
+
+    let invalid = conn.execute("EXPLAIN SELECT id FROM users ORDER BY 2 LIMIT (SELECT 1)");
+    assert!(
+        matches!(invalid, Err(citadel_sql::SqlError::InvalidValue(message))
+        if message.starts_with("ORDER BY position ") && message.ends_with(" out of range"))
+    );
+}
