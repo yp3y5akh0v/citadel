@@ -137,7 +137,7 @@ impl<'e> Expression<'e> {
     /// Use the original expression when the plan has only one candidate.
     pub(super) fn once(expr: &'e Expr) -> Self {
         Self {
-            compiled: CompiledExpr::Dynamic(expr),
+            compiled: CompiledExpr::Dynamic(expr, Default::default()),
             columns: None,
         }
     }

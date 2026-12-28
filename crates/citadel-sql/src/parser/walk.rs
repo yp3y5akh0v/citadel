@@ -138,9 +138,9 @@ impl Expr {
 
     /// Calls `visit` on each part this expression holds directly, in the order they are
     /// written, and stops at the first error.
-    pub(crate) fn try_for_each_part<E>(
-        &self,
-        visit: &mut impl FnMut(Part<'_>) -> std::result::Result<(), E>,
+    pub(crate) fn try_for_each_part<'e, E>(
+        &'e self,
+        visit: &mut impl FnMut(Part<'e>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         try_for_each_part!(self, visit, Part, iter, as_deref, offset)
     }
@@ -162,13 +162,13 @@ impl Expr {
     }
 
     /// Whether `test` holds for each part this expression holds directly.
-    pub(crate) fn all_parts(&self, mut test: impl FnMut(Part<'_>) -> bool) -> bool {
+    pub(crate) fn all_parts<'e>(&'e self, mut test: impl FnMut(Part<'e>) -> bool) -> bool {
         self.try_for_each_part(&mut |part| if test(part) { Ok(()) } else { Err(()) })
             .is_ok()
     }
 
     /// Whether `test` holds for this expression or for one inside it. Subqueries are left out.
-    pub(crate) fn any(&self, test: &mut impl FnMut(&Expr) -> bool) -> bool {
+    pub(crate) fn any<'e>(&'e self, test: &mut impl FnMut(&'e Expr) -> bool) -> bool {
         test(self)
             || !self.all_parts(|part| match part {
                 Part::Expr(part) => !part.any(test),
@@ -177,7 +177,7 @@ impl Expr {
     }
 
     /// Calls `visit` on this expression and then on those inside it. Subqueries are left out.
-    pub(crate) fn for_each(&self, visit: &mut impl FnMut(&Expr)) {
+    pub(crate) fn for_each<'e>(&'e self, visit: &mut impl FnMut(&'e Expr)) {
         self.any(&mut |expr| {
             visit(expr);
             false

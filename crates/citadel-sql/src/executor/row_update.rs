@@ -18,7 +18,7 @@ use super::row_editor::{RowEditor, RowEditorScratch};
 use super::table_writes::{EntryWrites, IndexWrites};
 use super::triggers::{FireEvent, FiredTriggers};
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, holds, truth, EvalCtx, ExcludedRow};
+use crate::eval::{eval_expr, holds, truth, EvalCtx, ExcludedRow, SetIndexes};
 use crate::parser::{has_subquery, visit_expr, Expr};
 use crate::schema::SchemaManager;
 use crate::types::{ColumnDef, DataType, IndexDef, TableSchema, Value};
@@ -323,6 +323,7 @@ impl UpdateScratch {
 /// One statement that makes the same change to rows of a table.
 pub(super) struct RowUpdater<'u> {
     update: &'u RowUpdate,
+    sets: SetIndexes<'u>,
     table: &'u TableSchema,
     cancel: Option<CancelToken>,
     values: &'u mut RowValues,
@@ -341,8 +342,17 @@ impl<'u> RowUpdater<'u> {
         values.new.resize(table.columns.len(), Value::Null);
         let indexes = update.indexes.iter();
         let indexes = indexes.map(|&position| IndexWrites::new(table, &table.indices[position]));
+        let sets = SetIndexes::new(
+            update
+                .assignments
+                .iter()
+                .map(|assignment| &assignment.expr)
+                .chain(&update.condition),
+            table.column_map(),
+        );
         Self {
             update,
+            sets,
             table,
             cancel,
             values,
@@ -390,14 +400,15 @@ impl<'u> RowUpdater<'u> {
             ctx
         };
         if let Some(condition) = &update.condition {
-            if !holds(&eval_expr(condition, &before())?)? {
+            if !holds(&self.sets.eval(condition, &before(), None)?)? {
                 return Ok(false);
             }
         }
         for assignment in &update.assignments {
             let column = assignment.target.column;
             let step = assignment.integer.and_then(|step| step.apply(&old[column]));
-            let value = step.unwrap_or_else(|| eval_expr(&assignment.expr, &before()))?;
+            let value =
+                step.unwrap_or_else(|| self.sets.eval(&assignment.expr, &before(), None))?;
             new[column] = coerce_for_column(value, &table.columns[column], strict)?;
         }
         for &column in &update.kept {

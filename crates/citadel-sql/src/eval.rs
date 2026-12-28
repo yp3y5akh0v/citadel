@@ -20,7 +20,8 @@ use date_functions::DateFunction;
 pub(crate) use document::DocumentFunction;
 #[doc(hidden)]
 pub use in_set::ConversionFamilies;
-pub(crate) use in_set::{Listed, Members, ValueKinds, ValueSet};
+use in_set::Lookup;
+pub(crate) use in_set::{Listed, Members, ValueSet};
 pub(crate) use like::LikePattern;
 pub(crate) use volatility::{applies_json_path, Volatility};
 
@@ -380,7 +381,7 @@ pub(crate) enum CompiledExpr<'a> {
         pattern: LikePattern,
         negated: bool,
     },
-    Dynamic(&'a Expr),
+    Dynamic(&'a Expr, SetIndexes<'a>),
 }
 
 impl<'a> CompiledExpr<'a> {
@@ -390,7 +391,7 @@ impl<'a> CompiledExpr<'a> {
             Expr::Parameter(n) => CompiledExpr::Param(*n),
             Expr::Column(_) | Expr::QualifiedColumn { .. } => match col_map.column(expr) {
                 Some(place) => CompiledExpr::Slot(place),
-                None => CompiledExpr::Dynamic(expr),
+                None => CompiledExpr::Dynamic(expr, SetIndexes::new([expr], col_map)),
             },
             Expr::InList { .. } | Expr::InSet { .. } | Expr::Quantified { .. } => {
                 match ValueSet::of(expr, col_map) {
@@ -399,7 +400,7 @@ impl<'a> CompiledExpr<'a> {
                         set,
                         negated,
                     },
-                    None => CompiledExpr::Dynamic(expr),
+                    None => CompiledExpr::Dynamic(expr, SetIndexes::new([expr], col_map)),
                 }
             }
             Expr::Like {
@@ -413,7 +414,7 @@ impl<'a> CompiledExpr<'a> {
                     pattern,
                     negated: *negated,
                 },
-                None => CompiledExpr::Dynamic(expr),
+                None => CompiledExpr::Dynamic(expr, SetIndexes::new([expr], col_map)),
             },
             Expr::IsNull(e) => CompiledExpr::IsNull(Box::new(Self::compile(e, col_map))),
             Expr::IsNotNull(e) => CompiledExpr::IsNotNull(Box::new(Self::compile(e, col_map))),
@@ -427,7 +428,7 @@ impl<'a> CompiledExpr<'a> {
                 op: *op,
                 right: Box::new(Self::compile(right, col_map)),
             },
-            _ => CompiledExpr::Dynamic(expr),
+            _ => CompiledExpr::Dynamic(expr, SetIndexes::new([expr], col_map)),
         }
     }
 
@@ -497,7 +498,7 @@ impl<'a> CompiledExpr<'a> {
                 let rval = eval(right)?;
                 collated_compare_with_cancel(&lval, *op, &rval, *collation, ctx.cancel)
             }
-            CompiledExpr::Dynamic(e) => eval_expr_with_resolver(e, ctx, resolver),
+            CompiledExpr::Dynamic(e, sets) => sets.eval(e, ctx, resolver),
         }
     }
 }
@@ -571,11 +572,95 @@ pub(crate) trait InputResolver {
     fn resolve(&self, index: usize, ctx: &EvalCtx<'_>) -> Result<Option<Value>>;
 }
 
+/// Conversion indexes for materialized IN sets in expressions reused across rows.
+/// Borrowing prevents a set from changing under its index. Most expressions
+/// contain no such set and need no allocation.
+#[derive(Default)]
+pub(crate) struct SetIndexes<'e>(Vec<(&'e Expr, ValueSet<'e>)>);
+
+impl<'e> SetIndexes<'e> {
+    pub(crate) fn new(
+        expressions: impl IntoIterator<Item = &'e Expr>,
+        columns: &ColumnMap,
+    ) -> Self {
+        let mut sets = Vec::new();
+        for expr in expressions {
+            expr.for_each(&mut |part| {
+                if let Some((_, set, _)) = ValueSet::subquery(part, columns) {
+                    sets.push((part, set));
+                }
+            });
+        }
+        Self(sets)
+    }
+
+    pub(crate) fn eval(
+        &self,
+        expr: &Expr,
+        ctx: &EvalCtx<'_>,
+        resolver: Option<&dyn InputResolver>,
+    ) -> Result<Value> {
+        eval_expr_scoped(
+            expr,
+            &EvalFrame {
+                base: ctx,
+                resolver,
+                indexes: Indexes::Borrowed(&self.0),
+            },
+        )
+    }
+}
+
+/// A deferred subquery owns its result. Inner subqueries have their own
+/// input slots, so only the root can be a materialized IN.
+pub(crate) struct SubqueryValue {
+    expr: Expr,
+    lookup: Lookup,
+}
+
+impl SubqueryValue {
+    pub(crate) fn new(expr: Expr) -> Self {
+        Self {
+            expr,
+            lookup: Lookup::default(),
+        }
+    }
+
+    pub(crate) fn has_index(&self) -> bool {
+        self.lookup.is_built()
+    }
+
+    pub(crate) fn index_fits(&self, remaining: &mut usize) -> bool {
+        self.lookup.fits(remaining)
+    }
+
+    pub(crate) fn expr(&self) -> &Expr {
+        &self.expr
+    }
+
+    pub(crate) fn eval(&self, ctx: &EvalCtx<'_>, resolver: &dyn InputResolver) -> Result<Value> {
+        eval_expr_scoped(
+            &self.expr,
+            &EvalFrame {
+                base: ctx,
+                resolver: Some(resolver),
+                indexes: Indexes::Owned(self),
+            },
+        )
+    }
+}
+
+enum Indexes<'e> {
+    Borrowed(&'e [(&'e Expr, ValueSet<'e>)]),
+    Owned(&'e SubqueryValue),
+}
+
 /// Private execution state keeps the public context's API and auto traits
 /// independent of a statement-local, possibly mutable subquery runtime.
 struct EvalFrame<'ctx, 'values> {
     base: &'ctx EvalCtx<'values>,
     resolver: Option<&'ctx dyn InputResolver>,
+    indexes: Indexes<'ctx>,
 }
 
 impl<'values> std::ops::Deref for EvalFrame<'_, 'values> {
@@ -600,6 +685,7 @@ pub(crate) fn eval_expr_with_resolver(
         &EvalFrame {
             base: ctx,
             resolver,
+            indexes: Indexes::Borrowed(&[]),
         },
     )
 }
@@ -740,9 +826,24 @@ fn eval_expr_inner(expr: &Expr, ctx: &EvalFrame<'_, '_>) -> Result<Value> {
             negated,
             collation,
         } => {
+            let probe = eval_expr_scoped(e, ctx)?;
+            let lookup = match ctx.indexes {
+                Indexes::Borrowed(sets) => {
+                    if let Some((_, set)) = sets.iter().find(|(part, _)| std::ptr::eq(*part, expr))
+                    {
+                        return set.test(&probe, *negated);
+                    }
+                    None
+                }
+                Indexes::Owned(result) => {
+                    std::ptr::eq(&result.expr, expr).then_some(&result.lookup)
+                }
+            };
             let set =
-                ValueSet::of_subquery(e, values, families, *has_null, *collation, ctx.col_map);
-            set.test(&eval_expr_scoped(e, ctx)?, *negated)
+                ValueSet::of_subquery(e, values, *families, *has_null, *collation, ctx.col_map);
+            Ok(set
+                .probe(&probe, *negated, lookup)?
+                .map_or(Value::Null, Value::Boolean))
         }
 
         Expr::Between {

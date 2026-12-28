@@ -10,9 +10,7 @@ use crate::encoding::{
     keys_sort_in_sql_order, RawColumn, StoredRow,
 };
 use crate::error::{Result, SqlError};
-use crate::eval::{
-    eval_expr, eval_expr_with_resolver, holds, ColumnMap, CompiledExpr, EvalCtx, InputResolver,
-};
+use crate::eval::{eval_expr, holds, ColumnMap, CompiledExpr, EvalCtx, InputResolver, SetIndexes};
 use crate::parser::*;
 use crate::planner::{
     conjunction, flatten_and, fts_ast_is_pure_phrase, holds_condition, order_index_scans,
@@ -3823,14 +3821,14 @@ fn lateral_rows_per_outer_row(
         Some(nested_query_rows(txn, schema, &derived.query, ctes)?)
     };
     let mut columns = closed.as_ref().map(|inner| inner.columns.clone());
-    struct OnPredicate {
-        expression: Expr,
-        columns: ColumnMap,
-        // Retained across all outer iterations, including a closed volatile
-        // subquery's statement-scoped materialized result.
-        subqueries: Option<super::correlated::RowExpressions>,
+    // The inner columns first become known when a row is available. Keep
+    // the bound condition and its compiled lookups across all outer rows.
+    enum OnPredicate<'e> {
+        Compiled(CompiledExpr<'e>),
+        Conditional(super::correlated::RowExpressions),
     }
-    let mut on: Option<OnPredicate> = None;
+    let expression = std::cell::OnceCell::new();
+    let mut on = None;
     let mut rows = Vec::new();
     let mut expansion_work = 0usize;
     for (outer_idx, outer_row) in outer_rows.into_iter().enumerate() {
@@ -3859,23 +3857,21 @@ fn lateral_rows_per_outer_row(
                 cancel,
             )?;
             let columns = lateral_row_columns(visible());
-            let subqueries = super::dml::has_conditional_subquery(&condition)
-                .then(|| {
-                    super::correlated::RowExpressions::new(
-                        schema,
-                        ctes,
-                        vec![condition.clone()],
-                        lateral_outer_scope(visible()),
-                        columns.len(),
-                        cancel,
-                    )
-                })
-                .transpose()?;
-            on = Some(OnPredicate {
-                expression: condition,
-                columns: ColumnMap::new(&columns),
-                subqueries,
-            });
+            let names = ColumnMap::new(&columns);
+            let predicate = if super::dml::has_conditional_subquery(&condition) {
+                OnPredicate::Conditional(super::correlated::RowExpressions::new(
+                    schema,
+                    ctes,
+                    vec![condition],
+                    lateral_outer_scope(visible()),
+                    columns.len(),
+                    cancel,
+                )?)
+            } else {
+                let expr = expression.get_or_init(|| condition);
+                OnPredicate::Compiled(CompiledExpr::compile(expr, &names))
+            };
+            on = Some((names, predicate));
         }
         let mut matched = false;
         for inner_row in &inner.rows {
@@ -3883,13 +3879,15 @@ fn lateral_rows_per_outer_row(
             expansion_work += 1;
             let mut combined = outer_row.clone();
             combined.extend(inner_row.iter().cloned());
-            if let Some(condition) = &on {
-                let ctx = EvalCtx::new(&condition.columns, &combined).with_cancel(cancel);
-                let value = match &condition.subqueries {
-                    Some(expressions) => expressions.eval(0, schema, ctes, &ctx, &mut |sub| {
-                        exec_subquery(txn, schema, sub, ctes)
-                    })?,
-                    None => eval_expr(&condition.expression, &ctx)?,
+            if let Some((names, predicate)) = &on {
+                let ctx = EvalCtx::new(names, &combined).with_cancel(cancel);
+                let value = match predicate {
+                    OnPredicate::Conditional(expressions) => {
+                        expressions.eval(0, schema, ctes, &ctx, &mut |sub| {
+                            exec_subquery(txn, schema, sub, ctes)
+                        })?
+                    }
+                    OnPredicate::Compiled(condition) => condition.eval(&ctx)?,
                 };
                 if !holds(&value)? {
                     continue;
@@ -4209,6 +4207,7 @@ fn extract_pre_projection_sort_keys(
     resolver: Option<&dyn InputResolver>,
 ) -> Result<Vec<Vec<Value>>> {
     let col_map = ColumnMap::new(columns);
+    let sets = SetIndexes::new(order_by.iter().map(|item| &item.expr), &col_map);
     let mut keys = Vec::with_capacity(rows.len());
     for (row_index, row) in rows.iter().enumerate() {
         check_cancel_at(cancel, row_index)?;
@@ -4219,7 +4218,7 @@ fn extract_pre_projection_sort_keys(
                     if order_by_uses_projected_output(item) {
                         Ok(Value::Null)
                     } else {
-                        eval_expr_with_resolver(
+                        sets.eval(
                             &item.expr,
                             &EvalCtx::new(&col_map, row).with_cancel(cancel),
                             resolver,

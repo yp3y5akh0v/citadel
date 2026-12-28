@@ -138,3 +138,87 @@ fn in_subqueries_compare_nan_in_arrays_by_the_same_order_as_equality() {
     let sql = "SELECT COUNT(DISTINCT ARRAY[v]) FROM readings";
     assert_eq!(shown(&conn, sql), ["3"]);
 }
+
+#[test]
+fn grouped_filters_and_arguments_use_independent_sets_in_nested_calls() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE probes(id INTEGER PRIMARY KEY, bucket INTEGER, label TEXT)",
+        "CREATE TABLE members(id INTEGER PRIMARY KEY, label TEXT, code TEXT)",
+        "INSERT INTO probes VALUES (1,1,'ASH'),(2,1,'elm'),(3,1,NULL),(4,2,'pine'),(5,2,'ash'),(6,2,'oak')",
+        "INSERT INTO members VALUES (1,'ash','002'),(2,'ELM','004'),(3,NULL,'006')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let sql="SELECT bucket,
+             COALESCE(COUNT(*) FILTER (WHERE label COLLATE NOCASE IN (SELECT label FROM members)), 0) * 10
+             + SUM(CASE WHEN id IN (SELECT code FROM members) THEN 1 ELSE 0 END)
+             FROM probes GROUP BY bucket ORDER BY bucket";
+    assert_eq!(shown(&conn, sql), ["1|21", "2|12"]);
+    conn.execute("DELETE FROM members WHERE id=2").unwrap();
+    assert_eq!(shown(&conn, sql), ["1|11", "2|11"]);
+}
+
+#[test]
+fn a_materialized_set_filters_ctes_and_lateral_rows() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE probes(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE members(id INTEGER PRIMARY KEY, code TEXT)",
+        "INSERT INTO probes VALUES (1),(2),(3),(4)",
+        "INSERT INTO members VALUES (1,'02'),(2,'002'),(3,'4'),(4,NULL)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for sql in [
+        "WITH p AS (SELECT id FROM probes) SELECT COUNT(*),SUM(id) FROM p WHERE id IN (SELECT code FROM members)",
+        "SELECT COUNT(*),SUM(q.item) FROM probes p JOIN LATERAL (SELECT p.id AS item) q ON q.item IN (SELECT code FROM members)",
+    ] {
+        assert_eq!(shown(&conn,sql),["2|6"],"{sql}");
+    }
+}
+
+#[test]
+fn a_vector_search_filters_by_the_same_set_before_and_after_indexing() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE points(id INTEGER PRIMARY KEY, mark INTEGER NOT NULL, v VECTOR(2))",
+        "CREATE TABLE members(id INTEGER PRIMARY KEY, code TEXT)",
+        "INSERT INTO points VALUES (1,0,'[1,0]'::VECTOR(2)),(2,0,'[2,0]'::VECTOR(2)),(3,1,'[1,1]'::VECTOR(2)),(4,0,'[0,3]'::VECTOR(2))",
+        "INSERT INTO members VALUES (1,'02'),(2,'3'),(3,'4'),(4,NULL)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let query = |filter: &str| {
+        shown(
+            &conn,
+            &format!(
+                "SELECT id FROM points WHERE {filter} ORDER BY v <-> '[0,0]'::VECTOR(2) LIMIT 3"
+            ),
+        )
+    };
+    // A subquery on the right of AND runs only for rows that pass the first condition.
+    let listed = "mark = 0 AND id IN (2,3,4)";
+    let materialized = "id IN (SELECT code FROM members) AND mark = 0";
+    let deferred = "mark = 0 AND id IN (SELECT code FROM members)";
+    let check = || {
+        for filter in [listed, materialized, deferred] {
+            assert_eq!(query(filter), ["2", "4"], "{filter}");
+        }
+    };
+    check();
+    conn.execute("CREATE INDEX by_place ON points USING ann (v) WITH (filters = 'mark')")
+        .unwrap();
+    check();
+    conn.execute("INSERT INTO points VALUES (5,0,'[0,0]'::VECTOR(2))")
+        .unwrap();
+    check();
+    conn.execute("INSERT INTO members VALUES (5,'05')").unwrap();
+    assert_eq!(query(listed), ["2", "4"]);
+    for filter in [materialized, deferred] {
+        assert_eq!(query(filter), ["5", "2", "4"], "{filter}");
+    }
+}

@@ -4,9 +4,7 @@ use std::ops::Range;
 use rustc_hash::FxHashMap;
 
 use crate::error::{Result, SqlError};
-use crate::eval::{
-    collation_of, eval_expr_with_resolver, operand_collation, ColumnMap, EvalCtx, InputResolver,
-};
+use crate::eval::{collation_of, operand_collation, ColumnMap, EvalCtx, InputResolver, SetIndexes};
 use crate::parser::*;
 use crate::types::*;
 
@@ -788,11 +786,12 @@ impl WindowOrder {
         let mut indices: Vec<usize> = (0..n).collect();
         let mut keys = WindowValues::with_capacity(n, sort_keys.len())?;
         if !sort_keys.is_empty() {
+            let sets = SetIndexes::new(sort_keys.iter().map(|key| &key.expr), col_map);
             for (position, row) in rows.iter().enumerate() {
                 check_cancel_at(cancel, position)?;
                 note_window_key_evaluation();
                 keys.push_row(sort_keys.iter().map(|item| {
-                    eval_expr_with_resolver(
+                    sets.eval(
                         &item.expr,
                         &EvalCtx::new(col_map, row).with_cancel(cancel),
                         resolver,
@@ -961,11 +960,12 @@ pub(super) fn eval_window_select(
     for (window_idx, (_, args, _)) in all_extracted.iter().enumerate() {
         check_cancel_at(cancel, window_idx)?;
         let mut per_row = WindowValues::with_capacity(rows.len(), args.len())?;
+        let sets = SetIndexes::new(args, &col_map);
         for (row_idx, row) in rows.iter().enumerate() {
             check_cancel_at(cancel, row_idx)?;
             per_row.push_row(args.iter().map(|a| {
                 note_window_argument_evaluation();
-                eval_expr_with_resolver(
+                sets.eval(
                     a,
                     &EvalCtx::new(&col_map, row).with_cancel(cancel),
                     resolver,

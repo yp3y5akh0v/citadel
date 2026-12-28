@@ -2,9 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::error::{Result, SqlError};
-use crate::eval::{
-    eval_expr_with_resolver, holds, operand_collation, ColumnMap, EvalCtx, InputResolver,
-};
+use crate::eval::{holds, operand_collation, ColumnMap, EvalCtx, InputResolver, SetIndexes};
 use crate::parser::*;
 use crate::types::*;
 
@@ -45,7 +43,12 @@ pub(super) fn exec_aggregate(rows: &[Vec<Value>], ctx: SelectCtx<'_>) -> Result<
 
     let mut result_rows = Vec::new();
     let mut result_sort_keys = Vec::new();
-    grouping.for_each_group(rows, |group| {
+    let expressions = grouping
+        .outputs
+        .iter()
+        .map(AsRef::as_ref)
+        .chain(stmt.order_by.iter().map(|item| &item.expr));
+    grouping.for_each_group(rows, expressions, |group| {
         let row = grouping
             .outputs
             .iter()
@@ -176,7 +179,7 @@ pub(super) fn group_for_windows(
     select.having = None;
 
     let mut grouped = Vec::new();
-    grouping.for_each_group(rows, |group| {
+    grouping.for_each_group(rows, &calls, |group| {
         let values = calls
             .iter()
             .map(|call| group.value(call))
@@ -295,9 +298,10 @@ impl<'a> Grouping<'a> {
     }
 
     /// Calls `visit` with each group that HAVING keeps, in group key order.
-    fn for_each_group(
-        &self,
+    fn for_each_group<'e>(
+        &'e self,
         rows: &[Vec<Value>],
+        expressions: impl IntoIterator<Item = &'e Expr>,
         mut visit: impl FnMut(Group<'_>) -> Result<()>,
     ) -> Result<()> {
         let SelectCtx {
@@ -307,9 +311,18 @@ impl<'a> Grouping<'a> {
             ..
         } = self.ctx;
         let groups = group_rows(rows, &self.keys, &self.col_map, cancel, resolver)?;
+        // A materialized subquery has the same members across the groups.
+        // Share its comparison rules and its lazy index throughout this scan.
+        let sets = SetIndexes::new(
+            expressions
+                .into_iter()
+                .chain(self.read_by_having.iter().copied())
+                .chain(self.having.as_ref()),
+            &self.col_map,
+        );
         for (group_idx, rows) in groups.iter().enumerate() {
             check_cancel_at(cancel, group_idx)?;
-            let mut group = Group::new(rows, row_width, &self.col_map, cancel, resolver);
+            let mut group = Group::new(rows, row_width, &self.col_map, cancel, resolver, &sets);
             for output in &self.read_by_having {
                 let value = group.value(output)?;
                 group.row.to_mut().push(value);
@@ -370,6 +383,7 @@ fn group_rows<'r>(
     // Keyed, so a column whose collation calls two spellings equal groups them, as
     // do intervals of one length. The key decides equality by comparing, not by an
     // operator, so both have to be baked into it.
+    let sets = SetIndexes::new(group_exprs.iter().copied(), col_map);
     let group_colls: Vec<Collation> = group_exprs
         .iter()
         .map(|expr| expr_collation(expr, col_map))
@@ -381,9 +395,7 @@ fn group_rows<'r>(
         let group_key: Vec<Value> = group_exprs
             .iter()
             .zip(&group_colls)
-            .map(|(expr, coll)| {
-                eval_expr_with_resolver(expr, &ctx, resolver).map(|v| coll.group_key(v))
-            })
+            .map(|(expr, coll)| sets.eval(expr, &ctx, resolver).map(|v| coll.group_key(v)))
             .collect::<Result<_>>()?;
         groups.entry(group_key).or_default().push(row);
     }
@@ -440,7 +452,8 @@ pub(super) fn eval_aggregate_expr(
     group_rows: &[&Vec<Value>],
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<Value> {
-    Group::new(group_rows, col_map.len(), col_map, cancel, None).value(expr)
+    let sets = SetIndexes::new([expr], col_map);
+    Group::new(group_rows, col_map.len(), col_map, cancel, None, &sets).value(expr)
 }
 
 fn first_non_null_is_interval(
@@ -458,6 +471,7 @@ fn first_non_null_is_interval(
 
 /// A group of rows, and what computing an expression over it takes.
 struct Group<'a> {
+    sets: &'a SetIndexes<'a>,
     rows: &'a [&'a Vec<Value>],
     /// The row that is read outside aggregates: the first one, or NULLs if the
     /// group has none.
@@ -474,6 +488,7 @@ impl<'a> Group<'a> {
         col_map: &'a ColumnMap,
         cancel: Option<&'a citadel::CancelToken>,
         resolver: Option<&'a dyn InputResolver>,
+        sets: &'a SetIndexes<'a>,
     ) -> Self {
         let row = match rows.first() {
             Some(row) => Cow::Borrowed(row.as_slice()),
@@ -481,6 +496,7 @@ impl<'a> Group<'a> {
         };
         Self {
             rows,
+            sets,
             row,
             col_map,
             cancel,
@@ -496,18 +512,37 @@ impl<'a> Group<'a> {
         if let Some(value) = self.aggregate(expr)? {
             return Ok(value);
         }
+        // Evaluate calls against their original, borrowed expressions. A
+        // mutable copy has different set identities and cannot share indexes.
+        let mut values = Vec::new();
+        self.collect_calls(expr, &mut values)?;
         let mut expr = Cow::Borrowed(expr);
-        if is_aggregate_expr(&expr) {
-            expr.to_mut().try_replace(&mut |expr| {
-                let value = self.aggregate(expr);
-                value.map(|value| value.map(Expr::Literal))
-            })?;
+        if !values.is_empty() {
+            let mut values = values.into_iter();
+            expr.to_mut().replace(&mut |part| {
+                is_aggregate_call(part)
+                    .then(|| Expr::Literal(values.next().expect("one value per aggregate")))
+            });
         }
-        eval_expr_with_resolver(
+        self.sets.eval(
             &expr,
             &EvalCtx::new(self.col_map, &self.row).with_cancel(self.cancel),
             self.resolver,
         )
+    }
+
+    /// Visit in the same order as Expr::replace, stopping at each aggregate.
+    fn collect_calls(&self, expr: &Expr, values: &mut Vec<Value>) -> Result<()> {
+        expr.try_for_each_part(&mut |part| {
+            if let Part::Expr(child) = part {
+                if let Some(value) = self.aggregate(child)? {
+                    values.push(value);
+                } else {
+                    self.collect_calls(child, values)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// The value of `expr` if it is an aggregate call.
@@ -532,7 +567,7 @@ impl<'a> Group<'a> {
         for (row_idx, row) in self.rows.iter().enumerate() {
             check_cancel_at(self.cancel, row_idx)?;
             let ctx = EvalCtx::new(self.col_map, row).with_cancel(self.cancel);
-            if holds(&eval_expr_with_resolver(filter, &ctx, self.resolver)?)? {
+            if holds(&self.sets.eval(filter, &ctx, self.resolver)?)? {
                 passing.push(*row);
             }
         }
@@ -550,6 +585,7 @@ fn aggregate_value(
     filter: Option<&Expr>,
 ) -> Result<Value> {
     let Group {
+        sets,
         col_map,
         cancel,
         resolver,
@@ -586,8 +622,8 @@ fn aggregate_value(
         for (row_idx, row) in group_rows.iter().enumerate() {
             check_cancel_at(cancel, row_idx)?;
             let ctx = EvalCtx::new(col_map, row).with_cancel(cancel);
-            let k = eval_expr_with_resolver(&args[0], &ctx, resolver)?;
-            let v = eval_expr_with_resolver(&args[1], &ctx, resolver)?;
+            let k = sets.eval(&args[0], &ctx, resolver)?;
+            let v = sets.eval(&args[1], &ctx, resolver)?;
             pairs.push((k, v));
         }
         let target = if func == "JSONB_OBJECT_AGG" {
@@ -609,7 +645,7 @@ fn aggregate_value(
     let mut values: Vec<Value> = Vec::with_capacity(group_rows.len());
     for (row_idx, row) in group_rows.iter().enumerate() {
         check_cancel_at(cancel, row_idx)?;
-        values.push(eval_expr_with_resolver(
+        values.push(sets.eval(
             arg,
             &EvalCtx::new(col_map, row).with_cancel(cancel),
             resolver,
