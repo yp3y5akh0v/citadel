@@ -13,9 +13,11 @@
   </header>
   <div class="manual">
     <nav aria-label="Documentation">
+      <strong>In this guide</strong>
       <a href="#cli">SQL shell</a>
       <a href="#sql">SQL and vectors</a>
       <a href="#python">Python</a>
+      <a href="#live-queries">Live queries</a>
       <a href="#memory">AI memory</a>
       <a href="#rust">Rust</a>
       <a href="#webassembly">WebAssembly</a>
@@ -44,23 +46,38 @@
       <p>“Rank by similarity” comes first, followed by “Find an exact phrase”. <a href="{{ demo }}#vector">Try changing the query vector</a>.</p>
 
       <h2 id="python">Connect from Python</h2>
-      <p>Close the SQL shell and install the Python package with Python 3.10 or later. Set <code>CITADEL_KEY</code> to the passphrase in your environment before running the example.</p>
-      {{ ui::command(code="pip install citadeldb") }}
+      <p>This example reads the <a href="#sql">guides table</a> you created above. Close the SQL shell to release the vault, then install the package with Python 3.10 or later.</p>
+      {{ ui::command(code="python -m pip install citadeldb") }}
+      <p>Set the <code>CITADEL_KEY</code> environment variable to the vault passphrase. Start Python in the directory containing <code>guides.cdl</code>.</p>
       {{ ui::source(file="connect.py") }}
-      <p>This query expects the table created in the SQL shell above. If you skipped it, create the table before running the query.</p>
 
-      <h2 id="memory">Remember a team decision</h2>
-      <p>Continue in the same Python session. Download the local embedding model once. This call prints its snapshot directory.</p>
+      <h2 id="live-queries">Watch a query</h2>
+      <p>A live query returns the current result and reports changes after commits. This Python example uses a separate in-memory database and reads the passphrase from <code>CITADEL_KEY</code>.</p>
+      {{ ui::source(file="watch.py") }}
+      <p>The example prints <code>[(0,)]</code>, then <code>[(2,)]</code> after the insert. Call <code>tasks.poll()</code> again inside the block and it returns <code>None</code> until the result changes.</p>
+      <p>Use <code>tasks.wait(timeout=5)</code> to wait up to five seconds. Several commits can produce one update. Leaving the <code>with</code> block closes the watch and releases its snapshot.</p>
+      <h3>Try it in Studio</h3>
+      <p>Choose <strong>Try a demo vault</strong>, open <strong>Query</strong> and paste this statement. Choose <strong>Watch</strong> to pin the result.</p>
+      {{ ui::source(file="customers.sql") }}
+      <p>In the same demo vault, replace the editor text with this update and choose <strong>Run</strong>.</p>
+      {{ ui::source(file="update-tier.sql") }}
+      <p>In <strong>Live</strong>, the tier for customer 2 changes to <code>enterprise</code>. Switch to <strong>Output</strong> to see the update result. Choose <strong>Stop</strong> to release the watch.</p>
+      {% set studio = load_data(path="data/studio.toml") %}
+      {{ ui::screenshot(view=studio.views | filter(attribute="image", value="live-query") | first) }}
+      <p>Use one read-only <code>SELECT</code> whose answer depends on stored data and parameters. The <a href="{{ github }}/tree/HEAD/crates/citadel-sql#live-queries">Rust guide</a> explains <code>Connection::watch</code> and the restrictions on watched queries.</p>
+
+      <h2 id="memory">Store and recall a fact</h2>
+      <p>Return to the Python session with <code>guides.cdl</code> open. Download the local embedding model once. This call prints its snapshot directory.</p>
       {{ ui::command(code='citadeldb.mcp.pull("e5-large")') }}
       <p>Enter the printed directory when prompted.</p>
       {{ ui::source(file="region.py") }}
-      <p>Store a fact, then ask about it in different words.</p>
+      <p>Save the backup location, then ask where to find the backups.</p>
       {{ ui::source(file="memory.py") }}
       <p>On the next run, use <code>mem.attach_existing_region("project", embedder)</code> in place of region creation. Keep the same model and settings. <a href="{{ github }}/tree/HEAD/python#memory">Read the memory guide</a>.</p>
 
       <h2 id="rust">Embed Citadel in Rust</h2>
       {{ ui::command(code="cargo add citadeldb citadeldb-sql") }}
-      <p>Close other connections to the vault and open it from your application. For a new vault, use a new path, replace <code>open()</code> with <code>create()</code> and <a href="#sql">create the guides table</a> before querying it.</p>
+      <p>Exit the Python session to release the vault, then open it from your application. For a new vault, use a new path, replace <code>open()</code> with <code>create()</code> and <a href="#sql">create the guides table</a> before querying it.</p>
       {{ ui::source(file="main.rs") }}
 
       <h2 id="webassembly">Run in a browser</h2>
@@ -80,4 +97,9 @@
     </article>
   </div>
 </div>
+{{ ui::screenshot_viewer() }}
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ get_url(path='js/docs.js', cachebust=true) }}" defer></script>
 {% endblock %}

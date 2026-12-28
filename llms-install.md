@@ -41,8 +41,8 @@ Windows. Clients that filter inherited variables must explicitly pass
 ```
 
 - To disable reranking, remove `--reranker` and its value.
-- For keyword-only recall, choose `--embedder mock`, omit the reranker
-  and skip both downloads.
+- To test without model downloads, use `--embedder mock` in a new region
+  and omit the reranker. The mock embedder hashes words into vectors.
 - For shared vaults, match the [server settings](crates/citadel-mcp/README.md#shared-vaults)
   across clients.
 

@@ -174,6 +174,18 @@ test('downloads and API ordering do not invalidate a build, but changed source o
 function checkGuideLinks(output) {
   const read = file => readFileSync(join(output, file), 'utf8');
   const index = read('llms.txt');
+  const liveQueries = 'https://citadeldb.dev/docs/#live-queries';
+  const home = read('index.html');
+  const docs = read('docs/index.html');
+  assert.ok(index.includes(liveQueries));
+  assert.ok(read('docs/index.md').includes(liveQueries));
+  assert.match(docs, /<h2 id="?live-queries"?>/);
+  const tour = home.match(/<figure id="?studio-live-query"?>[\s\S]*?<\/figure>/)?.[0];
+  assert.ok(tour?.includes(liveQueries), 'the Studio tour links to the live query example');
+  for (const section of [tour, docs]) {
+    const image = section.match(/<img\b[^>]*\bsrc="([^"]+\/studio\/live-query\.png[^"]*)"/)?.[1];
+    assert.ok(image && section.includes(`href="${image}"`), 'the screenshot links to the full image');
+  }
   for (const page of ['index.html', 'docs/index.html', 'integrations/index.html', '404.html']) {
     const developers = read(page).match(/<h2>Developers<\/h2>([\s\S]*?)<\/div>/)?.[1];
     assert.match(developers, /<a href="?https:\/\/citadeldb\.dev\/llms\.txt"?>llms\.txt<\/a>/, page);
@@ -211,6 +223,9 @@ for (const [tag, studio] of [['v2.1.0', false], ['v2.2.0', true]]) {
       assert.equal(site.url, 'https://citadeldb.dev/');
       assert.equal(site.about.version, tag.slice(1));
       assert.equal(site.about.codeRepository, REPO);
+      const badge = homepage.match(/<a\b[^>]*\bclass="?release"?(?=[\s>])[^>]*>[\s\S]*?<\/a>/)?.[0];
+      assert.ok(badge?.includes(f.release.html_url), 'the homepage links to the selected GitHub release');
+      assert.ok(badge.includes('Citadel ' + tag) && badge.includes('Release notes'));
       checkGuideLinks(join(directory, 'public'));
       assert.ok(homepage.includes('/benchmarks/'));
       assert.ok(!homepage.includes('sqlBenchmarks'));

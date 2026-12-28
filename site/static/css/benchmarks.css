@@ -1,4 +1,4 @@
-.benchmarks { padding-block: clamp(42px, 5.5vw, 80px) var(--space); }
+.benchmarks { container-type: inline-size; padding-block: clamp(42px, 5.5vw, 80px) var(--space); }
 .benchmarks > p { max-width: 70ch; font-size: 17px; }
 .bench-kpis { display: grid; grid-template-columns: repeat(4, 1fr); margin: 36px 0 16px; gap: 24px; }
 .kpi { border-top: 1px solid var(--line); padding-top: 18px; }
@@ -8,8 +8,8 @@
 .benchmarks > h2 { margin-block: 65px 24px; font-size: clamp(26px, 3vw, 37px); }
 .bench-note { margin-bottom: 24px; }
 .bench-table { overflow: auto; }
+.bench-table:focus-visible { outline-offset: -3px; }
 .bench-table table {
-  min-width: 735px;
   font-size: 14px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -25,10 +25,29 @@
 .relative-neutral, .bench-table .ratio-neutral { color: #8c4d16; }
 .benchmarks .prose { margin-top: 62px; }
 #memory { border-top: 1px solid var(--line); }
-#memory .table-wrap { margin-bottom: 26px; }
+.evaluations {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 30px;
+  margin-bottom: 30px;
+}
+.evaluations > div { border-top: 1px solid var(--line); padding-top: 24px; }
+.evaluations .score { font-size: 2rem; color: var(--accent); font-weight: 590; margin-block: 8px; }
+.evaluations small { font-size: 1rem; }
+.evaluations p { max-width: 48ch; }
 @media (max-width: 760px) {
   .bench-kpis { grid-template-columns: 1fr 1fr; }
-  .bench-table table { font-size: 13px; min-width: 630px; }
-  .bench-table :is(td, th) { padding: 11px 9px; }
-  .bench-table .name { font-size: 12px; }
+  .evaluations { grid-template-columns: 1fr; }
+}
+@container (width < 735px) {
+  .bench-table table { font-size: 13px; }
+  .bench-table :is(td, th) { padding: 11px 6px; }
+  .bench-table :is(td, th):nth-child(2), .bar-note { display: none; }
+  .bench-table :is(td, th):first-child { padding-left: 3px; }
+  .bench-table :is(td, th):last-child { padding-right: 3px; }
+  .bench-table .name { white-space: normal; font-size: 12px; overflow-wrap: anywhere; }
+}
+
+@container (width < 330px) {
+  .bench-table :is(td, th) { padding-inline: 4px; font-size: 12px; }
 }

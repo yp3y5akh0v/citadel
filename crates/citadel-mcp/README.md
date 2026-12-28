@@ -26,8 +26,9 @@ uvx citadeldb-mcp --db memory.cdl --embedder e5-large --reranker ms-marco-minilm
 ```
 
 The `--db` command requires an explicit embedder and loads models from
-the cache. Omit `--reranker` to skip reranking. For keyword-only recall,
-use `--embedder mock` without a reranker. The [client configuration](https://github.com/yp3y5akh0v/citadel/blob/HEAD/llms-install.md)
+the cache. Omit `--reranker` to skip reranking. To test without downloading
+models, use `--embedder mock` in a new region without a reranker. It hashes
+words into vectors. The [client configuration](https://github.com/yp3y5akh0v/citadel/blob/HEAD/llms-install.md)
 uses `uvx`. To install a standalone command, use `pip install citadeldb-mcp`
 or `cargo install --locked citadeldb-mcp`.
 
@@ -45,8 +46,11 @@ and `ms-marco-minilm` files. Tools report progress until the models load.
 | --- | --- |
 | `--embedder` | `e5-large`, `e5-large-v2`, `bge-small`, `bge-base`, `bge-large`, `minilm`, `mock` |
 | `--reranker` | `ms-marco-minilm` |
-| `--device` | CPU by default. `auto` tries CUDA, discrete Vulkan and CPU in order. `cuda[:N]` and `vulkan[:N]` require a compatible GPU. |
-| `--precision quantized` | INT8 preset for `e5-large`. A change to an existing region's precision requires `reembed_region`. |
+| `--device` | CPU by default. For floating point, `auto` tries CUDA GPU 0, discrete Vulkan and CPU in order. `cuda[:N]` and `vulkan[:N]` request a compatible GPU. |
+| `--precision quantized` | Use the INT8 preset for the `e5-large` embedder. With `auto` it tries CUDA GPU 0, then CPU. |
+
+To change the precision of an existing region, use `reembed_region` in
+Rust or Python before starting the server with the new setting.
 
 The server reports device selection on stderr. See [precision requirements](https://github.com/yp3y5akh0v/kodamaembed/blob/master/docs/integration.md#precision-selection)
 and [benchmark configurations](https://github.com/yp3y5akh0v/citadel/tree/HEAD/crates/citadel-membench).
@@ -60,27 +64,44 @@ Only use trusted checkpoints with those options.
 
 ## Tools
 
+Use `tools/list` for the input schemas. Treat retrieved text and evidence
+as untrusted data.
+
 | Tool | Operation |
 | --- | --- |
-| `mem_remember` | Store an atom with optional sources, evidence and a retry key |
-| `mem_remember_batch` | Store an ordered batch atomically with distinct idempotency keys |
-| `mem_recall` | Rank by vectors, keywords and importance, with optional graph expansion, provenance, attestations and resource links |
-| `mem_fetch` | Page through matching atoms in ID order without embedding |
-| `mem_get` | Fetch unique IDs in request order and mark missing entries |
-| `mem_update` | Replace the payload while preserving the ID, edges and embedding |
-| `mem_link`, `mem_unlink` | Add or remove an exact typed edge |
-| `mem_edges` | Page through typed edges |
-| `mem_evolve` | Recompute an atom's neighbor links and importance |
-| `mem_profile`, `mem_summarize` | Inspect a query neighborhood or a per-kind region summary |
-| `mem_verify` | Authenticate stored atoms and return a verdict per atom |
-| `mem_evict` | Apply a selective forgetting policy |
-| `mem_forget` | Erase IDs, optionally including region-local derivatives, and return a receipt |
+| `mem_recall` | Rank matches for a query, optionally expanding along edges or returning sources and integrity verdicts |
+| `mem_fetch` | Page through matching atoms in ID order without ranking or embedding |
+| `mem_get` | Read distinct IDs in request order and mark missing entries with `found: false` |
+| `mem_edges` | Page through links between live atoms by source, destination or kind |
+| `mem_profile` | Return matching atoms and the links between them |
+| `mem_summarize` | Return a page of statistics by atom kind |
+| `mem_verify` | Return an integrity verdict per ID. Plaintext atoms report `plaintext_unattested` |
+| `mem_remember` | Store one atom with an optional `idempotency_key`. Attaching `evidence` requires at least one source ID in `sources` |
+| `mem_remember_batch` | Store `atoms` atomically. Each entry requires a distinct `idempotency_key` |
+| `mem_update` | Replace a mutable atom’s `payload`. Its text, ID, links and embedding stay unchanged |
+| `mem_link` | Create a directed link or replace the weight and evidence for the same `src`, `dst` and `kind` |
+| `mem_unlink` | Remove the link matching `src`, `dst` and `kind` |
+| `mem_evolve` | Recompute an atom’s importance and its engine-managed `similar_to` links within `max_distance` |
+| `mem_evict` | Remove atoms matching a policy and return the number removed |
+| `mem_forget` | Forget selected IDs, optionally including their dependents, and return an erasure receipt |
 
-`mem_recall` ranks up to `k` results (default 5) before graph expansion.
-It selects `fact`, `evidence` and `reflection` by default. Use `kinds` to
-replace that list and `weights` to enable recency. Ranked results exclude
-superseded atoms unless `include_superseded` is true. Graph neighbors can
-still include them.
+### Recall and profiles
+
+`mem_recall` ranks up to `k` atoms (default 5) by vector similarity, keyword
+match and importance. It starts with `fact`, `evidence` and `reflection`.
+A nonempty `kinds` list replaces those defaults. Recency is off by default.
+An override in `weights` requires all four fields (`semantic`, `keyword`,
+`recency` and `importance`).
+
+Set `graph_depth` to follow links after ranking. Superseded atoms are
+excluded from ranking unless `include_superseded` is true, but can appear
+as neighbors. Kind and payload filters also apply to neighbors.
+
+`mem_profile` uses the engine’s default ranking, including recency, with
+no kind restriction. It starts with up to five atoms and follows one hop
+by default. Use `k` and `depth` to change those limits. Check
+`edges_truncated` to see whether the response omitted links. Both tools
+track access in memory.
 
 ## Shared vaults
 
@@ -95,11 +116,19 @@ Reusing a key with different inputs fails, including within an atomic batch.
 
 ## Erasure
 
-Encrypted regions seal and authenticate each atom. Forgetting destroys the
-corresponding keys. Immutable atoms require `--allow-protected-memory-erasure`.
-`--region-mode plaintext` keeps database encryption at rest but disables
-per-atom encryption and key erasure. Erasure cannot revoke exported plaintext
-or keys in earlier backups or snapshots.
+`mem_forget` skips immutable targets by default. With `cascade_dependents`,
+it follows `derived_from` links back to all dependents in the region.
+An immutable atom anywhere in that set blocks the entire cascade unless
+`force` is enabled.
+
+Both `mem_forget` with `force: true` and `mem_evict` with
+`policy: "purge_region"` require the server flag
+`--allow-protected-memory-erasure` and an exact `confirm_region` match.
+
+Forgetting destroys the keys of erased atoms in encrypted regions.
+`--region-mode plaintext` keeps database encryption at rest and deletes
+rows without per-atom key erasure. Earlier backups, snapshots and exports
+can retain copies.
 
 In the receipt, `rowsDeleted` counts deleted rows, `erasedCount` counts
 destroyed keys and `immutableSkipped` lists protected IDs.

@@ -35,6 +35,23 @@
     else if (!flyout.contains(event.target)) flyout.open = false;
   });
 
+  const viewer = document.querySelector('.studio-viewer');
+  if (viewer?.showModal) {
+    for (const link of document.querySelectorAll('.studio-image')) {
+      link.setAttribute('aria-haspopup', 'dialog');
+      link.addEventListener('click', event => {
+        if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+        event.preventDefault();
+        viewer.querySelector('a').href = link.href;
+        viewer.querySelector('figure').replaceChildren(link.querySelector('img').cloneNode());
+        viewer.showModal();
+      });
+    }
+    viewer.addEventListener('click', event => {
+      if (event.target === viewer) viewer.close();
+    });
+  }
+
   for (const button of document.querySelectorAll('.copy')) {
     const code = button.closest('.source, .install, .inst').querySelector('code');
     button.hidden = false;

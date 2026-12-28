@@ -6,12 +6,14 @@
 
 - [Create and query a vault](https://citadeldb.dev/docs/index.md) — Run a vector search in the SQL shell and read the same data in Python.
 - [Connect an agent](https://citadeldb.dev/integrations/index.md) — Configure an MCP client and check that a memory survives a restart.
+- [Live queries](https://citadeldb.dev/docs/#live-queries) — Follow a query in Python or pin its result in Citadel Studio.
 - [Downloads](https://citadeldb.dev/download/) — Get Citadel Studio, the CLI and native libraries for your platform.
 
 ## API guides
 
 - [Rust and key-value storage](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/README.md)
 - [SQL](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/crates/citadel-sql/README.md)
+- [Citadel Studio](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/crates/citadel-studio/README.md)
 - [Vector search](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/crates/citadel-vector/README.md)
 - [Python](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/python/README.md)
 - [WebAssembly and Node.js](https://raw.githubusercontent.com/yp3y5akh0v/citadel/stable/crates/citadel-wasm/README.md)

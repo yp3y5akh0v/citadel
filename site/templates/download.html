@@ -16,54 +16,57 @@
   <section class="block" id="studio">
     <div class="sec-head">
       <h2>Citadel Studio</h2>
-      <p>Open and create encrypted vaults, browse tables and stored memory, run SQL with EXPLAIN and ANALYZE, inspect vectors, and verify integrity.</p>
+      <p>Open an encrypted vault, inspect tables and vectors, and run SQL on your desktop.</p>
     </div>
-    <div class="bindings">
+    <div class="bindings installers">
       <div class="binding">
         <div class="top"><h3>Windows</h3><span class="ver">x86_64 / MSI</span></div>
-        <p>Per-user installation with Start menu and uninstall entries. The unsigned installer can show an Unknown Publisher or SmartScreen warning.</p>
+        <p>Install for your Windows account. The MSI is unsigned, so Windows may show an Unknown Publisher or SmartScreen warning.</p>
         {% if release.studio %}
-        <p class="download-actions"><a class="btn sm" href="{{ release.studio.windows.url }}">Download MSI</a><a href="{{ release.studio.windows.checksum.url }}">SHA-256</a></p>
+        <p class="download-actions"><a class="btn sm" href="{{ release.studio.windows.url }}">Download MSI</a><a href="{{ release.studio.windows.checksum.url }}" aria-label="SHA-256 for the Windows MSI">SHA-256</a></p>
         {% endif %}
       </div>
       <div class="binding">
         <div class="top"><h3>macOS</h3><span class="ver">Apple Silicon + Intel / DMG</span></div>
-        <p>Separate builds for each architecture. The app is ad-hoc signed, without Developer ID signing or notarization. Gatekeeper may block it.</p>
+        <p>Choose the build for your Mac. Gatekeeper may block the app because it lacks Developer ID signing and notarization.</p>
         {% if release.studio %}
-        <p class="download-actions"><a class="btn sm" href="{{ release.studio.macos_arm64.url }}">Apple Silicon DMG</a><a href="{{ release.studio.macos_arm64.checksum.url }}">SHA-256</a></p>
-        <p class="download-actions"><a class="btn sm" href="{{ release.studio.macos_x86_64.url }}">Intel DMG</a><a href="{{ release.studio.macos_x86_64.checksum.url }}">SHA-256</a></p>
+        <p class="download-actions"><a class="btn sm" href="{{ release.studio.macos_arm64.url }}">Apple Silicon DMG</a><a href="{{ release.studio.macos_arm64.checksum.url }}" aria-label="SHA-256 for the Apple Silicon DMG">SHA-256</a></p>
+        <p class="download-actions"><a class="btn sm" href="{{ release.studio.macos_x86_64.url }}">Intel DMG</a><a href="{{ release.studio.macos_x86_64.checksum.url }}" aria-label="SHA-256 for the Intel DMG">SHA-256</a></p>
         {% endif %}
       </div>
       <div class="binding">
         <div class="top"><h3>Linux</h3><span class="ver">x86_64 / AppImage</span></div>
-        <p>A portable desktop app. Mark it executable before launching. If FUSE is unavailable, extract the AppImage.</p>
+        <p>Make the AppImage executable before opening it. If FUSE is unavailable, extract the AppImage first.</p>
         {% if release.studio %}
-        <p class="download-actions"><a class="btn sm" href="{{ release.studio.linux.url }}">Download AppImage</a><a href="{{ release.studio.linux.checksum.url }}">SHA-256</a></p>
+        <p class="download-actions"><a class="btn sm" href="{{ release.studio.linux.url }}">Download AppImage</a><a href="{{ release.studio.linux.checksum.url }}" aria-label="SHA-256 for the Linux AppImage">SHA-256</a></p>
         {% endif %}
       </div>
     </div>
     {% if not release.studio %}
     <p class="dl-note">Studio installers are not included in {{ release.tag }}. See the <a href="{{ config.extra.github }}/tree/HEAD/crates/citadel-studio#install-and-run">source-build instructions</a>.</p>
     {% endif %}
-    <p class="dl-note">On the Home screen, choose <strong>Open disposable demo</strong> to explore a temporary vault.</p>
+    <p class="dl-note">Choose <strong>Try a demo vault</strong> on Home to explore Studio. The demo resets when you close it.</p>
   </section>
 
   <section class="block" id="archives">
     <div class="sec-head">
-      <h2>CLI and C/C++ archives</h2>
+      <h2 id="archive-heading">CLI and C/C++ archives</h2>
       <p>The CLI provides SQL, tab completion, backups, integrity checks, and sync. C/C++ archives include the generated header and native libraries.</p>
     </div>
-    <div class="table-wrap">
+    <div class="table-wrap" role="region" tabindex="0" aria-labelledby="archive-heading">
       <table class="dl-table">
         <caption class="sr-only">Citadel {{ release.version }} native packages</caption>
-        <thead><tr><th scope="col">Platform</th><th scope="col">CLI</th><th scope="col">C/C++</th><th scope="col">FIPS-oriented at-rest profile</th></tr></thead>
+        <thead><tr><th scope="col">Platform</th><th scope="col">CLI</th><th scope="col">C/C++</th><th scope="col">FIPS-oriented profile</th></tr></thead>
         <tbody>
           {% for target in release.native %}
           <tr>
             <th scope="row">{{ target.platform }}</th>
-            <td><a href="{{ target.cli.url }}">{{ target.extension }}</a></td>
-            <td><a href="{{ target.ffi.url }}">{{ target.extension }}</a></td>
-            <td><a href="{{ target.cli_fips.url }}">CLI</a> / <a href="{{ target.ffi_fips.url }}">C/C++</a></td>
+            <td><a href="{{ target.cli.url }}">{{ target.extension }}<span class="sr-only"> CLI for {{ target.platform }}</span></a></td>
+            <td><a href="{{ target.ffi.url }}">{{ target.extension }}<span class="sr-only"> C/C++ for {{ target.platform }}</span></a></td>
+            <td>
+              <a href="{{ target.cli_fips.url }}">CLI<span class="sr-only"> with FIPS-oriented profile for {{ target.platform }} ({{ target.extension }})</span></a> /
+              <a href="{{ target.ffi_fips.url }}">C/C++<span class="sr-only"> with FIPS-oriented profile for {{ target.platform }} ({{ target.extension }})</span></a>
+            </td>
           </tr>
           {% endfor %}
         </tbody>
@@ -114,7 +117,7 @@
   <section class="block" id="verify">
     <div class="sec-head">
       <h2>Verify the download</h2>
-      <p>Save the matching <code>.sha256</code> file from the <a href="{{ release.url }}">release assets</a> next to the download. Substitute the filename for your platform. A checksum verifies file integrity. Check publisher identity separately.</p>
+      <p>Save the matching <code>.sha256</code> file from the <a href="{{ release.url }}">release assets</a> beside your download. Use that filename in the command for your platform. A checksum verifies file integrity. Check publisher identity separately.</p>
     </div>
     <div class="packages">
       <div>

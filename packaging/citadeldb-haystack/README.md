@@ -7,20 +7,29 @@ supports vector search and metadata filters.
 ## Install
 
 ```sh
-pip install citadeldb-haystack sentence-transformers
+pip install citadeldb-haystack
 ```
 
 Requires Python 3.10 or later, `citadeldb>=3.0,<4` and `haystack-ai>=2.9,<4`.
 
 ## Document store
 
-Set `CITADEL_KEY` to the vault passphrase. The embedding model downloads on first
-use and runs locally.
+The example uses Haystack’s [Sentence Transformers integration](https://docs.haystack.deepset.ai/docs/sentencetransformerstextembedder)
+on Python 3.11 or later. The model downloads on first use and runs locally.
+
+```sh
+pip install sentence-transformers-haystack
+```
+
+Set `CITADEL_KEY` to the vault passphrase.
 
 ```python
 from haystack import Document
-from haystack.components.embedders import SentenceTransformersTextEmbedder
 from haystack.utils import Secret
+from haystack_integrations.components.embedders.sentence_transformers import (
+    SentenceTransformersTextEmbedder,
+)
+
 from citadeldb_haystack import CitadelDocumentStore
 
 embedder = SentenceTransformersTextEmbedder(model="sentence-transformers/all-mpnet-base-v2")
@@ -46,6 +55,8 @@ explicitly when that is what produced the supplied vectors. Embedders exposing
 order. For a custom component without any of those attributes, pass a stable
 `model_id=` explicitly. Citadel refuses to guess from the Python class name.
 
+`DuplicatePolicy.NONE` maps to `FAIL` and rejects duplicate IDs.
+
 ## Pipeline serialization
 
 `Secret.from_env_var` serializes the variable name so a saved pipeline can load
@@ -54,19 +65,6 @@ the key from its environment. A literal passphrase cannot be serialized.
 ```python
 settings = store.to_dict()
 ```
-
-## Erasure
-
-Every document is sealed under its own key. Deleting destroys that key and removes
-the row. Pre-erasure backups or snapshots containing keys, and exported plaintext,
-are outside that erasure.
-
-```python
-store.delete_documents(["d1"])
-store.delete_all()  # returns the number erased
-```
-
-`DuplicatePolicy.NONE` maps to `FAIL` and rejects duplicate IDs.
 
 ## Retrieval
 
@@ -87,6 +85,19 @@ Filters use Haystack's evaluator. Top-level `AND` string equalities, including
 nested paths such as `meta.person.name`, are passed to Citadel as payload filters.
 Other predicates filter ranked candidates. The search window expands until `top_k`
 matches survive or the region is exhausted.
+
+## Erasure
+
+Every document is sealed under its own key. Deleting destroys that key and removes
+the row. Pre-erasure backups or snapshots containing keys, and exported plaintext,
+are outside that erasure.
+
+```python
+store.delete_documents(["d1"])
+```
+
+To erase all documents in the store, use `store.delete_all()`. It returns
+the number erased.
 
 ## Storage and embeddings
 

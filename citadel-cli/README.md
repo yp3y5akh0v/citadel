@@ -4,7 +4,7 @@ Interactive SQL shell for local [Citadel](https://github.com/yp3y5akh0v/citadel)
 
 ## Install
 
-[Download a prebuilt archive](https://citadeldb.dev/download/) or install
+[Download a prebuilt archive](https://citadeldb.dev/download/#archives) or install
 with Rust 1.98 or later.
 
 ```sh
@@ -19,13 +19,16 @@ Create a new vault and enter the passphrase when prompted.
 citadel --create my.db
 ```
 
-Run SQL inside the shell. Use `citadel my.db` to reopen the file later.
+Run these statements in the SQL shell.
 
 ```sql
 CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
 INSERT INTO users (id, name) VALUES (1, 'Alice'), (2, 'Bob');
 SELECT id, name FROM users ORDER BY id;
 ```
+
+To reopen the vault, run `citadel my.db` and enter the same passphrase.
+Keep the `.citadel-keys` file alongside the database.
 
 ## Shell commands
 

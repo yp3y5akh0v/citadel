@@ -52,5 +52,12 @@ rows = db.query("SELECT title FROM notes WHERE id = $1", [2]).to_dicts()
 assert rows == [{"title": "Find a document"}]
 ```
 
+## Watch a result
+
+Use `db.watch()` in Python or **Watch** in Citadel Studio to follow a
+read-only `SELECT`. Several commits can produce one update. Try the
+[live query examples](https://citadeldb.dev/docs/#live-queries) in memory
+or in a Studio demo vault.
+
 See the [full guide](https://citadeldb.dev/docs/) for Rust, WebAssembly and
 semantic recall. To give an agent its own vault, [connect an MCP client](https://citadeldb.dev/integrations/index.md).

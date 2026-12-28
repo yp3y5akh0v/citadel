@@ -20,7 +20,8 @@ vector search and AI memory together in one encrypted database. The database
 runs inside your application. Inspect a vault in Citadel Studio or sync changes
 directly between peers.
 
-[Quick start](#quick-start) · [Docs](https://citadeldb.dev/docs/) · [Playground](https://citadeldb.dev/demo/) ·
+[Quick start](#quick-start) · [Docs](https://citadeldb.dev/docs/) ·
+[Playground](https://citadeldb.dev/demo/) · [Downloads](https://citadeldb.dev/download/) ·
 [SQL](#sql) · [Memory](#encrypted-memory-engine) · [Bindings](#language-bindings) ·
 [Benchmarks](#speed-benchmarks) · [Building](#building) · [Security](#security)
 
@@ -28,13 +29,14 @@ directly between peers.
 
 | Use | Install | Guide |
 | --- | --- | --- |
-| SQL shell | `cargo install --locked citadeldb-cli` | [CLI](citadel-cli/README.md) |
-| Desktop | [Download Citadel Studio](https://citadeldb.dev/download/#studio) | [Studio](crates/citadel-studio/README.md) |
-| Python | `pip install citadeldb` | [Python API](python/README.md) |
+| SQL shell | `cargo install --locked citadeldb-cli` | [CLI](https://github.com/yp3y5akh0v/citadel/blob/HEAD/citadel-cli/README.md) |
+| Desktop | [Download Citadel Studio](https://citadeldb.dev/download/#studio) | [Studio](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-studio/README.md) |
+| Python | `pip install citadeldb` | [Python API](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md) |
 | Rust | `cargo add citadeldb citadeldb-sql` | [SQL and key-value](#sql-and-key-value) |
-| Browser or Node.js | `npm install @citadeldb/wasm` | [WebAssembly](crates/citadel-wasm/README.md) |
+| C / C++ | [Download native libraries](https://citadeldb.dev/download/#archives) | [C API](#c--c) |
+| Browser or Node.js | `npm install @citadeldb/wasm` | [WebAssembly](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-wasm/README.md) |
 | MCP client | [Install uv](https://docs.astral.sh/uv/getting-started/installation/) | [MCP](#mcp) |
-| Claude Code | [Install the plugin](plugin/README.md) | [Claude Code](#claude-code) |
+| Claude Code | [Install the plugin](https://github.com/yp3y5akh0v/citadel/blob/HEAD/plugin/README.md) | [Claude Code](#claude-code) |
 
 ### CLI
 
@@ -51,14 +53,14 @@ SELECT id, name FROM users ORDER BY id;
 ```
 
 Use `.help` for commands, `.verify` to check the vault and `.backup mydb.bak`
-to create a backup.
+to create a backup. Keep the companion `.citadel-keys` file with its vault.
 
 ### Citadel Studio
 
-[Studio](crates/citadel-studio/README.md) opens local vaults on Windows, macOS
-and Linux. Follow stored memory links in Atlas, inspect SQL plans and
-results, or explore the density of a vector sample. The demo uses a
-temporary vault and runs without a server.
+[Citadel Studio](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-studio/README.md) runs on Windows, macOS and
+Linux. Choose **Try a demo vault** to explore linked memories, plot vectors
+or [watch a query](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-studio/README.md#live-queries) while you
+update a row. The demo resets when you close it.
 
 ### SQL and key-value
 
@@ -94,9 +96,9 @@ For an in-memory database, call `DatabaseBuilder::new("")` and finish with
 
 ### Memory (Python)
 
-The [Python guide](python/README.md#memory) covers writing, recalling and
+The [Python guide](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#memory) covers writing, recalling and
 paging through atoms. Use the bundled `KodamaEmbedder` and `CrossEncoder`
-with local model files or implement [the embedder protocol](python/README.md#semantic-embeddings).
+with local model files or implement [the embedder protocol](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#semantic-embeddings).
 
 ### Memory (Rust)
 
@@ -138,8 +140,8 @@ uvx citadeldb-mcp pull ms-marco-minilm
 uvx citadeldb-mcp --db memory.cdl --embedder e5-large --reranker ms-marco-minilm
 ```
 
-The reranker is optional. See [client configuration](llms-install.md) and
-the [MCP tool reference](crates/citadel-mcp/README.md).
+The reranker is optional. See [client configuration](https://github.com/yp3y5akh0v/citadel/blob/HEAD/llms-install.md) and
+the [MCP tool reference](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-mcp/README.md).
 
 ### Claude Code
 
@@ -147,34 +149,38 @@ the [MCP tool reference](crates/citadel-mcp/README.md).
 /plugin install citadeldb --marketplace yp3y5akh0v/citadel
 ```
 
-The [plugin](plugin/README.md) starts the server in managed mode. Configure
+The [plugin](https://github.com/yp3y5akh0v/citadel/blob/HEAD/plugin/README.md) starts the server in managed mode. Configure
 the passphrase and memory folder in Claude Code. The server downloads
 missing models on first use.
 
 ### Agent frameworks
 
-[Package setup](packaging/README.md) covers embedding requirements and
+[Package setup](https://github.com/yp3y5akh0v/citadel/blob/HEAD/packaging/README.md) covers embedding requirements and
 sharing a database across adapters on one thread.
 
 | Framework | Package | Implements |
 | --- | --- | --- |
-| [LangGraph](packaging/citadeldb-langgraph) | [`citadeldb-langgraph`](https://pypi.org/project/citadeldb-langgraph/) | `BaseStore` |
-| [CrewAI](packaging/citadeldb-crewai) | [`citadeldb-crewai`](https://pypi.org/project/citadeldb-crewai/) | `StorageBackend` |
-| [OpenAI Agents SDK](packaging/citadeldb-openai-agents) | [`citadeldb-openai-agents`](https://pypi.org/project/citadeldb-openai-agents/) | `Session` |
-| [Google ADK](packaging/citadeldb-google-adk) | [`citadeldb-google-adk`](https://pypi.org/project/citadeldb-google-adk/) | `BaseMemoryService` |
-| [LlamaIndex](packaging/citadeldb-llamaindex) | [`citadeldb-llamaindex`](https://pypi.org/project/citadeldb-llamaindex/) | `BasePydanticVectorStore` |
-| [LangChain](packaging/citadeldb-langchain) | [`citadeldb-langchain`](https://pypi.org/project/citadeldb-langchain/) | `VectorStore`, `BaseChatMessageHistory` |
-| [Haystack](packaging/citadeldb-haystack) | [`citadeldb-haystack`](https://pypi.org/project/citadeldb-haystack/) | `DocumentStore` |
-| [Microsoft Agent Framework](packaging/citadeldb-ms-agent-framework) | [`citadeldb-ms-agent-framework`](https://pypi.org/project/citadeldb-ms-agent-framework/) | `HistoryProvider`, `ContextProvider` |
-| [Strands Agents](packaging/citadeldb-strands-agents) | [`citadeldb-strands-agents`](https://pypi.org/project/citadeldb-strands-agents/) | `SessionRepository` |
+| [LangGraph](https://github.com/yp3y5akh0v/citadel/tree/HEAD/packaging/citadeldb-langgraph) | [`citadeldb-langgraph`](https://pypi.org/project/citadeldb-langgraph/) | `BaseStore` |
+| [CrewAI](https://github.com/yp3y5akh0v/citadel/tree/HEAD/packaging/citadeldb-crewai) | [`citadeldb-crewai`](https://pypi.org/project/citadeldb-crewai/) | `StorageBackend` |
+| [OpenAI Agents SDK](https://github.com/yp3y5akh0v/citadel/tree/HEAD/packaging/citadeldb-openai-agents) | [`citadeldb-openai-agents`](https://pypi.org/project/citadeldb-openai-agents/) | `Session` |
+| [Google ADK](https://github.com/yp3y5akh0v/citadel/tree/HEAD/packaging/citadeldb-google-adk) | [`citadeldb-google-adk`](https://pypi.org/project/citadeldb-google-adk/) | `BaseMemoryService` |
+| [LlamaIndex](https://github.com/yp3y5akh0v/citadel/tree/HEAD/packaging/citadeldb-llamaindex) | [`citadeldb-llamaindex`](https://pypi.org/project/citadeldb-llamaindex/) | `BasePydanticVectorStore` |
+| [LangChain](https://github.com/yp3y5akh0v/citadel/tree/HEAD/packaging/citadeldb-langchain) | [`citadeldb-langchain`](https://pypi.org/project/citadeldb-langchain/) | `VectorStore`, `BaseChatMessageHistory` |
+| [Haystack](https://github.com/yp3y5akh0v/citadel/tree/HEAD/packaging/citadeldb-haystack) | [`citadeldb-haystack`](https://pypi.org/project/citadeldb-haystack/) | `DocumentStore` |
+| [Microsoft Agent Framework](https://github.com/yp3y5akh0v/citadel/tree/HEAD/packaging/citadeldb-ms-agent-framework) | [`citadeldb-ms-agent-framework`](https://pypi.org/project/citadeldb-ms-agent-framework/) | `HistoryProvider`, `ContextProvider` |
+| [Strands Agents](https://github.com/yp3y5akh0v/citadel/tree/HEAD/packaging/citadeldb-strands-agents) | [`citadeldb-strands-agents`](https://pypi.org/project/citadeldb-strands-agents/) | `SessionRepository` |
 
 ## Encrypted memory engine
 
-[Memory regions](crates/citadel-mem/README.md) store typed records called
-atoms and the edges between them. `recall` ranks candidates using vectors,
-keywords, recency and importance. MCP disables recency by default.
-`fetch_range` reads atoms in ID order. `MemoryMaintenance` inspects stored
-records without an embedder.
+[Memory regions](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-mem/README.md) store typed records called
+atoms and the edges between them. By default, `MemoryEngine::recall` ranks
+text matches by vector similarity, keyword match, recency and importance.
+`fetch_range` reads atoms in ID order without ranking. `MemoryMaintenance`
+can inspect records without an embedder.
+
+The [MCP server](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-mcp/README.md#tools) exposes one region.
+Its `mem_recall` tool disables recency by default. `mem_profile` uses the
+engine’s default ranking and returns links between the retrieved atoms.
 
 ### Zero-LLM memory path
 
@@ -189,8 +195,8 @@ content and copied keys remain outside that operation.
 
 | Crate | Purpose |
 | --- | --- |
-| [citadeldb-llm](crates/citadel-llm/README.md) | Claude, OpenAI, Ollama and Gemini clients |
-| [citadeldb-ai](crates/citadel-ai/README.md) | Tool execution, budget limits and persistent memory |
+| [citadeldb-llm](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-llm/README.md) | Claude, OpenAI, Ollama and Gemini clients |
+| [citadeldb-ai](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-ai/README.md) | Tool execution, budget limits and persistent memory |
 
 ## Features
 
@@ -198,7 +204,7 @@ content and copied keys remain outside that operation.
 | --- | --- |
 | Storage | Copy-on-write B+ trees, snapshot isolation, hot backups and values up to 1 GiB |
 | [SQL](#sql) | Transactions, joins, JSON, full-text search, views, triggers and prepared statements |
-| [Vectors](crates/citadel-vector/README.md) | `VECTOR(N)`, distance operators and filtered [PRISM](https://github.com/yp3y5akh0v/prism) indexes |
+| [Vectors](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-vector/README.md) | `VECTOR(N)`, distance operators and filtered [PRISM](https://github.com/yp3y5akh0v/prism) indexes |
 | [Security](#security) | Authenticated encrypted pages, passphrase rotation, audit logs and encrypted peer sync |
 
 ## Historical memory benchmarks
@@ -209,12 +215,12 @@ content and copied keys remain outside that operation.
 | LongMemEval-S, 500 questions | `gpt-4o` | `gpt-4o-2024-08-06` | 86.2% overall |
 
 These scores apply only to the recorded configurations.
-[Configurations, per-task results and limitations](crates/citadel-membench/RESULTS.md)
+[Configurations, per-task results and limitations](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-membench/RESULTS.md)
 include the retrieval inputs, prompts and judging protocols.
 
 ## Speed benchmarks
 
-The [recorded data](site/data/sql-benchmarks.json) covers 59 head-to-head
+The [recorded data](https://github.com/yp3y5akh0v/citadel/blob/HEAD/site/data/sql-benchmarks.json) covers 59 head-to-head
 cases plus Citadel-only and index comparisons. The runs used an Intel Core
 i9-12900HX on Windows 11 Pro, Rust 1.98.0 and SQLite 3.51.3 on September 13,
 20 and 27, 2026. Each engine used one logical processor, 4,096 cache pages
@@ -353,8 +359,8 @@ fts_index                     1.95 s         4.76 ms        409x
 <summary>Methodology</summary>
 
 Exact queries, schemas, input sizes, and timed boundaries are in the
-[H2H implementations](crates/citadel-sql/benches/h2h/). Shared database settings and
-result collection are in [common.rs](crates/citadel-sql/benches/h2h/common.rs).
+[H2H implementations](https://github.com/yp3y5akh0v/citadel/tree/HEAD/crates/citadel-sql/benches/h2h/). Shared database settings and
+result collection are in [common.rs](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-sql/benches/h2h/common.rs).
 
 - SQLite uses `page_size=8192, journal_mode=MEMORY, synchronous=OFF, cache_size=4096`.
   Citadel uses `SyncMode::Off` and `cache_size=4096`. Its 8,208-byte stored pages
@@ -402,7 +408,7 @@ recorded eight-job engine order with fixed CPU affinity. The command above
 runs the current checkout. Reproducing a row requires its recorded source
 revision and cohort. Exact Criterion IDs, executable hashes, all per-run
 medians, intervals and evidence hashes are in
-[sql-benchmarks.json](site/data/sql-benchmarks.json).
+[sql-benchmarks.json](https://github.com/yp3y5akh0v/citadel/blob/HEAD/site/data/sql-benchmarks.json).
 
 </details>
 
@@ -412,14 +418,20 @@ medians, intervals and evidence hashes are in
 | --- | --- |
 | Define | Tables, temporary tables, generated columns, constraints, partial and expression indexes, views and materialized views |
 | Query | Joins including `LATERAL`, subqueries, recursive CTEs, set operations, aggregates, windows and ordered pages |
+| Watch | Follow a read-only `SELECT` in [Rust](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-sql/README.md#live-queries), [Python](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md#live-queries) or [Studio](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-studio/README.md#live-queries) |
 | Write | `INSERT`, `ON CONFLICT`, `UPDATE`, `DELETE`, `TRUNCATE`, `RETURNING`, triggers and data-modifying CTEs |
 | Transact | Read-only and read-write transactions, savepoints and transactional time zones |
 | Search | JSON/JSONB, SQL/JSON paths, full-text search and vector distance |
 | Inspect | `EXPLAIN`, `information_schema`, `pg_matviews`, `SHOW TRIGGERS` and `SHOW MATERIALIZED VIEWS` |
 
 Use `$1`, `$2` and subsequent positions for bound parameters.
-`Connection::execute_script` returns completed results and an optional error. The [SQL reference](crates/citadel-sql/README.md)
-covers index selection, supported expressions, collations and limits.
+`Connection::execute_script` returns completed results and an optional error.
+The [SQL reference](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-sql/README.md) covers index selection,
+supported expressions, collations and limits.
+
+A live query returns the current result, then reports changes after commits.
+Several commits can produce one update. For a stable row order, end
+`ORDER BY` with a unique key.
 
 ## Security
 
@@ -428,22 +440,22 @@ covers index selection, supported expressions, collations and limits.
   Keep it with the vault and protect key backups separately.
 - Rekeying changes the wrapping of the root encryption key without rewriting
   every data page.
-- The [sync protocol](crates/citadel-sync/README.md) uses Noise with a
+- The [sync protocol](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-sync/README.md) uses Noise with a
   pre-shared key.
 
-See [integrity limits](#integrity-boundary) and [private reporting](SECURITY.md).
+See [integrity limits](#integrity-boundary) and [private reporting](https://github.com/yp3y5akh0v/citadel/blob/HEAD/SECURITY.md).
 
 ## Architecture
 
 | Layer | Components |
 | --- | --- |
-| Applications | [CLI](citadel-cli/README.md), [Studio](crates/citadel-studio/README.md), [MCP](crates/citadel-mcp/README.md) |
-| Bindings | [C](crates/citadel-ffi/README.md), [Python](python/README.md), [WebAssembly](crates/citadel-wasm/README.md) |
-| Agents and memory | [AI](crates/citadel-ai/README.md), [LLM clients](crates/citadel-llm/README.md), [memory](crates/citadel-mem/README.md), [vectors](crates/citadel-vector/README.md) |
-| Queries | [SQL](crates/citadel-sql/README.md), [JSON path](crates/sql-json-path/README.md) |
-| Database | [Public API](citadel/), [transactions](crates/citadel-txn/README.md), [sync](crates/citadel-sync/README.md), [cryptography](crates/citadel-crypto/README.md) |
-| Storage | [Buffer pool](crates/citadel-buffer/README.md), [pages](crates/citadel-page/README.md), [I/O](crates/citadel-io/README.md), [core](crates/citadel-core/README.md) |
-| Evaluation | [Memory](crates/citadel-membench/README.md), [coding tasks](crates/citadel-swe/swe-tasks/README.md) |
+| Applications | [CLI](https://github.com/yp3y5akh0v/citadel/blob/HEAD/citadel-cli/README.md), [Studio](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-studio/README.md), [MCP](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-mcp/README.md) |
+| Bindings | [C](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-ffi/README.md), [Python](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md), [WebAssembly](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-wasm/README.md) |
+| Agents and memory | [AI](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-ai/README.md), [LLM clients](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-llm/README.md), [memory](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-mem/README.md), [vectors](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-vector/README.md) |
+| Queries | [SQL](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-sql/README.md), [JSON path](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/sql-json-path/README.md) |
+| Database | [Public API](https://github.com/yp3y5akh0v/citadel/tree/HEAD/citadel/), [transactions](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-txn/README.md), [sync](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-sync/README.md), [cryptography](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-crypto/README.md) |
+| Storage | [Buffer pool](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-buffer/README.md), [pages](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-page/README.md), [I/O](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-io/README.md), [core](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-core/README.md) |
+| Evaluation | [Memory](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-membench/README.md), [coding tasks](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-swe/swe-tasks/README.md) |
 
 ### Page layout (8,208 bytes)
 
@@ -484,8 +496,10 @@ Close and reopen the database before writing again.
 
 ### C / C++
 
-Build the [static or dynamic library](crates/citadel-ffi/README.md) and include
-its generated `citadel.h` header.
+[Download the native archive](https://citadeldb.dev/download/#archives) for
+your platform or [build the libraries](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-ffi/README.md). Include
+`citadel.h` and link against `citadel_ffi`. Set `CITADEL_KEY` before running
+the example in a directory without an existing `users-c.cdl`.
 
 ```c
 #include "citadel.h"
@@ -516,13 +530,14 @@ cleanup:
 
 ### WebAssembly
 
-[`@citadeldb/wasm`](crates/citadel-wasm/README.md) runs in browsers and
+[`@citadeldb/wasm`](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-wasm/README.md) runs in browsers and
 Node.js. Its in-memory databases last until `free()` or process exit.
 
 ### Python
 
-The [wheel](python/README.md) includes SQL, vectors, memory, the agent runtime
-and type stubs.
+The [Python package](https://github.com/yp3y5akh0v/citadel/blob/HEAD/python/README.md) includes SQL, vectors, memory, the
+agent runtime and type stubs. Set `CITADEL_KEY` to a passphrase and choose
+a new file for this example.
 
 ```sh
 pip install citadeldb
@@ -533,17 +548,17 @@ import os
 
 import citadeldb
 
-db = citadeldb.connect("users-python.cdl", key=os.environ["CITADEL_KEY"], create=True)
-db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
-db.execute("INSERT INTO t VALUES (1, 'Alice')")
-db.query("SELECT * FROM t").to_dicts()
-# [{'id': 1, 'name': 'Alice'}]
+with citadeldb.connect("users-python.cdl", key=os.environ["CITADEL_KEY"], create=True) as db:
+    db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+    db.execute("INSERT INTO users VALUES (1, 'Alice')")
+    print(db.query("SELECT id, name FROM users").to_dicts())
+    # [{'id': 1, 'name': 'Alice'}]
 ```
 
 ## Building
 
 Use Rust 1.98 or later. The default build excludes Studio and the Python
-module. See [Contributing](CONTRIBUTING.md) for their build requirements.
+module. See [Contributing](https://github.com/yp3y5akh0v/citadel/blob/HEAD/CONTRIBUTING.md) for their build requirements.
 
 ```sh
 git clone https://github.com/yp3y5akh0v/citadel.git

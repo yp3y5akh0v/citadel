@@ -6,14 +6,19 @@ Use `MemoryMaintenance` to inspect or erase stored records without a model.
 
 ## Reading atoms
 
-| Method | Result |
+| Method | On success |
 | --- | --- |
 | `fetch_range` | Up to `limit` live matches in ascending atom ID order |
 | `fetch_page` | A page of matches and an optional `next_after_id` |
 | `MemoryMaintenance::fetch_edge_keys_between_atoms` | Source, destination and kind for live links within selected IDs in one region, up to the supplied limit |
 | `MemoryEngine::fetch_last` | The atom with the highest live ID of a given kind, or `None` |
-| `MemoryEngine::recall` | Ranked matches using vectors, keywords, recency and importance, with optional reranking |
+| `MemoryEngine::recall` | Ranked matches with optional reranking for text queries |
 | `MemoryEngine::recall_mmr` | Diverse results from stored candidate vectors in a cosine region |
+
+With `RecallQuery::by_text`, the default ranking combines vector similarity,
+keyword match, recency and importance. `RecallQuery::by_embedding` takes a
+vector directly and supplies no text for keyword scoring or reranking.
+Both exclude superseded atoms from ranking by default.
 
 Build a `FetchQuery` with a limit and optional kind, payload and creation-time
 filters. Times are in microseconds. `created_from` is inclusive and
@@ -40,7 +45,7 @@ The default crate has no model runtime. Supply an `Embedder` or enable
 `kodama-embed` for `KodamaEmbedder` and `CrossEncoder`. Both use local
 [KodamaEmbed](https://github.com/yp3y5akh0v/kodamaembed) models. The
 `citadeldb-mcp pull` command downloads verified snapshots. `MockEmbedder`
-provides lexical matches for tests. A remote backend may send text to its
+hashes words into vectors for tests. A remote backend may send text to its
 provider. Retrieval requires no generative model.
 
 `Embedder` implementations must implement `embed_with_cancel`. Asymmetric
@@ -56,11 +61,13 @@ units of work.
 | `Cuda(n)` | NVIDIA GPU with compute capability 8.0 or later |
 | `Vulkan(Some(n))` | Selected Vulkan 1.3 GPU |
 | `Vulkan(None)` | First discrete Vulkan GPU |
-| `Auto` | CUDA GPU 0, then discrete Vulkan, then CPU, skipping unsupported devices |
+| `Auto` | With floating-point precision, try CUDA GPU 0, then discrete Vulkan, then CPU |
 
 A requested device that cannot run the model returns an error.
-`device_name()` reports the active device. `Precision::Quantized` selects
-the INT8 preset for `intfloat/e5-large`. See [precision and calibration](https://github.com/yp3y5akh0v/kodamaembed/blob/master/docs/integration.md#precision-selection).
+`device_name()` reports the active device. `Precision::Quantized` requires
+the supported `intfloat/e5-large` checkpoint. With this INT8 preset, `Auto`
+tries CUDA GPU 0 and then CPU. The INT8 preset cannot run on Vulkan.
+See [precision and calibration](https://github.com/yp3y5akh0v/kodamaembed/blob/master/docs/integration.md#precision-selection).
 
 ### Changing models
 

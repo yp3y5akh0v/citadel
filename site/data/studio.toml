@@ -1,0 +1,20 @@
+[[views]]
+image = "memory"
+icon = "memory"
+title = "Memories"
+alt = "An episodic memory selected in the Studio inspector"
+description = "Select a memory to read its details. Open Atlas to follow links to related memories."
+
+[[views]]
+image = "vector"
+icon = "vector"
+title = "Vectors"
+alt = "A density plot of two embedding components with four clusters"
+description = "Plot two components of an embedding. Zoom into a cluster to inspect the records behind it."
+
+[[views]]
+image = "live-query"
+icon = "terminal"
+title = "Live SQL"
+alt = "A pinned SELECT showing the changed customer tier after an UPDATE in the editor"
+description = "Watch a query as you edit a row. The Live grid shows the customer’s new tier."
