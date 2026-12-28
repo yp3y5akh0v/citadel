@@ -202,3 +202,34 @@ fn ddl_after_caching_recompiles() {
     conn.execute("INSERT INTO t VALUES (4, 40, 1)").unwrap();
     assert_eq!(rows(&all, &[]), [[Value::Integer(4)]]);
 }
+
+#[test]
+fn a_prepared_read_does_not_keep_oversized_shared_buffers_alive() {
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_db(dir.path());
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    let statement = conn.prepare("SELECT $1 FROM t WHERE v=10").unwrap();
+    let retained = |capacity, value| {
+        let mut items = Vec::with_capacity(capacity);
+        items.push(Value::Integer(value));
+        let data = Arc::new(items);
+        let weak = Arc::downgrade(&data);
+        {
+            let param = Value::Array(data);
+            let answer = rows(&statement, std::slice::from_ref(&param));
+            assert_eq!(answer, vec![vec![param]]);
+        }
+        weak.upgrade().is_some()
+    };
+    assert!(
+        retained(1, 1),
+        "the control should exercise the cached plan"
+    );
+    assert!(
+        !retained(16_384, 2),
+        "a one-value result pinned an oversized shared buffer"
+    );
+}

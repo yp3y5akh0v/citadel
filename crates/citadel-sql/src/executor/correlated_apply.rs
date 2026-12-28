@@ -222,46 +222,49 @@ impl SubqueryRuntime<'_, '_> {
             }
             Inputs::Outer { positions, memo } => (positions, memo),
         };
-        let values = positions
-            .iter()
-            .map(|&position| {
-                ctx.row.get(position).cloned().ok_or_else(|| {
-                    SqlError::Plan(format!("captured input slot {position} is outside the row"))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let Some(memo) = memo else {
+            // Volatile queries run for each outer row. They need no key.
+            let bound = self.materialize_outer(capture, ctx.row)?;
+            return eval_expr_with_resolver(&bound, ctx, Some(self));
+        };
+        let mut values = Vec::with_capacity(positions.len());
+        for &position in positions {
+            let value = ctx.row.get(position).ok_or_else(|| {
+                SqlError::Plan(format!("captured input slot {position} is outside the row"))
+            })?;
+            values.push(value.clone());
+        }
         let key = ExactKey(values);
-        let cached = memo.as_ref().and_then(|memo| memo.borrow_mut().get(&key));
+        let cached = memo.borrow_mut().get(&key);
         let is_new = cached.is_none();
         let materialized = match cached {
             Some(expr) => expr,
-            None => {
-                let mut bound = capture.node.clone();
-                bind_outer(
-                    self.schema,
-                    self.ctes,
-                    &mut bound,
-                    self.outer,
-                    Some(ctx.row),
-                    self.cancel,
-                )?;
-                capture.materialize(&mut bound, &mut **self.exec_sub.borrow_mut())?;
-                if memo.is_none() {
-                    return eval_expr_with_resolver(&bound, ctx, Some(self));
-                }
-                Rc::new(SubqueryValue::new(bound))
-            }
+            None => Rc::new(SubqueryValue::new(
+                self.materialize_outer(capture, ctx.row)?,
+            )),
         };
-        // The first converted probe can add an index on a cache hit. Recheck
-        // its size just once, without holding a borrow across nested evaluation.
+        // A converted probe can add an index on a cache hit. Recheck the
+        // size once, without holding a borrow across nested evaluation.
         let indexed = materialized.has_index();
         let answer = materialized.eval(ctx, self);
-        if let Some(memo) = memo {
-            if is_new || (!indexed && materialized.has_index()) {
-                memo.borrow_mut().insert(key, &materialized);
-            }
+        if is_new || (!indexed && materialized.has_index()) {
+            memo.borrow_mut().insert(key, &materialized);
         }
         answer
+    }
+
+    fn materialize_outer(&self, capture: &Capture, row: &[Value]) -> Result<Expr> {
+        let mut bound = capture.node.clone();
+        bind_outer(
+            self.schema,
+            self.ctes,
+            &mut bound,
+            self.outer,
+            Some(row),
+            self.cancel,
+        )?;
+        capture.materialize(&mut bound, &mut **self.exec_sub.borrow_mut())?;
+        Ok(bound)
     }
 }
 
