@@ -94,6 +94,27 @@ pub(super) fn table_pane(
             } else {
                 end = query::row_actions(ui, bar, end, data, state, out);
             }
+            if state.watch.is_none() {
+                let width = if end - mode.right() >= 148. {
+                    128.
+                } else {
+                    36.
+                };
+                let rect = Rect::from_center_size(
+                    pos2(end - width / 2., bar.center().y),
+                    vec2(width, 34.),
+                );
+                let mut button = ui::Btn::new("Watch rows", ui::ButtonKind::Outlined)
+                    .icon(crate::glyph::Glyph::Pulse)
+                    .tip("Watch this table preview in the SQL editor and keep your draft");
+                if let Some(reason) = state.query_blocker() {
+                    button = button.unavailable(reason);
+                }
+                if ui::button(ui, rect, button, p).clicked() {
+                    out.push(Action::WatchTable);
+                }
+                end = rect.left() - 8.;
+            }
             let shown = w::thousands(data.rows.len() as u64);
             let total = w::thousands(table.rows);
             let status = if data.rows.len() as u64 == table.rows {

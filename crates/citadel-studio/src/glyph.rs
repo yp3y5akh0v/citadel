@@ -16,6 +16,12 @@ pub(crate) enum Glyph {
     Vector,
     Shield,
     Query,
+    Play,
+    Pulse,
+    Stop,
+    Format,
+    Plan,
+    Chart,
     Search,
     Up,
     Down,
@@ -68,6 +74,45 @@ impl Glyph {
             p.circle_filled(at(x, y), r * k, colour);
         };
         match self {
+            Self::Play => {
+                p.add(Shape::convex_polygon(
+                    vec![at(6., 3.), at(21., 12.), at(6., 21.)],
+                    colour,
+                    Stroke::NONE,
+                ));
+            }
+            Self::Pulse => path(&[
+                (1., 12.),
+                (6., 12.),
+                (9., 4.),
+                (14., 20.),
+                (17., 12.),
+                (23., 12.),
+            ]),
+            Self::Stop => {
+                p.rect_filled(Rect::from_min_max(at(5., 5.), at(19., 19.)), 2. * k, colour);
+            }
+            Self::Format => {
+                for (x, y, end) in [
+                    (3., 5., 21.),
+                    (8., 10., 18.),
+                    (8., 15., 21.),
+                    (3., 20., 14.),
+                ] {
+                    path(&[(x, y), (end, y)]);
+                }
+            }
+            Self::Plan => {
+                border(3., 3., 10., 9.);
+                border(14., 14., 21., 20.);
+                path(&[(6.5, 9.), (6.5, 17.), (14., 17.)]);
+            }
+            Self::Chart => {
+                path(&[(3., 3.), (3., 21.), (22., 21.)]);
+                for (x, y) in [(8., 13.), (13., 5.), (18., 9.)] {
+                    path(&[(x, y), (x, 17.)]);
+                }
+            }
             Self::Folder => {
                 path(&[
                     (2., 17.),

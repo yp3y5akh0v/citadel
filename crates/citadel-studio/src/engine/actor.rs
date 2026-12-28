@@ -21,9 +21,23 @@ pub fn run(
         if let Some(open) = session.as_ref() {
             open.database().set_cancel(Some(token.clone()));
         }
+        // Studio owns the vault exclusively. Check the actual commit boundary,
+        // including partial scripts, without a timer or SQL parsing on the UI.
+        let before = session.as_ref().and_then(Session::watch_point);
         let reply = serve(&mut session, work.command, &token);
+        let refresh = before.and_then(|(execution, generation)| {
+            let (current, now) = session.as_ref()?.watch_point()?;
+            (current == execution && now != generation).then_some(execution)
+        });
         cancel.lock().expect("cancel state").finish(work.id);
-        if replies.send(Answer { id: work.id, reply }).is_err() {
+        if replies
+            .send(Answer {
+                id: work.id,
+                reply,
+                refresh,
+            })
+            .is_err()
+        {
             break;
         }
         wake();
@@ -60,6 +74,26 @@ fn serve(session: &mut Option<Session>, command: Command, token: &citadel::Cance
         Command::Close => {
             *session = None;
             Reply::Closed
+        }
+        Command::Watch { execution, sql } => Reply::Watched {
+            execution,
+            update: Box::new(match session {
+                Some(open) => open.watch(execution, &sql).map(Some),
+                None => Err(no_vault("watch a query")),
+            }),
+        },
+        Command::RefreshWatch(execution) => Reply::Watched {
+            execution,
+            update: Box::new(match session {
+                Some(open) => open.refresh_watch(execution),
+                None => Ok(None),
+            }),
+        },
+        Command::StopWatch(execution) => {
+            if let Some(open) = session {
+                open.stop_watch(execution);
+            }
+            Reply::WatchStopped
         }
         Command::Run(sql) => match session.as_mut() {
             Some(session) => {
@@ -217,7 +251,7 @@ fn describe_fresh(session: &mut Session) -> Result<Opened, StudioError> {
 }
 
 /// Compose a bounded table query with a safely quoted identifier.
-pub(super) fn browse_sql(table: &str, limit: usize) -> String {
+pub(crate) fn browse_sql(table: &str, limit: usize) -> String {
     format!("SELECT * FROM {} LIMIT {limit}", super::ident(table))
 }
 

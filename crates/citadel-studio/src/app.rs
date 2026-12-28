@@ -233,6 +233,8 @@ impl Studio {
                 run,
                 refreshed,
             },
+            Reply::Watched { execution, update } => Action::WatchUpdated { execution, update },
+            Reply::WatchStopped => return None,
             Reply::Imported(opened) => Action::ImportFinished(opened),
             Reply::Explained { plan, refreshed } => Action::ExplainFinished {
                 request: self.inflight_query.take()?,
@@ -298,7 +300,11 @@ impl Studio {
     fn dispatch(&mut self, action: Action) -> Option<Action> {
         let query_intent = matches!(
             action,
-            Action::RunQuery | Action::ExplainQuery | Action::AnalyzeQuery
+            Action::RunQuery
+                | Action::WatchQuery
+                | Action::WatchTable
+                | Action::ExplainQuery
+                | Action::AnalyzeQuery
         );
         if query_intent {
             if let Some(reason) = self.state.query_blocker() {
@@ -316,6 +322,8 @@ impl Studio {
                 | Action::RunImport
                 | Action::SubmitRotate
                 | Action::RunQuery
+                | Action::WatchQuery
+                | Action::WatchTable
                 | Action::ExplainQuery
                 | Action::AnalyzeQuery
                 | Action::VerifyPage
@@ -393,6 +401,29 @@ impl Studio {
                     next: form.next,
                 }
             }
+            Action::WatchQuery | Action::WatchTable => {
+                if self.state.watch.is_some() || self.state.route != Route::Workspace {
+                    return None;
+                }
+                let request = match (action, self.state.active_doc()?) {
+                    (Action::WatchQuery, Doc::Query) if !self.state.query.trim().is_empty() => {
+                        self.state.next_query_request()
+                    }
+                    (Action::WatchTable, Doc::Table(table)) => {
+                        let opened = self.state.session.opened()?;
+                        let source = opened.tables.iter().find(|source| source.name == *table)?;
+                        self.state
+                            .query_request(crate::engine::browse_sql(&source.name, BROWSE_LIMIT))
+                    }
+                    _ => return None,
+                };
+                let command = Command::Watch {
+                    execution: request.execution,
+                    sql: request.sql.clone(),
+                };
+                query_request = Some(request);
+                command
+            }
             Action::RunQuery => {
                 let request = self.state.next_query_request();
                 let command = Command::Run(request.sql.clone());
@@ -441,6 +472,7 @@ impl Studio {
             other => return Some(other),
         };
         let busy = match &command {
+            Command::Watch { .. } => query_request.take().map(Action::WatchStarted),
             Command::Run(_) | Command::Explain { .. } => {
                 query_request.clone().map(Action::QueryStarted)
             }
@@ -545,6 +577,13 @@ impl Studio {
         }
         if matches!(action, Action::ChooseAtlas) && !self.state.can_open_atlas() {
             return;
+        }
+        if matches!(action, Action::StopWatch)
+            || matches!(action, Action::CloseDoc(i) if self.state.docs.get(i) == Some(&Doc::Query))
+        {
+            if let Some(watch) = &self.state.watch {
+                self.background(Command::StopWatch(watch.request.execution));
+            }
         }
         let Some(action) = self.effects.run_notifying(action, self.wake()) else {
             return;

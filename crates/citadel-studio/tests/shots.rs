@@ -236,13 +236,16 @@ impl Driver {
         // egui 0.36 removed Modifiers from RawInput; the held state now arrives as its
         // own event, so a key event's modifiers field alone leaves `input.modifiers` clear.
         events.push(egui::Event::ModifiersChanged(modifiers));
-        events.push(egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers,
-        });
+        // A second shortcut with the same key is a fresh press, not a held-key repeat.
+        for pressed in [true, false] {
+            events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            });
+        }
         events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
         self.settle()
     }
@@ -1322,6 +1325,148 @@ fn audit_header_count_shortfall_is_reported() {
         !audit.has_no_detected_inconsistency(),
         "the mutable count mismatch should remain visible"
     );
+}
+
+#[test]
+fn live_query_can_stay_visible_while_a_different_statement_runs() {
+    use citadel_studio::state::WatchStatus;
+    use egui_kittest::kittest::Queryable;
+
+    let sql = "SELECT id, name, tier, region FROM customers ORDER BY id";
+    let mut d = workspace(|s| {
+        citadel_studio::state::apply(s, Action::OpenDoc(Doc::Query));
+        s.query = sql.into();
+    });
+    let control = |key| egui::Id::new(("btn", key));
+    d.click_id(control("Watch"));
+    let live = |s: &State| {
+        let watch = s
+            .visible_watch()
+            .expect("a pinned result should be visible");
+        assert_eq!(watch.request.sql, sql);
+        let WatchStatus::Live {
+            updates, answer, ..
+        } = &watch.status
+        else {
+            panic!("expected rows")
+        };
+        (*updates, answer.total_rows)
+    };
+    assert_eq!(live(d.state()), (0, 8));
+    assert_eq!(d.click_for_copy(control("copy-watch")), sql);
+    d.apply(Action::SelectRow(1));
+    let grid = d.state().scroll().id;
+    d.apply(Action::EditQuery(
+        "UPDATE customers SET tier = 'enterprise' WHERE id = 2;".into(),
+    ));
+    d.click_id(control("Run"));
+    assert_eq!(live(d.state()), (1, 8));
+    assert!(d.harness.query_by_label("Stop").is_some());
+    assert_eq!(d.state().selected_row, 1);
+    assert_eq!(d.state().scroll().id, grid);
+    d.shot("live-query")
+        .apply(Action::ToggleTheme)
+        .shot("live-query-light");
+    d.click_id(control("query-output"));
+    assert!(d.state().visible_watch().is_none());
+    assert!(d.state().result.done().unwrap().storage_changed);
+    d.click_id(control("live-results"));
+    assert_eq!(live(d.state()), (1, 8));
+    d.apply(Action::EditQuery(
+        "UPDATE customers SET signed_up = NULL WHERE id = 3".into(),
+    ));
+    d.click_id(control("Run"));
+    assert_eq!(live(d.state()), (1, 8));
+    d.apply(Action::EditQuery(
+        "DELETE FROM customers WHERE id = 1".into(),
+    ));
+    d.click_id(control("Run"));
+    assert_eq!(live(d.state()), (2, 7));
+    assert!(matches!(
+        d.state().visible_watch().unwrap().status,
+        WatchStatus::Live {
+            previous_total: 8,
+            ..
+        }
+    ));
+    d.shot("live-query-count");
+    d.apply(Action::EditQuery(
+        "SELECT name FROM customers WHERE id=2".into(),
+    ))
+    .click_id(control("Run"));
+    assert!(d.state().visible_watch().is_none());
+    assert_eq!(d.state().result.done().unwrap().last_row_count(), Some(1));
+    d.click_id(control("live-results"));
+    assert_eq!(live(d.state()), (2, 7));
+    d.apply(Action::OpenDoc(Doc::Table("customers".into())));
+    assert!(d.state().watch.is_some());
+    d.apply(Action::OpenDoc(Doc::Query))
+        .click_id(control("Watch"));
+    assert!(d.state().watch.is_none());
+}
+
+#[test]
+fn live_query_at_minimum_width_respects_dialogs_and_rejects_writes() {
+    use citadel_studio::state::WatchStatus;
+    use egui::{Key, Modifiers};
+
+    let mut d = sized_workspace(900., 540., |s| {
+        citadel_studio::state::apply(s, Action::OpenDoc(Doc::Query));
+        s.query = "DELETE FROM customers".into();
+    });
+    let watch = Modifiers::COMMAND | Modifiers::SHIFT;
+    d.apply(Action::ShowAbout).key_mod(Key::Enter, watch);
+    assert!(d.state().watch.is_none());
+    d.key(Key::Escape);
+    assert!(!d.state().about_open);
+    d.key_mod(Key::Enter, watch);
+    assert!(matches!(
+        d.state().visible_watch().unwrap().status,
+        WatchStatus::Failed(_)
+    ));
+    d.shot("live-query-refused");
+    d.key_mod(Key::Enter, watch);
+    assert!(d.state().watch.is_none());
+    d.apply(Action::EditQuery(
+        "SELECT id, name, tier FROM customers ORDER BY id".into(),
+    ));
+    d.key_mod(Key::Enter, watch);
+    assert!(
+        matches!(&d.state().visible_watch().unwrap().status, WatchStatus::Live {answer,..} if answer.total_rows==8)
+    );
+    d.apply(Action::ShowDetails(true))
+        .shot("live-query-compact");
+    d.apply(Action::CloseDoc(d.state().active));
+    assert!(d.state().watch.is_none());
+}
+
+#[test]
+fn live_query_can_watch_a_table_without_running_or_replacing_the_editor_draft() {
+    use citadel_studio::state::WatchStatus;
+    use egui_kittest::kittest::Queryable;
+    let mut d = sized_workspace(1120., 720., |_| {});
+    let draft = "DELETE FROM customers";
+    d.apply(Action::OpenDoc(Doc::Query))
+        .apply(Action::EditQuery(draft.into()))
+        .apply(Action::OpenDoc(Doc::Table("customers".into())))
+        .shot("table-watch")
+        .click_id(egui::Id::new(("btn", "Watch rows")));
+    assert_eq!(d.state().active_doc(), Some(&Doc::Query));
+    let watch = d.state().visible_watch().unwrap();
+    assert!(watch
+        .request
+        .sql
+        .starts_with("SELECT * FROM \"customers\" LIMIT "));
+    assert!(matches!(&watch.status,WatchStatus::Live{answer,..} if answer.total_rows==8));
+    assert_eq!(d.state().query, draft);
+    assert!(d.state().query_dirty);
+    d.apply(Action::StopWatch);
+    assert!(d.state().watch.is_none());
+    assert_eq!(d.state().query, draft);
+    assert!(d
+        .harness
+        .query_by_label("Stale · 8 rows · result belongs to a different query")
+        .is_some());
 }
 
 #[test]
