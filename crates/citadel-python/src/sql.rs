@@ -1,6 +1,5 @@
 //! Encrypted SQL surface: `Database`, `QueryResult`, `LiveQuery`, and DB administration.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -662,6 +661,50 @@ mod tests {
     use super::PyIntegrityErrorKind;
 
     #[test]
+    fn live_query_pins_only_the_database_until_closed() {
+        use super::{PyLiveQuery, SharedConn};
+        use citadel::{Argon2Profile, DatabaseBuilder};
+        use citadel_sql::Value;
+        use pyo3::Python;
+        use std::sync::Arc;
+
+        Python::initialize();
+        let db = Arc::new(
+            DatabaseBuilder::new("")
+                .passphrase(b"live")
+                .argon2_profile(Argon2Profile::Iot)
+                .create_in_memory()
+                .unwrap(),
+        );
+        let weak = Arc::downgrade(&db);
+        let shared = SharedConn::open(db).unwrap();
+        let execute = |sql| {
+            shared
+                .cell
+                .lock()
+                .with_dependent(|_, conn| conn.execute(sql).unwrap())
+        };
+        execute("CREATE TEMP TABLE t(id INTEGER PRIMARY KEY)");
+        let watch = PyLiveQuery::open(&shared, "SELECT COUNT(*) FROM t", &[]).unwrap();
+        Python::attach(|py| {
+            let count = || watch.__next__(py).unwrap().unwrap().rows;
+            assert_eq!(count(), vec![vec![Value::Integer(0)]]);
+            execute("INSERT INTO t VALUES (1)");
+            assert_eq!(count(), vec![vec![Value::Integer(1)]]);
+        });
+        let session = Arc::downgrade(&shared.token);
+        drop(shared);
+        assert!(session.upgrade().is_none());
+        assert!(weak.upgrade().is_some());
+        Python::attach(|py| {
+            watch.close(py);
+            assert!(watch.is_closed(py));
+            assert!(watch.__next__(py).unwrap().is_none());
+        });
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
     fn every_public_integrity_kind_name_is_pinned() {
         use PyIntegrityErrorKind as K;
         let cases = [
@@ -808,7 +851,8 @@ impl PyDatabase {
     }
 
     /// Follow the answer of a query through the commits of every connection. Stored rows
-    /// and `params` have to decide the answer alone. Temporary tables cannot be followed.
+    /// and `params` have to decide the answer alone. Temporary tables belong to this
+    /// session. Use `with db.watch(...) as query` to release the snapshot on exit.
     #[pyo3(signature = (sql, params=None))]
     fn watch(
         &self,
@@ -817,8 +861,8 @@ impl PyDatabase {
         params: Option<Vec<Py<PyAny>>>,
     ) -> PyResult<PyLiveQuery> {
         let values = to_values(py, &params)?.unwrap_or_default();
-        let db = self.database()?;
-        py.detach(|| PyLiveQuery::open(db, sql, &values))
+        let shared = self.shared_conn()?;
+        py.detach(|| PyLiveQuery::open(shared, sql, &values))
             .map_err(to_pyerr)
     }
 
@@ -1181,22 +1225,93 @@ self_cell!(
 /// How long a wait goes on before the interpreter gets to act on a signal such as Ctrl+C.
 const WAIT_SLICE: Duration = Duration::from_millis(100);
 
+struct LiveCursor {
+    cell: LiveCell,
+    /// The first iteration yields the current answer without waiting.
+    begun: bool,
+}
+
+enum LiveRead {
+    Next,
+    Wait { deadline: Option<Instant> },
+}
+
+impl LiveRead {
+    fn remaining(&self) -> Duration {
+        match self {
+            Self::Wait {
+                deadline: Some(end),
+            } => end.saturating_duration_since(Instant::now()),
+            _ => Duration::MAX,
+        }
+    }
+}
+
+impl LiveCursor {
+    fn answer(&self) -> QueryResult {
+        self.cell.with_dependent(|_, query| query.answer().clone())
+    }
+
+    fn advance(&mut self, read: &LiveRead) -> citadel_sql::Result<Option<QueryResult>> {
+        if matches!(read, LiveRead::Next) && !self.begun {
+            self.begun = true;
+            return Ok(Some(self.answer()));
+        }
+        self.cell.with_dependent_mut(|_, query| {
+            query
+                .wait(read.remaining().min(WAIT_SLICE))
+                .map(Option::<&QueryResult>::cloned)
+        })
+    }
+}
+
 /// A query whose answer is followed, made by `Database.watch`. Any thread may use it.
 /// Iterating gives the answer and then, whenever it changes, the new one.
 #[pyclass(name = "LiveQuery")]
 pub(crate) struct PyLiveQuery {
-    cell: Mutex<LiveCell>,
-    /// Whether an iterator has given the answer it started from.
-    begun: AtomicBool,
+    cursor: Mutex<Option<LiveCursor>>,
+}
+
+fn closed_query() -> PyErr {
+    programming_err("operation on a closed LiveQuery")
 }
 
 impl PyLiveQuery {
-    fn open(db: Arc<Database>, sql: &str, params: &[Value]) -> citadel_sql::Result<Self> {
-        let cell = LiveCell::try_new(db, |db| Connection::open(db)?.watch(sql, params))?;
+    fn open(shared: &SharedConn, sql: &str, params: &[Value]) -> citadel_sql::Result<Self> {
+        let cell = shared.cell.lock().with_dependent(|_, session| {
+            LiveCell::try_new(Arc::clone(&shared.db), |db| {
+                LiveQuery::open(db, session, sql, params)
+            })
+        })?;
         Ok(Self {
-            cell: Mutex::new(cell),
-            begun: AtomicBool::new(false),
+            cursor: Mutex::new(Some(LiveCursor { cell, begun: false })),
         })
+    }
+
+    fn advance(&self, py: Python<'_>, read: LiveRead) -> PyResult<Option<PyQueryResult>> {
+        loop {
+            // Release the cursor between slices so another thread can read or
+            // close it. Never wait for this lock with the interpreter attached.
+            let result = py.detach(|| {
+                self.cursor
+                    .lock()
+                    .as_mut()
+                    .map(|cursor| cursor.advance(&read))
+            });
+            let Some(result) = result else {
+                return match read {
+                    LiveRead::Next => Ok(None),
+                    LiveRead::Wait { .. } => Err(closed_query()),
+                };
+            };
+            if let Some(answer) = result.map_err(to_pyerr)? {
+                return Ok(Some(answer.into()));
+            }
+            if read.remaining().is_zero() {
+                return Ok(None);
+            }
+            py.check_signals()?;
+        }
     }
 }
 
@@ -1204,12 +1319,10 @@ impl PyLiveQuery {
 impl PyLiveQuery {
     /// The answer as of the last look.
     #[getter]
-    fn answer(&self, py: Python<'_>) -> PyQueryResult {
-        let answer = py.detach(|| {
-            let cell = self.cell.lock();
-            cell.with_dependent(|_, query| query.answer().clone())
-        });
-        answer.into()
+    fn answer(&self, py: Python<'_>) -> PyResult<PyQueryResult> {
+        py.detach(|| self.cursor.lock().as_ref().map(LiveCursor::answer))
+            .map(PyQueryResult::from)
+            .ok_or_else(closed_query)
     }
 
     /// Look at what was committed since the last look. Returns the answer if it has
@@ -1227,24 +1340,39 @@ impl PyLiveQuery {
             .transpose()
             .map_err(|error| PyValueError::new_err(format!("timeout: {error}")))?;
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
-        loop {
-            let left = deadline.map_or(WAIT_SLICE, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            });
-            let answer = py
-                .detach(|| {
-                    let mut cell = self.cell.lock();
-                    cell.with_dependent_mut(|_, query| {
-                        let answer = query.wait(left.min(WAIT_SLICE));
-                        answer.map(Option::<&QueryResult>::cloned)
-                    })
-                })
-                .map_err(to_pyerr)?;
-            if answer.is_some() || left.is_zero() {
-                return Ok(answer.map(PyQueryResult::from));
-            }
-            py.check_signals()?;
+        self.advance(py, LiveRead::Wait { deadline })
+    }
+
+    /// Release the snapshot and database reference. Iteration ends and any
+    /// outstanding `wait` raises `ProgrammingError`. Repeated calls are harmless.
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| {
+            let cursor = self.cursor.lock().take();
+            drop(cursor);
+        });
+    }
+
+    #[getter]
+    fn is_closed(&self, py: Python<'_>) -> bool {
+        py.detach(|| self.cursor.lock().is_none())
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        if slf.is_closed(slf.py()) {
+            return Err(closed_query());
         }
+        Ok(slf)
+    }
+
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_value: &Bound<'_, PyAny>,
+        _traceback: &Bound<'_, PyAny>,
+    ) -> bool {
+        self.close(py);
+        false
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -1252,11 +1380,7 @@ impl PyLiveQuery {
     }
 
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<PyQueryResult>> {
-        if self.begun.swap(true, Ordering::Relaxed) {
-            self.wait(py, None)
-        } else {
-            Ok(Some(self.answer(py)))
-        }
+        self.advance(py, LiveRead::Next)
     }
 }
 
