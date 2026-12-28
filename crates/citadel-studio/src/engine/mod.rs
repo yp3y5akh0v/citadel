@@ -15,6 +15,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use citadel_sql::QueryResult;
 
+pub(crate) use actor::browse_sql;
 pub use error::{Kind, StudioError};
 pub use session::{CreateSpec, Run, Statement};
 
@@ -46,6 +47,12 @@ pub enum Command {
         next: crate::state::Passphrase,
     },
     Run(String),
+    Watch {
+        execution: u64,
+        sql: String,
+    },
+    RefreshWatch(u64),
+    StopWatch(u64),
     Import(String),
     /// `analyze` executes the statement.
     Explain {
@@ -95,6 +102,11 @@ pub enum Reply {
         /// Present only when the authenticated root changed.
         refreshed: Option<Box<Result<Opened, StudioError>>>,
     },
+    Watched {
+        execution: u64,
+        update: Box<Result<Option<session::RowSet>, StudioError>>,
+    },
+    WatchStopped,
     Imported(Box<Mutation<()>>),
     Explained {
         plan: Box<Result<QueryPlan, StudioError>>,
@@ -300,6 +312,8 @@ struct Work {
 struct Answer {
     id: u64,
     reply: Reply,
+    /// A commit during the command may have affected this watch.
+    refresh: Option<u64>,
 }
 
 /// Out-of-band cancellation state shared with the actor thread.
@@ -375,6 +389,8 @@ pub struct Handle {
     next_id: u64,
     /// User-requested operation targeted by the visible Cancel action.
     foreground: Option<u64>,
+    /// Watch execution and command id. Stopping a refresh must never cancel a write.
+    watch_read: Option<(u64, u64)>,
     cancel: CancelState,
 }
 
@@ -399,6 +415,7 @@ impl Handle {
             pending: 0,
             next_id: 0,
             foreground: None,
+            watch_read: None,
             cancel,
         }
     }
@@ -428,6 +445,17 @@ impl Handle {
 
         // Register before send so cancel-before-start sticks to this command.
         let mut cancel = self.cancel.lock().expect("cancel state");
+        match &command {
+            Command::Watch { execution, .. } | Command::RefreshWatch(execution) => {
+                self.watch_read = Some((*execution, id));
+            }
+            Command::StopWatch(execution) => {
+                if let Some((_, read)) = self.watch_read.filter(|(watch, _)| watch == execution) {
+                    cancel.cancel(read);
+                }
+            }
+            _ => {}
+        }
         cancel.queue(id, citadel::CancelToken::new());
         if self.tx.send(Work { id, command }).is_ok() {
             self.pending += 1;
@@ -452,6 +480,16 @@ impl Handle {
                 self.pending = self.pending.saturating_sub(1);
                 if self.foreground == Some(answer.id) {
                     self.foreground = None;
+                }
+                if self.watch_read.is_some_and(|(_, id)| id == answer.id) {
+                    self.watch_read = None;
+                }
+                // Queue a read with its own cancellation token. If a refresh
+                // is already waiting, it will see the latest committed root.
+                if let Some(execution) = answer.refresh.filter(|_| self.watch_read.is_none()) {
+                    if let Err(error) = self.send_background(Command::RefreshWatch(execution)) {
+                        return Some(Reply::Stopped(error));
+                    }
                 }
                 Some(answer.reply)
             }
@@ -625,6 +663,79 @@ mod tests {
         panic!("the engine never answered");
     }
 
+    #[test]
+    fn live_query_tracks_commits_even_when_a_later_statement_fails() {
+        let mut handle = Handle::spawn();
+        assert!(handle.send(Command::OpenDemo).unwrap());
+        assert!(matches!(wait(&mut handle), Reply::Opened(result) if result.is_ok()));
+        assert!(handle
+            .send(Command::Watch {
+                execution: 5,
+                sql: "SELECT COUNT(*) FROM customers".into(),
+            })
+            .unwrap());
+        let count = |reply| {
+            let Reply::Watched { execution, update } = reply else {
+                panic!("expected a live result")
+            };
+            assert_eq!(execution, 5);
+            update.unwrap().unwrap().result.rows
+        };
+        assert_eq!(
+            count(wait(&mut handle)),
+            vec![vec![citadel_sql::Value::Integer(8)]]
+        );
+        assert!(!handle.busy());
+
+        assert!(handle
+            .send(Command::Run(
+                "BEGIN; DELETE FROM customers; ROLLBACK;".into()
+            ))
+            .unwrap());
+        assert!(matches!(wait(&mut handle), Reply::Ran {run, ..} if run.failed.is_none()));
+        assert!(!handle.busy());
+        assert!(handle
+            .send(Command::Run(
+                "DELETE FROM customers WHERE id = 1; SELECT x FROM no_such_table".into()
+            ))
+            .unwrap());
+        assert!(
+            matches!(wait(&mut handle), Reply::Ran {run, ..} if run.failed.is_some() && run.storage_changed)
+        );
+        assert!(handle.busy());
+        assert!(!handle.foreground_busy());
+        assert_eq!(
+            count(wait(&mut handle)),
+            vec![vec![citadel_sql::Value::Integer(7)]]
+        );
+        handle.send_background(Command::StopWatch(5)).unwrap();
+        assert!(matches!(wait(&mut handle), Reply::WatchStopped));
+        assert!(handle
+            .send(Command::Run("DELETE FROM customers WHERE id = 2".into()))
+            .unwrap());
+        assert!(matches!(wait(&mut handle), Reply::Ran {run, ..} if run.failed.is_none()));
+        assert!(!handle.busy());
+    }
+
+    #[test]
+    fn stopping_a_live_query_cancels_only_its_own_read() {
+        let (tx, _work) = std::sync::mpsc::channel();
+        let mut handle = disconnected_handle(0, None);
+        handle.tx = tx;
+        handle.send_background(Command::RefreshWatch(3)).unwrap();
+        assert!(handle.send(Command::Run("DELETE FROM t".into())).unwrap());
+        handle.send_background(Command::StopWatch(3)).unwrap();
+        let cancelled: Vec<_> = handle
+            .cancel
+            .lock()
+            .unwrap()
+            .queued
+            .iter()
+            .map(|(_, token)| token.is_cancelled())
+            .collect();
+        assert_eq!(cancelled, [true, false, false]);
+    }
+
     fn disconnected_handle(pending: usize, foreground: Option<u64>) -> Handle {
         let (tx, commands) = std::sync::mpsc::channel::<Work>();
         drop(commands);
@@ -637,6 +748,7 @@ mod tests {
             pending,
             next_id: 0,
             foreground,
+            watch_read: None,
             cancel: Default::default(),
         }
     }

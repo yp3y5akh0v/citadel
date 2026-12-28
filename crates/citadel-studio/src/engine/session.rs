@@ -2,6 +2,8 @@
 //!
 //! `self_cell` holds the self-referential database/connection pair on its actor thread.
 
+mod watch;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,6 +20,10 @@ pub const RETAINED_QUERY_ROWS: usize = 2_000;
 const QUERY_MAX_VALUE_BYTES: usize = 8 * 1024 * 1024;
 /// Shared storage-materialization allowance across one editor script.
 const QUERY_TOTAL_READ_BYTES: usize = 64 * 1024 * 1024;
+
+fn query_budget() -> citadel_sql::ReadBudget {
+    citadel_sql::ReadBudget::new(QUERY_MAX_VALUE_BYTES, QUERY_TOTAL_READ_BYTES)
+}
 
 self_cell!(
     struct DbCell {
@@ -108,6 +114,7 @@ pub struct CreateSpec {
 const DEMO_PASSPHRASE: &str = "citadel-studio-demo";
 
 pub struct Session {
+    watch: Option<watch::Watch>,
     cell: DbCell,
     /// Opened lazily because memory bootstrap and recovery can write.
     mem: Option<MemoryEngine>,
@@ -177,6 +184,7 @@ impl Session {
             Connection::open(db).map_err(IntoStudioError::into_studio)
         })?;
         Ok(Self {
+            watch: None,
             cell,
             mem: None,
             maintenance: None,
@@ -292,8 +300,7 @@ impl Session {
     pub fn run(&self, sql: &str) -> Run {
         let before = self.database().manager().commit_generation();
         self.cell.with_dependent(|_, conn| {
-            let budget =
-                citadel_sql::ReadBudget::new(QUERY_MAX_VALUE_BYTES, QUERY_TOTAL_READ_BYTES);
+            let budget = query_budget();
             let script = conn.execute_script_with_read_budget(sql, &budget);
             Run {
                 statements: script.completed.into_iter().map(Statement::from).collect(),

@@ -1,8 +1,11 @@
 //! SQL editor and result evidence.
 
 use super::*;
+mod watch;
+
 use crate::engine::Statement;
 use crate::fonts::role;
+use crate::glyph::Glyph;
 use crate::grid::{self, Align, Cell, Column, Row};
 use crate::state::{Action, EditorNotice, QueryState, State};
 use crate::theme::{Evidence, Palette};
@@ -18,10 +21,15 @@ pub fn pane(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
     let editor = Rect::from_min_size(bar.left_bottom(), Vec2::new(rect.width(), editor_h));
     // Consume the shortcut before TextEdit can turn it into a newline. Apply
     // any committed edit before dispatching Run, and ignore key repeats.
-    let run_key = run_shortcut(ui, state);
+    let shortcut = query_shortcut(ui, state);
     sql_editor(ui, editor, state, out);
-    toolbar(ui, bar, state, run_key, out);
-    let results = Rect::from_min_max(editor.left_bottom(), rect.max);
+    toolbar(ui, bar, state, shortcut, out);
+    let mut results = Rect::from_min_max(editor.left_bottom(), rect.max);
+    if let Some(watch) = &state.watch {
+        let strip = Rect::from_min_size(results.min, Vec2::new(results.width(), 44.));
+        watch::strip(ui, strip, state, watch, out);
+        results.min.y = strip.bottom();
+    }
     if results.is_positive() {
         result_pane(ui, results, state, out);
     }
@@ -30,19 +38,25 @@ pub fn pane(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
     }
 }
 
-fn run_shortcut(ui: &mut Ui, state: &State) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shortcut {
+    Run,
+    Watch,
+}
+
+fn query_shortcut(ui: &mut Ui, state: &State) -> Option<Shortcut> {
     if state.palette_open
         || state.about_open
         || state.query_discard.is_some()
         || state.query_composing
     {
-        return false;
+        return None;
     }
     ui.input_mut(|i| {
         if i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))) {
-            return false;
+            return None;
         }
-        let mut request = false;
+        let mut request = None;
         i.events.retain(|e| {
             if let egui::Event::Key {
                 key: egui::Key::Enter,
@@ -52,8 +66,14 @@ fn run_shortcut(ui: &mut Ui, state: &State) -> bool {
                 ..
             } = e
             {
-                if modifiers.command && !modifiers.shift && !modifiers.alt {
-                    request |= !*repeat;
+                if modifiers.command && !modifiers.alt {
+                    if !repeat {
+                        request = Some(if modifiers.shift {
+                            Shortcut::Watch
+                        } else {
+                            Shortcut::Run
+                        });
+                    }
                     return false;
                 }
             }
@@ -63,7 +83,13 @@ fn run_shortcut(ui: &mut Ui, state: &State) -> bool {
     })
 }
 
-fn toolbar(ui: &mut Ui, bar: Rect, state: &State, run_key: bool, out: &mut Vec<Action>) {
+fn toolbar(
+    ui: &mut Ui,
+    bar: Rect,
+    state: &State,
+    shortcut: Option<Shortcut>,
+    out: &mut Vec<Action>,
+) {
     let p = &state.palette;
     paint_toolbar(ui.painter(), bar, p);
     let running = state.result.busy();
@@ -81,10 +107,13 @@ fn toolbar(ui: &mut Ui, bar: Rect, state: &State, run_key: bool, out: &mut Vec<A
         rect
     };
     let keys = format!("{}   ·   F5", state::shortcut("Enter"));
+    let compact = bar.width() < 600.;
     let run = if running {
-        ui::Btn::new("Cancel", ui::ButtonKind::Danger).keyed("Run")
+        ui::Btn::new("Cancel", ui::ButtonKind::Danger)
+            .keyed("Run")
+            .icon(Glyph::Stop)
     } else {
-        let btn = ui::Btn::new("Run", ui::ButtonKind::Primary);
+        let btn = ui::Btn::new("Run", ui::ButtonKind::Primary).icon(Glyph::Play);
         if let Some(why) = blocked {
             btn.unavailable(why)
         } else {
@@ -97,36 +126,55 @@ fn toolbar(ui: &mut Ui, bar: Rect, state: &State, run_key: bool, out: &mut Vec<A
         } else {
             Action::RunQuery
         });
-    } else if run_key && blocked.is_none() {
+    } else if shortcut == Some(Shortcut::Run) && blocked.is_none() {
         out.push(Action::RunQuery);
     }
-    let format =
-        ui::Btn::new("Format", ui::ButtonKind::Ghost).tip("Format the SQL without running it");
+    watch::button(
+        ui,
+        control(100.),
+        state,
+        blocked,
+        shortcut == Some(Shortcut::Watch),
+        out,
+    );
+    let separator = control(8.);
+    let centre = separator.center();
+    ui.painter().line_segment(
+        [centre - egui::vec2(0., 10.), centre + egui::vec2(0., 10.)],
+        Stroke::new(1., p.hairline_strong),
+    );
+    let format = ui::Btn::new("Format", ui::ButtonKind::Ghost)
+        .icon(Glyph::Format)
+        .tip("Format the SQL without running it");
     let format = if state.query_composing {
         format.unavailable("Finish composing text first")
     } else {
         format
     };
-    if ui::button(ui, control(82.), format, p).clicked() {
+    if ui::button(ui, control(if compact { 36. } else { 97. }), format, p).clicked() {
         out.push(Action::FormatQuery);
     }
-    for (key, label, tip, w, action) in [
+    for (key, label, tip, icon, w, action) in [
         (
             "Explain",
             "Explain",
             "Preview the query plan without executing SQL",
-            80.,
+            Glyph::Plan,
+            if compact { 36. } else { 100. },
             Action::ExplainQuery,
         ),
         (
             "Analyze",
             "Analyze (runs)",
             "Execute the statement, including any writes, and measure it",
-            126.,
+            Glyph::Chart,
+            151.,
             Action::AnalyzeQuery,
         ),
     ] {
-        let btn = ui::Btn::new(label, ui::ButtonKind::Ghost).keyed(key);
+        let btn = ui::Btn::new(label, ui::ButtonKind::Ghost)
+            .keyed(key)
+            .icon(icon);
         let btn = if let Some(why) = blocked {
             btn.unavailable(why)
         } else {
@@ -154,8 +202,8 @@ fn result_pane(ui: &mut Ui, r: Rect, state: &State, out: &mut Vec<Action>) {
     w::hairline_top(ui.painter(), bar, p.hairline);
     w::hairline_bottom(ui.painter(), bar, p.hairline_quiet);
     let mut right = bar.right() - 12.;
-    let data = state.result.done().and_then(|run| run.last_rows());
-    if let Some(rows) = data.filter(|rows| state.plan.is_none() && !rows.rows.is_empty()) {
+    let data = state.query_rows();
+    if let Some(rows) = data.filter(|rows| !rows.rows.is_empty()) {
         right = row_actions(ui, bar, right, rows, state, out);
     }
     let summary = summary(state);
@@ -164,7 +212,8 @@ fn result_pane(ui: &mut Ui, r: Rect, state: &State, out: &mut Vec<Action>) {
         |note| format!("{}{}{}", summary.headline, w::SEP, note),
     );
     let status = Rect::from_min_max(bar.min, Pos2::new(right, bar.bottom()));
-    let empty_state = matches!(state.result, QueryState::None)
+    let empty_state = state.visible_watch().is_none()
+        && matches!(state.result, QueryState::None)
         && state.plan.is_none()
         && state.query_notice.is_none();
     let headline = if empty_state {
@@ -210,7 +259,9 @@ fn result_pane(ui: &mut Ui, r: Rect, state: &State, out: &mut Vec<Action>) {
         return;
     }
     report_grid(result_grid(ui, body, state), out);
-    if state.plan.is_none() && data.is_none_or(|d| d.rows.is_empty()) {
+    if let Some(watch) = state.visible_watch() {
+        watch::empty_state(ui, body, watch, p);
+    } else if state.plan.is_none() && data.is_none_or(|d| d.rows.is_empty()) {
         if state.result.busy() {
             empty(ui, body, "Running query…", "", p);
         } else if let Some(error) = state.result.done().and_then(|r| r.failed.as_ref()) {
@@ -579,7 +630,22 @@ fn rows(n: usize) -> &'static str {
     }
 }
 
+fn row_count(shown: usize, total: usize) -> String {
+    if shown < total {
+        format!(
+            "showing {} of {} rows",
+            w::thousands(shown as u64),
+            w::thousands(total as u64)
+        )
+    } else {
+        format!("{} {}", w::thousands(shown as u64), rows(shown))
+    }
+}
+
 fn summary(state: &State) -> Summary {
+    if let Some(watch) = state.visible_watch() {
+        return watch::summary(state, watch);
+    }
     if let Some(notice) = &state.query_notice {
         let summary = match notice {
             EditorNotice::Unchanged(note) => Summary {
@@ -657,16 +723,7 @@ fn summary(state: &State) -> Summary {
             let committed = run.statements.len();
             // Distinguish rendered rows from the engine's full result count.
             let headline = match (run.last_rows(), run.last_row_count()) {
-                (Some(q), Some(total)) if q.rows.len() < total => format!(
-                    "showing {} of {} rows",
-                    w::thousands(q.rows.len() as u64),
-                    w::thousands(total as u64)
-                ),
-                (Some(q), _) => format!(
-                    "{} {}",
-                    w::thousands(q.rows.len() as u64),
-                    rows(q.rows.len())
-                ),
+                (Some(q), total) => row_count(q.rows.len(), total.unwrap_or(q.rows.len())),
                 (None, _) => match run.statements.last() {
                     Some(Statement::Changed(n)) => {
                         format!("{} {} changed", w::thousands(*n), rows(*n as usize))
@@ -704,9 +761,8 @@ fn summary(state: &State) -> Summary {
 }
 
 fn mark_stale(state: &State, mut summary: Summary) -> Summary {
-    if state.query_outcome_stale() {
+    if let Some(stale) = state.stale_query_reason() {
         summary.headline = format!("Stale · {}", summary.headline);
-        let stale = "editor changed since this SQL was submitted";
         summary.note = Some(match summary.note {
             Some(note) => format!("{stale}{}{}", w::SEP, note),
             None => stale.to_owned(),
@@ -718,7 +774,11 @@ fn mark_stale(state: &State, mut summary: Summary) -> Summary {
 /// The columns and rows of the last result, named by the statement that produced them.
 fn result_grid(ui: &mut Ui, rect: Rect, state: &State) -> grid::Event {
     // Plans replace stale rows and preserve the engine's own formatting.
-    if let Some(plan) = &state.plan {
+    if let Some(plan) = state
+        .plan
+        .as_ref()
+        .filter(|_| state.visible_watch().is_none())
+    {
         let header = if plan.measured {
             "measured operation"
         } else {
@@ -734,7 +794,7 @@ fn result_grid(ui: &mut Ui, rect: Rect, state: &State) -> grid::Event {
             &state.palette,
         );
     }
-    let Some(result) = state.result.done().and_then(|run| run.last_rows()) else {
+    let Some(result) = state.query_rows() else {
         return grid::Event::default();
     };
     sql_rows(ui, rect, state, result)

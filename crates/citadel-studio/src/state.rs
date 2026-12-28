@@ -3,7 +3,9 @@
 
 pub mod find;
 mod palette;
+mod watch;
 pub use palette::{commands, Command};
+pub use watch::{QueryWatch, WatchStatus};
 
 use crate::grid::{self, Density};
 use crate::model::{Receipt, Vault};
@@ -705,6 +707,15 @@ pub enum Action {
     PlotComponents([u16; 2]),
     PrepareNeighbours,
     RunQuery,
+    WatchQuery,
+    WatchTable,
+    WatchStarted(QueryRequest),
+    WatchUpdated {
+        execution: u64,
+        update: Box<Result<Option<crate::engine::session::RowSet>, crate::engine::StudioError>>,
+    },
+    StopWatch,
+    ShowWatch(bool),
     ExplainQuery,
     QueryStarted(QueryRequest),
     /// The engine actor exited. Any displayed vault belonged to that actor and is no
@@ -858,6 +869,7 @@ pub struct State {
     pub ppp: f32,
     pub session: SessionState,
     pub result: QueryState,
+    pub watch: Option<QueryWatch>,
     /// The last plan `EXPLAIN` returned, and whether producing it ran the statement.
     pub plan: Option<crate::engine::QueryPlan>,
     pub plan_request: Option<QueryRequest>,
@@ -1132,6 +1144,7 @@ impl Default for State {
             ppp: 1.0,
             session: SessionState::None,
             result: QueryState::None,
+            watch: None,
             plan: None,
             plan_request: None,
             browse: None,
@@ -1159,21 +1172,29 @@ impl State {
     }
 
     pub fn next_query_request(&self) -> QueryRequest {
+        self.query_request(self.query.clone())
+    }
+
+    pub(crate) fn query_request(&self, sql: String) -> QueryRequest {
         QueryRequest {
             execution: self.next_query_execution.wrapping_add(1),
             vault_revision: self.vault_revision,
             query_revision: self.query_revision,
-            sql: self.query.clone(),
+            sql,
         }
     }
 
     pub fn query_outcome_stale(&self) -> bool {
-        self.result
-            .request()
-            .or(self.plan_request.as_ref())
-            .is_some_and(|request| {
-                request.query_revision != self.query_revision || request.sql != self.query
-            })
+        self.stale_query_reason().is_some()
+    }
+
+    pub(crate) fn stale_query_reason(&self) -> Option<&'static str> {
+        let request = self.result.request().or(self.plan_request.as_ref())?;
+        if request.query_revision != self.query_revision {
+            return Some("editor changed since this SQL was submitted");
+        }
+        // A table watch can leave a snapshot without ever editing the draft.
+        (request.sql != self.query).then_some("result belongs to a different query")
     }
 
     pub fn query_blocker(&self) -> Option<&'static str> {
@@ -1210,6 +1231,7 @@ impl State {
         self.result = QueryState::None;
         self.plan = None;
         self.plan_request = None;
+        self.show_watch(false);
         self.open_or_focus(Doc::Query);
     }
 
@@ -1296,6 +1318,7 @@ impl State {
         self.integrity = IntegrityState::None;
         self.rotate = RotateState::Closed;
         self.result = QueryState::None;
+        self.watch = None;
         self.plan = None;
         self.plan_request = None;
         self.browse = None;
@@ -1354,7 +1377,9 @@ impl State {
         self.browse = None;
         self.integrity = IntegrityState::None;
         self.page_checked = PageCheck::default();
-        self.reset_document_view();
+        if self.live_grid().is_none() {
+            self.reset_document_view();
+        }
         self.maintenance_error = None;
         self.maintenance = Maintenance::Idle;
         self.maintenance_region = None;
@@ -1416,17 +1441,24 @@ impl State {
 
     pub fn scroll(&self) -> grid::Scroll {
         grid::Scroll {
-            id: egui::Id::new((
-                "grid",
-                self.vault_revision,
-                self.active_doc(),
-                self.route == Route::Import,
-                if self.active_doc() == Some(&Doc::Query) {
-                    self.next_query_execution
-                } else {
-                    0
-                },
-            )),
+            id: match self.live_grid() {
+                Some(watch) => egui::Id::new((
+                    "live-grid",
+                    watch.request.vault_revision,
+                    watch.request.execution,
+                )),
+                None => egui::Id::new((
+                    "grid",
+                    self.vault_revision,
+                    self.active_doc(),
+                    self.route == Route::Import,
+                    if self.active_doc() == Some(&Doc::Query) {
+                        self.next_query_execution
+                    } else {
+                        0
+                    },
+                )),
+            },
             density: self.density,
             selected: if self.route == Route::Import {
                 self.import_row
@@ -1448,6 +1480,12 @@ impl State {
     pub fn foreground_blocker(&self) -> Option<&'static str> {
         if self.result.busy() {
             Some("Wait for the SQL operation to finish")
+        } else if self
+            .watch
+            .as_ref()
+            .is_some_and(|w| matches!(w.status, WatchStatus::Starting))
+        {
+            Some("Wait for the first live result or stop watching")
         } else if self.unlock == UnlockStage::Deriving {
             Some("Wait for the vault operation to finish")
         } else if matches!(self.integrity, IntegrityState::Checking) {
@@ -1473,7 +1511,7 @@ impl State {
                 .rows
                 .as_ref()
                 .ok(),
-            Doc::Query if self.plan.is_none() => self.result.done()?.last_rows(),
+            Doc::Query => self.query_rows(),
             _ => None,
         }
     }
@@ -1485,7 +1523,10 @@ impl State {
             return None;
         }
         match self.active_doc()? {
-            Doc::Query if self.query_outcome_stale() || self.result.done()?.failed.is_some() => {
+            Doc::Query
+                if self.visible_watch().is_none()
+                    && (self.query_outcome_stale() || self.result.done()?.failed.is_some()) =>
+            {
                 return None
             }
             Doc::Table(table) if citadel_mem::owns_table(table) => return None,
@@ -1711,6 +1752,8 @@ pub fn apply(state: &mut State, action: Action) {
         | Action::SubmitRotate
         | Action::OpenMemoryAtlas
         | Action::RunQuery
+        | Action::WatchQuery
+        | Action::WatchTable
         | Action::ExplainQuery
         | Action::AnalyzeQuery
         | Action::VerifyPage
@@ -1817,6 +1860,10 @@ pub fn apply(state: &mut State, action: Action) {
             state.route = Route::Home;
             state.session = SessionState::Failed(error);
         }
+        Action::WatchStarted(request) => state.start_watch(request),
+        Action::WatchUpdated { execution, update } => state.update_watch(execution, *update),
+        Action::ShowWatch(show) => state.show_watch(show),
+        Action::StopWatch => state.stop_watch(),
         Action::QueryStarted(request) => {
             state.next_query_execution = state.next_query_execution.max(request.execution);
             state.result = QueryState::Running(request);
@@ -1874,8 +1921,13 @@ pub fn apply(state: &mut State, action: Action) {
                     }
                 }
             }
+            // A write leaves the pinned rows, selection and inspector in place.
+            // Show the ordinary output for a new result set or any failure.
+            if run.failed.is_some() || run.last_rows().is_some() || !run.storage_changed {
+                state.show_watch(false);
+            }
             state.result = QueryState::Done { request, run };
-            if state.active_doc() == Some(&Doc::Query) {
+            if state.active_doc() == Some(&Doc::Query) && state.visible_watch().is_none() {
                 state.reset_document_view();
             }
         }
@@ -1938,6 +1990,7 @@ pub fn apply(state: &mut State, action: Action) {
             if !state.accepts_query_reply(&request) {
                 return;
             }
+            state.show_watch(false);
             if refreshed.is_some() {
                 state.integrity = IntegrityState::None;
             }
@@ -2156,7 +2209,9 @@ pub fn apply(state: &mut State, action: Action) {
         }
         Action::CloseDoc(i) => {
             if i < state.docs.len() {
-                state.docs.remove(i);
+                if state.docs.remove(i) == Doc::Query {
+                    state.watch = None;
+                }
                 // Preserve focus when removing a tab before the active one.
                 if i < state.active {
                     state.active -= 1;

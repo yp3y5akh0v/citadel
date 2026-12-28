@@ -106,6 +106,20 @@ pub fn commands(s: &State) -> Vec<Command> {
         };
         add("Vault security", key("I"), Action::OpenDoc(Doc::Security));
         add("SQL query editor", key("N"), Action::OpenDoc(Doc::Query));
+        if workspace
+            && matches!(s.active_doc(), Some(Doc::Table(_)))
+            && s.watch.is_none()
+            && s.query_blocker().is_none()
+        {
+            add("Watch table rows", String::new(), Action::WatchTable);
+        }
+        if workspace && s.active_doc() == Some(&Doc::Query) {
+            if s.watch.is_some() {
+                add("Stop watching query", key("Shift Enter"), Action::StopWatch);
+            } else if s.query_blocker().is_none() && !s.query.trim().is_empty() {
+                add("Watch query", key("Shift Enter"), Action::WatchQuery);
+            }
+        }
         if workspace && s.visible_region().is_some() {
             add(
                 "Find in loaded memories",
