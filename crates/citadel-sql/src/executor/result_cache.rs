@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
+use crate::error::{Result, SqlError};
 use crate::eval::Volatility;
 use crate::parser::{BinOp, CompoundSelect, Expr, Part, QueryBody, SelectQuery, SelectStmt, SetOp};
 use crate::schema::SchemaManager;
@@ -127,14 +128,21 @@ fn within_cap(params: &[Value], result: &QueryResult) -> bool {
 /// only when the statement is a pure read whose result is a function of
 /// (statement, params, commit generation).
 pub(super) fn is_result_cacheable(schema: &SchemaManager, sq: &SelectQuery) -> bool {
-    tables_read(schema, sq).is_some()
+    cacheable_query(&mut WalkCtx::new(schema), sq)
 }
 
 /// The stored tables that a pure read reads, those behind its views included.
-/// None for any other statement.
-pub(super) fn tables_read(schema: &SchemaManager, sq: &SelectQuery) -> Option<FxHashSet<String>> {
+/// A watch has to report invalid sources without executing a rejected SELECT.
+pub(super) fn tables_read(
+    schema: &SchemaManager,
+    sq: &SelectQuery,
+) -> Result<Option<FxHashSet<String>>> {
     let mut ctx = WalkCtx::new(schema);
-    cacheable_query(&mut ctx, sq).then_some(ctx.tables)
+    let eligible = cacheable_query(&mut ctx, sq);
+    if let Some(error) = ctx.source_error {
+        return Err(error);
+    }
+    Ok(eligible.then_some(ctx.tables))
 }
 
 struct WalkCtx<'a> {
@@ -142,6 +150,7 @@ struct WalkCtx<'a> {
     seen_views: FxHashSet<String>,
     cte_names: FxHashSet<String>,
     tables: FxHashSet<String>,
+    source_error: Option<SqlError>,
 }
 
 impl<'a> WalkCtx<'a> {
@@ -151,6 +160,7 @@ impl<'a> WalkCtx<'a> {
             seen_views: FxHashSet::default(),
             cte_names: FxHashSet::default(),
             tables: FxHashSet::default(),
+            source_error: None,
         }
     }
 }
@@ -284,8 +294,13 @@ fn cacheable_table_ref(ctx: &mut WalkCtx<'_>, name: &str) -> bool {
         // A stored view definition resolves independently of the caller's
         // CTE namespace. Keep cycle tracking shared across those scopes.
         let outer_ctes = std::mem::take(&mut ctx.cte_names);
-        let query = ctx.schema.view_query(view);
-        let cacheable = query.is_ok_and(|query| cacheable_query(ctx, &query));
+        let cacheable = match ctx.schema.view_query(view) {
+            Ok(query) => cacheable_query(ctx, &query),
+            Err(error) => {
+                ctx.source_error = Some(error);
+                false
+            }
+        };
         ctx.cte_names = outer_ctes;
         return cacheable;
     }
@@ -295,7 +310,7 @@ fn cacheable_table_ref(ctx: &mut WalkCtx<'_>, name: &str) -> bool {
         ctx.tables.insert(matview.backing_table.clone());
         return true;
     }
-    // Unknown source: let execution fail/behave without the cache.
+    ctx.source_error = Some(SqlError::TableNotFound(name.to_owned()));
     false
 }
 
