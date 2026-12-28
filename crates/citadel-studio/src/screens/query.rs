@@ -1,6 +1,7 @@
 //! SQL editor and result evidence.
 
 use super::*;
+mod split;
 mod watch;
 
 use crate::engine::Statement;
@@ -17,16 +18,15 @@ pub fn pane(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
     let p = &state.palette;
     w::fill(ui.painter(), rect, p.ground1);
     let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 56.));
-    let editor_h = (rect.height() * 0.33).clamp(132., 300.);
-    let editor = Rect::from_min_size(bar.left_bottom(), Vec2::new(rect.width(), editor_h));
+    let (editor, mut results) = split::panes(ui, rect, bar.bottom(), state);
     // Consume the shortcut before TextEdit can turn it into a newline. Apply
     // any committed edit before dispatching Run, and ignore key repeats.
     let shortcut = query_shortcut(ui, state);
     sql_editor(ui, editor, state, out);
     toolbar(ui, bar, state, shortcut, out);
-    let mut results = Rect::from_min_max(editor.left_bottom(), rect.max);
     if let Some(watch) = &state.watch {
-        let strip = Rect::from_min_size(results.min, Vec2::new(results.width(), 44.));
+        let strip =
+            Rect::from_min_size(results.min, Vec2::new(results.width(), watch::STRIP_HEIGHT));
         watch::strip(ui, strip, state, watch, out);
         results.min.y = strip.bottom();
     }
@@ -184,11 +184,24 @@ fn toolbar(
             out.push(action);
         }
     }
-    if bar.right() - x > 170. {
+    let space = bar.right() - x;
+    if space > 170. {
+        let mut hint = format!("Run   {keys}");
+        if space > 390. {
+            let action = match state.watch.as_ref().map(|watch| &watch.status) {
+                None => "Watch",
+                Some(state::WatchStatus::Failed(_)) => "Dismiss",
+                Some(_) => "Stop",
+            };
+            hint.push_str(&format!(
+                "       {action}   {}",
+                state::shortcut("Shift Enter")
+            ));
+        }
         w::text_right(
             ui.painter(),
             bar.right_center() - egui::vec2(20., 0.),
-            &keys,
+            &hint,
             role::meta(),
             p.text3,
         );
@@ -807,11 +820,7 @@ pub(super) fn sql_rows(
     state: &State,
     result: &citadel_sql::QueryResult,
 ) -> grid::Event {
-    let columns: Vec<_> = result
-        .columns
-        .iter()
-        .map(|name| Column::flex(name, Align::Left))
-        .collect();
+    let columns = result_columns(result);
     grid::show(
         ui,
         rect,
@@ -820,7 +829,10 @@ pub(super) fn sql_rows(
         |i| {
             Row::new(
                 Evidence::NotAttestable,
-                result.rows[i].iter().map(cell).collect(),
+                result.rows[i]
+                    .iter()
+                    .map(|value| cell(value, &state.palette))
+                    .collect(),
             )
         },
         state.scroll(),
@@ -828,17 +840,63 @@ pub(super) fn sql_rows(
     )
 }
 
-fn cell(value: &citadel_sql::Value) -> Cell {
-    match value {
-        // The magnitude strip makes vectors visually comparable.
-        citadel_sql::Value::Vector(v) => Cell::vector(summarise(v), v.clone()),
-        other => {
-            let rendered = crate::engine::value::cell(other);
-            match rendered.hover() {
-                Some(_) => Cell::new(rendered.display()),
-                None => Cell::new(rendered.text),
+/// Sample a bounded prefix so alignment stays stable while scrolling. Leave
+/// room for names and long text beside short integer fields.
+fn result_columns(result: &citadel_sql::QueryResult) -> Vec<Column> {
+    use citadel_sql::Value;
+    let mut columns: Vec<_> = result
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let mut numeric = false;
+            // The compact width fits nine digits including a sign.
+            let mut compact = name.chars().take(11).count() <= 10;
+            for row in result.rows.iter().take(24) {
+                match row.get(i) {
+                    Some(Value::Integer(n)) => {
+                        numeric = true;
+                        compact &= (-99_999_999..=999_999_999).contains(n);
+                    }
+                    Some(Value::Real(_)) => {
+                        numeric = true;
+                        compact = false;
+                    }
+                    Some(Value::Null) | None => {}
+                    _ => return Column::flex(name, Align::Left),
+                }
             }
+            if numeric && compact {
+                Column::fixed(name, 106., Align::Right)
+            } else {
+                Column::flex(name, if numeric { Align::Right } else { Align::Left })
+            }
+        })
+        .collect();
+    if columns.iter().all(|c| c.width.is_some()) {
+        for column in &mut columns {
+            column.width = None;
         }
+    }
+    columns
+}
+
+fn cell(value: &citadel_sql::Value, p: &Palette) -> Cell {
+    use citadel_sql::Value;
+    if let Value::Vector(values) = value {
+        return Cell::vector(summarise(values), values.clone());
+    }
+    let rendered = crate::engine::value::cell(value);
+    let text = if rendered.elided.is_some() {
+        rendered.display()
+    } else {
+        rendered.text
+    };
+    match value {
+        Value::Null => Cell::tinted(text, p.text4),
+        Value::Boolean(_) => Cell::tinted(text, p.syntax_keyword),
+        Value::Integer(_) | Value::Real(_) => Cell::tinted(text, p.syntax_number),
+        _ => Cell::new(text),
     }
 }
 
@@ -846,6 +904,36 @@ fn cell(value: &citadel_sql::Value) -> Cell {
 mod tests {
     use super::*;
     use crate::state::QueryRequest;
+
+    #[test]
+    fn sql_results_make_room_for_text_without_treating_nulls_as_numbers() {
+        use citadel_sql::{QueryResult, Value::*};
+        let result = QueryResult {
+            columns: ["id", "source", "amount", "blank"]
+                .map(str::to_owned)
+                .to_vec(),
+            rows: vec![
+                vec![Null, Integer(1), Real(0.5), Null],
+                vec![Integer(7), Text("ash".into()), Integer(2), Null],
+            ],
+        };
+        for p in [Palette::DARK, Palette::LIGHT] {
+            assert_eq!(cell(&Null, &p).colour, Some(p.text4));
+            assert_eq!(cell(&Boolean(true), &p).colour, Some(p.syntax_keyword));
+            assert_eq!(cell(&Integer(7), &p).colour, Some(p.syntax_number));
+            assert_eq!(cell(&Text("7".into()), &p).colour, None);
+        }
+        let cols = result_columns(&result);
+        assert!(cols[0].align == Align::Right && cols[0].width.is_some());
+        assert!(cols[1].align == Align::Left && cols[1].width.is_none());
+        assert!(cols[2].align == Align::Right && cols[2].width.is_none());
+        assert!(cols[3].align == Align::Left && cols[3].width.is_none());
+        let numeric = QueryResult {
+            columns: vec!["id".into()],
+            rows: vec![vec![Integer(7)]],
+        };
+        assert!(result_columns(&numeric)[0].width.is_none());
+    }
 
     fn request(sql: &str, query_revision: u64) -> QueryRequest {
         QueryRequest {

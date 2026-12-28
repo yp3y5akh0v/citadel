@@ -1470,6 +1470,58 @@ fn live_query_can_watch_a_table_without_running_or_replacing_the_editor_draft() 
 }
 
 #[test]
+fn sql_split_can_be_resized_without_moving_the_selected_row() {
+    use egui::{Id, Key};
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut d = workspace(|_| {});
+    d.apply(Action::OpenDoc(Doc::Query))
+        .apply(Action::EditQuery(
+            "SELECT * FROM customers ORDER BY id".into(),
+        ))
+        .apply(Action::RunQuery)
+        .apply(Action::SelectRow(2));
+    let height = |d: &Driver| {
+        d.harness
+            .get_by_label("SQL editor height")
+            .accesskit_node()
+            .numeric_value()
+            .unwrap()
+    };
+    let id = Id::new("sql-editor-height");
+    let start = height(&d);
+    let handle = d.rect_of(id);
+    d.drag(handle.center(), egui::vec2(0., 80.)).settle();
+    let dragged = height(&d);
+    assert!(dragged > start);
+    d.key(Key::ArrowUp);
+    assert!(height(&d) < dragged);
+    assert_eq!(d.state().selected_row, 2);
+    d.shot("sql-resized");
+    d.key(Key::Home);
+    assert_eq!(height(&d), start);
+    assert_eq!(d.state().selected_row, 2);
+    d.apply(Action::ShowAbout).key(Key::ArrowDown);
+    assert_eq!(height(&d), start);
+}
+
+#[test]
+fn sql_split_can_return_to_a_live_result_from_another_document() {
+    let mut d = sized_workspace(1120., 720., |_| {});
+    d.apply(Action::OpenDoc(Doc::Query))
+        .apply(Action::EditQuery(
+            "SELECT * FROM customers ORDER BY id".into(),
+        ))
+        .apply(Action::WatchQuery)
+        .apply(Action::ShowWatch(false))
+        .apply(Action::OpenDoc(Doc::Table("customers".into())))
+        .shot("live-query-return")
+        .click_id(egui::Id::new(("btn", "return-to-watch")));
+    assert_eq!(d.state().active_doc(), Some(&Doc::Query));
+    assert!(d.state().visible_watch().is_some());
+}
+
+#[test]
 fn query_screen() {
     workspace(|s| {
         citadel_studio::state::apply(s, Action::OpenDoc(Doc::Query));
@@ -4751,28 +4803,54 @@ fn rail_specimen() {
     );
 }
 
+/// WCAG 2.1 relative luminance.
+fn luminance(c: egui::Color32) -> f64 {
+    let channel = |v: u8| {
+        let v = v as f64 / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+}
+fn contrast(a: egui::Color32, b: egui::Color32) -> f64 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+#[test]
+fn sql_results_keep_text_legible_on_selected_rows() {
+    for (theme, p) in [("dark", Palette::DARK), ("light", Palette::LIGHT)] {
+        for (role, ink) in [
+            ("text", p.text1),
+            ("secondary", p.text2),
+            ("note", p.text3),
+            ("NULL and row numbers", p.text4),
+            ("boolean", p.syntax_keyword),
+            ("number", p.syntax_number),
+            ("verified", p.verified),
+            ("unverified", p.unverified),
+            ("erased", p.erased),
+            ("tampered", p.tampered),
+            ("missing", p.missing),
+        ] {
+            let ratio = contrast(ink, p.select);
+            assert!(
+                ratio >= 4.5,
+                "{theme} {role} contrast on selected rows is {ratio:.2}"
+            );
+        }
+    }
+}
+
 /// Every colour the SQL editor paints code in has to be readable on the editor's own
 /// ground, in both themes, at the WCAG AA floor for body text.
 ///
 /// SQL comments are user-authored prose and must meet the body-text contrast floor.
 #[test]
 fn code_text_is_legible_in_both_themes() {
-    /// WCAG 2.1 relative luminance.
-    fn luminance(c: egui::Color32) -> f64 {
-        let channel = |v: u8| {
-            let v = v as f64 / 255.0;
-            if v <= 0.03928 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
-    }
-    fn contrast(a: egui::Color32, b: egui::Color32) -> f64 {
-        let (x, y) = (luminance(a), luminance(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
-    }
     /// Largest single-channel difference, which separates two hues sharing a luminance.
     fn apart(a: egui::Color32, b: egui::Color32) -> i32 {
         [(a.r(), b.r()), (a.g(), b.g()), (a.b(), b.b())]

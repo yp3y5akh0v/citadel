@@ -123,6 +123,11 @@ pub(super) fn objects(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Acti
             {
                 if y > top {
                     y += 8.0;
+                    let divider = Rect::from_min_size(
+                        Pos2::new(rect.left() + 16., y - 3.),
+                        Vec2::new(rect.width() - 32., 1.),
+                    );
+                    w::hairline_top(ui.painter(), divider, p.hairline_quiet);
                 }
                 let head = Rect::from_min_size(
                     Pos2::new(rect.left() + 8.0, y),
@@ -205,7 +210,7 @@ fn group_heading(ui: &mut Ui, rect: Rect, group: &Group, state: &State) -> bool 
         Pos2::new(rect.left() + 25.0, rect.center().y),
         group.header,
         role::section_label(),
-        p.text3,
+        p.text2,
     );
     if !expanded {
         w::text_right(
@@ -296,7 +301,11 @@ fn chip(ui: &mut Ui, r: Rect, entry: &Entry, state: &State, out: &mut Vec<Action
         ui.painter(),
         r.center(),
         20.,
-        if on { p.accent } else { p.text2 },
+        if on {
+            p.accent
+        } else {
+            ui::document_ink(&entry.doc, p)
+        },
     );
     if response.has_focus() {
         ui::focus_ring(ui, r, p, radius::CONTROL);

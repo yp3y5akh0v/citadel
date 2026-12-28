@@ -130,6 +130,11 @@ pub fn workspace(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) 
         }
         docs.max.x = toggle.left();
     }
+    if state.active_doc() != Some(&Doc::Query) && docs.width() >= 320. {
+        if let Some(watch) = &state.watch {
+            docs.max.x = watch_link(ui, docs, state, watch, out);
+        }
+    }
     tabs(ui, docs, state, out);
 
     let side = Rect::from_min_size(s.body.left_top(), Vec2::new(lanes.sidebar, s.body.height()));
@@ -174,6 +179,39 @@ pub fn workspace(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) 
     if state.forget_prompt.is_some() {
         forget_confirmation(ui, full, state, out);
     }
+}
+
+/// Keep the pinned query reachable while another document has focus.
+fn watch_link(
+    ui: &mut Ui,
+    rect: Rect,
+    state: &State,
+    watch: &state::QueryWatch,
+    out: &mut Vec<Action>,
+) -> f32 {
+    use crate::glyph::Glyph;
+    use state::WatchStatus;
+    let p = &state.palette;
+    let band = Rect::from_min_size(
+        rect.right_top() - egui::vec2(146., 0.),
+        Vec2::new(146., rect.height()),
+    );
+    w::fill(ui.painter(), band, p.ground3);
+    w::hairline_bottom(ui.painter(), band, p.hairline);
+    let (caption, hint) = match watch.status {
+        WatchStatus::Starting => ("Starting…", "Show the opening query"),
+        WatchStatus::Live { .. } => ("Live query", "Return to the latest result"),
+        WatchStatus::Failed(_) => ("Stopped", "Show the query error"),
+    };
+    let button = ui::Btn::new(caption, ui::ButtonKind::Outlined)
+        .keyed("return-to-watch")
+        .icon(Glyph::Pulse)
+        .tip(hint);
+    if ui::button(ui, band.shrink2(egui::vec2(6., 6.)), button, p).clicked() {
+        out.push(Action::OpenDoc(Doc::Query));
+        out.push(Action::ShowWatch(true));
+    }
+    band.left()
 }
 
 const TAB_W_MAX: f32 = 236.0;

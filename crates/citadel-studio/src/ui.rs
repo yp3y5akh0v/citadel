@@ -281,6 +281,7 @@ pub fn tab(
             0.0,
             p.accent,
         );
+        w::hairline_right(painter, rect, p.hairline);
     } else {
         let fill = if response.hovered() {
             p.wash(15)
@@ -302,8 +303,12 @@ pub fn tab(
     Glyph::document(doc).paint(
         painter,
         egui::pos2(rect.left() + 19.0, rect.center().y),
-        16.0,
-        if active { p.accent } else { p.text3 },
+        17.0,
+        if active {
+            p.accent
+        } else {
+            document_ink(doc, p)
+        },
     );
     let galley = w::elide_galley(
         painter,
@@ -389,8 +394,17 @@ pub(crate) fn tree_name(doc: &Doc, label: &str, meta: Option<&str>) -> String {
     format!("{label}, {count} {unit}")
 }
 
-/// A sidebar row. The hover and selection band spans the full pane width, not the row's
-/// content rect, so it reaches both pane edges.
+pub(crate) fn document_ink(doc: &Doc, p: &Palette) -> Color32 {
+    match doc {
+        Doc::Table(_) => p.syntax_function,
+        Doc::Region(_) => p.syntax_keyword,
+        Doc::Vector(_) => p.syntax_number,
+        Doc::Security => p.syntax_string,
+        Doc::Query => p.text2,
+    }
+}
+
+/// Keep the full row clickable, including the gutter around its selection band.
 pub fn tree_row(
     ui: &mut Ui,
     rect: Rect,
@@ -431,11 +445,25 @@ pub fn tree_row(
             fill,
         );
     }
+    if selected {
+        painter.rect_filled(
+            Rect::from_center_size(
+                egui::pos2(rect.left() + 10.5, rect.center().y),
+                Vec2::new(3., 18.),
+            ),
+            2.,
+            p.accent,
+        );
+    }
     Glyph::document(doc).paint(
         painter,
         egui::pos2(rect.left() + 30.0, rect.center().y),
         17.0,
-        if selected { p.accent } else { p.text3 },
+        if selected {
+            p.accent
+        } else {
+            document_ink(doc, p)
+        },
     );
     let colour = if selected {
         p.accent
@@ -450,7 +478,7 @@ pub fn tree_row(
             .size()
             .x
     });
-    let label_room = (rect.width() - 47.0 - 19.0 - meta_w - 10.0).max(0.0);
+    let label_room = (rect.width() - 47.0 - 19.0 - meta_w - 16.0).max(0.0);
     let galley = w::elide_galley(
         painter,
         label,
@@ -469,12 +497,14 @@ pub fn tree_row(
         colour,
     );
     if let Some(meta) = meta {
-        w::text_right(
+        w::chip(
             painter,
-            egui::pos2(rect.right() - 19.0, rect.center().y),
+            egui::pos2(rect.right() - meta_w - 26., rect.center().y),
             meta,
-            role::meta(),
-            p.text4,
+            p,
+            if selected { p.accent } else { p.text3 },
+            Some(if selected { p.wash(18) } else { p.ground3 }),
+            f32::INFINITY,
         );
     }
     if response.has_focus() {
