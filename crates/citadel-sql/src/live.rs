@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use citadel::{CancelToken, Database};
 use citadel_txn::read_txn::ReadTxn;
 
+use crate::connection::{check_params, scoped_read_budget, Connection};
 use crate::error::{Result, SqlError};
 use crate::eval::with_scoped_params;
 use crate::executor::watch::WatchedTable;
@@ -34,19 +35,30 @@ pub struct LiveQuery<'a> {
 }
 
 impl<'a> LiveQuery<'a> {
-    /// `session` lends the names of its temporary tables.
-    pub(crate) fn open(
+    /// Follow a SELECT using a separate borrow of the same database as `session`.
+    ///
+    /// Prefer [`Connection::watch`] when the connection already borrows the database
+    /// for long enough. A handle that owns its own reference to the database can
+    /// use this constructor to keep the session’s temporary table names without
+    /// retaining the connection itself.
+    pub fn open(
         db: &'a Database,
-        session: &SchemaManager,
+        session: &Connection<'_>,
         sql: &str,
         params: &[Value],
     ) -> Result<Self> {
+        if db.manager().instance_id() != session.db.manager().instance_id() {
+            return Err(SqlError::InvalidValue(
+                "watch session belongs to a different database".into(),
+            ));
+        }
         let mut seen = db.begin_read();
         let mut schema = SchemaManager::load_with_read(db, &mut seen)?;
-        schema.adopt_temp_aliases(session);
+        schema.adopt_temp_aliases(&session.inner.borrow().schema);
         let statement = parse_normalized(&schema, sql)?;
         let expected = count_params(&statement);
-        crate::connection::check_params(Some(db), expected, params)?;
+        check_params(Some(db), expected, params)?;
+        seen.set_read_budget(scoped_read_budget());
         let answer = answer(&mut seen, &schema, &statement, params)?;
         Ok(Self {
             db,
@@ -111,6 +123,11 @@ impl<'a> LiveQuery<'a> {
         now.set_cancel(cancel.cloned());
         self.seen.set_cancel(cancel.cloned());
         self.schema.admit_read(self.db, &mut now)?;
+        // A watch can outlive any one budget scope. Charge both sides of the
+        // comparison and any subsequent SELECT to this call.
+        let budget = scoped_read_budget();
+        self.seen.set_read_budget(budget.clone());
+        now.set_read_budget(budget);
         let redefined = self.schema.generation() != self.prepared_for;
         if redefined {
             self.statement = parse_normalized(&self.schema, &self.sql)?;
