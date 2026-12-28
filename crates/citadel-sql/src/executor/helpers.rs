@@ -13,8 +13,8 @@ pub(crate) use crate::parser::op_symbol;
 
 use crate::error::{Result, SqlError};
 use crate::eval::{
-    eval_expr, eval_expr_with_resolver, holds, operand_collation, ColumnMap, CompiledExpr, EvalCtx,
-    InputResolver, Volatility,
+    eval_expr, holds, operand_collation, ColumnMap, CompiledExpr, EvalCtx, InputResolver,
+    SetIndexes, Volatility,
 };
 use crate::parser::*;
 use crate::schema::SchemaManager;
@@ -1816,43 +1816,13 @@ pub(super) fn compare_collated_key(
     }
 }
 
-pub(super) fn extract_sort_keys(
-    rows: &[Vec<Value>],
-    order_by: &[OrderByItem],
-    col_map: &ColumnMap,
-) -> Result<Vec<Vec<Value>>> {
-    rows.iter()
-        .map(|row| {
-            order_by
-                .iter()
-                .map(|item| sort_item_value(item, row, col_map, None))
-                .collect::<Result<Vec<_>>>()
-        })
-        .collect::<Result<Vec<_>>>()
-}
-
 pub(super) fn extract_sort_keys_with_cancel(
     rows: &[Vec<Value>],
     order_by: &[OrderByItem],
     col_map: &ColumnMap,
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<Vec<Vec<Value>>> {
-    check_cancel(cancel)?;
-    if cancel.is_none() {
-        return extract_sort_keys(rows, order_by, col_map);
-    }
-    let mut keys = Vec::with_capacity(rows.len());
-    for (row_idx, row) in rows.iter().enumerate() {
-        check_cancel_at(cancel, row_idx)?;
-        keys.push(
-            order_by
-                .iter()
-                .map(|item| sort_item_value(item, row, col_map, cancel))
-                .collect::<Result<Vec<_>>>()?,
-        );
-    }
-    check_cancel(cancel)?;
-    Ok(keys)
+    extract_sort_keys_with_resolver(rows, order_by, col_map, cancel, None)
 }
 
 pub(super) fn extract_sort_keys_with_resolver(
@@ -1862,25 +1832,33 @@ pub(super) fn extract_sort_keys_with_resolver(
     cancel: Option<&citadel::CancelToken>,
     resolver: Option<&dyn InputResolver>,
 ) -> Result<Vec<Vec<Value>>> {
-    if resolver.is_none() {
-        return extract_sort_keys_with_cancel(rows, order_by, col_map, cancel);
-    }
+    check_cancel(cancel)?;
+    let sets = SetIndexes::new(order_by.iter().map(|item| &item.expr), col_map);
     let mut keys = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
         check_cancel_at(cancel, index)?;
+        let ctx = EvalCtx::new(col_map, row).with_cancel(cancel);
         keys.push(
             order_by
                 .iter()
                 .map(|item| {
-                    if order_by_uses_projected_output(item) {
-                        sort_item_value(item, row, col_map, cancel)
-                    } else {
-                        eval_expr_with_resolver(
-                            &item.expr,
-                            &EvalCtx::new(col_map, row).with_cancel(cancel),
-                            resolver,
-                        )
+                    if let Some(position) = item.output_ordinal {
+                        return row.get(position).cloned().ok_or_else(|| {
+                            SqlError::InvalidValue(format!(
+                                "ORDER BY position {} out of range",
+                                position + 1
+                            ))
+                        });
                     }
+                    if let Some(name) = &item.output_name {
+                        let index = col_map.resolve(&name.to_ascii_lowercase())?;
+                        return row.get(index).cloned().ok_or_else(|| {
+                            SqlError::InvalidValue(format!(
+                                "ORDER BY column `{name}` is outside the row"
+                            ))
+                        });
+                    }
+                    sets.eval(&item.expr, &ctx, resolver)
                 })
                 .collect::<Result<Vec<_>>>()?,
         );
@@ -1931,26 +1909,6 @@ pub(super) fn topk_rows_with_resolver(
         k,
         cancel,
     )
-}
-
-fn sort_item_value(
-    item: &OrderByItem,
-    row: &[Value],
-    col_map: &ColumnMap,
-    cancel: Option<&citadel::CancelToken>,
-) -> Result<Value> {
-    if let Some(position) = item.output_ordinal {
-        return row.get(position).cloned().ok_or_else(|| {
-            SqlError::InvalidValue(format!("ORDER BY position {} out of range", position + 1))
-        });
-    }
-    if let Some(name) = &item.output_name {
-        let index = col_map.resolve(&name.to_ascii_lowercase())?;
-        return row.get(index).cloned().ok_or_else(|| {
-            SqlError::InvalidValue(format!("ORDER BY column `{name}` is outside the row"))
-        });
-    }
-    eval_expr(&item.expr, &EvalCtx::new(col_map, row).with_cancel(cancel))
 }
 
 pub(super) fn compare_sort_keys(
@@ -2281,8 +2239,8 @@ pub(super) fn project_rows_with_resolver(
 
     let mut col_names = Vec::new();
     type Projector<'a> = Box<dyn Fn(&[Value], Option<&citadel::CancelToken>) -> Result<Value> + 'a>;
+    let col_map = ColumnMap::new(columns);
     let mut projectors: Vec<Projector> = Vec::new();
-    let col_map = std::sync::Arc::new(ColumnMap::new(columns));
 
     for sel_col in select_cols {
         match sel_col {
@@ -2296,14 +2254,10 @@ pub(super) fn project_rows_with_resolver(
             SelectColumn::Expr { expr, alias } => {
                 let name = alias.clone().unwrap_or_else(|| expr_display_name(expr));
                 col_names.push(name);
-                let expr = expr.clone();
-                let map = col_map.clone();
+                let sets = SetIndexes::new([expr], &col_map);
+                let map = &col_map;
                 projectors.push(Box::new(move |row: &[Value], cancel| {
-                    eval_expr_with_resolver(
-                        &expr,
-                        &EvalCtx::new(&map, row).with_cancel(cancel),
-                        resolver,
-                    )
+                    sets.eval(expr, &EvalCtx::new(map, row).with_cancel(cancel), resolver)
                 }));
             }
         }

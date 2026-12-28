@@ -1,3 +1,4 @@
+pub(crate) mod cache_size;
 mod index_key;
 pub(crate) use index_key::KeyEncoding;
 

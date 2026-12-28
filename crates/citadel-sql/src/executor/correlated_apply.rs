@@ -3,16 +3,17 @@ use super::super::CteRows;
 use super::binding::{bind_outer, OuterScope};
 use super::*;
 use std::cell::{OnceCell, RefCell};
-use std::sync::Arc;
+use std::rc::Rc;
 
 #[path = "correlated_memo.rs"]
 mod memo;
+use crate::eval::SubqueryValue;
 use memo::Memo;
 
 /// A closed subquery has just one result. It needs neither a hash key
 /// nor a second pass over the query to bind an outer row.
 enum Inputs {
-    Closed(OnceCell<Box<Expr>>),
+    Closed(OnceCell<Box<SubqueryValue>>),
     Outer {
         positions: Vec<usize>,
         memo: Option<RefCell<Memo>>,
@@ -212,12 +213,12 @@ impl SubqueryRuntime<'_, '_> {
                 let expr = if let Some(expr) = slot.get() {
                     expr
                 } else {
-                    let mut expr = Box::new(capture.node.clone());
+                    let mut expr = capture.node.clone();
                     capture.materialize(&mut expr, &mut **self.exec_sub.borrow_mut())?;
-                    slot.get_or_init(|| expr)
+                    slot.get_or_init(|| Box::new(SubqueryValue::new(expr)))
                 };
                 // IN and ANY can still have a different left operand on every row.
-                return eval_expr_with_resolver(expr, ctx, Some(self));
+                return expr.eval(ctx, self);
             }
             Inputs::Outer { positions, memo } => (positions, memo),
         };
@@ -231,6 +232,7 @@ impl SubqueryRuntime<'_, '_> {
             .collect::<Result<Vec<_>>>()?;
         let key = ExactKey(values);
         let cached = memo.as_ref().and_then(|memo| memo.borrow_mut().get(&key));
+        let is_new = cached.is_none();
         let materialized = match cached {
             Some(expr) => expr,
             None => {
@@ -244,14 +246,22 @@ impl SubqueryRuntime<'_, '_> {
                     self.cancel,
                 )?;
                 capture.materialize(&mut bound, &mut **self.exec_sub.borrow_mut())?;
-                let expr = Arc::new(bound);
-                if let Some(memo) = memo {
-                    memo.borrow_mut().insert(key, &expr);
+                if memo.is_none() {
+                    return eval_expr_with_resolver(&bound, ctx, Some(self));
                 }
-                expr
+                Rc::new(SubqueryValue::new(bound))
             }
         };
-        eval_expr_with_resolver(&materialized, ctx, Some(self))
+        // The first converted probe can add an index on a cache hit. Recheck
+        // its size just once, without holding a borrow across nested evaluation.
+        let indexed = materialized.has_index();
+        let answer = materialized.eval(ctx, self);
+        if let Some(memo) = memo {
+            if is_new || (!indexed && materialized.has_index()) {
+                memo.borrow_mut().insert(key, &materialized);
+            }
+        }
+        answer
     }
 }
 

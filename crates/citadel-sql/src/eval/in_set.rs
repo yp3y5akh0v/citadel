@@ -1,13 +1,14 @@
 //! The values of an `IN` set, found as `=` finds them.
 
 use std::borrow::Cow;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{collated_eq, operand_collation, resolve_literal, ColumnMap};
 use crate::error::Result;
 use crate::parser::{BinOp, Expr, QuantifiedRhs, Quantifier};
+use crate::types::cache_size::{charge, value_fits};
 use crate::types::{Collation, DataType, Value};
 
 /// Non-null members and the presence of NULL are needed separately for IN.
@@ -39,10 +40,19 @@ impl FromIterator<Value> for Members {
 
 /// The kinds of value in a set that `=` converts between, as `Value::beside`
 /// does.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ValueKinds(u16);
+pub struct ConversionFamilies(u16);
 
-impl ValueKinds {
+impl ConversionFamilies {
+    pub(crate) fn of(values: &FxHashSet<Value>) -> Self {
+        let mut kinds = Self::default();
+        for value in values {
+            kinds.add(value);
+        }
+        kinds
+    }
+
     const DATE: u16 = 1;
     const TIME: u16 = 1 << 1;
     const TIMESTAMP: u16 = 1 << 2;
@@ -105,44 +115,46 @@ impl ValueKinds {
     }
 }
 
-/// The values of a set in families: those that a conversion or a collation can
-/// make equal.
-#[doc(hidden)]
-#[derive(Clone, Debug, Default)]
-pub struct ConversionFamilies {
-    kinds: ValueKinds,
-    /// Made for the first probe that a hash of the raw values cannot answer.
-    families: OnceLock<Arc<Families>>,
-}
+/// A lookup belongs to one immutable set for the duration of an execution.
+/// Raw hash probes need no secondary table.
+#[derive(Default)]
+pub(super) struct Lookup(OnceLock<Box<Families>>);
 
-impl ConversionFamilies {
-    pub(crate) fn of(values: &FxHashSet<Value>) -> Self {
-        let mut kinds = ValueKinds::default();
-        for value in values {
-            kinds.add(value);
-        }
-        Self {
-            kinds,
-            families: OnceLock::new(),
-        }
+impl Lookup {
+    pub(super) fn is_built(&self) -> bool {
+        self.0.get().is_some()
     }
 
-    /// Whether `probe` equals one of `values`, the set these are the families
-    /// of, under `collation`. No value is NULL.
-    pub(super) fn contain(
+    pub(super) fn fits(&self, remaining: &mut usize) -> bool {
+        if !charge(remaining, size_of::<Self>()) {
+            return false;
+        }
+        let Some(index) = self.0.get() else {
+            return true;
+        };
+        charge(remaining, size_of::<Families>())
+            && charge(remaining, index.types.capacity() * size_of::<DataType>())
+            && charge(
+                remaining,
+                index.by_reading.capacity() * size_of::<(Value, Vec<Value>)>(),
+            )
+            && index.by_reading.iter().all(|(key, members)| {
+                charge(remaining, members.capacity() * size_of::<Value>())
+                    && value_fits(key, remaining)
+                    && members.iter().all(|v| value_fits(v, remaining))
+            })
+    }
+
+    fn contains(
         &self,
         values: &FxHashSet<Value>,
         probe: &Value,
         collation: Option<Collation>,
     ) -> Result<bool> {
-        let folds = collation.is_some() && matches!(probe, Value::Text(_));
-        if !folds && self.kinds.equal_as_values(probe) {
-            return Ok(values.contains(probe));
-        }
         let probe_type = probe.data_type();
         let families = self
-            .families
-            .get_or_init(|| Arc::new(Families::beside(probe_type, values)));
+            .0
+            .get_or_init(|| Box::new(Families::beside(probe_type, values)));
         if families.probe_type == probe_type {
             any_equal(probe, families.of_probe(probe), collation)
         } else {
@@ -225,7 +237,8 @@ impl<'e> Listed<'e> {
 /// Values for a membership test against a constant list, an array or a subquery.
 pub(crate) struct ValueSet<'e> {
     values: Cow<'e, FxHashSet<Value>>,
-    families: Cow<'e, ConversionFamilies>,
+    kinds: ConversionFamilies,
+    lookup: Lookup,
     holds_null: bool,
     /// The one that all of these comparisons are made under.
     collation: Option<Collation>,
@@ -235,31 +248,38 @@ impl<'e> ValueSet<'e> {
     /// Return the operand, its set and whether to negate the result.
     /// Leave dynamic or individually collated items to scalar comparison.
     pub(crate) fn of(expr: &'e Expr, columns: &ColumnMap) -> Option<(&'e Expr, Self, bool)> {
-        match expr {
-            Expr::InSet {
-                expr: operand,
-                values,
-                families,
-                has_null,
-                negated,
-                collation,
-            } => {
-                let set =
-                    Self::of_subquery(operand, values, families, *has_null, *collation, columns);
-                Some((operand, set, *negated))
-            }
-            _ => {
-                let listed = Listed::of(expr)?;
-                let set = Self::of_list(&listed, columns)?;
-                Some((listed.operand, set, listed.negated))
-            }
+        if let Some(set) = Self::subquery(expr, columns) {
+            return Some(set);
         }
+        let listed = Listed::of(expr)?;
+        let set = Self::of_list(&listed, columns)?;
+        Some((listed.operand, set, listed.negated))
+    }
+
+    pub(super) fn subquery(expr: &'e Expr, columns: &ColumnMap) -> Option<(&'e Expr, Self, bool)> {
+        let Expr::InSet {
+            expr: operand,
+            values,
+            has_null,
+            negated,
+            collation,
+            ..
+        } = expr
+        else {
+            return None;
+        };
+        // Public statements can be edited before compilation. Derive the flags
+        // once from the same members the compiled set will borrow.
+        let kinds = ConversionFamilies::of(values);
+        let set = Self::of_subquery(operand, values, kinds, *has_null, *collation, columns);
+        Some((operand, set, *negated))
     }
 
     fn of_list(listed: &Listed<'_>, columns: &ColumnMap) -> Option<Self> {
         let Members { values, has_null } = listed.collect(usize::MAX)?;
         Some(Self {
-            families: Cow::Owned(ConversionFamilies::of(&values)),
+            kinds: ConversionFamilies::of(&values),
+            lookup: Lookup::default(),
             values: Cow::Owned(values),
             holds_null: has_null,
             collation: operand_collation(listed.operand, columns).filter(|own| own.folds_text()),
@@ -271,7 +291,7 @@ impl<'e> ValueSet<'e> {
     pub(super) fn of_subquery(
         operand: &Expr,
         values: &'e FxHashSet<Value>,
-        families: &'e ConversionFamilies,
+        kinds: ConversionFamilies,
         holds_null: bool,
         collation: Collation,
         columns: &ColumnMap,
@@ -279,7 +299,8 @@ impl<'e> ValueSet<'e> {
         let collation = operand_collation(operand, columns).unwrap_or(collation);
         Self {
             values: Cow::Borrowed(values),
-            families: Cow::Borrowed(families),
+            kinds,
+            lookup: Lookup::default(),
             holds_null,
             collation: collation.folds_text().then_some(collation),
         }
@@ -294,6 +315,15 @@ impl<'e> ValueSet<'e> {
 
     /// A row filter can use the three-valued result directly.
     pub(crate) fn test_truth(&self, value: &Value, negated: bool) -> Result<Option<bool>> {
+        self.probe(value, negated, Some(&self.lookup))
+    }
+
+    pub(super) fn probe(
+        &self,
+        value: &Value,
+        negated: bool,
+        lookup: Option<&Lookup>,
+    ) -> Result<Option<bool>> {
         // Even NULL is outside the empty set.
         if self.values.is_empty() && !self.holds_null {
             return Ok(Some(negated));
@@ -301,7 +331,15 @@ impl<'e> ValueSet<'e> {
         if value.is_null() {
             return Ok(None);
         }
-        if self.families.contain(&self.values, value, self.collation)? {
+        let folds = self.collation.is_some() && matches!(value, Value::Text(_));
+        let found = match lookup {
+            // Direct callers can edit an InSet between evaluations, including
+            // replacing its members without updating the conversion flags.
+            None => any_equal(value, self.values.iter(), self.collation)?,
+            Some(_) if !folds && self.kinds.equal_as_values(value) => self.values.contains(value),
+            Some(index) => index.contains(&self.values, value, self.collation)?,
+        };
+        if found {
             return Ok(Some(!negated));
         }
         Ok((!self.holds_null).then_some(negated))
@@ -341,7 +379,9 @@ impl Families {
                 types.push(data_type);
             }
             if let Some(reading) = value.beside(probe_type) {
-                let family = by_reading.entry(shared_form(reading)).or_default();
+                let family = by_reading
+                    .entry(shared_form(reading).into_owned())
+                    .or_default();
                 family.push(value.clone());
             }
         }
@@ -358,15 +398,26 @@ impl Families {
         self.types
             .iter()
             .filter_map(|&data_type| probe.beside(data_type))
-            .filter_map(|reading| self.by_reading.get(&shared_form(reading)))
+            .filter_map(|reading| self.by_reading.get(shared_form(reading).as_ref()))
             .flatten()
     }
 }
 
 /// The form of a value that all values share which are equal to it under any
 /// collation.
-fn shared_form(value: Cow<'_, Value>) -> Value {
-    Collation::NoCase.group_key(Collation::Rtrim.fold(value.into_owned()))
+/// Only the index owns its keys. Probes can borrow a value that is already
+/// in the shared form.
+fn shared_form(value: Cow<'_, Value>) -> Cow<'_, Value> {
+    match value.as_ref() {
+        Value::Text(text) => {
+            let trimmed = Collation::Rtrim.fold_text(text);
+            Cow::Owned(Value::Text(Collation::NoCase.fold_text(&trimmed).into()))
+        }
+        other if other.has_other_forms() => {
+            Cow::Owned(Collation::NoCase.group_key(value.into_owned()))
+        }
+        _ => value,
+    }
 }
 
 #[cfg(test)]

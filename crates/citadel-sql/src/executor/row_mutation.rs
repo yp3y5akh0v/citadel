@@ -15,7 +15,7 @@ use citadel_txn::write_txn::WriteTxn;
 use rustc_hash::FxHashMap;
 
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, truth, EvalCtx};
+use crate::eval::{eval_expr, truth, EvalCtx, SetIndexes};
 use crate::parser::{Expr, SelectColumn, TriggerTiming, UpdateStmt};
 use crate::schema::SchemaManager;
 use crate::types::{ColumnDef, ExecutionResult, TableSchema, Value};
@@ -269,6 +269,10 @@ pub(super) fn update_rows(
     mut bind: Option<&mut BindRow<'_>>,
     refresh_bound: bool,
 ) -> Result<ExecutionResult> {
+    let sets = SetIndexes::new(
+        stmt.assignments.iter().map(|(_, expr)| expr),
+        table.column_map(),
+    );
     let mut changes = Vec::with_capacity(rows.len());
     for (key, old) in rows {
         check_cancel(wtx.cancel_token())?;
@@ -277,7 +281,9 @@ pub(super) fn update_rows(
                 let assignments = bind(wtx, &old)?;
                 evaluate_update(table, &assignments, &old, wtx.cancel_token())?
             }
-            None => evaluate_update(table, &stmt.assignments, &old, wtx.cancel_token())?,
+            None => {
+                evaluate_assignments(table, &stmt.assignments, &old, wtx.cancel_token(), &sets)?
+            }
         };
         changes.push(RowChange {
             key,
@@ -329,6 +335,16 @@ fn evaluate_update(
     old: &[Value],
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<Vec<Value>> {
+    evaluate_assignments(table, assignments, old, cancel, &SetIndexes::default())
+}
+
+fn evaluate_assignments(
+    table: &TableSchema,
+    assignments: &[(String, Expr)],
+    old: &[Value],
+    cancel: Option<&citadel::CancelToken>,
+    sets: &SetIndexes<'_>,
+) -> Result<Vec<Value>> {
     let mut new = old.to_vec();
     let col_map = table.column_map();
     for (name, expr) in assignments {
@@ -339,7 +355,7 @@ fn evaluate_update(
         if column.generated_kind.is_some() {
             return Err(SqlError::CannotUpdateGeneratedColumn(column.name.clone()));
         }
-        let value = eval_expr(expr, &EvalCtx::new(col_map, old).with_cancel(cancel))?;
+        let value = sets.eval(expr, &EvalCtx::new(col_map, old).with_cancel(cancel), None)?;
         new[position] = coerce_update_column(value, column, table.is_strict())?;
     }
     for column in &table.columns {

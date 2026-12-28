@@ -416,6 +416,7 @@ impl DeferredFilter<'_> {
 struct CandidateRows<'a> {
     decoder: SelectRowDecoder<'a>,
     columns: &'a ColumnMap,
+    residual: Option<CompiledExpr<'a>>,
     deferred: Option<&'a DeferredFilter<'a>>,
 }
 
@@ -674,9 +675,14 @@ impl AnnTopKPlan {
         let cancel = txn.ann_cancel_token();
         let cancel = cancel.as_ref();
         check_cancel(cancel)?;
+        let columns = table_schema.column_map();
         let candidates = CandidateRows {
             decoder: SelectRowDecoder::new(table_schema, stmt, cancel)?,
-            columns: table_schema.column_map(),
+            columns,
+            residual: self
+                .residual
+                .as_ref()
+                .map(|expr| CompiledExpr::compile(expr, columns)),
             deferred,
         };
         // A filter value absent from the dict matches no indexed row, but a fresh
@@ -796,7 +802,7 @@ impl AnnTopKPlan {
             // In the common unfiltered/restriction-pushed case the cutoff is
             // known before reading rows. Widen once per probe, with no repeated
             // table lookups for a long run of tied index scores.
-            if self.residual.is_none()
+            if candidates.residual.is_none()
                 && candidates.deferred.is_none()
                 && !exhausted
                 && ann_scores_overlap(self.metric, self.dim, hits[want - 1].1, hits[target - 1].1)
@@ -816,8 +822,8 @@ impl AnnTopKPlan {
                 let ctx = EvalCtx::new(candidates.columns, &row).with_cancel(cancel);
                 let keep = if let Some(filter) = candidates.deferred {
                     filter.passes(txn, &ctx)?
-                } else if let Some(expr) = &self.residual {
-                    holds(&eval_expr(expr, &ctx)?)?
+                } else if let Some(expr) = &candidates.residual {
+                    holds(&expr.eval(&ctx)?)?
                 } else {
                     true
                 };
@@ -908,9 +914,9 @@ impl AnnTopKPlan {
                 if !self.tail_passes_pushable(&row, table_schema) {
                     return Ok(true);
                 }
-                if let Some(expr) = &self.residual {
+                if let Some(expr) = &candidates.residual {
                     let ctx = EvalCtx::new(candidates.columns, &row).with_cancel(cancel);
-                    if !holds(&eval_expr(expr, &ctx)?)? {
+                    if !holds(&expr.eval(&ctx)?)? {
                         return Ok(true);
                     }
                 }
@@ -1617,6 +1623,11 @@ impl VectorTopKPlan {
         let want = self.k.saturating_add(self.offset);
         let col_map = ColumnMap::new(&table_schema.columns);
         let decoder = SelectRowDecoder::new(table_schema, stmt, cancel)?;
+        let predicate = self
+            .where_clause
+            .as_ref()
+            .map(|expr| CompiledExpr::compile(expr, &col_map));
+        let distance = CompiledExpr::compile(&self.order_expr, &col_map);
         // NULL distances sort like NULLs under the requested ordering.
         let null_dist = null_distance(self.nulls_first);
         let mut heap = BinaryHeap::new();
@@ -1625,12 +1636,12 @@ impl VectorTopKPlan {
         txn.ann_scan(table_schema.name.as_bytes(), &mut |key, value| {
             let row = decoder.decode(key, value, cancel)?;
             let ctx = EvalCtx::new(&col_map, &row).with_cancel(cancel);
-            if let Some(w) = &self.where_clause {
-                if !holds(&eval_expr(w, &ctx)?)? {
+            if let Some(condition) = &predicate {
+                if !holds(&condition.eval(&ctx)?)? {
                     return Ok(true);
                 }
             }
-            let dist = match eval_expr(&self.order_expr, &ctx)? {
+            let dist = match distance.eval(&ctx)? {
                 Value::Real(d) => d,
                 Value::Integer(i) => i as f64,
                 Value::Null => null_dist,

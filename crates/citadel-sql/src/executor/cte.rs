@@ -1,5 +1,5 @@
 use crate::error::{Result, SqlError};
-use crate::eval::{eval_expr, holds, ColumnMap, EvalCtx};
+use crate::eval::{eval_expr, holds, ColumnMap, CompiledExpr, EvalCtx};
 use crate::parser::*;
 use crate::schema::SchemaManager;
 use crate::types::*;
@@ -451,13 +451,12 @@ pub(super) fn exec_select_from_cte(
     if is_grouped(s) && !super::has_any_window_function(s) {
         if let Some(ref where_expr) = s.where_clause {
             let col_map = ColumnMap::new(&cte_schema.columns);
+            let condition = CompiledExpr::compile(where_expr, &col_map);
             let mut filtered = Vec::new();
             for (row_idx, row) in cte.result.rows.iter().enumerate() {
                 super::check_cte_cancel_at(cancel, row_idx)?;
-                if holds(&eval_expr(
-                    where_expr,
-                    &EvalCtx::new(&col_map, row).with_cancel(cancel),
-                )?)? {
+                let input = EvalCtx::new(&col_map, row).with_cancel(cancel);
+                if holds(&condition.eval(&input)?)? {
                     filtered.push(row.clone());
                 }
             }

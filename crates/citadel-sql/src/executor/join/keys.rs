@@ -6,7 +6,7 @@ use rustc_hash::{FxHashMap, FxHasher};
 
 use super::{hash_join_value, join_key_hash, EquiJoin, JoinCancel};
 use crate::error::Result;
-use crate::eval::ValueKinds;
+use crate::eval::ConversionFamilies;
 use crate::types::{Collation, DataType, Value};
 
 /// Most distinct keys have one candidate. Keep that row in the hash table and
@@ -73,7 +73,7 @@ impl<'a> IndexedRows<'a> {
 pub(in crate::executor) struct ProbeTable {
     tuples: Buckets,
     /// Of the values in each key column.
-    kinds: Vec<ValueKinds>,
+    kinds: Vec<ConversionFamilies>,
     coerced_tuples: OnceLock<Option<CoercedTupleIndex>>,
     comparison: OnceLock<ComparisonIndex>,
 }
@@ -94,7 +94,7 @@ impl ProbeTable {
     ) -> Result<Self> {
         let columns = equi.inner_cols();
         let mut tuples = Buckets::with_capacity_and_hasher(inner_rows.len(), Default::default());
-        let mut kinds = vec![ValueKinds::default(); columns.len()];
+        let mut kinds = vec![ConversionFamilies::default(); columns.len()];
         for (index, inner) in inner_rows.iter() {
             cancel.work()?;
             if columns.iter().any(|&column| inner[column].is_null()) {

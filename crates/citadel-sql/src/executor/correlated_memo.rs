@@ -1,11 +1,11 @@
-use std::sync::Arc;
+use std::rc::Rc;
 
 use lru::LruCache;
 use rustc_hash::FxBuildHasher;
 
-use super::{ExactKey, Expr, Value};
-use crate::executor::result_cache::{charge, value_fits};
+use super::{ExactKey, Expr, SubqueryValue, Value};
 use crate::parser::Part;
+use crate::types::cache_size::{charge, value_fits};
 
 type Key = ExactKey<Vec<Value>>;
 
@@ -14,7 +14,7 @@ type Key = ExactKey<Vec<Value>>;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 struct Entry {
-    expr: Arc<Expr>,
+    expr: Rc<SubqueryValue>,
     bytes: usize,
 }
 
@@ -63,22 +63,26 @@ impl Memo {
         }
     }
 
-    pub(super) fn get(&mut self, key: &Key) -> Option<Arc<Expr>> {
-        self.entries.get(key).map(|entry| Arc::clone(&entry.expr))
+    pub(super) fn get(&mut self, key: &Key) -> Option<Rc<SubqueryValue>> {
+        self.entries.get(key).map(|entry| Rc::clone(&entry.expr))
     }
 
-    pub(super) fn insert(&mut self, key: Key, expr: &Arc<Expr>) {
+    pub(super) fn insert(&mut self, key: Key, expr: &Rc<SubqueryValue>) {
         let mut remaining = MAX_BYTES - size_of::<Key>() - size_of::<Entry>();
         if !charge(&mut remaining, std::mem::size_of_val(key.0.as_slice()))
             || !key.0.iter().all(|v| value_fits(v, &mut remaining))
-            || !expression_fits(expr, &mut remaining)
+            || !expression_fits(expr.expr(), &mut remaining)
+            || !expr.index_fits(&mut remaining)
         {
+            if let Some(old) = self.entries.pop(&key) {
+                self.bytes -= old.bytes;
+            }
             return;
         }
 
         let bytes = MAX_BYTES - remaining;
         let entry = Entry {
-            expr: Arc::clone(expr),
+            expr: Rc::clone(expr),
             bytes,
         };
         if let Some(old) = self.entries.put(key, entry) {
@@ -96,6 +100,10 @@ impl Memo {
 mod tests {
     use super::*;
 
+    fn result(expr: Expr) -> Rc<SubqueryValue> {
+        Rc::new(SubqueryValue::new(expr))
+    }
+
     fn key(id: i64) -> Key {
         ExactKey(vec![Value::Integer(id)])
     }
@@ -103,7 +111,7 @@ mod tests {
     #[test]
     fn repeated_lookups_keep_the_most_recent_results_within_budget() {
         let mut memo = Memo::new();
-        let expr = Arc::new(Expr::Literal(Value::Blob(vec![1; MAX_BYTES / 3])));
+        let expr = result(Expr::Literal(Value::Blob(vec![1; MAX_BYTES / 3])));
         memo.insert(key(1), &expr);
         let cost = memo.bytes;
         memo.insert(key(2), &expr);
@@ -119,11 +127,11 @@ mod tests {
     #[test]
     fn oversized_entries_leave_existing_results_available() {
         let mut memo = Memo::new();
-        let small = Arc::new(Expr::Literal(Value::Integer(7)));
+        let small = result(Expr::Literal(Value::Integer(7)));
         memo.insert(key(1), &small);
         let large = Value::Array(vec![Value::Blob(vec![0; MAX_BYTES])].into());
         memo.insert(ExactKey(vec![large.clone()]), &small);
-        memo.insert(key(2), &Arc::new(Expr::Literal(large)));
+        memo.insert(key(2), &result(Expr::Literal(large)));
         assert_eq!(memo.entries.len(), 1);
         assert!(memo.get(&key(1)).is_some());
     }
@@ -143,8 +151,45 @@ mod tests {
                 collation: crate::types::Collation::Binary,
             };
             let mut memo = Memo::new();
-            memo.insert(key(1), &Arc::new(expr));
+            memo.insert(key(1), &result(expr));
             assert!(memo.entries.is_empty());
         }
+    }
+    #[test]
+    fn growing_an_index_can_take_a_cached_result_over_budget() {
+        use crate::eval::{ColumnMap, EvalCtx, InputResolver};
+        struct Inputs;
+        impl InputResolver for Inputs {
+            fn resolve(&self, _: usize, _: &EvalCtx<'_>) -> crate::error::Result<Option<Value>> {
+                unreachable!("a constant probe has no input slots")
+            }
+        }
+        let values = [Value::Text("x".repeat(MAX_BYTES / 2).into())]
+            .into_iter()
+            .collect();
+        let expr = result(Expr::InSet {
+            expr: Box::new(Expr::Literal(Value::Text("x".into()))),
+            families: crate::eval::ConversionFamilies::of(&values),
+            values,
+            has_null: false,
+            negated: false,
+            collation: crate::types::Collation::NoCase,
+        });
+        let mut memo = Memo::new();
+        let small = result(Expr::Literal(Value::Null));
+        memo.insert(key(1), &small);
+        let cost = memo.bytes;
+        memo.insert(key(2), &expr);
+        assert!(memo.get(&key(2)).is_some());
+        let columns = ColumnMap::new(&[]);
+        assert_eq!(
+            expr.eval(&EvalCtx::new(&columns, &[]), &Inputs).unwrap(),
+            Value::Boolean(false)
+        );
+        assert!(expr.has_index());
+        memo.insert(key(2), &expr);
+        assert!(memo.get(&key(2)).is_none());
+        assert!(memo.get(&key(1)).is_some());
+        assert_eq!(memo.bytes, cost);
     }
 }
