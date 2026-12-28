@@ -11,7 +11,7 @@ use crate::connection::{check_params, scoped_read_budget, Connection};
 use crate::error::{Result, SqlError};
 use crate::eval::with_scoped_params;
 use crate::executor::watch::WatchedTable;
-use crate::executor::{execute_with_admitted_read, parse_normalized};
+use crate::executor::{execute_with_admitted_read, parse_normalized, stmt_mutates};
 use crate::parser::{count_params, Statement};
 use crate::schema::SchemaManager;
 use crate::types::{ExecutionResult, QueryResult, Value};
@@ -55,14 +55,12 @@ impl<'a> LiveQuery<'a> {
         let mut seen = db.begin_read();
         let mut schema = SchemaManager::load_with_read(db, &mut seen)?;
         schema.adopt_temp_aliases(&session.inner.borrow().schema);
-        let statement = parse_normalized(&schema, sql)?;
-        let expected = count_params(&statement);
-        check_params(Some(db), expected, params)?;
+        let (statement, tables) = prepare(db, &schema, sql, params)?;
         seen.set_read_budget(scoped_read_budget());
         let answer = answer(&mut seen, &schema, &statement, params)?;
         Ok(Self {
             db,
-            tables: tables(&schema, &statement)?,
+            tables,
             prepared_for: schema.generation(),
             schema,
             sql: sql.to_owned(),
@@ -130,16 +128,14 @@ impl<'a> LiveQuery<'a> {
         now.set_read_budget(budget);
         let redefined = self.schema.generation() != self.prepared_for;
         if redefined {
-            self.statement = parse_normalized(&self.schema, &self.sql)?;
+            (self.statement, self.tables) =
+                prepare(self.db, &self.schema, &self.sql, &self.params)?;
         } else if !self.can_differ(&mut now)? {
             self.seen = now;
             return Ok(false);
         }
         let answer = answer(&mut now, &self.schema, &self.statement, &self.params)?;
-        if redefined {
-            self.tables = tables(&self.schema, &self.statement)?;
-            self.prepared_for = self.schema.generation();
-        }
+        self.prepared_for = self.schema.generation();
         let changed = !same(&answer, &self.answer);
         self.seen = now;
         self.answer = answer;
@@ -165,13 +161,26 @@ impl<'a> LiveQuery<'a> {
     }
 }
 
-fn tables(schema: &SchemaManager, statement: &Statement) -> Result<Vec<WatchedTable>> {
-    match statement {
-        Statement::Select(query) => WatchedTable::of(schema, query),
-        _ => Err(SqlError::Unsupported(
-            "watching a statement other than SELECT".into(),
-        )),
-    }
+/// Establish eligibility before running the query, including after a view
+/// changes. Even a read-only EXPLAIN ANALYZE would otherwise run its input.
+fn prepare(
+    db: &Database,
+    schema: &SchemaManager,
+    sql: &str,
+    params: &[Value],
+) -> Result<(Statement, Vec<WatchedTable>)> {
+    let statement = parse_normalized(schema, sql)?;
+    check_params(Some(db), count_params(&statement), params)?;
+    let query = match &statement {
+        Statement::Select(query) if !stmt_mutates(&statement) => query,
+        _ => {
+            return Err(SqlError::Unsupported(
+                "a live query must be a single read-only SELECT".into(),
+            ))
+        }
+    };
+    let tables = WatchedTable::of(schema, query)?;
+    Ok((statement, tables))
 }
 
 fn answer(

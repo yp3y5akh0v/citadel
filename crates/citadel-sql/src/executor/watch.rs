@@ -22,11 +22,9 @@ pub(crate) struct WatchedTable {
 impl WatchedTable {
     /// The tables whose rows decide the answer of a query, with its parameters.
     pub(crate) fn of(schema: &SchemaManager, query: &SelectQuery) -> Result<Vec<Self>> {
-        let tables = tables_read(schema, query).ok_or_else(|| {
+        let tables = tables_read(schema, query)?.ok_or_else(|| {
             SqlError::Unsupported(
-                "watching a query that reads more than stored rows: the clock, random numbers, \
-                 session settings or a system table"
-                    .into(),
+                "live queries must depend only on stored rows and constant expressions".into(),
             )
         })?;
         if let Some((stmt, table)) = only_table(schema, query) {

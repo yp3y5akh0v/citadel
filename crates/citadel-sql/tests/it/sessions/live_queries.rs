@@ -261,6 +261,54 @@ fn only_an_answer_that_rows_decide_can_be_followed() {
 }
 
 #[test]
+fn ineligible_statements_are_rejected_before_reading_rows() {
+    let db = database(&ACCOUNTS);
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "EXPLAIN ANALYZE SELECT * FROM accounts",
+        "WITH gone AS (DELETE FROM accounts RETURNING *) SELECT COUNT(*) FROM gone",
+        "SELECT balance, random() FROM accounts",
+        "SELECT * FROM accounts; DELETE FROM accounts",
+    ] {
+        let budget = ReadBudget::new(0, 0);
+        let error = with_read_budget(&budget, || conn.watch(sql, &[])).err();
+        assert!(
+            matches!(error, Some(SqlError::Unsupported(_))),
+            "{sql}: {error:?}"
+        );
+    }
+    let empty = ReadBudget::new(0, 0);
+    assert_budget_exceeded(with_read_budget(&empty, || {
+        conn.watch("SELECT * FROM accounts", &[])
+    }));
+    assert_eq!(conn.query("SELECT id FROM accounts").unwrap().rows.len(), 3);
+}
+
+#[test]
+fn a_redefined_view_cannot_run_an_ineligible_query_or_replace_the_last_answer() {
+    let db = database(&ACCOUNTS);
+    let conn = Connection::open(&db).unwrap();
+    run(
+        &conn,
+        "CREATE VIEW v AS SELECT id, balance AS amount FROM accounts",
+    );
+    let mut watch = conn.watch("SELECT amount FROM v WHERE id=1", &[]).unwrap();
+    run(
+        &conn,
+        "CREATE OR REPLACE VIEW v AS SELECT id, random() AS amount FROM accounts",
+    );
+    let empty = ReadBudget::new(0, 0);
+    let error = with_read_budget(&empty, || watch.poll()).err();
+    assert!(matches!(error, Some(SqlError::Unsupported(_))), "{error:?}");
+    assert_eq!(show(&watch.answer().rows), "10");
+    run(
+        &conn,
+        "CREATE OR REPLACE VIEW v AS SELECT id, owner AS amount FROM accounts",
+    );
+    assert_eq!(changed(&mut watch).as_deref(), Some("7"));
+}
+
+#[test]
 fn a_query_follows_a_temporary_table_of_its_session() {
     let db = database(&[]);
     let conn = Connection::open(&db).unwrap();
