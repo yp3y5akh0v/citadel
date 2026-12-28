@@ -74,6 +74,96 @@ fn related_rows(connection: &Connection<'_>) {
 }
 
 #[test]
+fn coalesce_shares_the_first_scalar_and_skips_unused_fallbacks() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    related_rows(&conn);
+    let sql = "SELECT COALESCE((SELECT SUM(i.v) FROM inner_rows i WHERE i.parent_id = o.id), \
+                               (SELECT i.id FROM inner_rows i WHERE i.parent_id = o.id)) \
+               FROM outer_rows o ORDER BY o.id";
+    let measure = db.measure_scans();
+    let rows = conn.query(sql).unwrap().rows;
+    assert_eq!(rows, [vec![Value::Integer(10)], vec![Value::Integer(50)]]);
+    // Two outer rows and one scan of the three inner rows. The fallback
+    // would return two rows for the second key if evaluated.
+    let scanned = measure.rows_scanned();
+    assert!(scanned <= 5, "scanned {scanned} entries");
+
+    conn.execute("UPDATE inner_rows SET v = NULL WHERE parent_id = 2")
+        .unwrap();
+    assert!(matches!(
+        conn.query(sql),
+        Err(SqlError::SubqueryMultipleRows)
+    ));
+}
+
+#[test]
+fn prepared_scalars_keep_their_columns_across_scan_sizes() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    related_rows(&conn);
+    conn.execute("INSERT INTO outer_rows VALUES (3,NULL),(4,NULL)")
+        .unwrap();
+    conn.execute("INSERT INTO inner_rows VALUES (44,4,NULL,NULL)")
+        .unwrap();
+    let stmt = conn
+        .prepare(
+            "SELECT o.id, (SELECT COUNT(*) FROM inner_rows i WHERE i.parent_id = o.id) AS n, \
+             COALESCE((SELECT SUM(i.v) FROM inner_rows i WHERE i.parent_id = o.id), \
+                      (SELECT i.id FROM inner_rows i WHERE i.parent_id = o.id), -1) \
+             FROM outer_rows o WHERE o.id <= $1 ORDER BY o.id",
+        )
+        .unwrap();
+    let expected = [
+        vec![Value::Integer(1), Value::Integer(1), Value::Integer(10)],
+        vec![Value::Integer(2), Value::Integer(2), Value::Integer(50)],
+        vec![Value::Integer(3), Value::Integer(0), Value::Integer(-1)],
+        vec![Value::Integer(4), Value::Integer(1), Value::Integer(44)],
+    ];
+    for end in [4, 1, 0, 4] {
+        let result = stmt.query_collect(&[Value::Integer(end)]).unwrap();
+        assert_eq!(result.columns, ["o.id", "n", "?"]);
+        assert_eq!(result.rows, expected[..end as usize]);
+    }
+}
+
+#[test]
+fn scalar_cardinality_is_checked_when_the_row_is_projected() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    related_rows(&conn);
+    let scalar = "(SELECT i.v FROM inner_rows i WHERE i.parent_id = o.id)";
+    for value in [format!("COALESCE({scalar}, 0)"), scalar.to_owned()] {
+        let sql = format!("SELECT {value} FROM outer_rows o ORDER BY o.id LIMIT 1 OFFSET $1");
+        let stmt = conn.prepare(&sql).unwrap();
+        assert_eq!(
+            stmt.query_collect(&[Value::Integer(0)]).unwrap().rows,
+            [vec![Value::Integer(10)]],
+            "{sql}"
+        );
+        assert!(
+            matches!(
+                stmt.query_collect(&[Value::Integer(1)]),
+                Err(SqlError::SubqueryMultipleRows)
+            ),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn coalesce_keeps_scalar_errors_in_row_order() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    related_rows(&conn);
+    // An error in the first row's fallback precedes a duplicate on the next row.
+    let sql = "SELECT COALESCE((SELECT i.v FROM inner_rows i \
+                                WHERE i.parent_id = o.id AND i.id > 11), 1 / (o.id - 1)) \
+               FROM outer_rows o ORDER BY o.id";
+    assert!(matches!(conn.query(sql), Err(SqlError::DivisionByZero)));
+}
+
+#[test]
 fn correlated_scalar_cardinality_ignores_filtered_outer_rows() {
     let db = database();
     let connection = Connection::open(&db).unwrap();

@@ -87,6 +87,10 @@ const QUERIES: &[(&str, &str)] = &[
         "o.wanted > 10",
     ),
     (
+        "COALESCE((SELECT SUM(i.amount) FROM items i WHERE i.code = o.code), -1)",
+        "TRUE",
+    ),
+    (
         "(SELECT COUNT(*) FROM items i WHERE i.code = o.code)",
         "o.wanted > 10",
     ),
@@ -137,6 +141,32 @@ fn selective_correlations_read_only_the_keys_they_need() {
                 assert!(scanned <= 41 * size as u64, "{sql} at {id} read {scanned}");
             }
         }
+    }
+}
+
+#[test]
+fn paged_scalars_probe_only_the_requested_keys() {
+    let db = database();
+    let conn = Connection::open(&db).unwrap();
+    setup(&conn);
+    let stmt = conn
+        .prepare(
+            "SELECT COALESCE((SELECT COUNT(*) FROM items i WHERE i.owner = o.id), -1) \
+             FROM owners o ORDER BY o.id LIMIT $1 OFFSET 50",
+        )
+        .unwrap();
+    let counts = [0, 10, 5, 5, 5, 0, 10, 5, 5, 5].map(|n| vec![Value::Integer(n)]);
+    for size in [1, 10] {
+        let measure = db.measure_scans();
+        let rows = stmt.query_collect(&[Value::Integer(size)]).unwrap().rows;
+        assert_eq!(rows, counts[..size as usize]);
+        // Allow a full outer scan and both an index and a table lookup
+        // for each of at most ten items per requested owner.
+        let scanned = measure.rows_scanned();
+        assert!(
+            scanned <= (ITEMS / 5 + 20 * size) as u64,
+            "page size {size} read {scanned}"
+        );
     }
 }
 

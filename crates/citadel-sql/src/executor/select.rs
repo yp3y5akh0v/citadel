@@ -421,6 +421,26 @@ fn exec_select_from_view(
     )
 }
 
+/// Estimate the number of scalar probes before choosing a shared lookup.
+/// In process_select, only a simple projection runs after LIMIT and OFFSET.
+/// Read only literals and bound parameters. Leave other expressions to execution.
+fn projection_row_count(stmt: &SelectStmt, rows: usize) -> usize {
+    if (stmt.limit.is_none() && stmt.offset.is_none())
+        || stmt.distinct
+        || stmt.order_by.iter().any(order_by_uses_projected_output)
+        || is_grouped(stmt)
+        || has_any_window_function(stmt)
+    {
+        return rows;
+    }
+    let bound = |clause: &Option<Expr>| match clause {
+        Some(expr @ (Expr::Literal(_) | Expr::Parameter(_))) => eval_row_count(expr).ok(),
+        _ => None,
+    };
+    rows.saturating_sub(bound(&stmt.offset).unwrap_or(0))
+        .min(bound(&stmt.limit).unwrap_or(rows))
+}
+
 /// A single-table SELECT whose subqueries read its row. Hash decorrelation
 /// takes the shapes it reproduces exactly; every other subquery that reads
 /// the row runs per row.
@@ -465,17 +485,23 @@ fn exec_correlated_scan(
     };
     let columns = table_schema.columns.clone();
     let mut row_width = columns.len();
-    let partial = SelectStmt {
+    let mut partial = SelectStmt {
         where_clause,
         ..stmt.clone()
     };
-    let partial = if partial.where_clause.is_none() {
-        handle_correlated_select(txn, schema, &partial, &corr_ctx, &mut rows, &mut row_width)?
-    } else {
-        // An unresolved predicate can still exclude a row. Its projected
-        // scalar must not raise a cardinality error before that decision.
-        partial
-    };
+    // A deferred predicate can still exclude a row. A single surviving
+    // row has no scalar lookup to share.
+    if partial.where_clause.is_none() && rows.len() > 1 {
+        let probes = projection_row_count(&partial, rows.len());
+        row_width += share_scalar_projections(
+            txn,
+            schema,
+            &mut partial.columns,
+            &corr_ctx,
+            &mut rows,
+            probes,
+        )?;
+    }
     finish_captured_select(
         schema,
         ctes,

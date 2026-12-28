@@ -581,49 +581,49 @@ fn any_cancellable<T>(
     Ok(false)
 }
 
-pub(super) fn handle_correlated_select(
+/// Append one hidden input per shared scalar and return the number added.
+/// The original columns stay at the front of each row for later lookups.
+pub(super) fn share_scalar_projections(
     txn: &mut impl QueryRead,
     schema: &SchemaManager,
-    stmt: &SelectStmt,
+    columns: &mut [SelectColumn],
     ctx: &CorrelationCtx,
     rows: &mut [Vec<Value>],
-    row_width: &mut usize,
-) -> Result<SelectStmt> {
+    probes: usize,
+) -> Result<usize> {
     let cancel = txn.operation_token();
     let cancel = cancel.as_ref();
     check_cancel(cancel)?;
-    let mut stmt = stmt.clone();
-    // For each hashed subquery, its value for every row.
-    let mut hashed: Vec<Vec<Value>> = Vec::new();
-    for column in &mut stmt.columns {
-        let SelectColumn::Expr {
-            expr: Expr::ScalarSubquery(subquery),
-            ..
-        } = column
+    let mut added = 0;
+    let mut share = |expr: &mut Expr| -> Result<()> {
+        let Expr::ScalarSubquery(query) = expr else {
+            return Ok(());
+        };
+        let Some(values) = scalar_for_all_rows(txn, schema, query, ctx, rows, probes, cancel)?
         else {
-            continue;
+            return Ok(());
         };
-        let Some(values) = scalar_for_all_rows(txn, schema, subquery, ctx, rows, cancel)? else {
-            continue;
-        };
-        let slot = Expr::InputRef {
-            index: *row_width + hashed.len(),
+        *expr = Expr::InputRef {
+            index: ctx.outer_schema.columns.len() + added,
             collation: None,
         };
-        column.rewrite(|expr| *expr = slot);
-        hashed.push(values);
-    }
-    if hashed.is_empty() {
-        return Ok(stmt);
-    }
-    *row_width += hashed.len();
-
-    for (row_idx, row) in rows.iter_mut().enumerate() {
-        check_cancel_at(cancel, row_idx)?;
-        row.extend(hashed.iter().map(|values| values[row_idx].clone()));
+        added += 1;
+        for (index, (row, value)) in rows.iter_mut().zip(values).enumerate() {
+            check_cancel_at(cancel, index)?;
+            row.push(value);
+        }
+        Ok(())
+    };
+    for column in columns {
+        column.try_rewrite(|expr| match expr {
+            // Only the first argument is unconditional. A later subquery
+            // can fail on rows that already have a non-NULL value.
+            Expr::Coalesce(args) => args.first_mut().map_or(Ok(()), &mut share),
+            other => share(other),
+        })?;
     }
     check_cancel(cancel)?;
-    Ok(stmt)
+    Ok(added)
 }
 
 /// The setup for one indexed run in units of rows read by a full scan.
@@ -727,6 +727,7 @@ fn scalar_for_all_rows(
     subquery: &SelectStmt,
     ctx: &CorrelationCtx,
     rows: &[Vec<Value>],
+    probes: usize,
     cancel: Option<&citadel::CancelToken>,
 ) -> Result<Option<Vec<Value>>> {
     if !is_correlated_subquery(subquery, ctx, schema) {
@@ -747,7 +748,7 @@ fn scalar_for_all_rows(
         schema,
         ctx,
         subquery,
-        rows.len(),
+        probes,
         rows.first().map(Vec::as_slice),
     )? {
         return Ok(None);
@@ -982,9 +983,9 @@ fn projects_own_columns(query: &SelectStmt, inner_schema: &TableSchema) -> bool 
     })
 }
 
-/// A hashed scalar subquery's value for each of `outer_rows`, or None when an
-/// aggregate's key equals several groups: `=` converts between their values,
-/// so no one group holds the aggregate and the rows need the per-row path.
+/// A hashed scalar subquery's value for each outer row. Multiple matches
+/// need per-row evaluation. Conversions may match several aggregate groups,
+/// and a plain scalar must report duplicates only when that row is evaluated.
 /// `by_key` holds the correlation values, then the value, of each group or row.
 fn hashed_scalar_values(
     by_key: &KeyedRows,
@@ -1002,8 +1003,7 @@ fn hashed_scalar_values(
             ([], HashedScalar::Aggregate(empty)) => empty.clone(),
             ([], HashedScalar::Row) => Value::Null,
             ([one], _) => one[corr_pairs.len()].clone(),
-            (_, HashedScalar::Row) => return Err(SqlError::SubqueryMultipleRows),
-            (_, HashedScalar::Aggregate(_)) => return Ok(None),
+            _ => return Ok(None),
         });
     }
     Ok(Some(values))
@@ -1967,7 +1967,9 @@ pub(super) fn handle_correlated_where(
                     remaining_conjuncts.push(conj.clone());
                     continue;
                 };
-                let Some(values) = scalar_for_all_rows(txn, schema, sub, ctx, rows, cancel)? else {
+                let Some(values) =
+                    scalar_for_all_rows(txn, schema, sub, ctx, rows, rows.len(), cancel)?
+                else {
                     remaining_conjuncts.push(conj.clone());
                     continue;
                 };
