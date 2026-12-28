@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use citadel::{Argon2Profile, Database, DatabaseBuilder};
-use citadel_sql::{Connection, LiveQuery, SqlError, Value};
+use citadel_sql::{with_read_budget, Connection, LiveQuery, ReadBudget, SqlError, Value};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -268,6 +268,74 @@ fn a_query_follows_a_temporary_table_of_its_session() {
     let mut query = conn.watch("SELECT COUNT(*) FROM t", &[]).unwrap();
     run(&conn, "INSERT INTO t VALUES (1), (2)");
     assert_eq!(changed(&mut query).as_deref(), Some("2"));
+}
+
+#[test]
+fn live_handles_use_their_own_borrow_of_the_session_database() {
+    let db = database(&ACCOUNTS);
+    let other = database(&ACCOUNTS);
+    let session = Connection::open(&db).unwrap();
+    let sql = "SELECT balance FROM accounts WHERE id = $1";
+    let params = [Value::Integer(1)];
+    assert!(matches!(
+        LiveQuery::open(&other, &session, sql, &params),
+        Err(SqlError::InvalidValue(_))
+    ));
+    let mut query = LiveQuery::open(&db, &session, sql, &params).unwrap();
+    drop(session);
+    let writer = Connection::open(&db).unwrap();
+    run(&writer, "UPDATE accounts SET balance = 12 WHERE id = 1");
+    assert_eq!(changed(&mut query).as_deref(), Some("12"));
+}
+
+fn assert_budget_exceeded<T>(result: Result<T, SqlError>) {
+    assert!(matches!(
+        result,
+        Err(SqlError::Storage(citadel::Error::ReadBudgetExceeded { .. }))
+    ));
+}
+
+#[test]
+fn live_reads_share_the_callers_budget_across_both_snapshots_and_the_select() {
+    let db = database(&ACCOUNTS);
+    let conn = Connection::open(&db).unwrap();
+    let sql = "SELECT balance FROM accounts WHERE id = 1";
+    let empty = ReadBudget::new(0, 0);
+    assert_budget_exceeded(with_read_budget(&empty, || conn.watch(sql, &[])));
+    let probe = ReadBudget::new(128, 128);
+    let mut query = with_read_budget(&probe, || conn.watch(sql, &[])).unwrap();
+    let size = 128 - probe.remaining();
+    assert!(size > 0);
+    run(&conn, "UPDATE accounts SET balance = 11 WHERE id = 1");
+    // Both versions of this row fit. Reading the new answer as well does not.
+    let budget = ReadBudget::new(size, size * 2);
+    assert_budget_exceeded(with_read_budget(&budget, || query.wait(Duration::ZERO)));
+    assert_eq!(budget.remaining(), 0);
+    assert_eq!(show(&query.answer().rows), "10");
+    assert_eq!(changed(&mut query).as_deref(), Some("11"));
+    assert_eq!(probe.remaining(), 128 - size);
+}
+
+#[test]
+fn live_comparisons_limit_overflow_reads_even_when_the_answer_is_unchanged() {
+    let db = database(&["CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)"]);
+    let conn = Connection::open(&db).unwrap();
+    let mut query = conn
+        .watch("SELECT body FROM docs WHERE id = 2", &[])
+        .unwrap();
+    let large = "x".repeat(citadel_core::MAX_INLINE_VALUE_SIZE + 1);
+    conn.execute_params(
+        "INSERT INTO docs VALUES (1, $1)",
+        &[Value::Text(large.into())],
+    )
+    .unwrap();
+    let budget = ReadBudget::new(128, 4096);
+    assert_budget_exceeded(with_read_budget(&budget, || query.poll()));
+    assert!(query.poll().unwrap().is_none());
+    run(&conn, "DELETE FROM docs WHERE id = 1");
+    assert_budget_exceeded(with_read_budget(&budget, || query.poll()));
+    assert!(query.poll().unwrap().is_none());
+    assert_eq!(budget.remaining(), 4096);
 }
 
 fn shop() -> Database {

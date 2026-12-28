@@ -44,8 +44,10 @@ thread_local! {
 ///
 /// While the scope is active, [`Connection::query`] and
 /// [`Connection::query_params`] accept SELECT statements only and execute them
-/// through a budgeted storage transaction. Scopes nest, restore the previous
-/// budget on unwind, and share the supplied budget with its clones. Worker
+/// through a budgeted storage transaction. Opening, polling or waiting on a
+/// [live query](LiveQuery) charges the current scope for that call, including
+/// reads of both snapshots. Scopes nest, restore the previous budget on unwind,
+/// and share the supplied budget with its clones. Worker
 /// threads must enter their own scope explicitly. `f` must perform its work
 /// synchronously; returning a future ends the scope before that future runs.
 pub fn with_read_budget<R>(budget: &ReadBudget, f: impl FnOnce() -> R) -> R {
@@ -67,7 +69,7 @@ pub fn with_read_budget<R>(budget: &ReadBudget, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn scoped_read_budget() -> Option<ReadBudget> {
+pub(crate) fn scoped_read_budget() -> Option<ReadBudget> {
     READ_BUDGET_STACK.with(|stack| stack.borrow().last().cloned())
 }
 
@@ -841,7 +843,7 @@ impl<'a> Connection<'a> {
     /// the answer alone: a query that also reads the clock, random numbers, session settings or a
     /// system table is refused.
     pub fn watch(&self, sql: &str, params: &[Value]) -> Result<LiveQuery<'a>> {
-        LiveQuery::open(self.db, &self.inner.borrow().schema, sql, params)
+        LiveQuery::open(self.db, self, sql, params)
     }
 
     pub fn tables(&self) -> Vec<String> {

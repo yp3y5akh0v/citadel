@@ -253,7 +253,12 @@ impl<'t, 'db> Walk<'t, 'db> {
             return Ok(None);
         };
         match cell.val_type {
-            ValueType::Inline => Ok(Some(Cow::Borrowed(cell.value))),
+            ValueType::Inline => {
+                if let Some(budget) = self.txn.read_budget() {
+                    budget.try_charge(cell.value.len())?;
+                }
+                Ok(Some(Cow::Borrowed(cell.value)))
+            }
             ValueType::Overflow => {
                 let chain = OverflowRef::from_bytes(cell.value);
                 let value = self.txn.read_reachable_overflow_value(&chain)?;
