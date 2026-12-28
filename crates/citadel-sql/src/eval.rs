@@ -386,12 +386,13 @@ pub(crate) enum CompiledExpr<'a> {
 
 impl<'a> CompiledExpr<'a> {
     pub(crate) fn compile(expr: &'a Expr, col_map: &ColumnMap) -> Self {
+        let dynamic = || Self::Dynamic(expr, SetIndexes::new([expr], col_map));
         match expr {
             Expr::Literal(v) | Expr::BoundColumn { value: v, .. } => CompiledExpr::Const(v.clone()),
             Expr::Parameter(n) => CompiledExpr::Param(*n),
             Expr::Column(_) | Expr::QualifiedColumn { .. } => match col_map.column(expr) {
                 Some(place) => CompiledExpr::Slot(place),
-                None => CompiledExpr::Dynamic(expr, SetIndexes::new([expr], col_map)),
+                None => dynamic(),
             },
             Expr::InList { .. } | Expr::InSet { .. } | Expr::Quantified { .. } => {
                 match ValueSet::of(expr, col_map) {
@@ -400,7 +401,7 @@ impl<'a> CompiledExpr<'a> {
                         set,
                         negated,
                     },
-                    None => CompiledExpr::Dynamic(expr, SetIndexes::new([expr], col_map)),
+                    None => dynamic(),
                 }
             }
             Expr::Like {
@@ -414,7 +415,7 @@ impl<'a> CompiledExpr<'a> {
                     pattern,
                     negated: *negated,
                 },
-                None => CompiledExpr::Dynamic(expr, SetIndexes::new([expr], col_map)),
+                None => dynamic(),
             },
             Expr::IsNull(e) => CompiledExpr::IsNull(Box::new(Self::compile(e, col_map))),
             Expr::IsNotNull(e) => CompiledExpr::IsNotNull(Box::new(Self::compile(e, col_map))),
@@ -428,7 +429,7 @@ impl<'a> CompiledExpr<'a> {
                 op: *op,
                 right: Box::new(Self::compile(right, col_map)),
             },
-            _ => CompiledExpr::Dynamic(expr, SetIndexes::new([expr], col_map)),
+            _ => dynamic(),
         }
     }
 

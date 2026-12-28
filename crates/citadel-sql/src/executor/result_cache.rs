@@ -7,6 +7,7 @@
 //! statements that are a pure function of (statement, params, generation).
 
 use std::hash::BuildHasher;
+use std::mem::size_of_val;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustc_hash::{FxBuildHasher, FxHashSet};
@@ -15,7 +16,7 @@ use crate::error::{Result, SqlError};
 use crate::eval::Volatility;
 use crate::parser::{BinOp, CompoundSelect, Expr, Part, QueryBody, SelectQuery, SelectStmt, SetOp};
 use crate::schema::SchemaManager;
-use crate::types::cache_size::{charge, value_fits};
+use crate::types::cache_size::{charge, values_fit};
 use crate::types::{QueryResult, TableSchema, Value};
 
 /// Upper bound on a cached entry (result rows + key params): large results
@@ -88,40 +89,23 @@ fn params_match(a: &[Value], b: &[Value]) -> bool {
 }
 
 fn within_cap(params: &[Value], result: &QueryResult) -> bool {
-    // O(1) pre-reject: each row costs at least a Vec header + one Value.
-    if result
-        .rows
-        .len()
-        .checked_mul(56)
-        .is_none_or(|bytes| bytes > RESULT_CACHE_MAX_BYTES)
-    {
+    // Refuse oversized results without walking every row.
+    const MIN_ROW: usize = size_of::<Vec<Value>>() + size_of::<Value>();
+    if result.rows.len() > RESULT_CACHE_MAX_BYTES / MIN_ROW {
         return false;
     }
     let mut remaining = RESULT_CACHE_MAX_BYTES;
-    for column in &result.columns {
-        if !charge(&mut remaining, 24usize.saturating_add(column.len())) {
-            return false;
-        }
-    }
-    for v in params {
-        if !charge(&mut remaining, 32) || !value_fits(v, &mut remaining) {
-            return false;
-        }
-    }
-    for row in &result.rows {
-        let Some(row_bytes) = row.len().checked_mul(32).and_then(|n| n.checked_add(24)) else {
-            return false;
-        };
-        if !charge(&mut remaining, row_bytes) {
-            return false;
-        }
-        for v in row {
-            if !value_fits(v, &mut remaining) {
-                return false;
-            }
-        }
-    }
-    true
+    charge(&mut remaining, size_of_val(result.columns.as_slice()))
+        && charge(&mut remaining, size_of_val(result.rows.as_slice()))
+        && result
+            .columns
+            .iter()
+            .all(|name| charge(&mut remaining, name.len()))
+        && values_fit(params, &mut remaining)
+        && result
+            .rows
+            .iter()
+            .all(|row| values_fit(row, &mut remaining))
 }
 
 /// Deny-unless-known cacheability decision, made once at compile time. True

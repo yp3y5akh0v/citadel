@@ -69,7 +69,7 @@ impl Memo {
 
     pub(super) fn insert(&mut self, key: Key, expr: &Rc<SubqueryValue>) {
         let mut remaining = MAX_BYTES - size_of::<Key>() - size_of::<Entry>();
-        if !charge(&mut remaining, std::mem::size_of_val(key.0.as_slice()))
+        if !charge(&mut remaining, key.0.capacity() * size_of::<Value>())
             || !key.0.iter().all(|v| value_fits(v, &mut remaining))
             || !expression_fits(expr.expr(), &mut remaining)
             || !expr.index_fits(&mut remaining)
@@ -131,6 +131,8 @@ mod tests {
         memo.insert(key(1), &small);
         let large = Value::Array(vec![Value::Blob(vec![0; MAX_BYTES])].into());
         memo.insert(ExactKey(vec![large.clone()]), &small);
+        let reserved = Vec::with_capacity(MAX_BYTES / size_of::<Value>() + 1);
+        memo.insert(ExactKey(reserved), &small);
         memo.insert(key(2), &result(Expr::Literal(large)));
         assert_eq!(memo.entries.len(), 1);
         assert!(memo.get(&key(1)).is_some());
@@ -155,6 +157,7 @@ mod tests {
             assert!(memo.entries.is_empty());
         }
     }
+
     #[test]
     fn growing_an_index_can_take_a_cached_result_over_budget() {
         use crate::eval::{ColumnMap, EvalCtx, InputResolver};
@@ -191,5 +194,16 @@ mod tests {
         assert!(memo.get(&key(2)).is_none());
         assert!(memo.get(&key(1)).is_some());
         assert_eq!(memo.bytes, cost);
+    }
+
+    #[test]
+    fn a_sparse_array_cannot_pin_an_oversized_allocation_in_the_memo() {
+        let mut items = Vec::with_capacity(MAX_BYTES / size_of::<Value>() + 1);
+        items.push(Value::Null);
+        let expr = result(Expr::Literal(Value::Array(items.into())));
+        let mut memo = Memo::new();
+        memo.insert(key(1), &expr);
+        assert!(memo.get(&key(1)).is_none());
+        assert_eq!(memo.bytes, 0);
     }
 }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::parser::Statement;
 use crate::schema::SchemaManager;
+use crate::types::cache_size::value_fits;
 use crate::types::{Collation, ColumnDef, DataType, QueryResult, TableSchema};
 
 fn parse_query(sql: &str) -> crate::parser::SelectQuery {
@@ -274,9 +275,45 @@ fn oversized_results_and_params_are_not_stored() {
 }
 
 #[test]
+fn shared_arrays_keep_their_spare_capacity_when_cached() {
+    let mut items = Vec::with_capacity(RESULT_CACHE_MAX_BYTES / size_of::<Value>() + 1);
+    items.push(Value::Integer(1));
+    let value = Value::Array(items.into());
+    let result = one_row(Value::Integer(1));
+    let slot = ResultCacheSlot::new();
+    let params = std::slice::from_ref(&value);
+    for _ in 0..2 {
+        slot.store(1, params, &result);
+    }
+    assert!(slot.lookup(1, params).is_none());
+    assert!(!within_cap(&[], &one_row(value)));
+}
+
+#[test]
+fn shared_arrays_retain_the_allocations_of_their_members() {
+    let mut text = compact_str::CompactString::with_capacity(RESULT_CACHE_MAX_BYTES + 1);
+    text.push('x');
+    let mut blob = Vec::with_capacity(RESULT_CACHE_MAX_BYTES + 1);
+    blob.push(1);
+    for member in [Value::Blob(blob), Value::Text(text)] {
+        let value = Value::Array(vec![member].into());
+        assert!(!within_cap(&[], &one_row(value)));
+    }
+}
+
+#[test]
+fn the_cache_cap_includes_the_parameter_and_row_slots() {
+    let overhead = size_of::<String>() + 1 + size_of::<Vec<Value>>() + 2 * size_of::<Value>();
+    let params = [Value::Integer(1)];
+    let fits = |bytes| within_cap(&params, &one_row(Value::Blob(vec![0; bytes])));
+    assert!(fits(RESULT_CACHE_MAX_BYTES - overhead));
+    assert!(!fits(RESULT_CACHE_MAX_BYTES - overhead + 1));
+}
+
+#[test]
 fn oversized_arrays_are_rejected_by_the_budgeted_walk() {
     let too_many_inline_values =
-        Value::Array(vec![Value::Null; RESULT_CACHE_MAX_BYTES / 32 + 1].into());
+        Value::Array(vec![Value::Null; RESULT_CACHE_MAX_BYTES / size_of::<Value>() + 1].into());
     let result = QueryResult {
         columns: vec!["a".into()],
         rows: vec![vec![too_many_inline_values]],
@@ -287,16 +324,18 @@ fn oversized_arrays_are_rejected_by_the_budgeted_walk() {
 
 #[test]
 fn cache_budget_counts_nested_array_contents_at_the_boundary() {
+    let text = compact_str::CompactString::from("x".repeat(25));
+    assert!(text.is_heap_allocated());
+    // Three shared vectors own five slots, a blob and the text buffer.
+    let required = 3 * size_of::<Vec<Value>>() + 5 * size_of::<Value>() + 7 + text.capacity();
     let value = Value::Array(
         vec![
             Value::Integer(7),
-            Value::Array(vec![Value::Blob(vec![0; 7]), Value::Text("x".repeat(25).into())].into()),
+            Value::Array(vec![Value::Blob(vec![0; 7]), Value::Text(text)].into()),
             Value::Array(Vec::new().into()),
         ]
         .into(),
     );
-    // Three outer slots, two nested slots, then the blob and heap text.
-    let required = 3 * 32 + 2 * 32 + 7 + 25;
     let mut exact = required;
     assert!(value_fits(&value, &mut exact));
     assert_eq!(exact, 0);
