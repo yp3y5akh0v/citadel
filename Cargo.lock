@@ -3285,9 +3285,9 @@ dependencies = [
 
 [[package]]
 name = "kodamaembed"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63f98cfac6502d87ed46d1f0a3a09b4970c68d98d3fbec2a1fffd3bd0b11c9e7"
+checksum = "dd473e03b6bcab5bc9c5bec4e9a398430bec017f7b4d13e3a44f57dd9004593e"
 dependencies = [
  "half",
  "kodamaembed-cpu",
@@ -3305,9 +3305,9 @@ dependencies = [
 
 [[package]]
 name = "kodamaembed-cpu"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66d0fefb593c699a008c3b6d4743ef3256355fac6d6a5542d34e0791a199420c"
+checksum = "b4b40973e0ff867c7a0a0fedb08463e82c47a0b1514176c4240d318a641db8c0"
 dependencies = [
  "half",
  "kodamaembed-model",
@@ -3316,9 +3316,9 @@ dependencies = [
 
 [[package]]
 name = "kodamaembed-cuda"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a735189ab9925e346afa7c745caa5cf82aa5fffee80c2ca3d6297a150d01fce"
+checksum = "917d030feeab77d962335c901c0421a9ebe64a16628ccdab30768882a209f2f9"
 dependencies = [
  "half",
  "kodamaembed-model",
@@ -3327,15 +3327,15 @@ dependencies = [
 
 [[package]]
 name = "kodamaembed-model"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ecb27b3851acd43f12c941c42afa3c794dcd9d22823d0d90b756c84e624f8a8"
+checksum = "57a0147e5d047cf317eee0d4af869f34e959da59408a940f01d10b02c6fb52c0"
 
 [[package]]
 name = "kodamaembed-vulkan"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ae1071a5125253e409cd0dc8a28582c232d189414fd8b8054bae617e1f40548"
+checksum = "24e84e360aec24ff6fb4282cc7973732cdfe14e63c138ecaf9e525d57d6ecaf6"
 dependencies = [
  "ash",
  "half",
@@ -3368,9 +3368,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "libc"
-version = "0.2.186"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
