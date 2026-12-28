@@ -55,7 +55,8 @@ Use the same model identity and encoding settings each time a region is reopened
 
 The default regions above are `store` and `sessions`. Regions belong to one adapter
 family. Record schemas are not interchangeable. Closing one handle leaves other
-holders usable. The file lock is released after the last handle and engine are dropped.
+holders usable. A memory engine or live query can keep the file locked after
+the last database handle closes.
 
 ### Connection sharing
 
@@ -64,8 +65,8 @@ holders usable. The file lock is released after the last handle and engine are d
 | Same thread, same terms | Another handle to the same database |
 | Wrong passphrase | `EncryptionError`, as on a first open |
 | Different `region_keys`, any `options`, or `create=True` | `ProgrammingError` |
-| Another thread, while a handle is still open | `ProgrammingError` |
-| Another thread, once every handle has closed | The new thread can open the file |
+| Another thread, while a database handle is still open | `ProgrammingError` |
+| Another thread, once every database handle has closed | The new thread can open the file |
 | Another OS process | `OperationalError` |
 
 Connections belong to their opening thread. The shared `Memory` engine can be passed

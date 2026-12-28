@@ -13,6 +13,7 @@
   </header>
   <div class="manual">
     <nav aria-label="About">
+      <strong>On this page</strong>
       <a href="#database">Database</a>
       <a href="#retrieval">Search and memory</a>
       <a href="#tools">Tools and sync</a>
@@ -39,4 +40,8 @@
     </article>
   </div>
 </div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ get_url(path='js/docs.js', cachebust=true) }}" defer></script>
 {% endblock %}

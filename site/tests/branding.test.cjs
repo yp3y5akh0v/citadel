@@ -89,6 +89,10 @@ test('plugin and Studio images stay in sync with the website', () => {
     'Refresh the plugin listing icon from the 512px website icon');
   assert.ok(read('crates/citadel-studio/assets/icon.svg').equals(asset('studio/icon.svg')),
     'Refresh the Studio icon on the website');
-  assert.ok(read('crates/citadel-studio/docs/memory.png').equals(asset('studio/memory.png')),
-    'Refresh the Studio screenshot on the website');
+  for (const name of ['memory', 'vector', 'live-query']) {
+    const screenshot = asset(`studio/${name}.png`);
+    assert.ok(read(`crates/citadel-studio/docs/${name}.png`).equals(screenshot),
+      `Refresh the Studio ${name} screenshot on the website`);
+    assert.equal(size(screenshot), '1600x1000');
+  }
 });

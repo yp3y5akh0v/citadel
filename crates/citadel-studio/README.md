@@ -44,8 +44,8 @@ On macOS, use Command in place of Ctrl.
 A memory check compares stored data with its authentication code. It cannot
 establish whether a statement is true. **Covers** distinguishes authenticated
 content from content bound to its origin. Plaintext regions have no individual
-authentication codes. Erasure receipts describe the operation performed, and
-immutable memories cannot be forgotten.
+authentication codes. Studio disables **Forget memory** for immutable records.
+The erasure receipt reports what the engine removed.
 
 ## Atlas
 
@@ -64,8 +64,8 @@ original arrows. **Show memory** or **Show row** returns to the source grid.
 
 ## SQL
 
-Choose **Query table** to prepare a quoted SELECT. **Ctrl+Enter** or **F5**
-runs the editor. **Explain** shows a plan. **Analyze (runs)** executes the
+Choose **Query table** to prepare a quoted SELECT. **Ctrl+Enter** (on macOS,
+**Command+Enter**) or **F5** runs the editor. **Explain** shows a plan. **Analyze (runs)** executes the
 statement, including writes, and reports actual work. A script stops at its
 first error. Earlier commits persist.
 
@@ -73,9 +73,48 @@ The [result grid](docs/query.png) retains up to 2,000 rows per statement.
 Double-click a row and select a column to inspect or copy a single value.
 **Copy row** includes column names and tab-separated values.
 
+Drag the divider to resize the editor. With the divider focused, use the
+up and down arrows. Double-click it or press **Home** to reset the split.
+
 **Import SQLite schema** opens the source read-only. Every source table must
 have a primary key. Review the generated definitions before creating tables.
 Rows, defaults, other constraints, indexes, triggers and views are excluded.
+
+### Live queries
+
+Open **Try a demo vault** and choose **Query** to try this without changing
+a real vault. Paste the following statement and choose **Watch** or press
+**Ctrl+Shift+Enter** (**Command+Shift+Enter** on macOS).
+
+```sql
+SELECT id, name, tier, region FROM customers ORDER BY id;
+```
+
+The **Live** grid shows the current result. Replace the editor text with the
+following statement and choose **Run**.
+
+```sql
+UPDATE customers SET tier = 'enterprise' WHERE id = 2;
+```
+
+![The pinned result shows the new tier for customer 2 while the editor shows the UPDATE](docs/live-query.png)
+
+The second customer’s tier changes to `enterprise` in the pinned result.
+**Output** shows the last run. **Live** returns to the pinned result and
+its update count. Only changes to the result increment the count. Several
+commits can produce one update. Use **Copy watched SQL** to recover the
+pinned statement.
+
+- **Watch rows** on a table starts a watch without replacing or running your
+  draft. Each vault session supports one watch at a time.
+- The grid shows up to 2,000 rows. Use `ORDER BY` and `LIMIT` to bound the
+  query itself.
+- Choose **Stop** or use the watch shortcut again to release the snapshot.
+  After an error, choose **Dismiss** and correct the statement before
+  starting again.
+
+The [SQL guide](../citadel-sql/README.md#live-queries) explains which
+queries can be watched.
 
 ## Vectors
 

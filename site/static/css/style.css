@@ -37,7 +37,7 @@
 @supports (background-image: image-set(url("../art/garden.avif") type("image/avif"))) {
   :root { --garden: image-set(url("../art/garden.avif") type("image/avif"), url("../art/garden.webp") type("image/webp")); }
 }
-@media (max-width: 760px) {
+@media (max-width: 760px) and (orientation: portrait), (max-aspect-ratio: 4/5) {
   :root { --garden: url("../art/garden-mobile.webp"); }
   @supports (background-image: image-set(url("../art/garden-mobile.avif") type("image/avif"))) {
     :root { --garden: image-set(url("../art/garden-mobile.avif") type("image/avif"), url("../art/garden-mobile.webp") type("image/webp")); }
@@ -51,7 +51,7 @@
     pointer-events: none;
     z-index: -1;
     background: var(--garden) center bottom / 100% 100% no-repeat;
-    opacity: .21;
+    opacity: .13;
     mask-image: linear-gradient(90deg, black, transparent var(--rim), transparent calc(100% - var(--rim)), black);
   }
 }
@@ -144,17 +144,20 @@ code { font-size: .9em; overflow-wrap: anywhere; }
   padding: 10px 10px 10px 15px;
 }
 .inst code { min-width: 0; padding-block: 5px; font-size: 13px; line-height: 1.65; white-space: pre-wrap; }
+.source { background: #1c232b; }
 .source-bar {
   display: flex;
   align-items: center;
   gap: 12px;
   font-size: 14px;
-  color: var(--muted);
+  color: #d6e9df;
   padding: 8px 10px 8px 16px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid #ffffff1a;
 }
 .source-bar .copy { margin-left: auto; }
-.source pre:focus-visible { outline-offset: -3px; }
+.source-bar .copy[data-status]::after { bottom: 0; right: calc(100% + 6px); }
+.source-code { overflow: auto; scrollbar-width: thin; }
+.source-code:focus-visible { outline-offset: -3px; outline-color: #7fe6b0; }
 .copy {
   position: relative;
   display: grid;
@@ -189,6 +192,53 @@ thead { background-color: var(--glass); }
 td { color: var(--text); }
 td a { font-weight: 540; }
 
+/* Studio screenshots */
+.studio-image {
+  display: block;
+  position: relative;
+  border-radius: 14px;
+  padding: 6px;
+  background: var(--glass);
+  border: 1px solid var(--line);
+  cursor: zoom-in;
+}
+.studio-image img { border-radius: 8px; }
+.studio-image > span {
+  position: absolute;
+  right: 15px;
+  bottom: 15px;
+  padding: 8px;
+  border-radius: 7px;
+  background: #073a31ed;
+  color: white;
+  box-shadow: 0 2px 9px #052f2933;
+}
+.studio-image:hover > span, .studio-image:focus-visible > span { background: var(--accent); }
+html:has(.studio-viewer[open]) { overflow: hidden; }
+.studio-viewer {
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: var(--paper);
+  color: var(--ink);
+  max-width: 96vw;
+  max-height: 96dvh;
+}
+.studio-viewer::backdrop { background: #021e1bea; }
+.studio-viewer form {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  height: 60px;
+  padding-inline: 16px;
+  font-weight: 580;
+  font-size: 15px;
+}
+.studio-viewer a { display: flex; gap: 6px; align-items: center; }
+.studio-viewer button { background: var(--accent); color: white; border-radius: 6px; padding: 7px 16px; }
+.studio-viewer button:hover { background: var(--accent-hover); }
+.studio-viewer img { width: min(1600px, 96vw, (96dvh - 60px) * 1.6); }
+
 /* Shared navigation */
 .mast { background-color: var(--paper); position: relative; z-index: 10; border-bottom: 1px solid #123d291a; }
 .mast-inner, .brand, #nav, .repo, .flyout summary, .flyout-body a, .version { display: flex; align-items: center; }
@@ -206,7 +256,8 @@ td a { font-weight: 540; }
 #nav { flex: 1; gap: clamp(18px, 2.2vw, 34px); margin-left: clamp(8px, 2.6vw, 46px); }
 #nav, .mast-action { font-size: 15px; font-weight: 530; line-height: 1.3; letter-spacing: -.011em; }
 #nav a, .flyout summary { color: var(--ink); padding-block: 12px; }
-#nav a:hover, #nav a[aria-current], .flyout summary:hover { color: #15815b; }
+#nav a:hover, #nav a[aria-current], .flyout summary:hover { color: #0a724c; }
+#nav a[aria-current] { text-decoration: underline 2px; text-underline-offset: .45em; }
 .repo { margin-left: auto; gap: 7px; }
 .repo svg:last-child { color: var(--muted); }
 .flyout { position: relative; }

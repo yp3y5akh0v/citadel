@@ -57,16 +57,6 @@ result = await memory.search_memory(
 print(result)
 ```
 
-## Erasure
-
-Deleting a event destroys its key in the live vault. Earlier backups, snapshots
-with keys and exported plaintext remain outside that operation.
-
-```python
-memory.forget_user("my_app", "alice")  # returns the number erased
-memory.forget_session("my_app", "alice", "s-42")
-```
-
 ## Direct writes
 
 `add_memory` writes memories without a session.
@@ -82,6 +72,19 @@ await memory.add_memory(app_name="my_app", user_id="alice", memories=[entry])
 `add_events_to_memory` stores text-bearing events without requiring a whole
 session. An event with an existing id replaces that event. Anonymous events are
 always appended.
+
+## Erasure
+
+To erase one session, pass the app name, user ID and session ID.
+
+```python
+count = memory.forget_session("my_app", "alice", "s-42")
+```
+
+To erase all of Alice’s memories in this app, use
+`memory.forget_user("my_app", "alice")` instead. Both methods return the
+number of records erased. Deletion destroys their keys in the live vault.
+Earlier backups, snapshots with keys and exported plaintext are unaffected.
 
 ## Storage and embeddings
 

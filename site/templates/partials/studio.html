@@ -1,0 +1,29 @@
+{% import "macros/ui.html" as ui %}
+{% set studio = load_data(path="data/studio.toml") %}
+<section class="studio-section" id="studio" aria-labelledby="studio-heading" data-examples>
+  <div class="shell studio">
+    <div>
+      <h2 id="studio-heading">Citadel Studio</h2>
+      <p>Explore a vault on your desktop. Follow links between memories, plot vectors or watch a query as you edit data.</p>
+      <a class="btn light" href="{{ download }}#studio">{{ ui::icon(name="download", size=18) }}{% if release.studio %}Download Studio{% else %}Studio packages{% endif %}</a>
+      <p class="systems">Windows, macOS and Linux</p>
+    </div>
+    <div class="studio-tour">
+      <nav aria-label="Studio screenshots">
+        {% for view in studio.views %}
+          <a href="#studio-{{ view.image }}">{{ ui::icon(name=view.icon, size=18) }}{{ view.title }}</a>
+        {% endfor %}
+      </nav>
+      {% for view in studio.views %}
+        <figure id="studio-{{ view.image }}">
+          {{ ui::screenshot(view=view) }}
+          <figcaption>
+            {{ view.description }}
+            {% if view.image == "live-query" %}<a href="{{ docs }}#live-queries">Live query guide {{ ui::icon(name="arrow", size=15) }}</a>{% endif %}
+          </figcaption>
+        </figure>
+      {% endfor %}
+    </div>
+  </div>
+  {{ ui::screenshot_viewer() }}
+</section>

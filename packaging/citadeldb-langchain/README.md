@@ -30,7 +30,11 @@ key = os.environ["CITADEL_KEY"]
 
 store = CitadelVectorStore(OpenAIEmbeddings(), "corpus.cdl", key=key)
 
-store.add_texts(["the deploy failed because the disk was full"], ids=["note-1"])
+store.add_texts(
+    ["The deploy failed because the disk was full."],
+    ids=["note-1"],
+    metadatas=[{"source": "handbook.pdf"}],
+)
 store.similarity_search("why did the release break?", k=1)
 
 retriever = store.as_retriever(search_kwargs={"k": 4})
@@ -45,23 +49,10 @@ order. For a custom embedding without any of those attributes, pass a stable
 Adding an id that is already stored replaces it, so re-indexing a document does
 not duplicate it.
 
-### Erasure
-
-Every document is sealed under its own key. Deleting destroys that key and removes
-the row. Pre-erasure backups or snapshots containing keys, and exported plaintext,
-are outside that erasure.
-
-```python
-store.delete(["note-1"])  # named ids
-store.clear()  # the whole corpus
-```
-
-`delete()` with no ids is a no-op. Use `clear()` to empty the store.
-
 ## Filters and MMR
 
 ```python
-store.similarity_search("...", k=4, filter={"source": "handbook.pdf"})
+store.similarity_search("Why did the deploy fail?", k=4, filter={"source": "handbook.pdf"})
 ```
 
 Filters narrow candidates before final top-k selection.
@@ -76,6 +67,19 @@ retriever = store.as_retriever(
     search_kwargs={"k": 4, "fetch_k": 20, "lambda_mult": 0.5},
 )
 ```
+
+## Erasure
+
+Every document is sealed under its own key. Deleting destroys that key and removes
+the row. Pre-erasure backups or snapshots containing keys, and exported plaintext,
+are outside that erasure.
+
+```python
+store.delete(["note-1"])
+```
+
+`store.delete()` without IDs does nothing. To erase the entire corpus, use
+`store.clear()`.
 
 ## Chat history
 

@@ -54,19 +54,17 @@ uvx citadeldb-mcp pull ms-marco-minilm</code>{{ ui::copy() }}</div>
   </section>
   <section class="block" id="tools">
     <div class="sec-head">
-      <h2>Memory tools</h2>
+      <h2 id="memory-tools">Memory tools</h2>
       <p>The <a href="{{ github }}/tree/HEAD/crates/citadel-mcp#tools">server</a> exposes {{ config.extra.memory_tools | length }} tools. An atom is one memory record. Erasing its key from the active vault leaves earlier backups, replicas and exports intact.</p>
     </div>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th scope="col">Tool</th><th scope="col">Operation</th><th scope="col">Purpose</th></tr></thead>
-        <tbody>
-          {% for tool in config.extra.memory_tools %}
-          <tr><th scope="row"><code>mem_{{ tool[1] }}</code></th><td>{{ tool[0] }}</td><td>{{ tool[2] }}</td></tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
+    <dl class="tool-list">
+      {% for tool in config.extra.memory_tools %}
+      <div>
+        <dt><code>mem_{{ tool[1] }}</code><span>{{ tool[0] }}</span></dt>
+        <dd>{{ tool[2] }}</dd>
+      </div>
+      {% endfor %}
+    </dl>
   </section>
 </div>
 {% endblock %}

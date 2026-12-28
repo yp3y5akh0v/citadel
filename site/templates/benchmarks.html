@@ -19,7 +19,7 @@
     </nav>
   </header>
   <section class="benchmarks">
-    <p>Each ratio divides SQLite time by Citadel time. Above 1×, Citadel was faster. Below 1×, SQLite was faster. The bars use a logarithmic scale.</p>
+    <p>The ratio is SQLite time divided by Citadel time. Above 1×, Citadel was faster. Below 1×, SQLite was faster. <span class="bar-note">Bars use a logarithmic scale.</span></p>
     <noscript><p>Enable JavaScript for the charts or <a href="{{ github }}#speed-benchmarks">read the benchmark tables on GitHub</a>.</p></noscript>
     <div class="bench-kpis">
       <div class="kpi"><div class="val"><em>{{ sql_benchmarks.execution | length }}</em></div><div class="lab">execution comparisons</div></div>
@@ -32,9 +32,8 @@
     {{ ui::comparisons(id="benchTable", title="execution") }}
 
     <h2 id="cached">Cached repeat reads</h2>
-    <p class="bench-note">Identical reads reuse Citadel's cached results or projected UNION ALL branches while SQLite executes again. Use the execution table for first reads.</p>
+    <p class="bench-note">Citadel reuses cached results or projections from <code>UNION ALL</code> branches. SQLite runs the query again. For first reads, see <a href="#execution">SQL execution</a>.</p>
     {{ ui::comparisons(id="memoTable", title="cached") }}
-
 
     <div class="prose" id="method">
       <h2>Methodology</h2>
@@ -47,17 +46,20 @@
   </section>
   <section class="block" id="memory">
     <div class="sec-head">
-      <h2>AI memory evaluations</h2>
+      <h2 id="memory-evaluations">AI memory evaluations</h2>
       <p>Historical results for specific retrieval, reader and judge configurations. Changing a model or prompt changes the evaluation.</p>
     </div>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th scope="col">Dataset</th><th scope="col">Questions</th><th scope="col">Reader</th><th scope="col">Judge</th><th scope="col">Result</th></tr></thead>
-        <tbody>
-          <tr><th scope="row">LoCoMo</th><td>1,540</td><td>gpt-4o-mini</td><td>gpt-4o-mini</td><td>{{ config.extra.locomo }}% ± 0.3 over three runs</td></tr>
-          <tr><th scope="row">LongMemEval-S</th><td>500</td><td>gpt-4o</td><td>gpt-4o-2024-08-06</td><td>{{ config.extra.longmemeval }}%</td></tr>
-        </tbody>
-      </table>
+    <div class="evaluations">
+      <div>
+        <h3>LoCoMo</h3>
+        <p class="score">{{ config.extra.locomo }}% <small>± 0.3%</small></p>
+        <p>Three runs of 1,540 questions each. Both the reader and the judge used <code>gpt-4o-mini</code>.</p>
+      </div>
+      <div>
+        <h3>LongMemEval-S</h3>
+        <p class="score">{{ config.extra.longmemeval }}%</p>
+        <p>One run of 500 questions. The reader used <code>gpt-4o</code> and the judge used <code>gpt-4o-2024-08-06</code>.</p>
+      </div>
     </div>
     <a class="text-link" href="{{ github }}/blob/HEAD/crates/citadel-membench/RESULTS.md">Methods, prompts and limitations {{ ui::icon(name="external", size=14) }}</a>
   </section>

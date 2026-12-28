@@ -1,9 +1,9 @@
 {% import "macros/ui.html" as ui %}
 {% set examples = load_data(path="data/examples/features.toml") %}
-<section class="shell workspace block" id="features" aria-labelledby="examples-heading">
+<section class="shell workspace block" id="features" aria-labelledby="examples-heading" data-examples>
   <div class="sec-head">
-    <h2 id="examples-heading">Inside the ecosystem</h2>
-    <p>Store a guide, find a related entry, or remember a team decision across sessions.</p>
+    <h2 id="examples-heading">One vault, three ways to use it</h2>
+    <p>Run the SQL examples in your browser or try memory retrieval in Python.</p>
   </div>
   <div class="examples" id="quickstart">
     <nav class="choices" aria-label="Code examples">
@@ -19,7 +19,19 @@
         <div id="{{ item.key }}" class="example">
           <p class="example-description">{{ item.description }}</p>
           <div class="sample">
-            {{ ui::source(file=item.file) }}
+            {{ ui::source(file=item.file, wrap=false) }}
+            {% if item.result %}
+              <table id="{{ item.key }}-result" aria-label="{{ item.title }} result">
+                <thead>
+                  <tr>{% for column in item.result.columns %}<th scope="col">{{ column }}</th>{% endfor %}</tr>
+                </thead>
+                <tbody>
+                  {% for row in item.result.rows %}
+                    <tr>{% for value in row %}<td>{{ value }}</td>{% endfor %}</tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            {% endif %}
             <div class="sample-info">
               <a href="{{ github }}/tree/HEAD/crates/citadel-{{ item.crate }}">
                 citadeldb-{{ item.crate }} {{ ui::icon(name="external", size=14) }}
@@ -27,7 +39,7 @@
               {% if item.key == "memory" %}
                 <a href="{{ docs }}#memory">Python setup {{ ui::icon(name="arrow", size=16) }}</a>
               {% else %}
-                <a href="{{ demo }}#{{ item.key }}">Run in playground {{ ui::icon(name="arrow", size=16) }}</a>
+                <a href="{{ demo }}#{{ item.key }}">{{ ui::icon(name="play", size=15) }}Run in playground</a>
               {% endif %}
             </div>
           </div>

@@ -20,8 +20,10 @@ npm --prefix site run dev
 
 [Deployment](../.github/workflows/deploy-site.yml) uses the published release's
 WebAssembly package. For a local preview, copy the matching JavaScript and
-WebAssembly files from `@citadeldb/wasm` into `site/static/wasm/`. To test a
-source build instead, run the following with Rust and wasm-pack in Bash.
+WebAssembly files from `@citadeldb/wasm` into `site/static/wasm/`.
+
+For a source build, run these commands in Bash with Rust and wasm-pack.
+The JavaScript helper builds the package locally without publishing it.
 
 ```sh
 node scripts/publish-wasm.js
@@ -40,7 +42,17 @@ both are absent. The generated package and release metadata are ignored by Git.
   shared navigation, footer and styles. Reusable components live in
   `templates/partials/` and `templates/macros/`.
 - `data/examples/` supplies the homepage, guide and SQL playground.
-  The playground runs in a worker under `static/js/playground/`.
+  Keep the sample results in `features.toml` in sync with the SQL. The
+  WebAssembly test compares the displayed rows with the query results,
+  rounding distances to four decimal places. The playground runs in a worker
+  under `static/js/playground/`.
+- `data/studio.toml` supplies the Studio tour and the live query screenshot
+  in Docs. Open each screenshot to check the full-size view. Run
+  [studio-demo.sh](../scripts/studio-demo.sh) with FFmpeg to refresh the
+  walkthrough, guide screenshots and their matching website images.
+- The homepage version, release notes link and installer URLs come from the
+  latest stable GitHub release. Test download availability with the release
+  fixtures in `tests/release.test.cjs`.
 - [llms.txt](static/llms.txt) links to the [SQL](static/docs/index.md) and
   [MCP](static/integrations/index.md) quickstarts and the released API guides
   on `stable`. Keep the Markdown examples runnable without a model download.

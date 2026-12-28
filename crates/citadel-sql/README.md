@@ -15,51 +15,84 @@ cargo add citadeldb citadeldb-sql
 | Read rows | `query`, `query_params` |
 | Limit storage reads | `query_params_bounded` with a shared `ReadBudget` |
 | Reuse a statement | `prepare` with `$1`, `$2` and subsequent parameters |
-| Run a script | `execute_script` returns `completed` results and an optional `error` |
-| Follow an answer | `watch` returns a `LiveQuery` with `answer`, `poll` and `wait` |
+| Run a script | `execute_script` returns a `ScriptExecution` with `completed` results and an optional `error` |
+| Watch a query | `watch` returns `Result<LiveQuery>` |
 
 A read budget can span multiple queries. Storage checks the row size before
 allocating an overflow buffer. A prepared read uses the active transaction
 or opens a read snapshot for that execution. The connection recompiles the
 statement if its schema generation has changed.
 
-A statement that names a column which no source has is an error before it reads
-a row, in `prepare` as in `execute`. So are a view and a trigger that do.
+Both `prepare` and `execute` can reject unknown column names before reading
+any rows. Check references inside views and triggers as well.
 
 ## Live queries
 
-`watch` follows the answer of a `SELECT` through the commits of every connection.
+`Connection::watch` runs one read-only `SELECT` and keeps its answer. The
+example uses an in-memory database and reads the passphrase from `CITADEL_KEY`.
 
 ```rust
-let mut open = conn.watch("SELECT id, total FROM orders WHERE state = $1", &[state])?;
-render(open.answer());
-loop {
-    if let Some(answer) = open.wait(Duration::from_secs(30))? {
-        render(answer);
-    }
+use citadel::DatabaseBuilder;
+use citadel_sql::{Connection, Value};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let key = std::env::var("CITADEL_KEY")?;
+    let db = DatabaseBuilder::new("")
+        .passphrase(key.as_bytes())
+        .create_in_memory()?;
+    let conn = Connection::open(&db)?;
+    conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")?;
+
+    let mut note = conn.watch("SELECT body FROM notes WHERE id = $1", &[Value::Integer(1)])?;
+    assert!(note.answer().rows.is_empty());
+
+    conn.execute("INSERT INTO notes VALUES (1, 'hello')")?;
+    let changed = note.poll()?.expect("the insert changed the answer");
+    assert_eq!(changed.rows.len(), 1);
+    assert!(note.poll()?.is_none());
+    Ok(())
 }
 ```
 
-- `poll` returns the answer if a commit has changed it. `wait` blocks until one
-  does or the time is up.
-- A look compares two snapshots of each table that the query reads. Its cost
-  follows the rows that changed, not the size of the table. Writers keep no log
-  and run no trigger for it.
-- A query on one table runs again only if a changed row meets its `WHERE`
-  condition before or after the change, and differs in a column that the query
-  reads. In a query on several tables any changed row counts.
-- Stored rows and parameters have to decide the answer alone. A query that reads
-  the clock, random numbers, session settings or a system table is refused.
-- The snapshot of the last look stays pinned. Space that later commits free is
-  used again after the next look.
+- `answer()` borrows the last result. `poll()` checks once. `wait(timeout)`
+  waits for a change or a timeout. Both return `Result<Option<&QueryResult>>`.
+  Use `?` to propagate errors. A successful check yields `Some(answer)` for
+  a changed result and `None` otherwise.
+- A check compares the previous snapshot with the latest committed state of
+  the same database. It can combine several commits. An edit followed by a
+  reversal between checks can leave the answer unchanged. Uncommitted writes
+  stay invisible, even on the connection that opened the watch.
+- The comparison includes column names and row order. Add an `ORDER BY` with
+  a unique final key when order matters. Values must depend on stored data
+  and bound parameters. Citadel rejects queries that depend on the clock,
+  random values, session settings or system tables.
+- Citadel skips shared subtrees and can avoid repeating a query when the
+  changes cannot affect it. A refresh may still run the whole query. Choose
+  the columns and rows you need, especially for a large result.
+- A watch pins its last snapshot. Check regularly so old pages can be reused
+  and drop the watch when finished.
+
+Use `LiveQuery::open(&db, &conn, sql, params)` when a handle needs to borrow
+the database independently of the session. The database must be the same
+instance the connection uses. The watch resolves temporary table names in
+that session.
 
 ## Indexes and pagination
 
 Put equality filters first in a composite B-tree. Follow them with the sort
-keys and a unique tie-breaker. For a page after ID 100 in region 7, use
+keys and a unique tie-breaker. This example asks for the next page of
+events in region 7 after ID 100. The search examples use the same table.
 
 ```sql
-CREATE TABLE events (id INTEGER PRIMARY KEY, region INTEGER, body TEXT);
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY,
+    region INTEGER,
+    body TEXT,
+    data JSONB
+);
+INSERT INTO events VALUES
+    (101, 7, 'Ask about cats', '{"kind":"call","seconds":45}'::JSONB),
+    (102, 7, 'Ask about dogs', '{"kind":"call","seconds":90}'::JSONB);
 CREATE INDEX events_page ON events (region, id);
 EXPLAIN SELECT id FROM events
 WHERE region = 7 AND id > 100 ORDER BY id LIMIT 20;
@@ -68,13 +101,14 @@ WHERE region = 7 AND id > 100 ORDER BY id LIMIT 20;
 - `EXPLAIN` identifies the selected index. `COVERING` means the index can
   supply the required values without loading the base rows. The plan of a
   view or of a query in `FROM` is indented below the line that reads it.
-- A view, a CTE that is read once or a query in `FROM` that selects columns of
-  one table, with or without a `WHERE`, is not run by itself. A query on it
-  reads the table directly, through its keys and indexes.
+- When a view or a subquery in `FROM` selects columns from one table, the
+  planner can use that table’s keys and indexes directly, even with a
+  `WHERE` clause. The same applies to eligible nonrecursive CTEs read once.
 - A matching ordered scan can stop after the requested number of qualifying
   rows. Use `ORDER BY` for deterministic pages.
-- `MIN` and `MAX` of a column that the key or an index sorts by read one entry
-  each, also under equality filters on the columns before it.
+- For queries using only `MIN` and `MAX`, the planner can read the first or
+  last matching entry in key or index order. Equality filters can fix the
+  preceding columns of a composite key.
 - The planner can seek individual keys for eligible `IN` lists and for
   `= ANY (array)`, including lists after a fixed index prefix. Repeated values
   do not duplicate rows.
@@ -97,6 +131,7 @@ WHERE region = 7 AND id > 100 ORDER BY id LIMIT 20;
 
 A text column on the left of `@@` uses English by default. To preserve
 unmodified words, select `simple` for both the index and the document.
+This search returns event 101.
 
 ```sql
 CREATE INDEX event_words ON events USING fts (body) WITH (config = 'simple');
@@ -109,22 +144,26 @@ Full-text functions include `plainto_tsquery`, `phraseto_tsquery`,
 JSON and JSONB support path operators, `JSON_TABLE`, `JSON_EXISTS`,
 `JSON_VALUE`, `JSON_QUERY` and the SQL/JSON item methods.
 
-A number compares with the number that a text spells, and a boolean with a text
-such as `'true'` or `'no'` or with 1 and 0. So `id = '7'` and `active = 1` find
-their rows. A text that spells no number equals none.
+When you compare text with a number, Citadel parses the text as a number.
+For example, `id = '7'` matches the integer 7. Text that cannot be parsed
+as a number is unequal to every number. Booleans can match text such as
+`'true'` or `'no'` and the numbers 1 and 0.
 
-JSON values compare and sort by their content: null, strings, numbers by value,
-false, true, arrays, objects. Text beside a JSON value is read as JSON. A number,
-a boolean or a date compares with the one that the JSON value holds.
+JSON values sort by content in this order — null, strings, numbers, false,
+true, arrays and objects. Citadel compares numbers by value. When comparing
+text with a JSON value, Citadel reads the text as JSON. Numbers, booleans
+and dates compare with the corresponding value inside the JSON document.
 
 JSON primary keys, unique indexes and foreign keys use the same equality as
 two JSON values in a query. For example, `{"a":1,"b":2}` and `{"b":2, "a":1}`
 identify the same key. The JSON numbers `1` and `1.0` are distinct. Reading
 a JSON column returns its original text.
 
+Find calls shorter than a minute. Only event 101 matches.
+
 ```sql
 SELECT id FROM events
-WHERE data @> '{"kind": "call"}' AND data -> 'seconds' < 60
+WHERE data @> '{"kind": "call"}'::JSONB AND data -> 'seconds' < 60
 ORDER BY data -> 'seconds';
 ```
 
@@ -141,9 +180,10 @@ ORDER BY data -> 'seconds';
 
 ### Evaluation rules
 
-As a condition, a number is true if it is not 0, a text is the boolean that it
-spells and JSON is what it holds. Any other value is an error. `AND` and `OR`
-evaluate their right side only if the left side does not settle the result.
+In a condition, zero is false and other numbers are true. Citadel reads
+text as a boolean and evaluates JSON by its contents. Invalid boolean text
+raises an error. `AND` and `OR` skip the right side when the left side
+determines the result.
 
 Correlated subqueries work in `UPDATE ... SET`, with their values computed from
 the rows before the update. `LATERAL` subqueries support joins, subqueries and
@@ -216,7 +256,7 @@ and `RETURNING` gives these rows. `ON CONFLICT` on a view is an error.
 `REINDEX` or `REINDEX DATABASE` rebuilds all indexes. `REINDEX TABLE name` rebuilds
 a table's indexes, and `REINDEX INDEX name` rebuilds one index. `REINDEX name`
 resolves a table name before an index name. Rebuilds are atomic and can run inside
-an explicit transaction.
+an explicit transaction. A single-index rebuild keeps its existing key rules.
 
 `INTERVAL` keys compare by length. `'1 month'`, `'30 days'` and `'720 hours'`
 represent the same primary, unique, foreign or index key. Stored fields remain

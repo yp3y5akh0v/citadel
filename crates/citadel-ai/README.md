@@ -9,11 +9,22 @@ plan caching and limits on steps, tokens, elapsed time and cost.
 | [`citadeldb-mem`](https://crates.io/crates/citadeldb-mem) | Encrypted memory |
 | [`citadeldb-mcp`](https://crates.io/crates/citadeldb-mcp) | Standalone memory server for MCP clients |
 
+## Memory tools
+
+Register `MemRecallTool` and `MemRememberTool` in a `ToolRegistry` to let
+an agent search and write a region. Both take an `Arc<MemoryEngine>` and
+a region name. Registering a tool under an existing name replaces that
+entry in the registry. Use `ToolRegistry::specs()` for the input schemas.
+
+The MCP server has its own definitions for `mem_recall` and `mem_remember`.
+For example, the MCP schema for `mem_recall` includes a `weights` override
+that the agent’s tool schema omits.
+
 ## Budgets
 
-`AgentBudget::check` returns `BudgetStop`, distinguishing exceeded limits,
-unavailable usage and invalid settings. `BudgetUsage.tokens` and `cost_usd`
-are optional cumulative totals.
+`AgentBudget::check` returns `Result<(), BudgetStop>`. An error distinguishes
+an exceeded limit from unavailable usage or an invalid setting.
+`BudgetUsage.tokens` and `cost_usd` are optional cumulative totals.
 
 - Missing token counts stop the run with `TerminatedBy::BudgetUnavailable`.
 - Missing cost stops the run when a cost limit is set. The limit must be

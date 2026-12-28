@@ -48,7 +48,8 @@ graph = builder.compile(store=store)  # `builder` is your StateGraph
 
 ## Search
 
-`search` combines vector distance, keyword rank and recency, fused into one score.
+With a query, `search` uses Citadel’s default ranking, which combines vector
+similarity, keyword match, recency and importance.
 
 Results are returned in recall order. Ranked `SearchItem.score` values preserve
 Citadel's query-specific relevance. Queryless results and unindexed fallback rows
@@ -79,7 +80,8 @@ with keys and exported plaintext remain outside that operation.
 store.delete(("users", "alice"), "profile")
 ```
 
-`forget_namespace` erases non-expired values in a namespace subtree.
+To erase all non-expired values in the namespace and its subtrees instead,
+use `forget_namespace`.
 
 ```python
 store.forget_namespace(("users", "alice"))  # returns the number of values erased

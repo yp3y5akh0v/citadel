@@ -56,18 +56,6 @@ Set `dim` to the model dimension. Use 1536 for OpenAI `text-embedding-3-small`,
 order. For a custom model without any of those attributes, pass a stable
 `model_id=` explicitly. Citadel refuses to guess from the Python class name.
 
-## Erasure
-
-Every node is sealed under its own key. Deleting destroys that key and removes the
-row. Pre-erasure backups or snapshots containing keys, and exported plaintext, are
-outside that erasure.
-
-```python
-index.delete_ref_doc("doc-42")  # every node from that document
-store.forget_document("doc-42")  # the same, returning a count for the record
-store.clear()  # the whole corpus
-```
-
 ## Filters
 
 Metadata filters, `node_ids`, and `doc_ids` restrict candidates before final top-k
@@ -90,16 +78,32 @@ index.as_retriever(
             MetadataFilter(key="year", value=2026, operator=FilterOperator.EQ),
         ]
     )
-).retrieve("...")
+).retrieve("why did the release break?")
 ```
 
 Leaf operators use LlamaIndex's filter evaluator. The adapter handles `AND`, `OR`,
 and `NOT`, including `NOT` on versions whose evaluator does not implement it.
 
+## Erasure
+
+Every node is sealed under its own key. Deleting destroys that key and removes the
+row. Pre-erasure backups or snapshots containing keys, and exported plaintext, are
+outside that erasure.
+
+```python
+index.delete_ref_doc("doc-42")  # every node from this document
+```
+
+To delete the document’s nodes directly from the store and get the number
+erased, use `store.forget_document("doc-42")` instead. `store.clear()`
+erases the entire corpus.
+
 ## Storage and embeddings
 
 Supplied vectors are stored as-is. Nodes without a vector use the required
-`embed_model`. Pass the same model to the index and store.
+`embed_model`. Pass the same model to the index and store. If the embedder
+does not expose a specific `model_id`, `model_name` or `model`, pass a stable
+`model_id` to `CitadelVectorStore`.
 
 The node is stored whole, minus its text, which is kept once as the atom's
 searchable content and restored on read. Metadata, relationships and node type all

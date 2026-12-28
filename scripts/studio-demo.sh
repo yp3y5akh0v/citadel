@@ -7,6 +7,7 @@ command -v ffmpeg >/dev/null || { echo "ffmpeg is required to encode the demo" >
 # Use the same database and UI paths as the application tests.
 cargo test --locked -p citadeldb-studio --test shots -- \
   memory_screen_light \
+  live_query_can_stay_visible_while_a_different_statement_runs \
   stored_memory_links_use_real_edges_and_go_back_to_the_exact_row \
   a_picked_vector_drafts_a_full_dimension_query_for_its_real_key \
   density_view_counts_and_zooms_into_an_occupied_cell
@@ -27,4 +28,5 @@ cp "$shots/16-memory-light.png" "$docs/memory.png"
 cp "$shots/79-memory-graph.png" "$docs/atlas.png"
 cp "$shots/70-vector-query.png" "$docs/query.png"
 cp "$shots/81-vector-density.png" "$docs/vector.png"
-cp "$docs/memory.png" site/static/studio/memory.png
+cp "$shots/live-query-light.png" "$docs/live-query.png"
+cp "$docs"/{memory,vector,live-query}.png site/static/studio/

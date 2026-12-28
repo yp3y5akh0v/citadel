@@ -28,8 +28,8 @@
 {% block content %}
 <section class="habitat" aria-labelledby="intro">
   <picture class="garden">
-    <source media="(max-width: 760px)" type="image/avif" srcset="{{ get_url(path='art/garden-mobile.avif') }}">
-    <source media="(max-width: 760px)" srcset="{{ get_url(path='art/garden-mobile.webp') }}">
+    <source media="(max-width: 760px) and (orientation: portrait), (max-aspect-ratio: 4/5)" type="image/avif" srcset="{{ get_url(path='art/garden-mobile.avif') }}">
+    <source media="(max-width: 760px) and (orientation: portrait), (max-aspect-ratio: 4/5)" srcset="{{ get_url(path='art/garden-mobile.webp') }}">
     <source type="image/avif" srcset="{{ get_url(path='art/garden.avif') }}">
     <img width="1862" height="845" src="{{ get_url(path='art/garden.webp') }}" fetchpriority="high" alt="">
   </picture>
@@ -39,46 +39,46 @@
       <span class="release-link">Release notes {{ ui::icon(name="external", size=12) }}</span>
     </a>
     <h1 id="intro">{{ config.extra.tagline }}</h1>
-    <p>Citadel brings <a href="#sql">SQL</a>, <a href="#vector">vector search</a> and <a href="#memory">AI memory</a> together in one encrypted database that runs inside your app.</p>
+    <p>Use <a href="#sql">SQL</a>, <a href="#vector">vector search</a> and <a href="#memory">AI memory</a> in one encrypted database that runs inside your app.</p>
     <div class="actions">
       <a class="btn" href="{{ docs }}">Get started {{ ui::icon(name="arrow", size=18) }}</a>
       <a class="btn light" href="{{ demo }}">{{ ui::icon(name="terminal") }}Try playground</a>
     </div>
     <div class="install" id="install">
       <span aria-hidden="true">$</span>
-      <code>cargo add citadeldb</code>
+      <code>cargo add citadeldb citadeldb-sql</code>
       {{ ui::copy() }}
     </div>
   </div>
+  <a class="explore" href="#bindings" aria-label="Explore bindings and examples">{{ ui::icon(name="down", size=22) }}</a>
 </section>
 
-<section class="platforms" id="bindings" aria-label="Language bindings and integrations">
-  <div class="shell">
-    <span>Build with</span>
-    <a href="{{ docs }}#rust">{{ ui::platform(name="rust", size=32) }}Rust</a>
-    <a href="{{ docs }}#python">{{ ui::platform(name="python", size=27) }}Python</a>
-    <a href="{{ docs }}#webassembly">{{ ui::platform(name="wasm", size=24) }}WebAssembly</a>
-    <a href="{{ download }}#archives">{{ ui::platform(name="cpp", size=29) }}C / C++</a>
-    <a href="{{ integrations }}#mcp">{{ ui::platform(name="mcp", size=29) }}MCP</a>
-  </div>
-</section>
+<nav class="shell platforms" id="bindings" aria-label="Language bindings and integrations">
+  <a href="{{ docs }}#rust">
+    {{ ui::platform(name="rust", size=34) }}
+    <span>Rust<small>Embed the database</small></span>
+  </a>
+  <a href="{{ docs }}#python">
+    {{ ui::platform(name="python", size=30) }}
+    <span>Python<small>Open a vault</small></span>
+  </a>
+  <a href="{{ docs }}#webassembly">
+    {{ ui::platform(name="wasm", size=26) }}
+    <span>WebAssembly<small>Run in a browser</small></span>
+  </a>
+  <a href="{{ download }}#archives">
+    {{ ui::platform(name="cpp", size=31) }}
+    <span>C / C++<small>Get native libraries</small></span>
+  </a>
+  <a href="{{ integrations }}#mcp">
+    {{ ui::platform(name="mcp", size=31) }}
+    <span>MCP<small>Connect an agent</small></span>
+  </a>
+</nav>
 
 {% include "partials/examples.html" %}
 
-<section class="studio-section" id="studio">
-  <div class="shell studio">
-    <div>
-      <h2>Citadel Studio</h2>
-      <p>Follow a memory back to its source in Atlas. Run SQL, inspect individual values and explore vector density in the same local vault.</p>
-      <a class="btn light" href="{{ download }}#studio">{{ ui::icon(name="download", size=18) }}{% if release.studio %}Download Studio{% else %}Studio packages{% endif %}</a>
-      <p class="systems">Windows, macOS and Linux</p>
-    </div>
-    {% set studio_image = get_url(path="studio/memory.png", cachebust=true) %}
-    <a class="studio-image" href="{{ studio_image | safe }}" aria-label="View full Citadel Studio screenshot">
-      <img alt="Stored memories in Citadel Studio" loading="lazy" src="{{ studio_image | safe }}" width="1600" height="1000">
-    </a>
-  </div>
-</section>
+{% include "partials/studio.html" %}
 
 <section class="shell block" id="arch" aria-labelledby="connections">
   <div class="sec-head"><h2 id="connections">Beyond the database</h2></div>

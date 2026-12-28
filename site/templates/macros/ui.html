@@ -9,6 +9,8 @@
   <path d="M4 12h16m-7-7 7 7-7 7"/>
   {%- elif name == 'external' -%}
   <path d="M5 19 19 5M6 5h13v13"/>
+  {%- elif name == 'expand' -%}
+  <path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/>
   {%- elif name == 'down' -%}
   <path d="m6 9 6 6 6-6"/>
   {%- elif name == 'download' -%}
@@ -51,6 +53,24 @@
 <a class="brand" href="{{ config.base_url | safe }}/" aria-label="Citadel home"><img src="{{ get_url(path='citadel.svg', cachebust=true) | safe }}" alt="" width="35" height="35">Citadel</a>
 {%- endmacro %}
 
+{% macro screenshot(view) -%}
+{% set image = get_url(path="studio/" ~ view.image ~ ".png", cachebust=true) %}
+<a class="studio-image" href="{{ image | safe }}">
+  <img alt="{{ view.alt }}" loading="lazy" src="{{ image | safe }}" width="1600" height="1000">
+  <span>{{ self::icon(name="expand", size=18) }}<span class="sr-only">View full screenshot</span></span>
+</a>
+{%- endmacro %}
+
+{% macro screenshot_viewer() -%}
+<dialog class="studio-viewer" aria-label="Citadel Studio screenshot">
+  <form method="dialog">
+    <a>Open full size {{ self::icon(name="external", size=15) }}</a>
+    <button autofocus>Close</button>
+  </form>
+  <figure></figure>
+</dialog>
+{%- endmacro %}
+
 {% macro copy() -%}
 <button class="copy" type="button" aria-label="Copy to clipboard" hidden>{{ self::icon(name="copy", size=17) }}{{ self::icon(name="check", size=17) }}</button>
 {%- endmacro %}
@@ -59,13 +79,18 @@
 <div class="inst"><code>{{ code }}</code>{{ self::copy() }}</div>
 {%- endmacro %}
 
-{% macro source(file) -%}
+{% macro source(file, wrap=true) -%}
 <div class="source">
   <div class="source-bar">
     {{ self::icon(name="terminal", size=18) }}{{ file }}
+    {% if wrap %}<label class="wrap"><input type="checkbox" checked>Wrap lines</label>{% endif %}
     {{ self::copy() }}
   </div>
-  <pre tabindex="0" aria-label="{{ file }}"><code>{{ load_data(path="data/examples/" ~ file, format="plain") | trim }}</code></pre>
+  <div class="source-code" tabindex="0" role="region" aria-label="{{ file }}">
+    {% filter markdown %}```{{ file | split(pat=".") | last }}
+{{ load_data(path="data/examples/" ~ file, format="plain") | trim | safe }}
+```{% endfilter %}
+  </div>
 </div>
 {%- endmacro %}
 

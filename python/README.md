@@ -4,6 +4,10 @@ Python bindings for [Citadel](https://citadeldb.dev), the local-first data ecosy
 Use SQL, vector search and AI memory from Python 3.10 or later.
 Keep the companion `.citadel-keys` file with its database.
 
+[SQL](#sql-and-vector-search) · [Live queries](#live-queries) ·
+[Memory](#memory) · [Local models](#local-embedding-with-kodamaembed) ·
+[Agents](#agents-and-llm-clients) · [MCP](#mcp)
+
 ## Install
 
 ```sh
@@ -22,6 +26,84 @@ maturin develop --release
 With `--no-default-features` the two KodamaEmbed classes raise an error on
 construction.
 
+## SQL and vector search
+
+Set `CITADEL_KEY` to a passphrase. This example opens an in-memory
+database and needs no embedding model. Keep the Python session open for
+the live query below.
+
+```python
+import os
+
+import citadeldb
+
+db = citadeldb.connect(key=os.environ["CITADEL_KEY"])
+db.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")
+db.execute("INSERT INTO notes VALUES (1, $1)", ["hello"])
+print(db.query("SELECT body FROM notes").to_dicts())  # [{'body': 'hello'}]
+```
+
+To keep data on disk, pass a path as the first argument to `connect`.
+See the [SQL reference](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-sql/README.md)
+and the [vector search example](https://citadeldb.dev/docs/#sql).
+
+### Live queries
+
+Use `Database.watch(sql, params)` to follow a single read-only `SELECT`.
+Continue with the `notes` table above. This example updates its first row
+and closes the watch on leaving the `with` block.
+
+```python
+with db.watch("SELECT body FROM notes WHERE id = $1", [1]) as note:
+    assert note.answer.rows == [("hello",)]
+    db.execute("UPDATE notes SET body = $1 WHERE id = 1", ["revised"])
+    changed = note.poll()
+    assert changed is not None and changed.rows == [("revised",)]
+    assert note.poll() is None
+
+assert note.is_closed
+```
+
+- `answer` gives the most recent result. `poll()` checks once.
+  `wait(timeout=1.5)` waits up to 1.5 seconds. Either check returns the new
+  result or `None` if the answer is unchanged. `wait()` has no time limit.
+- Iteration yields the current answer first, then waits for changes. Several
+  commits can produce one update. A rollback, or a change undone before the
+  next check, can leave the result unchanged.
+- A watch holds a snapshot and its own reference to the database. Poll or
+  wait regularly and close the watch when finished. You can call `close()`
+  more than once, including from another thread. Closing ends iteration.
+  Accessing `answer`, calling `poll()` or waiting on a closed watch raises
+  `citadeldb.ProgrammingError`, including a wait already in progress.
+
+For multiple rows, finish `ORDER BY` with a unique key. See the
+[SQL guide](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-sql/README.md#live-queries)
+for query restrictions.
+
+### Recovery and cancellation
+
+If `citadeldb.OperationalError` reports that an earlier commit's durability is
+unknown, close the file’s live queries, database handles, memory handles and
+maintenance handles, then reconnect. Inspect the recovered state before
+retrying the write. The commit may have persisted despite the sync failure.
+
+Long SQL, integrity, and memory operations can be stopped cooperatively from
+another Python thread. Tokens are one-shot. Install a fresh one for each unit of
+work and clear it afterwards.
+
+```python
+token = citadeldb.CancelToken()
+db.set_cancel(token)
+# another thread may call token.cancel()
+
+try:
+    report = db.integrity_check(quiet=True)
+    for finding in report["errors"]:
+        print(finding["kind"], finding["message"], finding["tampered"])
+finally:
+    db.set_cancel(None)
+```
+
 ## Semantic embeddings
 
 Choose [KodamaEmbed](#local-embedding-with-kodamaembed) or supply an embedder that
@@ -29,7 +111,7 @@ implements the cancellation protocol. This CPU example uses
 [Sentence Transformers](https://sbert.net/docs/package_reference/sentence_transformer/model.html).
 
 ```sh
-pip install sentence-transformers
+pip install "sentence-transformers>=5.4"
 ```
 
 ```python
@@ -43,7 +125,7 @@ class SentenceTransformerEmbedder:
         name = "sentence-transformers/all-MiniLM-L6-v2"
         revision = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
         self.model = SentenceTransformer(name, revision=revision, device="cpu")
-        self.dim = self.model.get_sentence_embedding_dimension()
+        self.dim = self.model.get_embedding_dimension()
         self.model_id = f"{name}@{revision}:sentence-transformers:normalized:v1"
 
     def embed_with_cancel(self, texts, cancel_token):
@@ -100,10 +182,10 @@ for edge in mem.fetch_edges("chat", src=berlin, limit=100):
     print(edge["kind"], edge["dst"])
 ```
 
-Recall fuses vector similarity, keyword match, recency, and importance. Stored
-text is not summarized or rewritten. `AtomHit.relevance` is a higher-is-better
-ranking score. `distance` is the metric distance when available. Either can be
-`None` on hits returned by operations that do not calculate that value.
+By default, text recall combines vector similarity, keyword match, recency
+and importance. Recall returns the original text. Higher `AtomHit.relevance`
+means a better match. `distance` gives the vector distance. Either field can
+be `None` for operations that do not compute it.
 
 `mem.recall_mmr("chat", text="Alice", k=2, fetch_k=10, lambda_mult=0.5)` selects
 diverse results using the stored candidate vectors, without re-embedding
@@ -117,8 +199,8 @@ edges, and `mem.unlink(...)` removes one exact typed edge.
 ### Read a page
 
 `fetch` returns live atoms of one kind in ascending ID order. Resume after the
-last ID. `newest=True` selects the most recent matches and returns them in the
-same order. `fetch_last` returns one match or `None`.
+last ID. `newest=True` selects the highest matching IDs and returns them in
+ascending order. `fetch_last` returns the match with the highest ID or `None`.
 
 ```python
 after = None
@@ -141,13 +223,17 @@ citadeldb.mcp.pull("e5-large")
 citadeldb.mcp.pull("ms-marco-minilm")
 ```
 
-Use those directories below. For a new region, replace
-`SentenceTransformerEmbedder()` in the memory example with this `KodamaEmbedder`,
-then set the reranker on `mem`. An existing region requires re-embedding to change
-its model.
+Use the printed E5 directory to define `embedder` before running the
+[memory example](#memory) with a new region.
 
 ```python
 embedder = citadeldb.KodamaEmbedder("/path/to/e5-large", preset="e5-large")
+```
+
+To rerank text matches, set the optional reranker after creating or
+attaching the region and before calling `recall`.
+
+```python
 mem.set_reranker(citadeldb.CrossEncoder("/path/to/ms-marco-minilm"))
 ```
 
@@ -155,13 +241,14 @@ mem.set_reranker(citadeldb.CrossEncoder("/path/to/ms-marco-minilm"))
 precision, and embedding pipeline revision. These local directories are
 user-trusted inputs.
 
-Both classes run on the processor unless `device` names another device.
-`device="auto"` takes an NVIDIA GPU of compute capability 8.0 or newer through
-CUDA, else a discrete Vulkan GPU, else the processor. `"cuda"`, `"cuda:N"`,
-`"vulkan"` and `"vulkan:N"` name one GPU and fail when it cannot load the model.
-`device_name` reports where a loaded model runs.
-`KodamaEmbedder(..., precision="quantized")` runs the INT8 preset of e5-large,
-with the same vectors on the processor and on CUDA.
+Both classes use the CPU by default. With floating-point precision,
+`device="auto"` tries CUDA GPU 0, a discrete Vulkan GPU, then the CPU.
+`"cuda"`, `"cuda:N"`, `"vulkan"` and `"vulkan:N"` request a specific GPU
+and fail if it cannot load the model. `device_name` reports the device in use.
+
+`KodamaEmbedder(..., precision="quantized")` requires the supported
+[INT8 checkpoint for E5-large](https://github.com/yp3y5akh0v/kodamaembed/blob/master/docs/integration.md#exact-int8-checkpoints).
+In this mode, `device="auto"` tries CUDA GPU 0 and then the CPU.
 
 ## Inspection and model changes
 
@@ -205,57 +292,28 @@ Pass `cascade_dependents=True` to erase the selected atoms together with their
 transitive `derived_from` dependents. Without `force=True`, an immutable atom in
 that closure rejects the entire cascade. The default remains targeted deletion.
 
-## SQL and vector search
-
-The same file is a full SQL database with JSON, full-text search, and filtered
-vector search. See the
-[SQL reference](https://github.com/yp3y5akh0v/citadel/blob/HEAD/crates/citadel-sql/README.md)
-for supported statements, aggregate filters, correlated queries, and index
-rebuilding.
-
-```python
-db.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")
-db.execute("INSERT INTO notes VALUES (1, $1)", ["hello"])
-print(db.query("SELECT body FROM notes").to_dicts())  # [{'body': 'hello'}]
-```
-
-`watch` follows the answer of a query through every commit. Iterating gives the
-answer and then, whenever it changes, the new one. `poll()` looks once and
-`wait(timeout)` gives up after that many seconds. Both return `None` if the answer
-is still the same.
-
-```python
-for answer in db.watch("SELECT id, body FROM notes ORDER BY id"):
-    print(answer.rows)
-```
-
-A query runs again only if a row that changed can matter to it. The SQL reference
-says which queries can be followed. A `LiveQuery` works on any thread and keeps
-the file open while it exists.
-
-If `citadeldb.OperationalError` reports that an earlier commit's durability is
-unknown, close all database handles and release memory and maintenance handles for
-that file, then reconnect. Inspect the recovered state before retrying the write.
-The commit may have persisted despite the sync failure.
-
-Long SQL, integrity, and memory operations can be stopped cooperatively from
-another Python thread. Tokens are one-shot. Install a fresh one for each unit of
-work and clear it afterwards.
-
-```python
-token = citadeldb.CancelToken()
-db.set_cancel(token)
-# another thread may call token.cancel()
-
-try:
-    report = db.integrity_check(quiet=True)
-    for finding in report["errors"]:
-        print(finding["kind"], finding["message"], finding["tampered"])
-finally:
-    db.set_cancel(None)
-```
-
 ## Agents and LLM clients
+
+### Memory tools
+
+Use the `mem` handle and `chat` region from the [memory example](#memory).
+
+```python
+from citadeldb.agent import ToolRegistry
+
+tools = ToolRegistry()
+tools.add_mem_recall(mem, "chat")
+tools.add_mem_remember(mem, "chat")
+for spec in tools.specs():
+    print(spec["name"], spec["input_schema"]["required"])
+```
+
+Use `tools.register(tool)` for a custom tool with a `name`, `description`,
+`input_schema` and `call(args)` method. Reusing a name replaces that entry in
+this registry. Passing `tools=tools` to `citadeldb.Agent` transfers the tools
+to the agent and leaves the registry empty. The MCP server has its own tools.
+
+### Usage and trace recovery
 
 `LLMClient.complete()` returns a response dictionary whose `usage` can be `None`.
 Custom clients should return both `input_tokens` and `output_tokens` as
