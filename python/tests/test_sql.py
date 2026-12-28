@@ -444,6 +444,73 @@ def test_iterating_a_live_query_waits_for_each_change():
     assert seen == [[(2,)]]
 
 
+def test_live_query_uses_session_tables_and_follows_only_commits():
+    db = fresh()
+    db.execute("CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, kind TEXT)")
+    with db.watch("SELECT id FROM t WHERE kind = $1", ["a"]) as query:
+        assert isinstance(query, citadeldb.LiveQuery)
+        assert not query.is_closed
+        assert query.answer.rows == []
+        db.execute("BEGIN")
+        db.execute("INSERT INTO t VALUES (1, 'a')")
+        assert query.poll() is None
+        db.execute("ROLLBACK")
+        assert query.poll() is None
+        db.execute("INSERT INTO t VALUES (2, 'a')")
+        assert query.wait(timeout=0).rows == [(2,)]
+    assert query.is_closed
+    assert db.query("SELECT id FROM t").rows == [(2,)]
+
+
+def test_live_query_close_is_local_and_ends_iteration():
+    db = fresh()
+    db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+    query = db.watch("SELECT id FROM t")
+    other = db.watch("SELECT id FROM t")
+    with pytest.raises(RuntimeError, match="from body"):
+        with query as opened:
+            assert opened is query
+            raise RuntimeError("from body")
+    assert query.is_closed
+    query.close()
+    assert next(query, None) is None
+    for operation in (lambda: query.answer, query.poll, query.wait, query.__enter__):
+        with pytest.raises(citadeldb.ProgrammingError, match="closed LiveQuery"):
+            operation()
+    db.execute("INSERT INTO t VALUES (7)")
+    db.close()
+    assert other.poll().rows == [(7,)]
+    other.close()
+
+
+@pytest.mark.parametrize("iterate", [False, True])
+def test_live_query_close_releases_a_waiting_thread(iterate):
+    db = fresh()
+    db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+    query = db.watch("SELECT id FROM t")
+    assert next(query).rows == []
+    ready = threading.Event()
+    seen = []
+
+    def wait_for_change():
+        ready.set()
+        try:
+            if iterate:
+                next(query)
+            else:
+                query.wait()
+        except (StopIteration, citadeldb.ProgrammingError) as error:
+            seen.append(type(error))
+
+    thread = threading.Thread(target=wait_for_change, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=10)
+    query.close()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert seen == [StopIteration if iterate else citadeldb.ProgrammingError]
+
+
 def test_close_and_context_manager():
     with citadeldb.connect(key="k") as db:
         db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
