@@ -52,6 +52,7 @@ pub fn band(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
         right -= 128.0;
         let r = Rect::from_min_size(Pos2::new(right, y - 15.0), Vec2::new(124.0, 30.0));
         let name = format!("Row density · {}", state.density.label());
+        w::surface(ui.painter(), r, p.ground3, None, radius::CONTROL);
         let response = header_action(ui, r, "density", &name, p);
         Glyph::Rows.paint(ui.painter(), Pos2::new(r.left() + 16.0, y), 16.0, p.text3);
         w::text_left(
@@ -74,7 +75,7 @@ pub fn band(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
     let limit = if space >= 176.0 {
         let width = space.min(380.0).min((rect.width() * 0.30).max(220.0));
         let x = (rect.center().x - width * 0.5).clamp(floor, (right - width - 8.0).max(floor));
-        let r = Rect::from_min_size(Pos2::new(x, y - 14.0), Vec2::new(width, 28.0));
+        let r = Rect::from_min_size(Pos2::new(x, y - 16.0), Vec2::new(width, 32.0));
         let name = if state.vault_navigation_available() && width >= 280.0 {
             "Find objects and commands"
         } else {
@@ -101,12 +102,11 @@ pub fn band(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
             role::chrome(),
             p.text3,
         );
-        w::text_right(
+        super::keycap(
             ui.painter(),
-            Pos2::new(r.right() - 10.0, y),
+            Pos2::new(r.right() - 7., y),
             &state::shortcut("K"),
-            role::meta_mono(),
-            p.text3,
+            p,
         );
         if response.has_focus() {
             ui::focus_ring(ui, r, p, radius::CONTROL);
@@ -124,7 +124,6 @@ pub fn band(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
         if room < 62.0 {
             return;
         }
-        Glyph::Vault.paint(ui.painter(), Pos2::new(start + 8.0, y), 17.0, p.accent);
         let label = w::elide_galley(
             ui.painter(),
             &vault.name,
@@ -138,6 +137,18 @@ pub fn band(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) {
             Vec2::splat(26.0),
         );
         let identity = Rect::from_min_size(at, label.size());
+        let badge = Rect::from_min_max(
+            Pos2::new(start - 6., y - 15.),
+            Pos2::new(close.right() + 3., y + 15.),
+        );
+        w::surface(
+            ui.painter(),
+            badge,
+            p.wash(16),
+            Some(p.wash(36)),
+            radius::CONTROL,
+        );
+        Glyph::Vault.paint(ui.painter(), Pos2::new(start + 8.0, y), 17.0, p.accent);
         ui.painter().galley(at, label, p.text1);
         w::semantic_status(ui, identity, "vault_name", &vault.name, false);
         if state.close_vault_blocker().is_none() {

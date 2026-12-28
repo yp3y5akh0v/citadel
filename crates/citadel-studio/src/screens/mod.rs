@@ -264,3 +264,24 @@ pub fn inspector(painter: &Painter, body: Rect, p: &Palette) -> Rect {
     );
     rect
 }
+
+fn keycap(painter: &Painter, right_centre: Pos2, key: &str, p: &Palette) {
+    let galley = painter.layout_no_wrap(key.to_owned(), role::meta_mono(), p.text3);
+    let width = galley.size().x + 12.0;
+    let r = Rect::from_min_size(
+        Pos2::new(right_centre.x - width, right_centre.y - 9.0),
+        Vec2::new(width, 18.0),
+    );
+    painter.rect_filled(r, radius::PILL, p.ground3);
+    painter.rect_stroke(
+        r,
+        egui::CornerRadius::same(radius::PILL),
+        egui::Stroke::new(1.0, p.hairline),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        Pos2::new(r.left() + 6.0, r.center().y - galley.size().y * 0.5),
+        galley,
+        p.text3,
+    );
+}

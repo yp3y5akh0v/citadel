@@ -79,7 +79,7 @@ impl Palette {
         on_accent: hex(0x062d21),
         garden: hex(0x53887c),
         focus: hex(0x57d7a4),
-        select: hex(0x214a3e),
+        select: hex(0x183e33),
 
         verified: hex(0x63d796),
         unverified: hex(0xa9b8c6),

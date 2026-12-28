@@ -22,13 +22,13 @@ pub fn home(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
     w::status_bar(ui, s.status, p, &[&status], &[BUILD_LABEL]);
     let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(body));
     ui.set_clip_rect(body);
-    let (width, x) = entry_column(body, 592.0);
+    let (width, x) = entry_column(body, 628.0);
     let compact = body.height() < 630.0;
     let narrow = width < 450.0;
     let lead = if compact {
         18.0
     } else {
-        ((body.height() - 488.0) * 0.38).clamp(50.0, 226.0)
+        ((body.height() - 522.0) * 0.34).clamp(36.0, 200.0)
     };
     let mut y = body.top() + lead;
     let title_size = if narrow {
@@ -89,7 +89,7 @@ pub fn home(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
 
     let gap = 14.0;
     let card_w = (width - gap) * 0.5;
-    let card_h = if compact { 95.0 } else { 128.0 };
+    let card_h = if compact { 95.0 } else { 136.0 };
     let busy = state.session.busy();
     for (i, (title, detail, icon, action)) in [
         (
@@ -130,6 +130,14 @@ pub fn home(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
     y += card_h + if compact { 10.0 } else { 16.0 };
 
     let row_h = if compact { 35.0 } else { 44.0 };
+    let tools = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, 3. * row_h));
+    w::surface(
+        ui.painter(),
+        tools,
+        p.ground2,
+        Some(p.hairline),
+        radius::CARD,
+    );
     for (id, label, key, icon, action) in [
         (
             "demo",
@@ -153,7 +161,12 @@ pub fn home(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
             Action::ChooseAtlas,
         ),
     ] {
-        let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, row_h));
+        let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, row_h))
+            .shrink2(egui::vec2(4., 1.));
+        if y > tools.top() {
+            let rule = Rect::from_min_size(Pos2::new(x + 46., y), Vec2::new(width - 62., 1.));
+            w::hairline_top(ui.painter(), rule, p.hairline);
+        }
         let response = ui.interact(
             rect,
             Id::new(("home_row", id)),
@@ -166,17 +179,22 @@ pub fn home(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
                 .rect_filled(rect, egui::CornerRadius::same(radius::CONTROL), p.wash(18));
         }
         let mid = rect.center().y;
-        icon.paint(ui.painter(), Pos2::new(x + 16.0, mid), 19.0, p.accent);
+        let colour = match icon {
+            Glyph::Import => p.syntax_function,
+            Glyph::Atlas => p.syntax_number,
+            _ => p.accent,
+        };
+        icon.paint(ui.painter(), Pos2::new(x + 24.0, mid), 19.0, colour);
         w::text_left(
             ui.painter(),
-            Pos2::new(x + 36.0, mid),
+            Pos2::new(x + 46.0, mid),
             label,
             role::chrome(),
             if hovered { p.accent } else { p.text1 },
         );
         keycap(
             ui.painter(),
-            Pos2::new(rect.right() - 6.0, mid),
+            Pos2::new(rect.right() - 12.0, mid),
             &state::shortcut(key),
             p,
         );
@@ -232,7 +250,7 @@ pub fn home(ui: &mut Ui, full: Rect, state: &State, out: &mut Vec<Action>) {
         p.text2,
     );
     y += 16.0;
-    let bottom = (body.bottom() - 8.0)
+    let bottom = (body.bottom() - 12.0)
         .min(body.top() + body.height() * 0.79)
         .max(y + 60.0)
         .min(body.bottom() - 4.0);
@@ -289,14 +307,18 @@ fn launch_card(ui: &mut Ui, r: Rect, item: Launch, enabled: bool, p: &Palette) -
         (!item.primary || !enabled).then_some(if hover { p.accent } else { p.hairline_strong });
     w::surface(ui.painter(), r, fill, edge, 15);
     let tight = r.height() < 100.0 || r.width() < 200.0;
-    let pad = if tight { 14.0 } else { 22.0 };
-    let top = r.top() + pad + 11.0;
-    item.icon.paint(
-        ui.painter(),
-        Pos2::new(r.left() + pad + 12.0, top),
-        if tight { 21.0 } else { 26.0 },
-        accent,
-    );
+    let pad = if tight { 14.0 } else { 20.0 };
+    let top = r.top() + pad + if tight { 9. } else { 16. };
+    let centre = Pos2::new(r.left() + pad + if tight { 10. } else { 16. }, top);
+    if !tight {
+        ui.painter().rect_filled(
+            Rect::from_center_size(centre, Vec2::splat(38.)),
+            radius::CONTROL,
+            Palette::tint(accent, 22),
+        );
+    }
+    item.icon
+        .paint(ui.painter(), centre, if tight { 21. } else { 24. }, accent);
     Glyph::Arrow.paint(
         ui.painter(),
         Pos2::new(r.right() - pad - 8.0, top),
@@ -306,7 +328,7 @@ fn launch_card(ui: &mut Ui, r: Rect, item: Launch, enabled: bool, p: &Palette) -
     let tx = r.left() + pad;
     w::text_left(
         ui.painter(),
-        Pos2::new(tx, r.bottom() - pad - 28.0),
+        Pos2::new(tx, r.bottom() - pad - if tight { 29. } else { 34. }),
         item.title,
         role::display(if tight { 17.0 } else { 21.0 }),
         ink,
@@ -429,24 +451,4 @@ fn recent_vaults(ui: &mut Ui, rect: Rect, state: &State, out: &mut Vec<Action>) 
             );
             w::semantic_status(ui, note_rect, "recent_vault_note", note, false);
         });
-}
-
-fn keycap(painter: &Painter, right_centre: Pos2, key: &str, p: &Palette) {
-    let galley = painter.layout_no_wrap(key.to_owned(), role::meta_mono(), p.text3);
-    let width = galley.size().x + 12.0;
-    let r = Rect::from_min_size(
-        Pos2::new(right_centre.x - width, right_centre.y - 9.0),
-        Vec2::new(width, 18.0),
-    );
-    painter.rect_stroke(
-        r,
-        egui::CornerRadius::same(radius::PILL),
-        egui::Stroke::new(1.0, p.hairline),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(
-        Pos2::new(r.left() + 6.0, r.center().y - galley.size().y * 0.5),
-        galley,
-        p.text3,
-    );
 }

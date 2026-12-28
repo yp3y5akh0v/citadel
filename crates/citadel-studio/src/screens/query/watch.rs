@@ -47,6 +47,8 @@ pub(super) fn button(
     }
 }
 
+pub(super) const STRIP_HEIGHT: f32 = 44.;
+
 pub(super) fn strip(
     ui: &mut Ui,
     rect: Rect,

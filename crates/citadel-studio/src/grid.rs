@@ -282,10 +282,25 @@ fn paint(painter: &Painter, rect: Rect, columns: &[Column], rows: &[Row], view: 
     }
 
     let (header, _) = split(rect);
-    widgets::fill(painter, header, p.ground2);
+    widgets::fill(painter, header, p.ground3);
     widgets::hairline_bottom(painter, header, p.hairline);
+    painter.text(
+        Pos2::new(left - 8., header.center().y),
+        Align2::RIGHT_CENTER,
+        "#",
+        role::gutter(),
+        p.text4,
+    );
     for &(i, bound) in &bounds {
         let col = &columns[i];
+        let x = bound.0;
+        cells.line_segment(
+            [
+                Pos2::new(x, header.top() + 10.),
+                Pos2::new(x, header.bottom() - 10.),
+            ],
+            egui::Stroke::new(1., p.hairline_strong),
+        );
         let cell = Cell::new(col.label.clone());
         draw_cell(
             &cells,
@@ -295,7 +310,7 @@ fn paint(painter: &Painter, rect: Rect, columns: &[Column], rows: &[Row], view: 
             &Ink {
                 align: col.align,
                 font: role::column_header(),
-                colour: p.text3,
+                colour: p.text2,
                 palette: p,
             },
         );
@@ -310,13 +325,21 @@ fn paint(painter: &Painter, rect: Rect, columns: &[Column], rows: &[Row], view: 
         }
 
         if selected == Some(index) {
-            // Chroma distinguishes focused selection without changing luminance.
-            widgets::fill(painter, r, Palette::tint(p.accent, 41));
+            widgets::fill(painter, r, p.select);
+            if row.rail == Rail::Hidden {
+                painter.rect_filled(
+                    Rect::from_min_size(r.min, Vec2::new(3., r.height())),
+                    0.,
+                    p.accent,
+                );
+            }
         } else if hovered == Some(index) {
             widgets::fill(painter, r, p.wash(10));
         } else if row.evidence == Evidence::Tampered {
             // Use the fill tier so semantic colour does not reduce text contrast.
             widgets::fill(painter, r, Palette::tint(p.tampered, 20));
+        } else if (first_index + index) % 2 == 1 {
+            widgets::fill(painter, r, p.wash(5));
         }
         widgets::hairline_bottom(painter, r, p.hairline_quiet);
 
